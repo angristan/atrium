@@ -1,0 +1,1263 @@
+namespace crimson
+
+/// Maximum transient retry attempts for a failed `mxc://` media download.
+priv const MAX_MEDIA_RETRIES: u8 = 3u8
+
+/// Side-effect flags returned by `apply_worker_event` for `run_app` to execute in strict order.
+struct WorkerEventEffects {
+    pub save_keychain: Option<matrix.types.Session> = .None
+    pub release_gpu: bool = false
+    pub queue_media: bool = false
+    pub sync_badge: bool = false
+    pub notifications: Vec<(str, str, str, str)> = []
+}
+
+/// Returns current wall-clock ms without any hardcoded fake date.
+fn effective_ts_ms(s: AppState) -> i64 {
+    if s.wall_time_ms > 0i64 { s.wall_time_ms } else { s.next_txn_seq.to_i64() * 1_000i64 }
+}
+
+fn bump_store_rev(mut s: AppState) {
+    s.store_revision += 1u64
+}
+
+/// Removes toasts older than `TOAST_LIFETIME_NS` (4s). Returns true iff any toast was removed.
+fn prune_expired_toasts(mut s: AppState, now_ns: u64) -> bool {
+    if s.toasts.is_empty() { return false }
+    let kept: Vec<ToastItem> = []
+    let removed = false
+    for t in s.toasts {
+        if now_ns >= t.created_ns && (now_ns - t.created_ns) >= TOAST_LIFETIME_NS {
+            removed = true
+        } else {
+            kept.push(t.clone())
+        }
+    }
+    if removed { s.toasts = move kept }
+    removed
+}
+
+/// Exact widget ID of the main room timeline scroll container.
+fn timeline_scroll_id() -> ui.Id {
+    ui.Id.root()
+        .child("crimson-root")
+        .child("workspace")
+        .child("chat-pane")
+        .child("timeline-stage")
+        .child("timeline-scroll")
+}
+
+/// Resolves a semantic `FocusTarget` to its exact nested widget `ui.Id`.
+fn focus_target_id(target: FocusTarget) -> ui.Id {
+    match target {
+        .None => ui.Id.none()
+        .Composer => ui.Id.root()
+            .child("crimson-root").child("workspace").child("chat-pane")
+            .child("composer-z").child("composer-col").child("pill-composer").child("msg-composer")
+        .Switcher => ui.Id.root()
+            .child("crimson-root").child("qs-overlay").child("qs-positioner")
+            .child("qs-modal").child("qs-search-row").child("qs-input")
+        .ThreadComposer => ui.Id.root()
+            .child("crimson-root").child("workspace").child("right-drawer")
+            .child("drawer-inner").child("thread-active-col").child("th-composer")
+            .child("th-field-wrap").child("thread-reply-field")
+        .LoginInput => ui.Id.root()
+            .child("crimson-root").child("login-root").child("login-center")
+            .child("login-card").child("login-fields").child("fld-hs")
+            .child("inp-wrap").child("login-hs")
+        .RoomSearch => ui.Id.root()
+            .child("crimson-root").child("workspace").child("right-drawer")
+            .child("drawer-inner").child("search-tab-col").child("search-input-pad")
+            .child("search-input-box").child("room-search-field")
+        .PickerSearch => ui.Id.root()
+            .child("crimson-root").child("emoji-picker-overlay").child("picker-anchor")
+            .child("emoji-picker-card").child("picker-search-pad").child("picker-search-box")
+            .child("picker-search")
+        .CreateRoomName => ui.Id.root()
+            .child("crimson-root").child("modal-overlay").child("modal-center")
+            .child("create-join-dialog").child("create-sec").child("name-grp")
+            .child("box").child("create-room-name")
+    }
+}
+
+/// Returns true while `s` is still on the screen/overlay/drawer that owns `target`.
+fn focus_target_expected(s: AppState, target: FocusTarget) -> bool {
+    match target {
+        .None => false
+        .LoginInput => s.screen is .Login
+        .Composer => (s.screen is .Workspace) && (s.modal is .None) && !s.picker_open && !s.active_room_id.is_empty()
+        .Switcher => (s.screen is .Workspace) && (s.modal is .QuickSwitcher)
+        .ThreadComposer => (s.screen is .Workspace) && (s.drawer_tab is .Thread) && !s.active_thread_root_id.is_empty()
+        .RoomSearch => (s.screen is .Workspace) && (s.drawer_tab is .Search)
+        .PickerSearch => (s.screen is .Workspace) && s.picker_open
+        .CreateRoomName => (s.screen is .Workspace) && (s.modal is .CreateJoinRoom)
+    }
+}
+
+fn refresh_shortcode_autocomplete(mut s: AppState) {
+    let q_opt = matrix.format.extract_shortcode_query(s.draft, s.draft.len())
+    match move q_opt {
+        .Some(q) => {
+            let matches = s.store.emotes.search(s.active_room_id, q.query, .Emoticon, 6u64)
+            s.shortcode_query = .Some(move q)
+            if matches.is_empty() || s.shortcode_index >= matches.len() { s.shortcode_index = 0u64 }
+            s.shortcode_suggestions = move matches
+        }
+        .None => {
+            s.shortcode_query = .None
+            s.shortcode_suggestions = []
+            s.shortcode_index = 0u64
+        }
+    }
+}
+
+priv fn space_pill_target_y(s: AppState) -> f32 {
+    let .Some(active) = s.active_space_id else { return 20.0 }
+    let secs = s.store.organize_sidebar(.None)
+    let y: f32 = 82.0
+    for sp in secs.spaces {
+        if sp.room_id == active { return y }
+        y += 50.0
+    }
+    20.0
+}
+
+priv fn append_local_event(mut s: AppState, room_id: str, move ev: matrix.types.TimelineEvent) {
+    if ev.is_local_echo {
+        s.store.add_local_echo(move ev)
+    } else {
+        let jr = matrix.types.JoinedRoomSync { room_id: room_id.clone(), timeline_events: [move ev] }
+        let sync = matrix.types.SyncResponse { next_batch: "local_${s.next_txn_seq}", joined_rooms: [move jr] }
+        s.store.apply_sync(sync)
+    }
+    bump_store_rev(mut s)
+}
+
+priv fn visible_sidebar_room_ids(s: AppState) -> Vec<str> {
+    let secs = s.store.organize_sidebar(s.active_space_id)
+    let out: Vec<str> = []
+    match s.sidebar_filter {
+        .All => {
+            for r in secs.favourites { out.push(r.room_id.clone()) }
+            for r in secs.directs { out.push(r.room_id.clone()) }
+            for r in secs.rooms { out.push(r.room_id.clone()) }
+            for r in secs.low_priority { out.push(r.room_id.clone()) }
+        }
+        .Unread => {
+            for r in secs.favourites { if r.unread_count > 0u64 || r.highlight_count > 0u64 { out.push(r.room_id.clone()) } }
+            for r in secs.directs { if r.unread_count > 0u64 || r.highlight_count > 0u64 { out.push(r.room_id.clone()) } }
+            for r in secs.rooms { if r.unread_count > 0u64 || r.highlight_count > 0u64 { out.push(r.room_id.clone()) } }
+            for r in secs.low_priority { if r.unread_count > 0u64 || r.highlight_count > 0u64 { out.push(r.room_id.clone()) } }
+        }
+        .Directs => {
+            for r in secs.favourites { if r.kind is .Direct { out.push(r.room_id.clone()) } }
+            for r in secs.directs { out.push(r.room_id.clone()) }
+        }
+    }
+    out
+}
+
+priv fn find_next_unread_room(s: AppState) -> Option<str> {
+    let secs = s.store.organize_sidebar(.None)
+    let candidates: Vec<matrix.types.RoomSummary> = []
+    for r in secs.favourites { candidates.push(r.clone()) }
+    for r in secs.directs { candidates.push(r.clone()) }
+    for r in secs.rooms { candidates.push(r.clone()) }
+    for r in secs.low_priority { candidates.push(r.clone()) }
+    for r in candidates {
+        if r.unread_count > 0u64 && r.room_id != s.active_room_id { return .Some(r.room_id.clone()) }
+    }
+    for r in candidates {
+        if r.unread_count > 0u64 { return .Some(r.room_id.clone()) }
+    }
+    .None
+}
+
+priv fn clear_room_unread(mut s: AppState, room_id: str) {
+    if s.store.rooms.lookup(room_id) is .Some(r) {
+        if r.unread_count > 0u64 || r.highlight_count > 0u64 {
+            let updated = r.clone()
+            updated.unread_count = 0u64
+            updated.highlight_count = 0u64
+            s.store.rooms.insert(room_id.clone(), move updated)
+            bump_store_rev(mut s)
+        }
+    }
+}
+
+priv fn room_is_encrypted(s: AppState, room_id: str) -> bool {
+    match s.store.rooms.lookup(room_id) {
+        .Some(r) => r.is_encrypted
+        .None => false
+    }
+}
+
+priv fn request_mxc_if_unseen(mut s: AppState, mxc_url: str, is_thumbnail: bool, width: u32, height: u32) {
+    if mxc_url.is_empty() || !mxc_url.starts_with("mxc://") { return }
+    if s.gpu_images.lookup(mxc_url) is .Some(_) || s.requested_mxc.contains(mxc_url) { return }
+    let _ = s.requested_mxc.insert(mxc_url.clone())
+    s.pending_worker_cmds.push(.DownloadMedia {
+        mxc_url: mxc_url.clone()
+        is_thumbnail: is_thumbnail
+        width: width
+        height: height
+    })
+}
+
+/// Queues background downloads for all visible room/space avatars, active room members,
+/// custom emotes, media messages, and custom reactions not yet cached on GPU.
+fn queue_unseen_media_downloads(mut s: AppState) {
+    if s.demo_mode || s.session is .None { return }
+    let secs = s.store.organize_sidebar(.None)
+    for sp in secs.spaces { request_mxc_if_unseen(mut s, sp.avatar_url, true, 64u32, 64u32) }
+    for r in secs.favourites { request_mxc_if_unseen(mut s, r.avatar_url, true, 64u32, 64u32) }
+    for r in secs.directs { request_mxc_if_unseen(mut s, r.avatar_url, true, 64u32, 64u32) }
+    for r in secs.rooms { request_mxc_if_unseen(mut s, r.avatar_url, true, 64u32, 64u32) }
+    for r in secs.low_priority { request_mxc_if_unseen(mut s, r.avatar_url, true, 64u32, 64u32) }
+    if s.active_room_id.is_empty() { return }
+    for m in s.store.room_members(s.active_room_id) {
+        request_mxc_if_unseen(mut s, m.avatar_url, true, 64u32, 64u32)
+    }
+    for e in s.store.emotes.all_emotes_for_room(s.active_room_id, .Both) {
+        request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
+    }
+    for m in s.store.aggregated_timeline(s.active_room_id) {
+        if !m.event.media_url.is_empty() {
+            request_mxc_if_unseen(mut s, m.event.media_url, !(m.event.msgtype is .Sticker), 512u32, 512u32)
+        }
+        for r in m.reactions {
+            if r.is_custom_mxc { request_mxc_if_unseen(mut s, r.key, false, 64u32, 64u32) }
+        }
+    }
+}
+
+/// Pure state reducer + spring/focus/worker trigger handler for every Crimson `Msg`.
+fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let now = s.clock.now_ns()
+    let ts_ms = effective_ts_ms(s)
+
+    match move msg {
+        .Noop => {}
+        .Quit => cmds.quit()
+        .ToggleTheme => {
+            s.theme = match s.theme { .Dark => .Light, .Light => .Dark }
+        }
+        .SetMotionPref(pref) => { s.motion_pref = pref }
+        .ToggleCompactMode => { s.compact_mode = !s.compact_mode }
+
+        // --- Login & Session ---
+        .SetLoginTab(tab) => { s.login_tab = tab; s.login_error = "" }
+        .SetLoginHomeserver(hs) => { s.login_homeserver = move hs; s.login_error = "" }
+        .SetLoginUser(u) => { s.login_user = move u; s.login_error = "" }
+        .SetLoginPassword(p) => { s.login_password = move p; s.login_error = "" }
+        .SetLoginToken(t) => { s.login_token = move t; s.login_error = "" }
+        .ToggleLoginRevealSecret => { s.login_reveal_secret = !s.login_reveal_secret }
+        .SubmitLogin => {
+            if s.login_homeserver.trim().is_empty() {
+                s.login_error = "Enter a homeserver URL or domain (e.g. matrix.org)."
+            } else if (s.login_tab is .Password) && (s.login_user.trim().is_empty() || s.login_password.is_empty()) {
+                s.login_error = "Enter your Matrix username and password."
+            } else if (s.login_tab is .Token) && s.login_token.trim().is_empty() {
+                s.login_error = "Paste a valid Matrix access token."
+            } else {
+                s.login_busy = true
+                s.login_error = ""
+                s.session_gen += 1u64
+                let allow_local = crimson.overlays.is_local_homeserver(s.login_homeserver)
+                s.pending_worker_cmds.push(.Login {
+                    homeserver: s.login_homeserver.trim().clone()
+                    tab: s.login_tab
+                    user: s.login_user.trim().clone()
+                    password: s.login_password.clone()
+                    token: s.login_token.trim().clone()
+                    db_path: ""
+                    allow_local_http: allow_local
+                    session_gen: s.session_gen
+                })
+            }
+        }
+        .EnterDemoMode => {
+            let old_gen = s.session_gen
+            let was_live = !s.demo_mode && (s.session is .Some(_))
+            let cur_theme = s.theme
+            let cur_pref = s.motion_pref
+            let cur_compact = s.compact_mode
+            let cur_tz = s.local_tz_offset_secs
+            let cur_clock = s.clock
+            let cur_chat_w = s.chat_pane_width
+            let old_gpu = std.mem.replace(mut s.gpu_images, Map.new())
+
+            let demo = init_demo_state(ts_ms)
+            s = move demo
+            s.theme = cur_theme
+            s.motion_pref = cur_pref
+            s.compact_mode = cur_compact
+            s.local_tz_offset_secs = cur_tz
+            s.clock = cur_clock
+            s.chat_pane_width = cur_chat_w
+            s.session_gen = old_gen + 1u64
+            s.gpu_images = move old_gpu
+            if was_live {
+                s.pending_worker_cmds.push(.SignOut { session_gen: old_gen })
+            }
+            s.push_toast("Loaded interactive demo workspace", false, now)
+        }
+        .SignOut => {
+            s.session_gen += 1u64
+            s.session = .None
+            s.demo_mode = false
+            s.screen = .Login
+            s.store = matrix.store.MatrixStore.new("")
+            bump_store_rev(mut s)
+            s.crypto = .None
+            s.device_fingerprint = ""
+            s.device_curve25519 = ""
+            s.sync_status = "Signed out"
+            s.is_syncing = false
+            s.has_initial_sync = false
+            s.login_busy = false
+            s.login_error = ""
+            s.active_space_id = .None
+            s.active_room_id = ""
+            s.unread_divider_event_id = ""
+            s.timeline_stick_bottom = true
+            s.pending_scroll_bottom = false
+            s.loading_history = false
+            s.draft = ""
+            s.room_drafts = Map.new()
+            s.composer_mode = .Normal
+            s.shortcode_query = .None
+            s.shortcode_suggestions = []
+            s.shortcode_index = 0u64
+            s.revealed_spoilers = Set.new()
+            s.drawer_tab = .None
+            s.active_thread_root_id = ""
+            s.thread_draft = ""
+            s.room_search_query = ""
+            s.picker_open = false
+            s.picker_query = ""
+            s.modal = .None
+            s.switcher_query = ""
+            s.switcher_index = 0u64
+            s.requested_mxc = Set.new()
+            s.pending_uploads = []
+            s.pending_clear_keychain = true
+            s.pending_focus = .LoginInput
+            s.pending_worker_cmds.push(.SignOut { session_gen: s.session_gen })
+            crimson.theme.trigger_drawer(mut s, false, now)
+            crimson.theme.trigger_picker(mut s, false, now)
+            s.push_toast("Signed out", false, now)
+        }
+
+        // --- Navigation ---
+        .SelectSpace(space_opt) => {
+            s.active_space_id = move space_opt
+            crimson.theme.trigger_space_pill(mut s, space_pill_target_y(s), now)
+        }
+        .SelectRoom(room_id) => {
+            if room_id.is_empty() { return move cmds }
+            if s.active_room_id != room_id {
+                if !s.active_room_id.is_empty() {
+                    if s.draft.is_empty() {
+                        let _ = s.room_drafts.remove(s.active_room_id)
+                    } else {
+                        s.room_drafts.insert(s.active_room_id.clone(), s.draft.clone())
+                    }
+                }
+                s.draft = s.room_drafts.lookup(room_id) ?? ""
+            }
+
+            s.unread_divider_event_id = ""
+            if s.store.rooms.lookup(room_id) is .Some(r) {
+                if r.unread_count > 0u64 && !r.fully_read_event_id.is_empty() {
+                    s.unread_divider_event_id = r.fully_read_event_id.clone()
+                }
+            }
+            s.active_room_id = room_id.clone()
+            clear_room_unread(mut s, room_id)
+            s.composer_mode = .Normal
+            refresh_shortcode_autocomplete(mut s)
+            s.thread_draft = ""
+            s.room_search_query = ""
+            s.loading_history = false
+            s.picker_open = false
+            s.picker_query = ""
+            s.timeline_stick_bottom = true
+            s.pending_scroll_bottom = true
+            s.pending_focus = .Composer
+            crimson.theme.trigger_picker(mut s, false, now)
+
+            let msgs = s.store.aggregated_timeline(s.active_room_id)
+            if !s.demo_mode && !msgs.is_empty() {
+                let latest = msgs[msgs.len() - 1u64].event.event_id.clone()
+                if !latest.is_empty() && !latest.starts_with("$$") {
+                    s.pending_worker_cmds.push(.SendReadReceipt {
+                        room_id: room_id.clone()
+                        event_id: move latest
+                        thread_id: ""
+                    })
+                }
+            }
+            queue_unseen_media_downloads(mut s)
+
+            if s.drawer_tab is .Thread {
+                s.active_thread_root_id = ""
+                for m in msgs {
+                    if m.thread is .Some(th) {
+                        s.active_thread_root_id = th.root_event_id.clone()
+                        break
+                    }
+                }
+            }
+        }
+        .CycleRoom(delta) => {
+            let ids = visible_sidebar_room_ids(s)
+            if !ids.is_empty() {
+                let n = ids.len()
+                let cur_ix: Option<u64> = .None
+                for i in 0u64..n {
+                    if ids[i] == s.active_room_id { cur_ix = .Some(i); break }
+                }
+                let next_ix = match cur_ix {
+                    .Some(ix) => if delta > 0 { (ix + 1u64) % n }
+                        else if delta < 0 { if ix == 0u64 { n - 1u64 } else { ix - 1u64 } }
+                        else { ix }
+                    .None => if delta < 0 { n - 1u64 } else { 0u64 }
+                }
+                let target = ids[next_ix].clone()
+                return handle_msg(mut s, .SelectRoom(move target), move cmds)
+            }
+        }
+        .SetSidebarFilter(f) => { s.sidebar_filter = f }
+        .ToggleSection(sec) => {
+            if sec == "invites" { s.sec_invites_open = !s.sec_invites_open }
+            else if sec == "favs" { s.sec_favs_open = !s.sec_favs_open }
+            else if sec == "dms" { s.sec_dms_open = !s.sec_dms_open }
+            else if sec == "rooms" { s.sec_rooms_open = !s.sec_rooms_open }
+            else if sec == "low" { s.sec_low_open = !s.sec_low_open }
+        }
+        .JumpNextUnread => {
+            if find_next_unread_room(s) is .Some(rid) {
+                return handle_msg(mut s, .SelectRoom(move rid), move cmds)
+            }
+            s.push_toast("All caught up — no unread rooms", false, now)
+        }
+        .JumpToLatest => {
+            s.timeline_stick_bottom = true
+            s.pending_scroll_bottom = true
+        }
+        .LoadOlderMessages => {
+            if !s.active_room_id.is_empty() && !s.loading_history {
+                if s.demo_mode {
+                    s.push_toast("Beginning of demo history", false, now)
+                } else if s.store.rooms.lookup(s.active_room_id) is .Some(r) {
+                    if !r.prev_batch.is_empty() {
+                        s.loading_history = true
+                        s.pending_worker_cmds.push(.LoadOlderMessages {
+                            room_id: s.active_room_id.clone()
+                            from_token: r.prev_batch.clone()
+                        })
+                    }
+                }
+            }
+        }
+        .AcceptInvite(room_id) => {
+            if !s.demo_mode {
+                s.pending_worker_cmds.push(.JoinRoom { room_id_or_alias: room_id.clone() })
+            }
+            if s.store.rooms.lookup(room_id) is .Some(r) {
+                let joined = r.clone()
+                joined.membership = "join"
+                s.store.rooms.insert(room_id.clone(), move joined)
+                bump_store_rev(mut s)
+                s.push_toast("Joined room", false, now)
+                return handle_msg(mut s, .SelectRoom(move room_id), move cmds)
+            }
+        }
+        .DeclineInvite(room_id) => {
+            if !s.demo_mode {
+                s.pending_worker_cmds.push(.LeaveRoom { room_id: room_id.clone() })
+            }
+            let _ = s.store.rooms.remove(room_id)
+            bump_store_rev(mut s)
+            s.push_toast("Declined invite", false, now)
+        }
+
+        // --- Composer & Messaging ---
+        .SetDraft(text) => {
+            s.draft = move text
+            refresh_shortcode_autocomplete(mut s)
+        }
+        .SelectAutocomplete(shortcode) => {
+            if s.shortcode_query is .Some(q) {
+                let (new_text, _) = matrix.format.apply_shortcode_completion(s.draft, q, shortcode)
+                s.draft = move new_text
+                s.store.emotes.record_recent(shortcode)
+                bump_store_rev(mut s)
+                s.shortcode_query = .None
+                s.shortcode_suggestions = []
+                s.shortcode_index = 0u64
+            }
+        }
+        .AutocompleteMove(delta) => {
+            if !s.shortcode_suggestions.is_empty() {
+                let n = s.shortcode_suggestions.len()
+                if delta > 0 { s.shortcode_index = (s.shortcode_index + 1u64) % n }
+                else if delta < 0 { s.shortcode_index = if s.shortcode_index == 0u64 { n - 1u64 } else { s.shortcode_index - 1u64 } }
+            }
+        }
+        .AutocompleteConfirm => {
+            if !s.shortcode_suggestions.is_empty() {
+                let ix = s.shortcode_index % s.shortcode_suggestions.len()
+                let sc = s.shortcode_suggestions[ix].shortcode.clone()
+                return handle_msg(mut s, .SelectAutocomplete(move sc), move cmds)
+            }
+        }
+        .CancelComposerMode => {
+            s.composer_mode = .Normal
+            s.shortcode_query = .None
+            s.shortcode_suggestions = []
+            s.shortcode_index = 0u64
+        }
+        .EditLastOwnMessage => {
+            if !s.active_room_id.is_empty() {
+                let msgs = s.store.aggregated_timeline(s.active_room_id)
+                let i = msgs.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    let m = msgs[i]
+                    let is_text = m.event.msgtype is .Text || m.event.msgtype is .Emote || m.event.msgtype is .Notice
+                    if m.event.sender == s.store.me_user_id && !m.redacted && is_text {
+                        let body = m.event.body.clone()
+                        return handle_msg(mut s, .StartEdit { event_id: m.event.event_id.clone(), body: move body }, move cmds)
+                    }
+                }
+            }
+        }
+        .StartReply { event_id, sender, preview } => {
+            s.composer_mode = .Reply { event_id, sender, preview }
+            s.pending_focus = .Composer
+        }
+        .StartEdit { event_id, body } => {
+            s.draft = body.clone()
+            s.composer_mode = .Edit { event_id, original_body: move body }
+            s.pending_focus = .Composer
+            refresh_shortcode_autocomplete(mut s)
+        }
+        .SendDraft => {
+            let raw = s.draft.trim().clone()
+            if !raw.is_empty() && !s.active_room_id.is_empty() {
+                let emotes = s.store.emotes.all_emotes_for_room(s.active_room_id, .Emoticon)
+                let composed = matrix.format.compose_message(raw, emotes.view_of())
+                for used in composed.used_emotes { s.store.emotes.record_recent(used) }
+                let txn_id = s.alloc_txn_id()
+                let rel = match s.composer_mode.clone() {
+                    .Normal => matrix.types.EventRelation {}
+                    .Reply { event_id, .. } => matrix.types.EventRelation { kind: .Reply, reply_to_event_id: move event_id }
+                    .Edit { event_id, .. } => matrix.types.EventRelation { kind: .Replace, event_id: move event_id }
+                }
+                let send_mode = s.composer_mode.clone()
+                let rid = s.active_room_id.clone()
+                let is_enc = room_is_encrypted(s, rid)
+                let ev = matrix.types.TimelineEvent {
+                    event_id: "$$ev_${txn_id}"
+                    room_id: rid.clone()
+                    sender: s.store.me_user_id.clone()
+                    event_type: "m.room.message"
+                    origin_server_ts: ts_ms
+                    txn_id: txn_id.clone()
+                    msgtype: .Text
+                    body: composed.body.clone()
+                    formatted_body: if composed.has_html { composed.formatted_body.clone() } else { "" }
+                    relation: move rel
+                    is_encrypted: is_enc
+                    is_local_echo: !s.demo_mode
+                }
+                if !s.demo_mode {
+                    s.pending_worker_cmds.push(.SendComposed {
+                        room_id: rid.clone()
+                        txn_id: move txn_id
+                        composed: move composed
+                        mode: move send_mode
+                        encrypted: is_enc
+                    })
+                }
+                append_local_event(mut s, rid, move ev)
+                s.draft = ""
+                let _ = s.room_drafts.remove(s.active_room_id)
+                s.composer_mode = .Normal
+                s.shortcode_query = .None
+                s.shortcode_suggestions = []
+                s.shortcode_index = 0u64
+                s.timeline_stick_bottom = true
+                s.pending_scroll_bottom = true
+                crimson.theme.trigger_carry(mut s, 58.0, now)
+            }
+        }
+        .RedactMessage(target_id) => {
+            if !s.active_room_id.is_empty() {
+                let txn_id = s.alloc_txn_id()
+                let rid = s.active_room_id.clone()
+                if !s.demo_mode {
+                    s.pending_worker_cmds.push(.RedactEvent { room_id: rid.clone(), txn_id: txn_id.clone(), event_id: target_id.clone() })
+                }
+                let ev = matrix.types.TimelineEvent {
+                    event_id: "$$red_${txn_id}"
+                    room_id: rid.clone()
+                    sender: s.store.me_user_id.clone()
+                    event_type: "m.room.redaction"
+                    origin_server_ts: ts_ms
+                    redacts: move target_id
+                }
+                append_local_event(mut s, rid, move ev)
+                s.push_toast("Message deleted", false, now)
+            }
+        }
+        .ToggleReaction { event_id, key } => {
+            if !s.active_room_id.is_empty() {
+                let msgs = s.store.aggregated_timeline(s.active_room_id)
+                let existing_id = ""
+                for m in msgs {
+                    if m.event.event_id == event_id {
+                        for r in m.reactions {
+                            if r.key == key && r.me_reacted { existing_id = r.my_event_id.clone(); break }
+                        }
+                        break
+                    }
+                }
+                let txn_id = s.alloc_txn_id()
+                let rid = s.active_room_id.clone()
+                if !s.demo_mode {
+                    s.pending_worker_cmds.push(.ToggleReaction {
+                        room_id: rid.clone()
+                        txn_id: txn_id.clone()
+                        event_id: event_id.clone()
+                        key: key.clone()
+                        remove_event_id: existing_id.clone()
+                    })
+                }
+                if !existing_id.is_empty() {
+                    let red = matrix.types.TimelineEvent {
+                        event_id: "$$unreact_${txn_id}"
+                        room_id: rid.clone()
+                        sender: s.store.me_user_id.clone()
+                        event_type: "m.room.redaction"
+                        origin_server_ts: ts_ms
+                        redacts: move existing_id
+                    }
+                    append_local_event(mut s, rid, move red)
+                } else {
+                    let react_ev = matrix.types.TimelineEvent {
+                        event_id: "$$react_${txn_id}"
+                        room_id: rid.clone()
+                        sender: s.store.me_user_id.clone()
+                        event_type: "m.reaction"
+                        origin_server_ts: ts_ms
+                        relation: matrix.types.EventRelation { kind: .Annotation, event_id: event_id.clone(), key: key.clone() }
+                    }
+                    append_local_event(mut s, rid, move react_ev)
+                    crimson.theme.trigger_reaction_pop(mut s, "${event_id}|${key}", now)
+                }
+            }
+        }
+        .SendSticker(emote) => {
+            if !s.active_room_id.is_empty() {
+                let txn_id = s.alloc_txn_id()
+                let rid = s.active_room_id.clone()
+                let is_enc = room_is_encrypted(s, rid)
+                let label = if !emote.body.is_empty() { emote.body.clone() } else { ":${emote.shortcode}:" }
+                let ev = matrix.types.TimelineEvent {
+                    event_id: "$$stk_${txn_id}"
+                    room_id: rid.clone()
+                    sender: s.store.me_user_id.clone()
+                    event_type: "m.sticker"
+                    origin_server_ts: ts_ms
+                    txn_id: txn_id.clone()
+                    msgtype: .Sticker
+                    body: move label
+                    media_url: emote.url.clone()
+                    media_info: matrix.types.MediaInfo { mimetype: emote.info.mimetype.clone(), w: emote.info.w, h: emote.info.h, size: emote.info.size }
+                    is_encrypted: is_enc
+                    is_local_echo: !s.demo_mode
+                }
+                s.store.emotes.record_recent(emote.shortcode)
+                if !s.demo_mode {
+                    s.pending_worker_cmds.push(.SendSticker {
+                        room_id: rid.clone()
+                        txn_id: move txn_id
+                        emote: move emote
+                        encrypted: is_enc
+                    })
+                }
+                append_local_event(mut s, rid, move ev)
+                s.picker_open = false
+                s.picker_query = ""
+                s.timeline_stick_bottom = true
+                s.pending_scroll_bottom = true
+                s.pending_focus = .Composer
+                crimson.theme.trigger_picker(mut s, false, now)
+                crimson.theme.trigger_carry(mut s, 148.0, now)
+            }
+        }
+        .CopyCodeBlock(code) => {
+            s.pending_clipboard_write = .Some(move code)
+            s.push_toast("Copied code block", false, now)
+        }
+        .CopyMessageBody(body) => {
+            s.pending_clipboard_write = .Some(move body)
+            s.push_toast("Copied message", false, now)
+        }
+        .OpenExternalUrl(url) => {
+            s.pending_open_url = .Some(url.clone())
+            s.push_toast("Opening ${crimson.theme.truncate_ellipsis(url, 40u64)}", false, now)
+        }
+        .ToggleSpoiler(key) => {
+            if s.revealed_spoilers.contains(key) { let _ = s.revealed_spoilers.remove(key) }
+            else { let _ = s.revealed_spoilers.insert(move key) }
+        }
+        .AttachFile => { s.pending_pick_file = true }
+        .PasteClipboardImage => { s.pending_paste_png = true }
+
+        // --- Threads & Right Drawer ---
+        .OpenDrawer(tab) => {
+            if s.drawer_tab == tab {
+                s.drawer_tab = .None
+                s.pending_focus = .Composer
+                crimson.theme.trigger_drawer(mut s, false, now)
+            } else {
+                s.drawer_tab = tab
+                crimson.theme.trigger_drawer(mut s, true, now)
+                if tab is .Search {
+                    s.pending_focus = .RoomSearch
+                } else if (tab is .Thread) && !s.active_thread_root_id.is_empty() {
+                    s.pending_focus = .ThreadComposer
+                }
+            }
+        }
+        .CloseDrawer => {
+            s.drawer_tab = .None
+            s.pending_focus = .Composer
+            crimson.theme.trigger_drawer(mut s, false, now)
+        }
+        .OpenThread(root_id) => {
+            s.active_thread_root_id = root_id.clone()
+            s.drawer_tab = .Thread
+            crimson.theme.trigger_drawer(mut s, true, now)
+            if !root_id.is_empty() {
+                s.pending_focus = .ThreadComposer
+            }
+        }
+        .SetThreadDraft(text) => { s.thread_draft = move text }
+        .SendThreadDraft => {
+            let raw = s.thread_draft.trim().clone()
+            if !raw.is_empty() && !s.active_room_id.is_empty() && !s.active_thread_root_id.is_empty() {
+                let emotes = s.store.emotes.all_emotes_for_room(s.active_room_id, .Emoticon)
+                let composed = matrix.format.compose_message(raw, emotes.view_of())
+                let html = if composed.has_html { composed.formatted_body.clone() } else { "" }
+                let txn_id = s.alloc_txn_id()
+                let rid = s.active_room_id.clone()
+                let root_id = s.active_thread_root_id.clone()
+                let is_enc = room_is_encrypted(s, rid)
+                let ev = matrix.types.TimelineEvent {
+                    event_id: "$$thr_${txn_id}"
+                    room_id: rid.clone()
+                    sender: s.store.me_user_id.clone()
+                    event_type: "m.room.message"
+                    origin_server_ts: ts_ms
+                    txn_id: txn_id.clone()
+                    msgtype: .Text
+                    body: composed.body.clone()
+                    formatted_body: html.clone()
+                    relation: matrix.types.EventRelation { kind: .Thread, event_id: root_id.clone(), is_falling_back: true, reply_to_event_id: root_id.clone() }
+                    is_encrypted: is_enc
+                    is_local_echo: !s.demo_mode
+                }
+                if !s.demo_mode {
+                    s.pending_worker_cmds.push(.SendThreadReply {
+                        room_id: rid.clone(), txn_id: move txn_id, root_event_id: move root_id,
+                        body: composed.body, formatted_body: move html, encrypted: is_enc,
+                    })
+                }
+                append_local_event(mut s, rid, move ev)
+                s.thread_draft = ""
+            }
+        }
+        .SetRoomSearchQuery(q) => { s.room_search_query = move q }
+        .StartDmWith(user_id) => {
+            if !user_id.trim().is_empty() {
+                if !s.demo_mode {
+                    s.pending_worker_cmds.push(.CreateDm { user_id: user_id.clone() })
+                    s.push_toast("Starting direct message with ${user_id}…", false, now)
+                } else {
+                    let seq = s.next_txn_seq
+                    s.next_txn_seq += 1u64
+                    let rid = "!dm_${seq}:matrix.example.org"
+                    let room = matrix.types.RoomSummary {
+                        room_id: rid.clone(), name: user_id.clone(), kind: .Direct,
+                        membership: "join", is_encrypted: true, last_message_ts: ts_ms, member_count: 2u64,
+                    }
+                    s.store.rooms.insert(rid.clone(), move room)
+                    bump_store_rev(mut s)
+                    s.push_toast("Opened direct message with ${user_id}", false, now)
+                    return handle_msg(mut s, .SelectRoom(move rid), move cmds)
+                }
+            }
+        }
+        .StealEmoteToMyPack(emote) => {
+            let sc = emote.shortcode.clone()
+            let updated_pack = s.store.emotes.add_emote_to_user_pack(move emote)
+            bump_store_rev(mut s)
+            if !s.demo_mode {
+                s.pending_worker_cmds.push(.SaveUserEmotePack { pack: move updated_pack })
+            }
+            s.push_toast("Added :${sc}: to My Emotes", false, now)
+        }
+
+        // --- Emoji & Sticker Picker ---
+        .ToggleEmojiPicker => {
+            s.picker_open = !s.picker_open
+            s.picker_query = ""
+            if s.picker_open {
+                s.picker_target = .Composer
+                s.pending_focus = .PickerSearch
+            } else {
+                s.pending_focus = .Composer
+            }
+            crimson.theme.trigger_picker(mut s, s.picker_open, now)
+        }
+        .OpenReactionPicker(event_id) => {
+            s.picker_target = .Reaction { event_id }
+            s.picker_open = true
+            s.picker_query = ""
+            s.pending_focus = .PickerSearch
+            crimson.theme.trigger_picker(mut s, true, now)
+        }
+        .CloseEmojiPicker => {
+            s.picker_open = false
+            s.picker_query = ""
+            s.pending_focus = .Composer
+            crimson.theme.trigger_picker(mut s, false, now)
+        }
+        .SetPickerTab(tab) => { s.picker_tab = tab }
+        .SetPickerQuery(q) => { s.picker_query = move q }
+        .PickUnicodeEmoji(emoji) => {
+            s.picker_open = false
+            s.picker_query = ""
+            s.pending_focus = .Composer
+            crimson.theme.trigger_picker(mut s, false, now)
+            match s.picker_target.clone() {
+                .Composer => { s.draft.push(emoji) }
+                .Reaction { event_id } => {
+                    return handle_msg(mut s, .ToggleReaction { event_id, key: move emoji }, move cmds)
+                }
+            }
+        }
+        .PickCustomEmote(emote) => {
+            s.store.emotes.record_recent(emote.shortcode)
+            bump_store_rev(mut s)
+            s.picker_open = false
+            s.picker_query = ""
+            s.pending_focus = .Composer
+            crimson.theme.trigger_picker(mut s, false, now)
+            match s.picker_target.clone() {
+                .Composer => {
+                    if !s.draft.is_empty() && !s.draft.ends_with(" ") { s.draft.push(" ") }
+                    s.draft.push(":${emote.shortcode}: ")
+                }
+                .Reaction { event_id } => {
+                    return handle_msg(mut s, .ToggleReaction { event_id, key: emote.url }, move cmds)
+                }
+            }
+        }
+
+        // --- Quick Switcher & Modals ---
+        .OpenQuickSwitcher => {
+            s.modal = .QuickSwitcher
+            s.switcher_query = ""
+            s.switcher_index = 0u64
+            s.picker_open = false
+            s.picker_query = ""
+            s.pending_focus = .Switcher
+            crimson.theme.trigger_picker(mut s, false, now)
+            crimson.theme.trigger_modal_pop(mut s, now)
+        }
+        .CloseModal => {
+            if !(s.modal is .None) {
+                s.modal = .None
+                s.pending_focus = .Composer
+            } else if s.picker_open {
+                s.picker_open = false
+                s.picker_query = ""
+                s.pending_focus = .Composer
+                crimson.theme.trigger_picker(mut s, false, now)
+            } else if !s.shortcode_suggestions.is_empty() {
+                s.shortcode_query = .None
+                s.shortcode_suggestions = []
+                s.shortcode_index = 0u64
+            } else if !(s.composer_mode is .Normal) {
+                s.composer_mode = .Normal
+            } else if !(s.drawer_tab is .None) {
+                s.drawer_tab = .None
+                s.pending_focus = .Composer
+                crimson.theme.trigger_drawer(mut s, false, now)
+            }
+        }
+        .SetSwitcherQuery(q) => { s.switcher_query = move q; s.switcher_index = 0u64 }
+        .SwitcherMove(delta) => {
+            let entries = crimson.sidebar.build_switcher_entries(s)
+            if !entries.is_empty() {
+                let n = entries.len()
+                if delta > 0 { s.switcher_index = (s.switcher_index + 1u64) % n }
+                else if delta < 0 { s.switcher_index = if s.switcher_index == 0u64 { n - 1u64 } else { s.switcher_index - 1u64 } }
+            }
+        }
+        .SwitcherConfirm => {
+            let entries = crimson.sidebar.build_switcher_entries(s)
+            if s.switcher_index < entries.len() {
+                let act = entries[s.switcher_index].action.clone()
+                return handle_msg(mut s, .RunSwitcherAction(move act), move cmds)
+            }
+        }
+        .RunSwitcherAction(act) => {
+            s.modal = .None
+            match move act {
+                .OpenRoom { room_id } => return handle_msg(mut s, .SelectRoom(move room_id), move cmds)
+                .OpenSpace { space_id } => return handle_msg(mut s, .SelectSpace(move space_id), move cmds)
+                .JumpNextUnread => return handle_msg(mut s, .JumpNextUnread, move cmds)
+                .ToggleTheme => return handle_msg(mut s, .ToggleTheme, move cmds)
+                .OpenCreateRoom => return handle_msg(mut s, .OpenCreateRoomModal, move cmds)
+                .OpenEmojiStudio => return handle_msg(mut s, .OpenDrawer(.Emotes), move cmds)
+                .OpenSettings => return handle_msg(mut s, .OpenSettingsModal, move cmds)
+                .ToggleDemoOrLogin => {
+                    if s.demo_mode {
+                        s.screen = .Login
+                        s.pending_focus = .LoginInput
+                    } else {
+                        return handle_msg(mut s, .EnterDemoMode, move cmds)
+                    }
+                }
+            }
+        }
+        .OpenCreateRoomModal => {
+            s.modal = .CreateJoinRoom
+            s.create_room_name = ""
+            s.create_room_topic = ""
+            s.join_room_alias = ""
+            s.pending_focus = .CreateRoomName
+            crimson.theme.trigger_modal_pop(mut s, now)
+        }
+        .SetCreateRoomName(n) => { s.create_room_name = move n }
+        .SetCreateRoomTopic(t) => { s.create_room_topic = move t }
+        .SetJoinAlias(a) => { s.join_room_alias = move a }
+        .ToggleCreateEncrypted => { s.create_room_encrypted = !s.create_room_encrypted }
+        .SubmitCreateRoom => {
+            let name = s.create_room_name.trim().clone()
+            if !name.is_empty() {
+                let topic = s.create_room_topic.clone()
+                let enc = s.create_room_encrypted
+                s.modal = .None
+                if !s.demo_mode {
+                    s.pending_worker_cmds.push(.CreateRoom { name: name.clone(), topic: move topic, encrypted: enc })
+                    s.push_toast("Creating #${name}…", false, now)
+                } else {
+                    let seq = s.next_txn_seq
+                    s.next_txn_seq += 1u64
+                    let rid = "!room_${seq}:matrix.example.org"
+                    let room = matrix.types.RoomSummary {
+                        room_id: rid.clone(), name: name.clone(), topic: move topic, kind: .Room,
+                        membership: "join", is_encrypted: enc, last_message_ts: ts_ms, member_count: 1u64,
+                    }
+                    s.store.rooms.insert(rid.clone(), move room)
+                    bump_store_rev(mut s)
+                    s.push_toast("Created #${name}", false, now)
+                    return handle_msg(mut s, .SelectRoom(move rid), move cmds)
+                }
+            }
+        }
+        .SubmitJoinRoom => {
+            let alias = s.join_room_alias.trim().clone()
+            if !alias.is_empty() {
+                s.modal = .None
+                if !s.demo_mode {
+                    s.pending_worker_cmds.push(.JoinRoom { room_id_or_alias: alias.clone() })
+                    s.push_toast("Joining ${alias}…", false, now)
+                } else {
+                    let seq = s.next_txn_seq
+                    s.next_txn_seq += 1u64
+                    let rid = "!joined_${seq}:matrix.example.org"
+                    let room = matrix.types.RoomSummary {
+                        room_id: rid.clone(), name: alias.clone(), canonical_alias: alias.clone(),
+                        kind: .Room, membership: "join", last_message_ts: ts_ms, member_count: 1u64,
+                    }
+                    s.store.rooms.insert(rid.clone(), move room)
+                    bump_store_rev(mut s)
+                    s.push_toast("Joined ${alias}", false, now)
+                    return handle_msg(mut s, .SelectRoom(move rid), move cmds)
+                }
+            }
+        }
+        .OpenSettingsModal => {
+            s.modal = .Settings
+            crimson.theme.trigger_modal_pop(mut s, now)
+        }
+        .OpenLightbox { title, mxc_url, w, h } => {
+            s.modal = .Lightbox { title, mxc_url, w, h }
+            crimson.theme.trigger_modal_pop(mut s, now)
+        }
+        .DismissToast(id) => {
+            let kept: Vec<ToastItem> = []
+            for t in s.toasts { if t.id != id { kept.push(t.clone()) } }
+            s.toasts = move kept
+        }
+        .TriggerManualSync => {
+            if !s.demo_mode {
+                s.is_syncing = true
+                s.pending_worker_cmds.push(.ManualSync)
+                s.push_toast("Syncing…", false, now)
+            }
+        }
+    }
+
+    move cmds
+}
+
+/// Applies one inbound `WorkerEvent` to `s`, enforcing `session_gen` isolation and bounded media retries.
+fn apply_worker_event(
+    mut s: AppState,
+    move ev: WorkerEvent,
+    now_ns: u64,
+    mut media_retries: Map<str, u8>,
+) -> WorkerEventEffects {
+    let eff = WorkerEventEffects {}
+    match move ev {
+        .LoginOk { session, cached_store, device_fingerprint, device_curve25519, session_gen } => {
+            if session_gen != s.session_gen { return move eff }
+            s.login_busy = false
+            s.login_error = ""
+            s.demo_mode = false
+            s.screen = .Workspace
+            s.crypto = .None
+            s.device_fingerprint = move device_fingerprint
+            s.device_curve25519 = move device_curve25519
+            s.sync_status = "Syncing…"
+            s.is_syncing = true
+            s.has_initial_sync = false
+            s.draft = ""
+            s.room_drafts = Map.new()
+            s.composer_mode = .Normal
+            s.thread_draft = ""
+            s.room_search_query = ""
+            s.loading_history = false
+            s.drawer_tab = .None
+            s.modal = .None
+            s.picker_open = false
+            s.picker_query = ""
+            s.requested_mxc = Set.new()
+            eff.save_keychain = .Some(session.clone())
+            let uid = session.user_id.clone()
+            s.session = .Some(move session)
+            match move cached_store {
+                .Some(cached) => {
+                    s.store = move cached
+                    bump_store_rev(mut s)
+                    let ids = visible_sidebar_room_ids(s)
+                    if !ids.is_empty() { s.active_room_id = ids[0].clone() }
+                }
+                .None => {
+                    s.store = matrix.store.MatrixStore.new(uid)
+                    bump_store_rev(mut s)
+                    s.active_room_id = ""
+                }
+            }
+            s.timeline_stick_bottom = true
+            s.pending_scroll_bottom = true
+            s.pending_focus = .Composer
+            eff.release_gpu = true
+            eff.queue_media = true
+            eff.sync_badge = true
+            s.push_toast("Signed in to Matrix", false, now_ns)
+        }
+        .LoginErr { message, session_gen } => {
+            if session_gen != s.session_gen { return move eff }
+            s.login_busy = false
+            s.login_error = "Sign in failed: ${message}"
+            s.push_toast("Sign in failed", true, now_ns)
+        }
+        .SyncOk { sync, is_initial, megolm_session_count, session_gen } => {
+            if session_gen != s.session_gen { return move eff }
+            let active_had_new = false
+            if !is_initial {
+                for jr in sync.joined_rooms {
+                    if jr.room_id == s.active_room_id {
+                        if !jr.timeline_events.is_empty() { active_had_new = true }
+                        continue
+                    }
+                    let room_label = match s.store.rooms.lookup(jr.room_id) {
+                        .Some(r) => if !r.name.is_empty() { r.name.clone() } else { jr.room_id.clone() }
+                        .None => jr.room_id.clone()
+                    }
+                    for tev in jr.timeline_events {
+                        if tev.sender != s.store.me_user_id && !tev.body.is_empty() {
+                            eff.notifications.push((room_label.clone(), tev.sender.clone(), tev.body.clone(), jr.room_id.clone()))
+                        }
+                    }
+                }
+            } else {
+                for jr in sync.joined_rooms {
+                    if jr.room_id == s.active_room_id && !jr.timeline_events.is_empty() { active_had_new = true }
+                }
+            }
+            s.store.apply_sync(sync)
+            bump_store_rev(mut s)
+            if s.active_room_id.is_empty() || (s.store.rooms.lookup(s.active_room_id) is .None) {
+                let ids = visible_sidebar_room_ids(s)
+                if !ids.is_empty() {
+                    s.active_room_id = ids[0].clone()
+                    clear_room_unread(mut s, s.active_room_id.clone())
+                    s.timeline_stick_bottom = true
+                    s.pending_scroll_bottom = true
+                    s.pending_focus = .Composer
+                }
+            } else if active_had_new && s.timeline_stick_bottom {
+                s.pending_scroll_bottom = true
+            }
+            s.has_initial_sync = true
+            s.is_syncing = false
+            s.sync_status = if megolm_session_count > 0u64 {
+                "Live · E2EE (${megolm_session_count})"
+            } else {
+                "Live · Connected"
+            }
+            eff.sync_badge = true
+            queue_unseen_media_downloads(mut s)
+        }
+        .SyncErr { message, retry_after_ms, session_gen } => {
+            if session_gen != s.session_gen { return move eff }
+            s.is_syncing = false
+            let secs = if retry_after_ms >= 1_000u64 { retry_after_ms / 1_000u64 } else { 1u64 }
+            let detail = crimson.theme.truncate_ellipsis(message.trim(), 48u64)
+            s.sync_status = if detail.is_empty() {
+                "Reconnecting (${secs}s)…"
+            } else {
+                "Sync error (${secs}s): ${detail}"
+            }
+            if !detail.is_empty() {
+                s.push_toast("Sync failed: ${detail}", true, now_ns)
+            }
+        }
+        .HistoryPage { room_id, page } => {
+            s.loading_history = false
+            s.store.prepend_history(room_id, move page)
+            bump_store_rev(mut s)
+            queue_unseen_media_downloads(mut s)
+        }
+        .HistoryErr { room_id, message } => {
+            let _ = room_id
+            s.loading_history = false
+            s.push_toast("Load history failed: ${message}", true, now_ns)
+        }
+        .SendConfirmed { room_id, txn_id, event_id } => {
+            let _ = s.store.confirm_local_echo(room_id, txn_id, event_id)
+            bump_store_rev(mut s)
+        }
+        .SendFailed { room_id, txn_id, error } => {
+            s.store.mark_local_echo_failed(room_id, txn_id)
+            bump_store_rev(mut s)
+            s.push_toast("Send failed: ${error}", true, now_ns)
+        }
+        .RoomCreated { room_id, name } => {
+            s.active_room_id = room_id.clone()
+            s.timeline_stick_bottom = true
+            s.pending_scroll_bottom = true
+            s.pending_focus = .Composer
+            s.push_toast("Opened ${name}", false, now_ns)
+        }
+        .RoomJoined { room_id } => {
+            s.active_room_id = room_id.clone()
+            s.timeline_stick_bottom = true
+            s.pending_scroll_bottom = true
+            s.pending_focus = .Composer
+            s.push_toast("Joined room", false, now_ns)
+        }
+        .MediaDecoded { asset } => {
+            let _ = media_retries.remove(asset.mxc_url)
+            s.pending_uploads.push(move asset)
+        }
+        .MediaFailed { mxc_url } => {
+            let attempts = media_retries.lookup(mxc_url) ?? 0u8
+            if attempts < MAX_MEDIA_RETRIES {
+                media_retries.insert(mxc_url.clone(), attempts + 1u8)
+                let _ = s.requested_mxc.remove(mxc_url)
+            }
+        }
+        .StatusToast { message, is_error } => { s.push_toast(message, is_error, now_ns) }
+        .SignedOut { session_gen } => {
+            if session_gen != s.session_gen { return move eff }
+            eff.release_gpu = true
+            eff.sync_badge = true
+        }
+    }
+    move eff
+}
+
+/// Dispatches an attached file or pasted image in either demo mode (local GPU upload) or live mode (encrypted worker upload).
+fn dispatch_attachment(
+    mut app: AppState,
+    filename: str,
+    mime_type: str,
+    move raw_bytes: Vec<u8>,
+    is_image: bool,
+    now_ns: u64,
+) {
+    if app.active_room_id.is_empty() { return }
+    let rid = app.active_room_id.clone()
+    let is_enc = room_is_encrypted(app, rid)
+    let txn_id = app.alloc_txn_id()
+    let size_bytes = raw_bytes.len()
+    let width = 0u32
+    let height = 0u32
+    let local_mxc = "mxc://local.crimson/att_${txn_id}"
+    if is_image {
+        if crimson.media.decode_media_bytes(local_mxc, raw_bytes.view_of()) is .Some(asset) {
+            width = asset.width
+            height = asset.height
+            if app.demo_mode {
+                app.pending_uploads.push(move asset)
+            }
+        }
+    }
+    if app.demo_mode {
+        let ev = matrix.types.TimelineEvent {
+            event_id: "$$att_${txn_id}"
+            room_id: rid.clone()
+            sender: app.store.me_user_id.clone()
+            event_type: "m.room.message"
+            origin_server_ts: effective_ts_ms(app)
+            txn_id: move txn_id
+            msgtype: if is_image { .Image } else { .File }
+            body: filename.clone()
+            media_url: if is_image { move local_mxc } else { "" }
+            media_info: matrix.types.MediaInfo { mimetype: mime_type.clone(), size: size_bytes, w: width, h: height, filename: filename.clone() }
+            is_encrypted: is_enc
+        }
+        let body_label = ev.body.clone()
+        append_local_event(mut app, rid, move ev)
+        app.timeline_stick_bottom = true
+        app.pending_scroll_bottom = true
+        crimson.theme.trigger_carry(mut app, if is_image { 168.0 } else { 64.0 }, now_ns)
+        app.push_toast("Attached ${body_label}", false, now_ns)
+    } else {
+        app.pending_worker_cmds.push(.UploadAndSendAttachment {
+            room_id: move rid
+            txn_id: move txn_id
+            filename: filename.clone()
+            mime_type: mime_type.clone()
+            data: move raw_bytes
+            width: width
+            height: height
+            is_image: is_image
+            encrypted: is_enc
+        })
+        app.push_toast("Uploading ${filename}…", false, now_ns)
+    }
+}

@@ -1,0 +1,1571 @@
+namespace crimson.worker
+
+/// Peer device identity discovered via `/_matrix/client/v3/keys/query`.
+priv struct PeerDevice {
+    pub user_id: str
+    pub device_id: str
+    pub curve25519_b64: str
+    pub ed25519_b64: str
+}
+
+/// Linear launch bundle moved into the dedicated Matrix OS worker thread.
+priv linear struct WorkerLaunch {
+    cmd_ch: std.sync.Channel<crimson.WorkerCmd>
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>
+    wake_tx: std.os.Fd
+}
+
+/// Owned, non-blocking OS-thread Matrix worker handle.
+///
+/// Communicates with the UI thread via MPMC channels and wakes `ui.Window.watch_fd`
+/// in <1ms over a non-blocking Unix socketpair so the UI sleeps at 0% CPU when idle.
+pub linear struct MatrixWorker {
+    priv cmd_sink: std.sync.Sink<crimson.WorkerCmd>
+    priv ev_ch: std.sync.Channel<crimson.WorkerEvent>
+    priv wake_rx: std.os.Fd
+    priv thread: std.sys.Thread<()>
+}
+
+/// Internal worker-thread state owned exclusively by the background OS thread.
+priv struct WorkerState {
+    pub session: Option<matrix.types.Session> = .None
+    pub active_session_gen: u64 = 0u64
+    pub db_path: str = ""
+    pub allow_local_http: bool = false
+    pub filter_id: str = ""
+    pub filter_attempted: bool = false
+    pub has_initial_sync: bool = false
+    pub force_sync_now: bool = false
+    pub backoff: matrix.api.SyncBackoff = matrix.api.SyncBackoff {}
+    pub next_sync_allowed_ns: u64 = 0u64
+    pub store: matrix.store.MatrixStore = matrix.store.MatrixStore.new("")
+    pub crypto: Option<matrix.crypto.CryptoMachine> = .None
+    pub peer_keys: Map<str, Vec<PeerDevice>> = Map.new()
+    pub shared_sessions: Map<str, Set<str>> = Map.new()
+    pub txn_seq: u64 = 1u64
+    pub should_stop: bool = false
+}
+
+/// Persisted Ed25519 + Curve25519 identity seeds for a Matrix device (`${db_path}.olmkey`).
+@derive(std.Json)
+priv struct PersistedOlmIdentity {
+    pub user_id: str
+    pub device_id: str
+    pub ed25519_seed: str
+    pub curve25519_seed: str
+}
+
+/// Closes a non-blocking wake socket descriptor without propagating teardown errors.
+priv fn close_fd_quietly(move fd: std.os.Fd) needs { std.sys.Net } {
+    match try std.sys.Net.close(move fd) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Spawns the dedicated OS-thread Matrix worker and its non-blocking wake pipe.
+pub fn MatrixWorker.start() -> MatrixWorker needs {
+    std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+} fails { std.sys.IoError } {
+    let cmd_ch = std.sync.Channel.unbounded<crimson.WorkerCmd>()
+    let cmd_sink = cmd_ch.sink()
+    let ev_ch = std.sync.Channel.unbounded<crimson.WorkerEvent>()
+    let ev_sink = ev_ch.sink()
+
+    let pair_res = try std.sys.Unix.pair_nonblocking()
+    let (wake_rx, wake_tx) = match move pair_res {
+        .Ok((rx, tx)) => (move rx, move tx)
+        .Err(err) => {
+            cmd_sink.release()
+            cmd_ch.release()
+            ev_sink.release()
+            ev_ch.release()
+            fail err
+        }
+    }
+
+    let launch = WorkerLaunch {
+        cmd_ch: move cmd_ch
+        ev_sink: move ev_sink
+        wake_tx: move wake_tx
+    }
+    let opts = std.sys.Thread.Options { name: .Some("crimson-matrix") }
+    let thread = match std.sys.Thread.spawn(move launch, opts, { move arg =>
+        worker_thread_main(move arg)
+    }) {
+        .Ok(t) => move t
+        .Err(err) => {
+            let WorkerLaunch { cmd_ch: c, ev_sink: e, wake_tx: tx } = move err.arg
+            c.release()
+            e.release()
+            close_fd_quietly(move tx)
+            close_fd_quietly(move wake_rx)
+            cmd_sink.release()
+            ev_ch.release()
+            fail err.error
+        }
+    }
+
+    MatrixWorker {
+        cmd_sink: move cmd_sink
+        ev_ch: move ev_ch
+        wake_rx: move wake_rx
+        thread: move thread
+    }
+}
+
+/// Enqueues a `WorkerCmd` for immediate execution on the background Matrix thread.
+pub fn MatrixWorker.send(w: MatrixWorker, move cmd: crimson.WorkerCmd) -> bool {
+    w.cmd_sink.send(move cmd).is_ok()
+}
+
+/// Drains all currently queued `WorkerEvent`s produced by the background thread (oldest first).
+pub fn MatrixWorker.drain_events(w: MatrixWorker) -> Vec<crimson.WorkerEvent> {
+    let out: Vec<crimson.WorkerEvent> = []
+    let _ = w.ev_ch.drain(mut out)
+    out
+}
+
+/// Returns the non-blocking read descriptor to register with `ui.Window.watch_fd`.
+pub fn MatrixWorker.wake_fd(w: MatrixWorker) -> i32 {
+    w.wake_rx.borrow().raw_fd()
+}
+
+/// Non-blockingly drains all pending wake bytes from `wake_rx` before re-arming `ui.FdWake`.
+pub fn MatrixWorker.drain_wake(w: MatrixWorker) needs { std.sys.Net } {
+    let scratch = std.bytes.Bytes.with_capacity(64u64)
+    loop {
+        scratch.clear()
+        match try std.sys.Net.recv_upto(w.wake_rx, mut scratch, 64u64) {
+            .Ok(n) => { if n == 0u64 { break } }
+            .Err(_) => break
+        }
+    }
+}
+
+/// Gracefully shuts down the background worker thread and releases all channels and descriptors.
+pub fn MatrixWorker.shutdown(move w: MatrixWorker) needs { std.sys.Net } {
+    let MatrixWorker { cmd_sink, ev_ch, wake_rx, thread } = move w
+    let _ = cmd_sink.send(.Shutdown)
+    cmd_sink.close()
+    cmd_sink.release()
+    let _ = std.sys.Thread.join(move thread)
+    close_fd_quietly(move wake_rx)
+    ev_ch.release()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: Wake Pulse, Local HTTP Normalization, Config & Crypto Keys
+// ---------------------------------------------------------------------------
+
+priv fn emit_event(
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+    move ev: crimson.WorkerEvent,
+) needs { std.sys.Net } {
+    let _ = ev_sink.send(move ev)
+    let pulse = std.bytes.Bytes.with_capacity(1u64)
+    pulse.push_byte(1u8)
+    match try std.sys.Net.send_from(wake_tx, pulse, 0u64) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn should_use_local_http(homeserver: str, allow_local_http: bool) -> bool {
+    allow_local_http || crimson.overlays.is_local_homeserver(homeserver)
+}
+
+priv fn normalize_local_homeserver(homeserver: str) -> str {
+    let base = matrix.types.normalize_homeserver_url(homeserver)
+    let lower = std.text.ascii_lower_str(base)
+    if lower.starts_with("http://localhost") {
+        let rest = base[16u64..base.len()]
+        return "http://127.0.0.1${rest}"
+    }
+    move base
+}
+
+priv fn make_client_cfg(sess: matrix.types.Session, timeout_ms: u64 = 15_000u64) -> matrix.api.ClientConfig {
+    matrix.api.ClientConfig {
+        homeserver: sess.homeserver.clone()
+        access_token: sess.access_token.clone()
+        timeout_ms: timeout_ms
+        sync_timeout_ms: timeout_ms
+        authenticated_media: true
+    }
+}
+
+priv fn alloc_worker_txn(mut st: WorkerState, prefix: str) -> str {
+    let id = "${prefix}_${st.txn_seq}"
+    st.txn_seq += 1u64
+    id
+}
+
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let raw = std.sys.Random.bytes(32u64) catch {
+        _ => fail matrix.types.MatrixError.Crypto { message: "CSPRNG unavailable" }
+    }
+    if raw.len() != 32u64 {
+        fail matrix.types.MatrixError.Crypto { message: "CSPRNG short read" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = raw[i] }
+    out
+}
+
+priv fn random_8() -> [u8; 8] needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let raw = std.sys.Random.bytes(8u64) catch {
+        _ => fail matrix.types.MatrixError.Crypto { message: "CSPRNG unavailable" }
+    }
+    if raw.len() != 8u64 {
+        fail matrix.types.MatrixError.Crypto { message: "CSPRNG short read" }
+    }
+    let out: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 { out[i] = raw[i] }
+    out
+}
+
+priv fn save_store_wal(
+    mut st: WorkerState,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+) needs { std.sys.Net, std.sys.Fs } {
+    if st.db_path.is_empty() { return }
+    match try matrix.store.save_incremental_to_sqlite(mut st.store, st.db_path) {
+        .Ok(_) => {}
+        .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
+            message: "SQLite WAL save failed: ${err}", is_error: true,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live E2EE (Olm / Megolm) on the Worker Thread
+// ---------------------------------------------------------------------------
+
+priv fn decode_seed_32(raw: str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim()
+    let decoded: Vec<u8> = if trimmed.len() == 64u64 {
+        match try std.enc.hex_decode_vec(trimmed) {
+            .Ok(v) => move v
+            .Err(_) => return .None
+        }
+    } else {
+        let b = std.bytes.of_str(trimmed)
+        match try std.enc.base64_decode_vec(b.view_of(), .StandardNoPad) {
+            .Ok(v) => move v
+            .Err(_) => match try std.enc.base64_decode_vec(b.view_of(), .Standard) {
+                .Ok(v) => move v
+                .Err(_) => return .None
+            }
+        }
+    }
+    if decoded.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = decoded[i] }
+    .Some(out)
+}
+
+/// Loads persisted Ed25519 + Curve25519 identity seeds from `${db_path}.olmkey` when matching
+/// `(user_id, device_id)`, or generates and persists a fresh `OlmAccount`.
+priv fn load_or_create_olm_account(
+    user_id: str,
+    device_id: str,
+    db_path: str,
+) -> matrix.crypto.OlmAccount needs { std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let key_path = if !db_path.is_empty() { "${db_path}.olmkey" } else { "" }
+    if !key_path.is_empty() {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(key_path)
+        if raw_opt is .Some(raw) {
+            if (try std.json.decode<PersistedOlmIdentity>(raw)) is .Ok(rec) {
+                if rec.user_id == user_id && rec.device_id == device_id {
+                    if decode_seed_32(rec.ed25519_seed) is .Some(ed_seed) {
+                        if decode_seed_32(rec.curve25519_seed) is .Some(cv_seed) {
+                            return matrix.crypto.OlmAccount.from_seeds(user_id, device_id, ed_seed, cv_seed)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let acc = matrix.crypto.OlmAccount.create(user_id, device_id)?
+    if !key_path.is_empty() {
+        let rec = PersistedOlmIdentity {
+            user_id: user_id.clone()
+            device_id: device_id.clone()
+            ed25519_seed: std.enc.hex_32(acc.ed25519_seed)
+            curve25519_seed: std.enc.hex_32(acc.curve25519_secret)
+        }
+        let payload = std.bytes.of_str(std.json.encode(rec))
+        match try std.sys.Fs.write(key_path, payload) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    move acc
+}
+
+priv fn init_and_upload_crypto(
+    sess: matrix.types.Session,
+    db_path: str,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+) -> (Option<matrix.crypto.CryptoMachine>, str, str) needs {
+    http.Client, std.sys.Net, std.sys.Random, std.sys.Fs,
+} {
+    let dev_id = if sess.device_id.is_empty() { "CRIMSON_DEV" } else { sess.device_id.clone() }
+    let acc = match try load_or_create_olm_account(sess.user_id, dev_id, db_path) {
+        .Ok(a) => move a
+        .Err(err) => {
+            emit_event(ev_sink, wake_tx, .StatusToast {
+                message: "E2EE identity init failed: ${err}", is_error: true,
+            })
+            return (.None, "", "")
+        }
+    }
+    match try acc.generate_one_time_keys(32u64) {
+        .Ok(_) => {}
+        .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
+            message: "E2EE one-time keygen failed: ${err}", is_error: true,
+        })
+    }
+    match try acc.generate_fallback_key() {
+        .Ok(_) => {}
+        .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
+            message: "E2EE fallback keygen failed: ${err}", is_error: true,
+        })
+    }
+    let fp = crimson.theme.format_fingerprint(acc.ed25519_key_b64(), 0u64)
+    let curve_key = acc.curve25519_key_b64()
+    let payload_res = try acc.build_keys_upload_json()
+    let crypto = matrix.crypto.CryptoMachine.new(move acc)
+
+    if payload_res is .Ok(payload_json) {
+        let cfg = make_client_cfg(sess, 10_000u64)
+        if (try matrix.api.upload_keys(cfg, payload_json)).is_ok() {
+            crypto.mark_keys_as_published()
+        }
+    }
+    (.Some(move crypto), move fp, move curve_key)
+}
+
+priv fn maybe_replenish_otks(
+    mut st: WorkerState,
+    sess: matrix.types.Session,
+    counts: Map<str, u64>,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+) needs { http.Client, std.sys.Net, std.sys.Random } {
+    let .Some(cur_count) = counts.lookup("signed_curve25519") else { return }
+    if cur_count >= 25u64 { return }
+    let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { return }
+    let need = 50u64 - cur_count
+    match try crypto.account.generate_one_time_keys(need) {
+        .Ok(_) => {}
+        .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
+            message: "E2EE one-time key replenish failed: ${err}", is_error: true,
+        })
+    }
+    if (try crypto.account.build_keys_upload_json()) is .Ok(payload_json) {
+        let cfg = make_client_cfg(sess, 10_000u64)
+        if (try matrix.api.upload_keys(cfg, payload_json)).is_ok() {
+            crypto.mark_keys_as_published()
+        }
+    }
+    st.crypto = .Some(move crypto)
+}
+
+priv fn parse_megolm_envelope(raw_content: str) -> Option<(str, str, str)> {
+    if raw_content.is_empty() { return .None }
+    let raw_bytes = std.bytes.of_str(raw_content)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let alg = (try { cur.field("algorithm")?.as_str()? }).ok() ?? ""
+    if alg != "m.megolm.v1.aes-sha2" { return .None }
+    let sender_key = (try { cur.field("sender_key")?.as_str()? }).ok() ?? ""
+    let session_id = (try { cur.field("session_id")?.as_str()? }).ok() ?? ""
+    let ciphertext = (try { cur.field("ciphertext")?.as_str()? }).ok() ?? ""
+    if sender_key.is_empty() || session_id.is_empty() || ciphertext.is_empty() { return .None }
+    .Some((move sender_key, move session_id, move ciphertext))
+}
+
+priv fn parse_msgtype_str(mt: str) -> matrix.types.MsgType {
+    if mt == "m.text" { .Text }
+    else if mt == "m.notice" { .Notice }
+    else if mt == "m.emote" { .Emote }
+    else if mt == "m.image" { .Image }
+    else if mt == "m.video" { .Video }
+    else if mt == "m.audio" { .Audio }
+    else if mt == "m.file" { .File }
+    else if mt == "m.location" { .Location }
+    else if mt == "m.sticker" { .Sticker }
+    else { .Other { raw: mt.clone() } }
+}
+
+priv fn parse_decrypted_relation(content_cur: std.json.Cursor) -> matrix.types.EventRelation {
+    let rel_opt = (try content_cur.opt_field("m.relates_to")).ok() ?? .None
+    let .Some(rel_cur) = rel_opt else { return matrix.types.EventRelation {} }
+    let rel_type = (try rel_cur.str_or("rel_type", "")).ok() ?? ""
+    let ev_id = (try rel_cur.str_or("event_id", "")).ok() ?? ""
+    let key = (try rel_cur.str_or("key", "")).ok() ?? ""
+    let falling_back = (try rel_cur.bool_or("is_falling_back", false)).ok() ?? false
+    let reply_id = match (try rel_cur.opt_field("m.in_reply_to")).ok() ?? .None {
+        .Some(rep_cur) => (try rep_cur.str_or("event_id", "")).ok() ?? ""
+        .None => ""
+    }
+    let kind: matrix.types.RelationKind = if rel_type == "m.replace" { .Replace }
+        else if rel_type == "m.annotation" { .Annotation }
+        else if rel_type == "m.thread" { .Thread }
+        else if !reply_id.is_empty() { .Reply }
+        else { .None }
+    matrix.types.EventRelation {
+        kind: kind, event_id: move ev_id, key: move key,
+        is_falling_back: falling_back, reply_to_event_id: move reply_id,
+    }
+}
+
+priv fn decrypt_timeline_event(
+    mut crypto: matrix.crypto.CryptoMachine,
+    room_id: str,
+    move ev: matrix.types.TimelineEvent,
+) -> matrix.types.TimelineEvent {
+    if ev.event_type != "m.room.encrypted" { return move ev }
+    ev.is_encrypted = true
+    let .Some((sender_key, session_id, ciphertext)) = parse_megolm_envelope(ev.raw_content) else {
+        ev.decrypted_ok = false
+        return move ev
+    }
+    let dec_res = try crypto.decrypt_room_event(room_id, sender_key, session_id, ciphertext)
+    let .Ok((inner_type, inner_content)) = move dec_res else {
+        ev.decrypted_ok = false
+        if ev.body.is_empty() { ev.body = "Unable to decrypt message (waiting for room key)" }
+        return move ev
+    }
+
+    ev.event_type = inner_type.clone()
+    ev.decrypted_ok = true
+    ev.raw_content = inner_content.clone()
+
+    let c_bytes = std.bytes.of_str(inner_content)
+    let cur = std.json.Cursor.new(c_bytes.view_of())
+
+    if inner_type == "m.sticker" {
+        ev.msgtype = .Sticker
+        ev.body = (try cur.str_or("body", "")).ok() ?? ""
+        ev.media_url = (try cur.str_or("url", "")).ok() ?? ""
+        return move ev
+    }
+    if inner_type == "m.reaction" {
+        ev.relation = parse_decrypted_relation(cur)
+        return move ev
+    }
+
+    let mt = (try cur.str_or("msgtype", "m.text")).ok() ?? "m.text"
+    ev.msgtype = parse_msgtype_str(mt)
+    ev.body = (try cur.str_or("body", "")).ok() ?? ""
+    ev.formatted_body = (try cur.str_or("formatted_body", "")).ok() ?? ""
+    ev.media_url = (try cur.str_or("url", "")).ok() ?? ""
+    if ((try cur.opt_field("file")).ok() ?? .None) is .Some(f_cur) {
+        let f_url = (try f_cur.str_or("url", "")).ok() ?? ""
+        let f_iv = (try f_cur.str_or("iv", "")).ok() ?? ""
+        let f_v = (try f_cur.str_or("v", "v2")).ok() ?? "v2"
+        let f_key_k = match (try f_cur.opt_field("key")).ok() ?? .None {
+            .Some(kc) => (try kc.str_or("k", "")).ok() ?? ""
+            .None => ""
+        }
+        let f_sha = match (try f_cur.opt_field("hashes")).ok() ?? .None {
+            .Some(hc) => (try hc.str_or("sha256", "")).ok() ?? ""
+            .None => ""
+        }
+        if !f_url.is_empty() && !f_key_k.is_empty() && !f_iv.is_empty() && !f_sha.is_empty() {
+            if ev.media_url.is_empty() { ev.media_url = f_url.clone() }
+            ev.encrypted_file = .Some(matrix.types.EncryptedFile {
+                url: move f_url
+                key_k: move f_key_k
+                iv: move f_iv
+                sha256: move f_sha
+                v: move f_v
+            })
+        }
+    }
+    ev.relation = parse_decrypted_relation(cur)
+
+    if ev.relation.kind is .Replace {
+        if ((try cur.opt_field("m.new_content")).ok() ?? .None) is .Some(nc) {
+            let nb = (try nc.str_or("body", "")).ok() ?? ""
+            if !nb.is_empty() { ev.body = move nb }
+            let nf = (try nc.str_or("formatted_body", "")).ok() ?? ""
+            if !nf.is_empty() { ev.formatted_body = move nf }
+        }
+    }
+    move ev
+}
+
+priv fn process_sync_e2ee(
+    mut st: WorkerState,
+    sess: matrix.types.Session,
+    move resp: matrix.types.SyncResponse,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+) -> (matrix.types.SyncResponse, u64) needs { http.Client, std.sys.Net, std.sys.Random } {
+    for u in resp.changed_device_lists { let _ = st.peer_keys.remove(u) }
+    for u in resp.left_device_lists { let _ = st.peer_keys.remove(u) }
+
+    let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
+        return (move resp, 0u64)
+    }
+    for td in resp.to_device_events {
+        let _ = crypto.process_to_device_event(td)
+    }
+    for i in 0u64..resp.joined_rooms.len() {
+        let rid = resp.joined_rooms[i].room_id.clone()
+        let evs = std.mem.replace(mut resp.joined_rooms[i].timeline_events, [])
+        let dec_evs: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(evs.len())
+        for ev in move evs {
+            dec_evs.push(decrypt_timeline_event(mut crypto, rid, move ev))
+        }
+        resp.joined_rooms[i].timeline_events = move dec_evs
+    }
+    let megolm_count = crypto.inbound_sessions.len()
+    st.crypto = .Some(move crypto)
+
+    if !resp.one_time_keys_count.is_empty() {
+        maybe_replenish_otks(mut st, sess, resp.one_time_keys_count, ev_sink, wake_tx)
+    }
+    (move resp, megolm_count)
+}
+
+priv fn fetch_missing_peer_keys(
+    mut st: WorkerState,
+    cfg: matrix.api.ClientConfig,
+    users: [str],
+) needs { http.Client } fails { matrix.types.MatrixError } {
+    let missing: Vec<str> = []
+    for u in users {
+        if st.peer_keys.lookup(u) is .None { missing.push(u.clone()) }
+    }
+    if missing.is_empty() { return }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("device_keys")
+    w.begin_object()
+    for u in missing { w.key(u); w.begin_array(); w.end_array() }
+    w.end_object()
+    w.end_object()
+    let qres = matrix.api.query_keys(cfg, w.finish())?
+
+    let dk_bytes = std.bytes.of_str(qres.device_keys_json)
+    let root = std.json.Cursor.new(dk_bytes.view_of())
+    for u in missing {
+        let devs: Vec<PeerDevice> = []
+        if ((try root.opt_field(u)).ok() ?? .None) is .Some(u_cur) {
+            let uc = u_cur
+            while ((try uc.next_field()).ok() ?? .None) is .Some(df) {
+                let dev_id = (try df.key_str()).ok() ?? ""
+                if dev_id.is_empty() { continue }
+                if ((try df.value.opt_field("keys")).ok() ?? .None) is .Some(k_cur) {
+                    let c_key = (try k_cur.str_or("curve25519:${dev_id}", "")).ok() ?? ""
+                    let e_key = (try k_cur.str_or("ed25519:${dev_id}", "")).ok() ?? ""
+                    if !c_key.is_empty() && !e_key.is_empty() {
+                        devs.push(PeerDevice {
+                            user_id: u.clone(), device_id: move dev_id,
+                            curve25519_b64: move c_key, ed25519_b64: move e_key,
+                        })
+                    }
+                }
+            }
+        }
+        st.peer_keys.insert(u.clone(), move devs)
+    }
+}
+
+priv fn clear_shared_sessions_for_room(mut st: WorkerState, room_id: str) {
+    let prefix = "${room_id}|"
+    let to_remove: Vec<str> = []
+    for k in st.shared_sessions.keys_view() {
+        if k == room_id || k.starts_with(prefix) {
+            to_remove.push(k.clone())
+        }
+    }
+    for k in to_remove {
+        let _ = st.shared_sessions.remove(k)
+    }
+}
+
+priv fn ensure_room_keys_shared(
+    mut st: WorkerState,
+    sess: matrix.types.Session,
+    room_id: str,
+) needs { http.Client, std.sys.Random } fails { matrix.types.MatrixError } {
+    let cfg = make_client_cfg(sess, 12_000u64)
+    let members = st.store.room_members(room_id)
+    let member_ids: Vec<str> = []
+    for m in members { member_ids.push(m.user_id.clone()) }
+    if member_ids.is_empty() { member_ids.push(sess.user_id.clone()) }
+
+    fetch_missing_peer_keys(mut st, cfg, member_ids.view_of())?
+
+    let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
+        fail .Crypto { message: "E2EE crypto engine not initialized" }
+    }
+    if crypto.needs_outbound_rotation(room_id) {
+        clear_shared_sessions_for_room(mut st, room_id)
+    }
+    let rotated = match try crypto.ensure_outbound_session(room_id) {
+        .Ok(r) => r
+        .Err(e) => { st.crypto = .Some(move crypto); fail e }
+    }
+    let sid = match crypto.outbound_sessions.get_view(room_id) {
+        .Some(v) => v.session_id.clone()
+        .None => { st.crypto = .Some(move crypto); fail .Crypto { message: "Missing outbound Megolm session" } }
+    }
+    let share_key = "${room_id}|${sid}"
+    if rotated {
+        clear_shared_sessions_for_room(mut st, room_id)
+    }
+
+    let already = st.shared_sessions.lookup(share_key) ?? Set.new()
+    let target_devs: Vec<PeerDevice> = []
+    let has_any_valid_peer = false
+    let peer_without_keys = ""
+    let my_dev_id = crypto.account.device_id.clone()
+
+    for uid in member_ids {
+        let devs = st.peer_keys.lookup(uid) ?? []
+        if devs.is_empty() && uid != sess.user_id { peer_without_keys = uid.clone() }
+        for d in devs {
+            if d.user_id == sess.user_id && d.device_id == my_dev_id { continue }
+            has_any_valid_peer = true
+            if !already.contains("${d.user_id}|${d.device_id}") {
+                target_devs.push(d.clone())
+            }
+        }
+    }
+
+    if !has_any_valid_peer && !peer_without_keys.is_empty() {
+        st.crypto = .Some(move crypto)
+        fail .Crypto { message: "No peer device keys: ${peer_without_keys} has no published device keys" }
+    }
+    if target_devs.is_empty() {
+        st.crypto = .Some(move crypto)
+        return
+    }
+
+    let need_claim: Vec<PeerDevice> = []
+    for d in target_devs {
+        if crypto.olm_session_count(d.curve25519_b64) == 0u64 { need_claim.push(d.clone()) }
+    }
+    if !need_claim.is_empty() {
+        let cw = std.json.Writer.new()
+        cw.begin_object()
+        cw.key("one_time_keys")
+        cw.begin_object()
+        let seen_users: Set<str> = Set.new()
+        for d in need_claim {
+            if seen_users.contains(d.user_id) { continue }
+            let _ = seen_users.insert(d.user_id.clone())
+            cw.key(d.user_id)
+            cw.begin_object()
+            for d2 in need_claim {
+                if d2.user_id == d.user_id { cw.field_str(d2.device_id, "signed_curve25519") }
+            }
+            cw.end_object()
+        }
+        cw.end_object()
+        cw.end_object()
+
+        let cres = match try matrix.api.claim_keys(cfg, cw.finish()) {
+            .Ok(c) => move c
+            .Err(e) => { st.crypto = .Some(move crypto); fail e }
+        }
+        let otk_bytes = std.bytes.of_str(cres.one_time_keys_json)
+        let otk_root = std.json.Cursor.new(otk_bytes.view_of())
+        for d in need_claim {
+            let otk_b64 = ""
+            if ((try { otk_root.field(d.user_id)?.field(d.device_id)? }).ok()) is .Some(otk_map) {
+                let iter = otk_map
+                while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+                    otk_b64 = (try { f.value.field("key")?.as_str()? }).ok() ?? ""
+                    if !otk_b64.is_empty() { break }
+                }
+            }
+            if otk_b64.is_empty() {
+                st.crypto = .Some(move crypto)
+                fail .Crypto { message: "No one-time key available for ${d.user_id} (${d.device_id})" }
+            }
+            let eph = match try random_32() {
+                .Ok(k) => k
+                .Err(e) => { st.crypto = .Some(move crypto); fail e }
+            }
+            if (try crypto.create_outbound_olm_session(d.curve25519_b64, otk_b64, eph)) is .Err(e) {
+                st.crypto = .Some(move crypto)
+                fail e
+            }
+        }
+    }
+
+    let shared_msgs: Vec<(str, str, str)> = []
+    for d in target_devs {
+        match try crypto.share_room_key_to_device(room_id, d.user_id, d.curve25519_b64, d.ed25519_b64) {
+            .Ok(td_ev) => shared_msgs.push((d.user_id.clone(), d.device_id.clone(), td_ev.content_json))
+            .Err(e) => { st.crypto = .Some(move crypto); fail e }
+        }
+    }
+
+    let tdw = std.json.Writer.new()
+    tdw.begin_object()
+    tdw.key("messages")
+    tdw.begin_object()
+    let emitted_users: Set<str> = Set.new()
+    for (uid, _, _) in shared_msgs {
+        if emitted_users.contains(uid) { continue }
+        let _ = emitted_users.insert(uid.clone())
+        tdw.key(uid)
+        tdw.begin_object()
+        for (u2, dev2, json2) in shared_msgs {
+            if u2 == uid {
+                if (try tdw.field_raw(dev2, json2)).is_err() {
+                    st.crypto = .Some(move crypto)
+                    fail .Parse { message: "Invalid to-device JSON" }
+                }
+            }
+        }
+        tdw.end_object()
+    }
+    tdw.end_object()
+    tdw.end_object()
+
+    let td_txn = alloc_worker_txn(mut st, "td")
+    let send_res = try matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())
+    st.crypto = .Some(move crypto)
+    send_res?
+
+    for (uid, dev_id, _) in shared_msgs { let _ = already.insert("${uid}|${dev_id}") }
+    st.shared_sessions.insert(move share_key, move already)
+}
+
+priv fn build_message_content_json(
+    body: str,
+    formatted_body: str,
+    mode: crimson.ComposerMode,
+    thread_root_id: str = "",
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("msgtype", "m.text")
+    match mode {
+        .Edit { event_id, .. } => {
+            w.field_str("body", "* ${body}")
+            if !formatted_body.is_empty() {
+                w.field_str("format", "org.matrix.custom.html")
+                w.field_str("formatted_body", "* ${formatted_body}")
+            }
+            w.key("m.new_content")
+            w.begin_object()
+            w.field_str("msgtype", "m.text")
+            w.field_str("body", body)
+            if !formatted_body.is_empty() {
+                w.field_str("format", "org.matrix.custom.html")
+                w.field_str("formatted_body", formatted_body)
+            }
+            w.end_object()
+            w.key("m.relates_to")
+            w.begin_object()
+            w.field_str("rel_type", "m.replace")
+            w.field_str("event_id", event_id)
+            w.end_object()
+        }
+        .Reply { event_id, .. } => {
+            w.field_str("body", body)
+            if !formatted_body.is_empty() {
+                w.field_str("format", "org.matrix.custom.html")
+                w.field_str("formatted_body", formatted_body)
+            }
+            w.key("m.relates_to")
+            w.begin_object()
+            w.key("m.in_reply_to")
+            w.begin_object()
+            w.field_str("event_id", event_id)
+            w.end_object()
+            w.end_object()
+        }
+        .Normal => {
+            w.field_str("body", body)
+            if !formatted_body.is_empty() {
+                w.field_str("format", "org.matrix.custom.html")
+                w.field_str("formatted_body", formatted_body)
+            }
+            if !thread_root_id.is_empty() {
+                w.key("m.relates_to")
+                w.begin_object()
+                w.field_str("rel_type", "m.thread")
+                w.field_str("event_id", thread_root_id)
+                w.field_bool("is_falling_back", true)
+                w.key("m.in_reply_to")
+                w.begin_object()
+                w.field_str("event_id", thread_root_id)
+                w.end_object()
+                w.end_object()
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_sticker_content_json(
+    label: str,
+    mxc_url: str,
+    info: matrix.types.EmoteInfo,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("body", label)
+    w.field_str("url", mxc_url)
+    w.key("info")
+    w.begin_object()
+    if info.w > 0u32 { w.field_u64("w", info.w.to_u64()) }
+    if info.h > 0u32 { w.field_u64("h", info.h.to_u64()) }
+    if !info.mimetype.is_empty() { w.field_str("mimetype", info.mimetype) }
+    if info.size > 0u64 { w.field_u64("size", info.size) }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_attachment_content_json(
+    filename: str,
+    mime_type: str,
+    size_bytes: u64,
+    width: u32,
+    height: u32,
+    is_image: bool,
+    mxc_uri: str,
+    encrypted_file: Option<matrix.types.EncryptedFile>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("msgtype", if is_image { "m.image" } else { "m.file" })
+    w.field_str("body", filename)
+    w.field_str("filename", filename)
+    match encrypted_file {
+        .Some(ef) => {
+            w.key("file")
+            w.begin_object()
+            w.field_str("url", mxc_uri)
+            w.key("key")
+            w.begin_object()
+            w.field_str("kty", "oct")
+            w.key("key_ops")
+            w.begin_array()
+            w.str("encrypt")
+            w.str("decrypt")
+            w.end_array()
+            w.field_str("alg", "A256CTR")
+            w.field_str("k", ef.key_k)
+            w.field_bool("ext", true)
+            w.end_object()
+            w.field_str("iv", ef.iv)
+            w.key("hashes")
+            w.begin_object()
+            w.field_str("sha256", ef.sha256)
+            w.end_object()
+            w.field_str("v", ef.v)
+            w.end_object()
+        }
+        .None => {
+            w.field_str("url", mxc_uri)
+        }
+    }
+    w.key("info")
+    w.begin_object()
+    w.field_str("mimetype", mime_type)
+    w.field_u64("size", size_bytes)
+    if is_image && width > 0u32 && height > 0u32 {
+        w.field_u64("w", width.to_u64())
+        w.field_u64("h", height.to_u64())
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Structured outbound E2EE room event payload passed to `send_encrypted_room_event`.
+priv struct EncryptedRoomPayload {
+    pub room_id: str
+    pub txn_id: str
+    pub event_type: str
+    pub content_json: str
+    pub err_prefix: str
+}
+
+priv fn send_encrypted_room_event(
+    mut st: WorkerState,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+    sess: matrix.types.Session,
+    move payload: EncryptedRoomPayload,
+) needs { http.Client, std.sys.Net, std.sys.Random } {
+    let EncryptedRoomPayload { room_id, txn_id, event_type, content_json, err_prefix } = move payload
+    if (try ensure_room_keys_shared(mut st, sess, room_id)) is .Err(err) {
+        let msg = "${err}"
+        emit_event(ev_sink, wake_tx, .SendFailed {
+            room_id: move room_id, txn_id: move txn_id, error: msg.clone(),
+        })
+        emit_event(ev_sink, wake_tx, .StatusToast { message: "${err_prefix}: ${msg}", is_error: true })
+        return
+    }
+    let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
+        emit_event(ev_sink, wake_tx, .SendFailed {
+            room_id: move room_id, txn_id: move txn_id, error: "Crypto unavailable",
+        })
+        return
+    }
+    let enc_res = try crypto.encrypt_room_event(room_id, event_type, content_json)
+    st.crypto = .Some(move crypto)
+    let enc_json = match move enc_res {
+        .Ok(j) => move j
+        .Err(err) => {
+            let msg = "${err}"
+            emit_event(ev_sink, wake_tx, .SendFailed {
+                room_id: move room_id, txn_id: move txn_id, error: msg.clone(),
+            })
+            emit_event(ev_sink, wake_tx, .StatusToast { message: "Encryption failed: ${msg}", is_error: true })
+            return
+        }
+    }
+    let cfg = make_client_cfg(sess, 15_000u64)
+    match try matrix.api.send_event(cfg, room_id, "m.room.encrypted", txn_id, enc_json) {
+        .Ok(ev_id) => {
+            emit_event(ev_sink, wake_tx, .SendConfirmed {
+                room_id: move room_id, txn_id: move txn_id, event_id: move ev_id,
+            })
+            st.force_sync_now = true
+        }
+        .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed {
+            room_id: move room_id, txn_id: move txn_id, error: "${err}",
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session Activation & Command Execution (with http.Client in scope)
+// ---------------------------------------------------------------------------
+
+priv fn activate_session_http(
+    mut st: WorkerState,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+    sess: matrix.types.Session,
+    db_path: str,
+    use_local: bool,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+    let norm_sess = matrix.types.Session {
+        homeserver: if use_local {
+            normalize_local_homeserver(sess.homeserver)
+        } else {
+            matrix.types.normalize_homeserver_url(sess.homeserver)
+        }
+        user_id: sess.user_id.clone()
+        device_id: sess.device_id.clone()
+        access_token: sess.access_token.clone()
+        refresh_token: sess.refresh_token.clone()
+    }
+
+    let cached_opt: Option<matrix.store.MatrixStore> = if !db_path.is_empty() {
+        let exists = (try std.sys.Fs.exists(db_path)).ok() ?? false
+        if exists { (try matrix.store.load_from_sqlite(db_path, norm_sess.user_id)).ok() } else { .None }
+    } else { .None }
+
+    st.store = match cached_opt.clone() {
+        .Some(loaded) => move loaded
+        .None => matrix.store.MatrixStore.new(norm_sess.user_id)
+    }
+
+    let (crypto_opt, fp, curve_key) = init_and_upload_crypto(norm_sess, db_path, ev_sink, wake_tx)
+    st.crypto = move crypto_opt
+    st.session = .Some(norm_sess.clone())
+    st.db_path = db_path.clone()
+    st.allow_local_http = use_local
+    st.filter_id = ""
+    st.filter_attempted = false
+    st.has_initial_sync = false
+    st.force_sync_now = true
+    st.backoff.reset()
+    st.next_sync_allowed_ns = 0u64
+    st.peer_keys = Map.new()
+    st.shared_sessions = Map.new()
+
+    emit_event(ev_sink, wake_tx, .LoginOk {
+        session: move norm_sess
+        cached_store: move cached_opt
+        device_fingerprint: move fp
+        device_curve25519: move curve_key
+        session_gen: st.active_session_gen
+    })
+}
+
+priv fn handle_cmd_http(
+    mut st: WorkerState,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+    move cmd: crimson.WorkerCmd,
+    use_local: bool,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+    match move cmd {
+        .Shutdown => { st.should_stop = true }
+
+        .Login { homeserver, tab, user, password, token, db_path, session_gen, .. } => {
+            st.active_session_gen = session_gen
+            let base = if use_local {
+                normalize_local_homeserver(homeserver)
+            } else {
+                matrix.types.normalize_homeserver_url(homeserver)
+            }
+            if base.is_empty() {
+                emit_event(ev_sink, wake_tx, .LoginErr {
+                    message: "Invalid homeserver URL", session_gen: session_gen,
+                })
+                return
+            }
+            let login_res: Result<matrix.types.Session, matrix.types.MatrixError> = match tab {
+                .Password => try crimson.overlays.live_login(base, .Password, user, password, "")
+                .Token => {
+                    let clean_tok = token.trim().clone()
+                    let probe_cfg = matrix.api.ClientConfig {
+                        homeserver: base.clone(), access_token: clean_tok.clone(), timeout_ms: 10_000u64,
+                    }
+                    if (try matrix.api.whoami(probe_cfg)) is .Ok((uid, dev_id)) {
+                        .Ok(matrix.types.Session {
+                            homeserver: base.clone(), user_id: move uid,
+                            device_id: if dev_id.is_empty() { "CRIMSON_TOKEN" } else { move dev_id },
+                            access_token: move clean_tok,
+                        })
+                    } else {
+                        try crimson.overlays.live_login(base, .Token, "", "", clean_tok)
+                    }
+                }
+            }
+            match move login_res {
+                .Ok(sess) => activate_session_http(mut st, ev_sink, wake_tx, sess, db_path, use_local)
+                .Err(err) => emit_event(ev_sink, wake_tx, .LoginErr {
+                    message: "${err}", session_gen: session_gen,
+                })
+            }
+        }
+
+        .StartSession { session, db_path, session_gen, .. } => {
+            st.active_session_gen = session_gen
+            activate_session_http(mut st, ev_sink, wake_tx, session, db_path, use_local)
+        }
+
+        .ManualSync => {
+            st.force_sync_now = true
+            st.next_sync_allowed_ns = 0u64
+        }
+
+        .SendComposed { room_id, txn_id, composed, mode, encrypted } => {
+            let .Some(sess) = st.session.clone() else {
+                emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in" })
+                return
+            }
+            let html = if composed.has_html { composed.formatted_body.clone() } else { "" }
+
+            if encrypted {
+                let content_json = build_message_content_json(composed.body, html, mode)
+                send_encrypted_room_event(mut st, ev_sink, wake_tx, sess, move EncryptedRoomPayload {
+                    room_id: move room_id
+                    txn_id: move txn_id
+                    event_type: "m.room.message"
+                    content_json: move content_json
+                    err_prefix: "E2EE send failed"
+                })
+                return
+            }
+
+            match try crimson.overlays.live_send_composed(sess, room_id, txn_id, composed, mode) {
+                .Ok(ev_id) => {
+                    emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id })
+                    st.force_sync_now = true
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "${err}" })
+            }
+        }
+
+        .SendThreadReply { room_id, txn_id, root_event_id, body, formatted_body, encrypted } => {
+            let .Some(sess) = st.session.clone() else {
+                emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in" })
+                return
+            }
+
+            if encrypted {
+                let content_json = build_message_content_json(body, formatted_body, .Normal, root_event_id)
+                send_encrypted_room_event(mut st, ev_sink, wake_tx, sess, move EncryptedRoomPayload {
+                    room_id: move room_id
+                    txn_id: move txn_id
+                    event_type: "m.room.message"
+                    content_json: move content_json
+                    err_prefix: "E2EE thread reply failed"
+                })
+                return
+            }
+
+            let cfg = make_client_cfg(sess, 15_000u64)
+            match try matrix.api.send_thread_reply(cfg, room_id, txn_id, root_event_id, root_event_id, body, formatted_body, true) {
+                .Ok(ev_id) => {
+                    emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id })
+                    st.force_sync_now = true
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "${err}" })
+            }
+        }
+
+        .SendSticker { room_id, txn_id, emote, encrypted } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let label = if !emote.body.is_empty() { emote.body.clone() } else { ":${emote.shortcode}:" }
+            if encrypted {
+                let content_json = build_sticker_content_json(label, emote.url, emote.info)
+                send_encrypted_room_event(mut st, ev_sink, wake_tx, sess, move EncryptedRoomPayload {
+                    room_id: move room_id
+                    txn_id: move txn_id
+                    event_type: "m.sticker"
+                    content_json: move content_json
+                    err_prefix: "E2EE sticker failed"
+                })
+                return
+            }
+            let cfg = make_client_cfg(sess, 15_000u64)
+            match try matrix.api.send_sticker(cfg, room_id, txn_id, label, emote.url, emote.info) {
+                .Ok(ev_id) => {
+                    emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id })
+                    st.force_sync_now = true
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "${err}" })
+            }
+        }
+
+        .ToggleReaction { room_id, txn_id, event_id, key, remove_event_id } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 12_000u64)
+            let res = if !remove_event_id.is_empty() {
+                try matrix.api.redact_event(cfg, room_id, remove_event_id, txn_id, "")
+            } else {
+                try crimson.overlays.live_send_reaction(sess, room_id, txn_id, event_id, key)
+            }
+            match move res {
+                .Ok(ev_id) => {
+                    emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id })
+                    st.force_sync_now = true
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Reaction failed: ${err}", is_error: true })
+            }
+        }
+
+        .RedactEvent { room_id, txn_id, event_id } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 12_000u64)
+            match try matrix.api.redact_event(cfg, room_id, event_id, txn_id, "") {
+                .Ok(ev_id) => {
+                    emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id })
+                    st.force_sync_now = true
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Delete failed: ${err}", is_error: true })
+            }
+        }
+
+        .CreateRoom { name, topic, encrypted } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 15_000u64)
+            let init_state = if encrypted {
+                r#"[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]"#
+            } else { "" }
+            let req = matrix.api.CreateRoomRequest {
+                name: name.clone(), topic: topic.clone(), preset: "private_chat", initial_state_json: move init_state,
+            }
+            match try matrix.api.create_room(cfg, req) {
+                .Ok(rid) => {
+                    emit_event(ev_sink, wake_tx, .RoomCreated { room_id: move rid, name })
+                    st.force_sync_now = true
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Create room failed: ${err}", is_error: true })
+            }
+        }
+
+        .JoinRoom { room_id_or_alias } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 15_000u64)
+            match try matrix.api.join_room(cfg, room_id_or_alias) {
+                .Ok(rid) => {
+                    emit_event(ev_sink, wake_tx, .RoomJoined { room_id: move rid })
+                    st.force_sync_now = true
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Join room failed: ${err}", is_error: true })
+            }
+        }
+
+        .LeaveRoom { room_id } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 15_000u64)
+            match try matrix.api.leave_room(cfg, room_id) {
+                .Ok(_) => { st.force_sync_now = true }
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Leave room failed: ${err}", is_error: true })
+            }
+        }
+
+        .CreateDm { user_id } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 15_000u64)
+            let req = matrix.api.CreateRoomRequest {
+                preset: "trusted_private_chat", is_direct: true, invite: [user_id.clone()],
+            }
+            match try matrix.api.create_room(cfg, req) {
+                .Ok(rid) => {
+                    emit_event(ev_sink, wake_tx, .RoomCreated { room_id: move rid, name: user_id })
+                    st.force_sync_now = true
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Direct message failed: ${err}", is_error: true })
+            }
+        }
+
+        .SaveUserEmotePack { pack } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 12_000u64)
+            let json = matrix.types.encode_emote_pack_json(pack)
+            if (try matrix.api.put_account_data(cfg, sess.user_id, "im.ponies.user_emotes", json)) is .Err(err) {
+                emit_event(ev_sink, wake_tx, .StatusToast { message: "Save emote pack failed: ${err}", is_error: true })
+            }
+        }
+
+        .UploadAndSendAttachment { room_id, txn_id, filename, mime_type, data, width, height, is_image, encrypted } => {
+            let .Some(sess) = st.session.clone() else {
+                emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in" })
+                return
+            }
+            let cfg = make_client_cfg(sess, 30_000u64)
+            let size_bytes = data.len()
+
+            if encrypted {
+                if st.crypto is .None {
+                    let msg = "E2EE crypto engine not initialized"
+                    emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: msg.clone() })
+                    emit_event(ev_sink, wake_tx, .StatusToast { message: "E2EE attachment failed: ${msg}", is_error: true })
+                    return
+                }
+                let att_key = match try random_32() {
+                    .Ok(k) => k
+                    .Err(err) => {
+                        let msg = "${err}"
+                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: msg.clone() })
+                        emit_event(ev_sink, wake_tx, .StatusToast { message: "E2EE attachment failed: ${msg}", is_error: true })
+                        return
+                    }
+                }
+                let att_iv = match try random_8() {
+                    .Ok(iv) => iv
+                    .Err(err) => {
+                        let msg = "${err}"
+                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: msg.clone() })
+                        emit_event(ev_sink, wake_tx, .StatusToast { message: "E2EE attachment failed: ${msg}", is_error: true })
+                        return
+                    }
+                }
+                let (ciphertext, enc_file) = matrix.crypto.encrypt_attachment(data.view_of(), att_key, att_iv)
+                let mxc_uri = match try matrix.api.upload_media(cfg, "application/octet-stream", "", move ciphertext) {
+                    .Ok(u) => move u.content_uri
+                    .Err(err) => {
+                        let msg = "${err}"
+                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: msg.clone() })
+                        emit_event(ev_sink, wake_tx, .StatusToast { message: "Upload failed: ${msg}", is_error: true })
+                        return
+                    }
+                }
+                let content_json = build_attachment_content_json(
+                    filename, mime_type, size_bytes, width, height, is_image, mxc_uri, .Some(move enc_file),
+                )
+                send_encrypted_room_event(mut st, ev_sink, wake_tx, sess, move EncryptedRoomPayload {
+                    room_id: move room_id
+                    txn_id: move txn_id
+                    event_type: "m.room.message"
+                    content_json: move content_json
+                    err_prefix: "E2EE attachment failed"
+                })
+                return
+            }
+
+            let mxc_uri = match try matrix.api.upload_media(cfg, mime_type, filename, move data) {
+                .Ok(u) => move u.content_uri
+                .Err(err) => {
+                    let msg = "${err}"
+                    emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: msg.clone() })
+                    emit_event(ev_sink, wake_tx, .StatusToast { message: "Upload failed: ${msg}", is_error: true })
+                    return
+                }
+            }
+            let content_json = build_attachment_content_json(
+                filename, mime_type, size_bytes, width, height, is_image, mxc_uri, .None,
+            )
+            match try matrix.api.send_event(cfg, room_id, "m.room.message", txn_id, content_json) {
+                .Ok(ev_id) => {
+                    emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id })
+                    st.force_sync_now = true
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "${err}" })
+            }
+        }
+
+        .SendReadReceipt { room_id, event_id, thread_id } => {
+            let .Some(sess) = st.session.clone() else { return }
+            if room_id.is_empty() || event_id.is_empty() { return }
+            let cfg = make_client_cfg(sess, 8_000u64)
+            match try matrix.api.send_read_receipt(cfg, room_id, event_id, "m.read", thread_id) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+
+        .LoadOlderMessages { room_id, from_token } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 15_000u64)
+            match try matrix.get_messages(cfg, room_id, from_token, "b", 40u64) {
+                .Ok(page) => {
+                    let dec_page = if st.crypto is .Some {
+                        let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
+                            emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move page })
+                            return
+                        }
+                        let evs = std.mem.replace(mut page.chunk, [])
+                        let out_evs: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(evs.len())
+                        for ev in move evs { out_evs.push(decrypt_timeline_event(mut crypto, room_id, move ev)) }
+                        page.chunk = move out_evs
+                        st.crypto = .Some(move crypto)
+                        move page
+                    } else { move page }
+                    st.store.prepend_history(room_id, dec_page.clone())
+                    save_store_wal(mut st, ev_sink, wake_tx)
+                    emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move dec_page })
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .HistoryErr { room_id, message: "${err}" })
+            }
+        }
+
+        .DownloadMedia { mxc_url, is_thumbnail, width, height } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
+                emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
+                return
+            }
+            let cfg = make_client_cfg(sess, 20_000u64)
+            let w = if width > 0u32 { width } else { 128u32 }
+            let h = if height > 0u32 { height } else { 128u32 }
+            let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_thumbnail {
+                let t = try matrix.api.download_thumbnail(cfg, mxc.server, mxc.media_id, w, h, "scale")
+                if t is .Ok(bytes) { .Ok(move bytes) } else { try matrix.api.download_media(cfg, mxc.server, mxc.media_id) }
+            } else {
+                try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
+            }
+            match move dl_res {
+                .Ok(raw) => {
+                    if crimson.media.decode_media_bytes(mxc_url, raw.view_of()) is .Some(asset) {
+                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
+                    } else {
+                        emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
+                    }
+                }
+                .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
+            }
+        }
+
+        .SignOut { session_gen } => {
+            st.active_session_gen = session_gen
+            if st.session.clone() is .Some(sess) {
+                let cfg = make_client_cfg(sess, 5_000u64)
+                match try matrix.api.logout(cfg) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            st.session = .None
+            st.db_path = ""
+            st.filter_id = ""
+            st.filter_attempted = false
+            st.has_initial_sync = false
+            st.force_sync_now = false
+            st.backoff.reset()
+            st.next_sync_allowed_ns = 0u64
+            st.store = matrix.store.MatrixStore.new("")
+            st.crypto = .None
+            st.peer_keys = Map.new()
+            st.shared_sessions = Map.new()
+            emit_event(ev_sink, wake_tx, .SignedOut { session_gen: st.active_session_gen })
+        }
+    }
+}
+
+/// Selects local loopback HTTP (`LiteralLookup` + `allow_http/allow_private_ips`) vs fail-closed production TLS (`DnsLookup`).
+priv fn dispatch_cmd(
+    mut st: WorkerState,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+    move cmd: crimson.WorkerCmd,
+) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+} {
+    let use_local = match cmd {
+        .Login { homeserver, allow_local_http, .. } => should_use_local_http(homeserver, allow_local_http)
+        .StartSession { session, allow_local_http, .. } => should_use_local_http(session.homeserver, allow_local_http)
+        _ => st.allow_local_http
+    }
+    if use_local {
+        provide {
+            http.LiteralLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            handle_cmd_http(mut st, ev_sink, wake_tx, move cmd, true)
+        }
+    } else {
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig {}),
+        } {
+            handle_cmd_http(mut st, ev_sink, wake_tx, move cmd, false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Continuous /sync Pump & Worker Entry Point
+// ---------------------------------------------------------------------------
+
+priv fn run_sync_step_http(
+    mut st: WorkerState,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(sess) = st.session.clone() else { return }
+
+    if !st.filter_attempted {
+        st.filter_attempted = true
+        let f_cfg = make_client_cfg(sess, 8_000u64)
+        let f_json = matrix.api.default_lazy_load_filter_json()
+        if (try matrix.api.create_filter(f_cfg, sess.user_id, f_json)) is .Ok(fid) {
+            st.filter_id = move fid
+        }
+    }
+
+    let is_initial = !st.has_initial_sync
+    let sync_timeout_ms: u64 = if is_initial || st.force_sync_now { 0u64 } else { 2_500u64 }
+    let cfg = make_client_cfg(sess, sync_timeout_ms + 10_000u64)
+
+    match try matrix.sync(cfg, st.store.next_batch, sync_timeout_ms, st.filter_id) {
+        .Ok(resp) => {
+            st.backoff.reset()
+            st.force_sync_now = false
+            st.next_sync_allowed_ns = 0u64
+
+            let (dec_resp, megolm_count) = process_sync_e2ee(mut st, sess, move resp, ev_sink, wake_tx)
+            st.store.apply_sync(dec_resp)
+            save_store_wal(mut st, ev_sink, wake_tx)
+            st.has_initial_sync = true
+            emit_event(ev_sink, wake_tx, .SyncOk {
+                sync: move dec_resp
+                is_initial: is_initial
+                megolm_session_count: megolm_count
+                session_gen: st.active_session_gen
+            })
+        }
+        .Err(err) => {
+            st.force_sync_now = false
+            let retry_ms = match err {
+                .Http { retry_after_ms, .. } => if retry_after_ms > 0u64 { retry_after_ms } else { st.backoff.next_delay_ms() }
+                _ => st.backoff.next_delay_ms()
+            }
+            st.next_sync_allowed_ns = std.sys.Clock.now() + (retry_ms * 1_000_000u64)
+            emit_event(ev_sink, wake_tx, .SyncErr {
+                message: "${err}", retry_after_ms: retry_ms, session_gen: st.active_session_gen,
+            })
+        }
+    }
+}
+
+priv fn run_sync_step(
+    mut st: WorkerState,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+} {
+    if st.allow_local_http {
+        provide {
+            http.LiteralLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            run_sync_step_http(mut st, ev_sink, wake_tx)
+        }
+    } else {
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig {}),
+        } {
+            run_sync_step_http(mut st, ev_sink, wake_tx)
+        }
+    }
+}
+
+priv fn worker_thread_main(move launch: WorkerLaunch) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+} {
+    let WorkerLaunch { cmd_ch, ev_sink, wake_tx } = move launch
+    defer {
+        cmd_ch.release()
+        ev_sink.release()
+        close_fd_quietly(move wake_tx)
+    }
+
+    let st = WorkerState {}
+    let batch: Vec<crimson.WorkerCmd> = []
+
+    while !st.should_stop {
+        // 1. Drain ALL pending outbound commands atomically before polling /sync.
+        batch.clear()
+        let _ = cmd_ch.drain(mut batch)
+        if !batch.is_empty() {
+            let drained = std.mem.replace(mut batch, [])
+            for cmd in move drained {
+                dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
+                if st.should_stop { break }
+            }
+            if st.should_stop { break }
+        }
+        if cmd_ch.is_closed() {
+            st.should_stop = true
+            break
+        }
+
+        // 2. When logged out, sleep at 0% CPU until a command arrives.
+        if st.session is .None {
+            match move (try cmd_ch.recv()) {
+                .Ok(cmd) => dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
+                .Err(_) => { st.should_stop = true }
+            }
+            continue
+        }
+
+        // 3. During retry/429 backoff, sleep in short 50ms slices so new commands/Shutdown execute promptly.
+        let now_ns = std.sys.Clock.now()
+        if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
+            let rem_ns = st.next_sync_allowed_ns - now_ns
+            let slice_ms = if rem_ns > 50_000_000u64 { 50u64 } else { (rem_ns / 1_000_000u64) + 1u64 }
+            std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
+            continue
+        }
+
+        // 4. Perform one short-timeout /sync step.
+        run_sync_step(mut st, ev_sink, wake_tx)
+    }
+}
