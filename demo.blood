@@ -1,0 +1,1507 @@
+namespace crimson.media
+
+// ============================================================================
+// Procedural Anti-Aliased SDF RGBA Sprite & Avatar Artist
+// ============================================================================
+
+@derive(Copy)
+priv struct Rgb {
+    r: f32
+    g: f32
+    b: f32
+}
+
+priv struct RgbaCanvas {
+    w: u32
+    h: u32
+    pixels: Vec<u8>
+}
+
+priv fn RgbaCanvas.new(w: u32, h: u32) -> RgbaCanvas {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    RgbaCanvas { w, h, pixels: Vec.filled<u8>(n, 0u8) }
+}
+
+priv fn rgb_hex(hex: u32) -> Rgb {
+    Rgb {
+        r: ((hex >> 16u32) & 0xffu32).to_f32() / 255.0
+        g: ((hex >> 8u32) & 0xffu32).to_f32() / 255.0
+        b: (hex & 0xffu32).to_f32() / 255.0
+    }
+}
+
+priv fn rgb_lerp(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let k = std.f32.clamp(t, 0.0, 1.0)
+    Rgb {
+        r: std.f32.lerp(a.r, b.r, k)
+        g: std.f32.lerp(a.g, b.g, k)
+        b: std.f32.lerp(a.b, b.b, k)
+    }
+}
+
+priv fn fabs(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Smooth polynomial minimum for organic shape unions.
+priv fn smin(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 0.00001 { return std.f32.min(a, b) }
+    let h = std.f32.clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+    std.f32.lerp(b, a, h) - k * h * (1.0 - h)
+}
+
+/// Converts a signed distance `d` into crisp anti-aliased coverage `[0, 1]`.
+priv fn aa_cov(d: f32, px: f32) -> f32 {
+    std.f32.smoothstep(px * 0.85, -px * 0.85, d)
+}
+
+/// Porter-Duff `over` composite onto canvas pixel `(x, y)`.
+priv fn blend_px(mut c: RgbaCanvas, x: u32, y: u32, col: Rgb, alpha: f32) {
+    let sa = std.f32.clamp(alpha, 0.0, 1.0)
+    if sa <= 0.0005 { return }
+    let idx = (y.to_u64() * c.w.to_u64() + x.to_u64()) * 4u64
+    let dr = c.pixels[idx].to_f32() / 255.0
+    let dg = c.pixels[idx + 1u64].to_f32() / 255.0
+    let db = c.pixels[idx + 2u64].to_f32() / 255.0
+    let da = c.pixels[idx + 3u64].to_f32() / 255.0
+
+    let inv_sa = 1.0 - sa
+    let out_a = sa + da * inv_sa
+    if out_a <= 0.0005 { return }
+    let out_r = (col.r * sa + dr * da * inv_sa) / out_a
+    let out_g = (col.g * sa + dg * da * inv_sa) / out_a
+    let out_b = (col.b * sa + db * da * inv_sa) / out_a
+
+    c.pixels[idx] = std.f32.clamp(std.f32.round(out_r * 255.0), 0.0, 255.0).to_u8()
+    c.pixels[idx + 1u64] = std.f32.clamp(std.f32.round(out_g * 255.0), 0.0, 255.0).to_u8()
+    c.pixels[idx + 2u64] = std.f32.clamp(std.f32.round(out_b * 255.0), 0.0, 255.0).to_u8()
+    c.pixels[idx + 3u64] = std.f32.clamp(std.f32.round(out_a * 255.0), 0.0, 255.0).to_u8()
+}
+
+// --- SDF Primitives (in normalized [-1, 1] coordinates, +v downward) ---
+
+priv fn sd_circle(u: f32, v: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    std.f32.hypot(u - cx, v - cy) - r
+}
+
+priv fn sd_ellipse(u: f32, v: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+    let dx = (u - cx) / rx
+    let dy = (v - cy) / ry
+    let k0 = std.f32.hypot(dx, dy)
+    if k0 < 0.0001 { return -std.f32.min(rx, ry) }
+    let k1 = std.f32.hypot(dx / rx, dy / ry)
+    k0 * (k0 - 1.0) / k1
+}
+
+priv fn sd_round_box(u: f32, v: f32, cx: f32, cy: f32, hx: f32, hy: f32, rad: f32) -> f32 {
+    let qx = fabs(u - cx) - (hx - rad)
+    let qy = fabs(v - cy) - (hy - rad)
+    std.f32.hypot(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0))
+        + std.f32.min(std.f32.max(qx, qy), 0.0)
+        - rad
+}
+
+priv fn sd_segment(u: f32, v: f32, ax: f32, ay: f32, bx: f32, by: f32, rad: f32) -> f32 {
+    let pax = u - ax
+    let pay = v - ay
+    let bax = bx - ax
+    let bay = by - ay
+    let denom = bax * bax + bay * bay
+    let h = if denom > 0.00001 { std.f32.clamp((pax * bax + pay * bay) / denom, 0.0, 1.0) } else { 0.0 }
+    std.f32.hypot(pax - bax * h, pay - bay * h) - rad
+}
+
+priv fn sd_ring(u: f32, v: f32, cx: f32, cy: f32, r: f32, half_w: f32) -> f32 {
+    fabs(std.f32.hypot(u - cx, v - cy) - r) - half_w
+}
+
+priv fn sd_triangle(u: f32, v: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    let e0x = bx - ax
+    let e0y = by - ay
+    let e1x = cx - bx
+    let e1y = cy - by
+    let e2x = ax - cx
+    let e2y = ay - cy
+    let v0x = u - ax
+    let v0y = v - ay
+    let v1x = u - bx
+    let v1y = v - by
+    let v2x = u - cx
+    let v2y = v - cy
+
+    let t0 = std.f32.clamp((v0x * e0x + v0y * e0y) / std.f32.max(e0x * e0x + e0y * e0y, 0.00001), 0.0, 1.0)
+    let t1 = std.f32.clamp((v1x * e1x + v1y * e1y) / std.f32.max(e1x * e1x + e1y * e1y, 0.00001), 0.0, 1.0)
+    let t2 = std.f32.clamp((v2x * e2x + v2y * e2y) / std.f32.max(e2x * e2x + e2y * e2y, 0.00001), 0.0, 1.0)
+
+    let pq0x = v0x - e0x * t0
+    let pq0y = v0y - e0y * t0
+    let pq1x = v1x - e1x * t1
+    let pq1y = v1y - e1y * t1
+    let pq2x = v2x - e2x * t2
+    let pq2y = v2y - e2y * t2
+
+    let s = if e0x * e2y - e0y * e2x >= 0.0 { 1.0 } else { -1.0 }
+    let d0 = pq0x * pq0x + pq0y * pq0y
+    let d1 = pq1x * pq1x + pq1y * pq1y
+    let d2 = pq2x * pq2x + pq2y * pq2y
+    let c0 = s * (v0x * e0y - v0y * e0x)
+    let c1 = s * (v1x * e1y - v1y * e1x)
+    let c2 = s * (v2x * e2y - v2y * e2x)
+
+    let dist = std.f32.sqrt(std.f32.min(d0, std.f32.min(d1, d2)))
+    if std.f32.min(c0, std.f32.min(c1, c2)) > 0.0 { -dist } else { dist }
+}
+
+priv fn sd_star5(u: f32, v: f32, cx: f32, cy: f32, r_out: f32, r_in: f32, rot: f32) -> f32 {
+    let dx = u - cx
+    let dy = v - cy
+    let cs = std.f32.cos(-rot)
+    let sn = std.f32.sin(-rot)
+    let rx = dx * cs - dy * sn
+    let ry = dx * sn + dy * cs
+
+    let sector = std.f32.TAU / 5.0
+    let half_sector = sector * 0.5
+    let ang = std.f32.atan2(rx, -ry)
+    let folded = fabs(std.f32.rem_euclid(ang + half_sector, sector) - half_sector)
+    let rad = std.f32.hypot(rx, ry)
+    let px = rad * std.f32.sin(folded)
+    let py = -rad * std.f32.cos(folded)
+
+    let ay = -r_out
+    let bx = r_in * std.f32.sin(half_sector)
+    let by = -r_in * std.f32.cos(half_sector)
+    let ex = bx
+    let ey = by - ay
+    let wx = px
+    let wy = py - ay
+    let t = std.f32.clamp((wx * ex + wy * ey) / std.f32.max(ex * ex + ey * ey, 0.00001), 0.0, 1.0)
+    let dist = std.f32.hypot(wx - ex * t, wy - ey * t)
+    if wx * ey - wy * ex >= 0.0 { -dist } else { dist }
+}
+
+priv fn sd_heart(u: f32, v: f32, cx: f32, cy: f32, scale: f32) -> f32 {
+    let x = fabs((u - cx) / scale)
+    let y = -(v - cy) / scale + 0.55
+    if y + x > 1.0 {
+        return (std.f32.hypot(x - 0.25, y - 0.75) - 0.35355339) * scale
+    }
+    let t = 0.5 * std.f32.max(x + y, 0.0)
+    let d1 = x * x + (y - 1.0) * (y - 1.0)
+    let d2 = (x - t) * (x - t) + (y - t) * (y - t)
+    let s = if x - y < 0.0 { -1.0 } else { 1.0 }
+    std.f32.sqrt(std.f32.min(d1, d2)) * s * scale
+}
+
+priv fn sd_drop(u: f32, v: f32, cx: f32, cy: f32, scale: f32) -> f32 {
+    let bulb = sd_circle(u, v, cx, cy + 0.22 * scale, 0.46 * scale)
+    let tip = sd_triangle(
+        u, v,
+        cx, cy - 0.72 * scale,
+        cx - 0.43 * scale, cy + 0.16 * scale,
+        cx + 0.43 * scale, cy + 0.16 * scale,
+    ) - 0.035 * scale
+    smin(bulb, tip, 0.12 * scale)
+}
+
+priv fn sd_sparkle4(u: f32, v: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    let dx = fabs(u - cx) / std.f32.max(r, 0.001)
+    let dy = fabs(v - cy) / std.f32.max(r, 0.001)
+    (std.f32.pow(dx, 0.58) + std.f32.pow(dy, 0.58) - 1.0) * r * 0.48
+}
+
+priv fn static_asset(mxc_url: str, move c: RgbaCanvas) -> crimson.DecodedAsset {
+    let frames: Vec<Vec<u8>> = []
+    frames.push(move c.pixels)
+    crimson.DecodedAsset {
+        mxc_url: mxc_url.clone()
+        width: c.w
+        height: c.h
+        frames: move frames
+        delays_ms: [0u32]
+    }
+}
+
+// ============================================================================
+// 11 Custom Emojis (64x64 RGBA, mxc://demo.crimson/<name>)
+// ============================================================================
+
+priv fn render_blood_drop(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let ruby_hi = rgb_hex(0xff5c69u32)
+    let ruby_mid = rgb_hex(0xe5484du32)
+    let ruby_deep = rgb_hex(0x7d1424u32)
+    let white = rgb_hex(0xffffffu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let d = sd_drop(u, v, 0.0, 0.04, 1.05)
+            if d > 0.0 && d < 0.28 {
+                let g = 1.0 - d / 0.28
+                blend_px(mut c, x, y, ruby_mid, g * g * 0.28)
+            }
+            let cov = aa_cov(d, px)
+            if cov > 0.001 {
+                let ld = std.f32.hypot(u + 0.22, v + 0.16)
+                let base = rgb_lerp(ruby_hi, ruby_mid, std.f32.clamp(ld * 0.85, 0.0, 1.0))
+                let body = rgb_lerp(base, ruby_deep, std.f32.clamp((v + 0.45) * 0.72 + ld * 0.35, 0.0, 1.0) * 0.72)
+                let rim = std.f32.smoothstep(-0.14, -0.02, d)
+                blend_px(mut c, x, y, rgb_lerp(body, rgb_hex(0xff9aa2u32), rim * 0.30), cov)
+                blend_px(mut c, x, y, white, aa_cov(sd_ellipse(u, v, -0.17, 0.08, 0.11, 0.21), px) * cov * 0.55)
+                blend_px(mut c, x, y, white, aa_cov(sd_circle(u, v, -0.13, -0.18, 0.055), px) * cov * 0.78)
+            }
+        }
+    }
+    c
+}
+
+priv fn render_shipit(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let teal_hi = rgb_hex(0x3dd68cu32)
+    let teal_lo = rgb_hex(0x0b7a69u32)
+    let rim_col = rgb_hex(0x8ff5c6u32)
+    let white = rgb_hex(0xffffffu32)
+    let gold = rgb_hex(0xfad462u32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let badge = sd_round_box(u, v, 0.0, 0.0, 0.80, 0.80, 0.34)
+            let cov = aa_cov(badge, px)
+            if cov > 0.001 {
+                let col = rgb_lerp(teal_hi, teal_lo, std.f32.clamp((u + v + 1.4) * 0.38, 0.0, 1.0))
+                let rim = std.f32.smoothstep(-0.10, -0.01, badge)
+                blend_px(mut c, x, y, rgb_lerp(col, rim_col, rim * 0.45), cov)
+                let shaft = sd_segment(u, v, 0.0, 0.44, 0.0, -0.34, 0.095)
+                let wl = sd_segment(u, v, -0.36, 0.02, 0.0, -0.38, 0.095)
+                let wr = sd_segment(u, v, 0.36, 0.02, 0.0, -0.38, 0.095)
+                blend_px(mut c, x, y, white, aa_cov(std.f32.min(shaft, std.f32.min(wl, wr)), px) * cov)
+                blend_px(mut c, x, y, rgb_hex(0xc4ffe5u32), aa_cov(sd_segment(u, v, -0.30, 0.48, 0.30, 0.48, 0.055), px) * cov * 0.85)
+                let sp = std.f32.min(sd_sparkle4(u, v, 0.46, -0.44, 0.16), sd_sparkle4(u, v, -0.48, -0.36, 0.12))
+                blend_px(mut c, x, y, gold, aa_cov(sp, px) * cov)
+            }
+        }
+    }
+    c
+}
+
+priv fn render_party_blob(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let gold_hi = rgb_hex(0xffe169u32)
+    let gold_mid = rgb_hex(0xf5b942u32)
+    let gold_lo = rgb_hex(0xd47d1au32)
+    let ink = rgb_hex(0x231815u32)
+    let cheek = rgb_hex(0xff6b82u32)
+    let white = rgb_hex(0xffffffu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let d_blob = smin(sd_ellipse(u, v, 0.0, 0.05, 0.64, 0.58), sd_round_box(u, v, 0.0, 0.36, 0.68, 0.32, 0.28), 0.18)
+            let cov = aa_cov(d_blob, px)
+            if cov > 0.001 {
+                let rad = std.f32.hypot(u + 0.20, v + 0.24)
+                let col = rgb_lerp(gold_hi, gold_mid, std.f32.clamp(rad * 0.78, 0.0, 1.0))
+                blend_px(mut c, x, y, rgb_lerp(col, gold_lo, std.f32.clamp((v + 0.2) * 0.75, 0.0, 1.0) * 0.55), cov)
+                let ch = std.f32.min(sd_ellipse(u, v, -0.36, 0.22, 0.14, 0.09), sd_ellipse(u, v, 0.36, 0.22, 0.14, 0.09))
+                blend_px(mut c, x, y, cheek, aa_cov(ch, px) * cov * 0.58)
+                let eyes = std.f32.min(sd_circle(u, v, -0.22, 0.04, 0.095), sd_circle(u, v, 0.22, 0.04, 0.095))
+                blend_px(mut c, x, y, ink, aa_cov(eyes, px) * cov)
+                let hl = std.f32.min(sd_circle(u, v, -0.25, 0.01, 0.032), sd_circle(u, v, 0.19, 0.01, 0.032))
+                blend_px(mut c, x, y, white, aa_cov(hl, px) * cov)
+                let smile = std.f32.max(sd_ring(u, v, 0.0, 0.16, 0.16, 0.038), -(v - 0.18))
+                blend_px(mut c, x, y, ink, aa_cov(smile, px) * cov)
+            }
+            blend_px(mut c, x, y, rgb_hex(0xf2555au32), aa_cov(sd_sparkle4(u, v, -0.66, -0.58, 0.20), px))
+            blend_px(mut c, x, y, rgb_hex(0x4dd0e1u32), aa_cov(sd_sparkle4(u, v, 0.68, -0.54, 0.19), px))
+            blend_px(mut c, x, y, rgb_hex(0xb388ffu32), aa_cov(sd_circle(u, v, 0.04, -0.74, 0.075), px))
+            blend_px(mut c, x, y, rgb_hex(0xff77a9u32), aa_cov(sd_circle(u, v, -0.34, -0.72, 0.055), px))
+            blend_px(mut c, x, y, rgb_hex(0x3dd68cu32), aa_cov(sd_circle(u, v, 0.40, -0.72, 0.055), px))
+        }
+    }
+    c
+}
+
+priv fn render_matrix_cat(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let cat_hi = rgb_hex(0x8e72ffu32)
+    let cat_lo = rgb_hex(0x3b2a78u32)
+    let ear_pink = rgb_hex(0xf071b8u32)
+    let cyan = rgb_hex(0x38f2ffu32)
+    let pupil = rgb_hex(0x11131cu32)
+    let white = rgb_hex(0xffffffu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let head = sd_ellipse(u, v, 0.0, 0.16, 0.66, 0.56)
+            let ear_l = sd_triangle(u, v, -0.62, -0.68, -0.58, 0.02, -0.10, -0.34) - 0.04
+            let ear_r = sd_triangle(u, v, 0.62, -0.68, 0.10, -0.34, 0.58, 0.02) - 0.04
+            let cat = smin(head, std.f32.min(ear_l, ear_r), 0.06)
+            let cov = aa_cov(cat, px)
+            if cov > 0.001 {
+                let col = rgb_lerp(cat_hi, cat_lo, std.f32.clamp((v + 0.6) * 0.68, 0.0, 1.0))
+                let rim = std.f32.smoothstep(-0.08, -0.01, cat)
+                blend_px(mut c, x, y, rgb_lerp(col, rgb_hex(0xc4b5fdu32), rim * 0.35), cov)
+                let ie_l = sd_triangle(u, v, -0.51, -0.50, -0.47, -0.14, -0.22, -0.32) - 0.015
+                let ie_r = sd_triangle(u, v, 0.51, -0.50, 0.22, -0.32, 0.47, -0.14) - 0.015
+                blend_px(mut c, x, y, ear_pink, aa_cov(std.f32.min(ie_l, ie_r), px) * cov * 0.72)
+                let eyes = std.f32.min(sd_ellipse(u, v, -0.26, 0.10, 0.14, 0.12), sd_ellipse(u, v, 0.26, 0.10, 0.14, 0.12))
+                if eyes < 0.12 && eyes > 0.0 {
+                    blend_px(mut c, x, y, cyan, (1.0 - eyes / 0.12) * 0.30 * cov)
+                }
+                blend_px(mut c, x, y, cyan, aa_cov(eyes, px) * cov)
+                let pupils = std.f32.min(sd_ellipse(u, v, -0.26, 0.10, 0.042, 0.095), sd_ellipse(u, v, 0.26, 0.10, 0.042, 0.095))
+                blend_px(mut c, x, y, pupil, aa_cov(pupils, px) * cov)
+                let gl = std.f32.min(sd_circle(u, v, -0.29, 0.06, 0.024), sd_circle(u, v, 0.23, 0.06, 0.024))
+                blend_px(mut c, x, y, white, aa_cov(gl, px) * cov * 0.9)
+                let nose = sd_triangle(u, v, 0.0, 0.34, -0.08, 0.24, 0.08, 0.24) - 0.015
+                blend_px(mut c, x, y, ear_pink, aa_cov(nose, px) * cov)
+                let wh = std.f32.min(
+                    std.f32.min(sd_segment(u, v, -0.34, 0.30, -0.60, 0.26, 0.022), sd_segment(u, v, -0.34, 0.38, -0.58, 0.42, 0.022)),
+                    std.f32.min(sd_segment(u, v, 0.34, 0.30, 0.60, 0.26, 0.022), sd_segment(u, v, 0.34, 0.38, 0.58, 0.42, 0.022)),
+                )
+                blend_px(mut c, x, y, rgb_hex(0xd8ccfcu32), aa_cov(wh, px) * cov * 0.72)
+            }
+        }
+    }
+    c
+}
+
+priv fn render_galaxy_brain(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let core_col = rgb_hex(0xff77e9u32)
+    let mid_col = rgb_hex(0x6d3efcu32)
+    let edge_col = rgb_hex(0x1b1544u32)
+    let cyan = rgb_hex(0x55e6ffu32)
+    let gold = rgb_hex(0xffdf6bu32)
+    let white = rgb_hex(0xffffffu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let ru1 = u * 0.866 - v * 0.5
+            let rv1 = u * 0.5 + v * 0.866
+            let ring1 = fabs(sd_ellipse(ru1, rv1, 0.0, 0.0, 0.84, 0.28)) - 0.036
+            let ru2 = u * 0.866 + v * 0.5
+            let rv2 = -u * 0.5 + v * 0.866
+            let ring2 = fabs(sd_ellipse(ru2, rv2, 0.0, 0.0, 0.84, 0.28)) - 0.032
+
+            let orb = sd_circle(u, v, 0.0, 0.0, 0.50)
+            if orb > 0.0 && orb < 0.34 {
+                let g = 1.0 - orb / 0.34
+                blend_px(mut c, x, y, mid_col, g * g * 0.40)
+            }
+            if rv1 < 0.0 { blend_px(mut c, x, y, cyan, aa_cov(ring1, px) * 0.80) }
+            if rv2 < 0.0 { blend_px(mut c, x, y, core_col, aa_cov(ring2, px) * 0.72) }
+
+            let cov = aa_cov(orb, px)
+            if cov > 0.001 {
+                let rn = std.f32.clamp(std.f32.hypot(u + 0.08, v + 0.08) / 0.55, 0.0, 1.0)
+                let col = if rn < 0.45 {
+                    rgb_lerp(white, core_col, rn / 0.45)
+                } else {
+                    let k = (rn - 0.45) / 0.55
+                    rgb_lerp(core_col, rgb_lerp(mid_col, edge_col, k), k)
+                }
+                blend_px(mut c, x, y, col, cov)
+            }
+            if rv1 >= 0.0 { blend_px(mut c, x, y, cyan, aa_cov(ring1, px) * 0.95) }
+            if rv2 >= 0.0 { blend_px(mut c, x, y, core_col, aa_cov(ring2, px) * 0.90) }
+            blend_px(mut c, x, y, white, aa_cov(sd_sparkle4(u, v, -0.58, -0.56, 0.17), px))
+            blend_px(mut c, x, y, gold, aa_cov(sd_sparkle4(u, v, 0.62, -0.46, 0.14), px))
+            blend_px(mut c, x, y, cyan, aa_cov(sd_sparkle4(u, v, 0.52, 0.58, 0.15), px))
+        }
+    }
+    c
+}
+
+priv fn render_coffee_dev(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let mug_hi = rgb_hex(0xf4efe8u32)
+    let mug_lo = rgb_hex(0xc9bfb2u32)
+    let crema = rgb_hex(0x6b3e26u32)
+    let espresso = rgb_hex(0x3a1f14u32)
+    let steam_col = rgb_hex(0xe2e8f0u32)
+    let crimson = rgb_hex(0xe5484du32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let handle = std.f32.max(sd_ring(u, v, 0.42, 0.24, 0.23, 0.065), -(u - 0.34))
+            blend_px(mut c, x, y, mug_lo, aa_cov(handle, px))
+
+            let mug = sd_round_box(u, v, -0.06, 0.26, 0.48, 0.48, 0.16)
+            let mcov = aa_cov(mug, px)
+            if mcov > 0.001 {
+                blend_px(mut c, x, y, rgb_lerp(mug_hi, mug_lo, std.f32.clamp((u + 0.54) / 0.96, 0.0, 1.0) * 0.85), mcov)
+                blend_px(mut c, x, y, crema, aa_cov(sd_ellipse(u, v, -0.06, -0.14, 0.42, 0.11), px) * mcov)
+                blend_px(mut c, x, y, espresso, aa_cov(sd_ellipse(u, v, -0.06, -0.13, 0.33, 0.07), px) * mcov)
+                blend_px(mut c, x, y, crimson, aa_cov(sd_heart(u, v, -0.06, 0.34, 0.30), px) * mcov)
+            }
+
+            let s1 = std.f32.max(fabs((u + 0.24) - 0.05 * std.f32.sin(v * 9.0)) - 0.036, std.f32.max(-0.78 - v, v + 0.34))
+            let s2 = std.f32.max(fabs((u + 0.04) - 0.05 * std.f32.sin(v * 9.0 + 1.8)) - 0.038, std.f32.max(-0.86 - v, v + 0.34))
+            let s3 = std.f32.max(fabs((u - 0.16) - 0.05 * std.f32.sin(v * 9.0 + 3.4)) - 0.034, std.f32.max(-0.74 - v, v + 0.34))
+            let fade = std.f32.clamp((v + 0.92) / 0.55, 0.2, 0.85)
+            blend_px(mut c, x, y, steam_col, aa_cov(std.f32.min(s1, std.f32.min(s2, s3)), px) * fade)
+        }
+    }
+    c
+}
+
+priv fn render_fire_spark(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let outer_top = rgb_hex(0xff5a36u32)
+    let outer_bot = rgb_hex(0xd92638u32)
+    let mid_col = rgb_hex(0xff9f2eu32)
+    let core_col = rgb_hex(0xfff07cu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let sway = 0.09 * std.f32.sin((v + 0.6) * 3.8)
+            let d_outer = smin(sd_drop(u - sway, v, 0.0, 0.06, 1.05), sd_drop(u + 0.26, v + 0.02, 0.0, 0.14, 0.66), 0.14)
+            if d_outer > 0.0 && d_outer < 0.24 {
+                let g = 1.0 - d_outer / 0.24
+                blend_px(mut c, x, y, outer_top, g * g * 0.30)
+            }
+            let ocov = aa_cov(d_outer, px)
+            if ocov > 0.001 {
+                blend_px(mut c, x, y, rgb_lerp(outer_top, outer_bot, std.f32.clamp((v + 0.7) * 0.7, 0.0, 1.0)), ocov)
+                blend_px(mut c, x, y, mid_col, aa_cov(sd_drop(u - sway * 0.6, v, 0.02, 0.22, 0.72), px) * ocov)
+                blend_px(mut c, x, y, core_col, aa_cov(sd_drop(u, v, 0.0, 0.34, 0.44), px) * ocov)
+            }
+            blend_px(mut c, x, y, core_col, aa_cov(sd_circle(u, v, -0.44, -0.58, 0.06), px))
+            blend_px(mut c, x, y, mid_col, aa_cov(sd_circle(u, v, 0.42, -0.46, 0.05), px))
+        }
+    }
+    c
+}
+
+priv fn render_heart_pulse(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let pink_hi = rgb_hex(0xff6b95u32)
+    let crim = rgb_hex(0xe5484du32)
+    let deep = rgb_hex(0xa31637u32)
+    let white = rgb_hex(0xffffffu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let d = sd_heart(u, v, 0.0, 0.04, 1.18)
+            if d > 0.0 && d < 0.25 {
+                let g = 1.0 - d / 0.25
+                blend_px(mut c, x, y, pink_hi, g * g * 0.34)
+            }
+            let cov = aa_cov(d, px)
+            if cov > 0.001 {
+                let col = rgb_lerp(pink_hi, crim, std.f32.clamp(std.f32.hypot(u + 0.24, v + 0.24) * 0.85, 0.0, 1.0))
+                blend_px(mut c, x, y, rgb_lerp(col, deep, std.f32.clamp((v + 0.2) * 0.72, 0.0, 1.0) * 0.65), cov)
+                blend_px(mut c, x, y, white, aa_cov(sd_ellipse(u, v, -0.32, -0.22, 0.14, 0.09), px) * cov * 0.58)
+                let p1 = sd_segment(u, v, -0.52, 0.02, -0.22, 0.02, 0.036)
+                let p2 = sd_segment(u, v, -0.22, 0.02, -0.09, -0.22, 0.036)
+                let p3 = sd_segment(u, v, -0.09, -0.22, 0.08, 0.22, 0.036)
+                let p4 = sd_segment(u, v, 0.08, 0.22, 0.20, 0.02, 0.036)
+                let p5 = sd_segment(u, v, 0.20, 0.02, 0.50, 0.02, 0.036)
+                let pulse = std.f32.min(p1, std.f32.min(p2, std.f32.min(p3, std.f32.min(p4, p5))))
+                blend_px(mut c, x, y, white, aa_cov(pulse, px) * cov * 0.92)
+            }
+        }
+    }
+    c
+}
+
+priv fn render_neon_check(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let mint = rgb_hex(0x4ef2a6u32)
+    let emerald = rgb_hex(0x16a35bu32)
+    let deep = rgb_hex(0x0b5e36u32)
+    let white = rgb_hex(0xffffffu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let box_d = sd_round_box(u, v, 0.0, 0.0, 0.78, 0.78, 0.34)
+            if box_d > 0.0 && box_d < 0.20 {
+                let g = 1.0 - box_d / 0.20
+                blend_px(mut c, x, y, mint, g * g * 0.32)
+            }
+            let cov = aa_cov(box_d, px)
+            if cov > 0.001 {
+                let col = rgb_lerp(emerald, deep, std.f32.clamp((v + 0.8) * 0.65, 0.0, 1.0) * 0.7)
+                let rim = std.f32.smoothstep(-0.11, -0.015, box_d)
+                blend_px(mut c, x, y, rgb_lerp(col, mint, rim * 0.55), cov)
+                let chk = std.f32.min(sd_segment(u, v, -0.38, 0.04, -0.10, 0.32, 0.105), sd_segment(u, v, -0.10, 0.32, 0.42, -0.28, 0.105))
+                blend_px(mut c, x, y, white, aa_cov(chk, px) * cov)
+            }
+        }
+    }
+    c
+}
+
+priv fn render_rocket_launch(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let silver_hi = rgb_hex(0xf3f5fau32)
+    let silver_lo = rgb_hex(0x9ca5b8u32)
+    let crimson = rgb_hex(0xe5484du32)
+    let cyan = rgb_hex(0x55d8ffu32)
+    let gold = rgb_hex(0xffdf6bu32)
+    let flame = rgb_hex(0xff7236u32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let ru = u * 0.848 + v * 0.530
+            let rv = -u * 0.530 + v * 0.848
+
+            blend_px(mut c, x, y, flame, aa_cov(sd_drop(ru, -rv + 0.82, 0.0, 0.20, 0.50), px))
+            blend_px(mut c, x, y, gold, aa_cov(sd_drop(ru, -rv + 0.72, 0.0, 0.18, 0.30), px))
+            let fl = sd_triangle(ru, rv, -0.22, 0.06, -0.52, 0.44, -0.18, 0.38) - 0.025
+            let fr = sd_triangle(ru, rv, 0.22, 0.06, 0.18, 0.38, 0.52, 0.44) - 0.025
+            blend_px(mut c, x, y, crimson, aa_cov(std.f32.min(fl, fr), px))
+
+            let body = std.f32.max(sd_ellipse(ru, rv, 0.0, -0.02, 0.28, 0.62), rv - 0.42)
+            let bcov = aa_cov(body, px)
+            if bcov > 0.001 {
+                blend_px(mut c, x, y, rgb_lerp(silver_hi, silver_lo, std.f32.clamp((ru + 0.28) / 0.56, 0.0, 1.0) * 0.8), bcov)
+                if rv < -0.32 {
+                    blend_px(mut c, x, y, crimson, std.f32.smoothstep(-0.30, -0.35, rv) * bcov)
+                }
+                blend_px(mut c, x, y, rgb_hex(0x3a4254u32), aa_cov(sd_circle(ru, rv, 0.0, -0.06, 0.145), px) * bcov)
+                blend_px(mut c, x, y, cyan, aa_cov(sd_circle(ru, rv, 0.0, -0.06, 0.105), px) * bcov)
+                blend_px(mut c, x, y, rgb_hex(0xffffffu32), aa_cov(sd_circle(ru, rv, -0.035, -0.095, 0.035), px) * bcov * 0.85)
+            }
+        }
+    }
+    c
+}
+
+priv fn render_pulse_star_frame(size: u32, frame_ix: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let (scale, rot, aura_str, sp_s): (f32, f32, f32, f32) = match frame_ix {
+        0u32 => (0.82, -0.08, 0.24, 0.10)
+        1u32 => (0.94, 0.00, 0.40, 0.17)
+        2u32 => (1.04, 0.08, 0.56, 0.22)
+        _ => (0.92, 0.02, 0.36, 0.14)
+    }
+    let gold_hi = rgb_hex(0xfff394u32)
+    let gold_mid = rgb_hex(0xf7b955u32)
+    let crimson = rgb_hex(0xe5484du32)
+    let white = rgb_hex(0xffffffu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let d = sd_star5(u, v, 0.0, 0.04, 0.72 * scale, 0.31 * scale, rot)
+            if d > 0.0 && d < 0.32 {
+                let g = 1.0 - d / 0.32
+                blend_px(mut c, x, y, rgb_lerp(gold_mid, crimson, 1.0 - g), g * g * aura_str)
+            }
+            let cov = aa_cov(d, px)
+            if cov > 0.001 {
+                let rn = std.f32.clamp(std.f32.hypot(u, v) / (0.68 * scale), 0.0, 1.0)
+                let col = if rn < 0.48 {
+                    rgb_lerp(gold_hi, gold_mid, rn / 0.48)
+                } else {
+                    rgb_lerp(gold_mid, crimson, (rn - 0.48) / 0.52 * 0.78)
+                }
+                blend_px(mut c, x, y, col, cov)
+            }
+            blend_px(mut c, x, y, white, aa_cov(sd_sparkle4(u, v, -0.68, -0.64, sp_s), px) * 0.95)
+            blend_px(mut c, x, y, gold_hi, aa_cov(sd_sparkle4(u, v, 0.68, -0.58, sp_s * 0.90), px) * 0.92)
+            blend_px(mut c, x, y, rgb_hex(0xff7b86u32), aa_cov(sd_sparkle4(u, v, 0.66, 0.66, sp_s * 0.85), px) * 0.90)
+        }
+    }
+    c
+}
+
+priv fn build_pulse_star_asset() -> crimson.DecodedAsset {
+    let frames: Vec<Vec<u8>> = []
+    for f in 0u32..4u32 {
+        let c = render_pulse_star_frame(64u32, f)
+        frames.push(move c.pixels)
+    }
+    crimson.DecodedAsset {
+        mxc_url: "mxc://demo.crimson/pulse_star"
+        width: 64u32
+        height: 64u32
+        frames: move frames
+        delays_ms: [160u32, 160u32, 160u32, 160u32]
+    }
+}
+
+// ============================================================================
+// 3 Custom Stickers (160x160 RGBA) & 8 Avatars (64x64 RGBA)
+// ============================================================================
+
+priv fn render_sticker_lgtm(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let border_w = rgb_hex(0xf4f7fau32)
+    let obs_top = rgb_hex(0x162426u32)
+    let obs_bot = rgb_hex(0x0d1218u32)
+    let mint = rgb_hex(0x4ef2a6u32)
+    let em_hi = rgb_hex(0x3dd68cu32)
+    let em_lo = rgb_hex(0x0e8750u32)
+    let gold = rgb_hex(0xffdf6bu32)
+    let white = rgb_hex(0xffffffu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            blend_px(mut c, x, y, border_w, aa_cov(sd_round_box(u, v, 0.0, 0.0, 0.88, 0.82, 0.28), px))
+            let icov = aa_cov(sd_round_box(u, v, 0.0, 0.0, 0.81, 0.75, 0.23), px)
+            if icov > 0.001 {
+                let bg = rgb_lerp(obs_top, obs_bot, std.f32.clamp((v + 0.8) * 0.65, 0.0, 1.0))
+                let gr = std.f32.clamp(1.0 - std.f32.hypot(u, v + 0.06) / 0.85, 0.0, 1.0)
+                blend_px(mut c, x, y, rgb_lerp(bg, em_lo, gr * gr * 0.52), icov)
+                blend_px(mut c, x, y, mint, aa_cov(sd_ring(u, v, 0.0, -0.04, 0.56, 0.015), px) * icov * 0.35)
+
+                let med = sd_circle(u, v, 0.0, -0.04, 0.43)
+                let mcov = aa_cov(med, px) * icov
+                if mcov > 0.001 {
+                    let mcol = rgb_lerp(em_hi, em_lo, std.f32.clamp((v + 0.46) / 0.86, 0.0, 1.0))
+                    blend_px(mut c, x, y, rgb_lerp(mcol, mint, std.f32.smoothstep(-0.06, -0.008, med) * 0.55), mcov)
+                    blend_px(mut c, x, y, white, aa_cov(sd_ellipse(u, v, 0.0, -0.24, 0.28, 0.13), px) * mcov * 0.22)
+                    let chk = std.f32.min(sd_segment(u, v, -0.21, -0.01, -0.05, 0.15, 0.062), sd_segment(u, v, -0.05, 0.15, 0.24, -0.18, 0.062))
+                    blend_px(mut c, x, y, white, aa_cov(chk, px) * mcov)
+                }
+                blend_px(mut c, x, y, mint, aa_cov(sd_segment(u, v, -0.28, 0.53, 0.28, 0.53, 0.042), px) * icov * 0.92)
+                blend_px(mut c, x, y, gold, aa_cov(std.f32.min(sd_circle(u, v, -0.44, 0.53, 0.042), sd_circle(u, v, 0.44, 0.53, 0.042)), px) * icov * 0.92)
+                blend_px(mut c, x, y, gold, aa_cov(std.f32.min(sd_sparkle4(u, v, -0.58, -0.46, 0.16), sd_star5(u, v, 0.58, 0.22, 0.12, 0.05, 0.2)), px) * icov)
+                blend_px(mut c, x, y, white, aa_cov(sd_sparkle4(u, v, 0.60, -0.42, 0.14), px) * icov * 0.95)
+                blend_px(mut c, x, y, mint, aa_cov(sd_star5(u, v, -0.58, 0.24, 0.10, 0.045, -0.2), px) * icov * 0.90)
+            }
+        }
+    }
+    c
+}
+
+priv fn render_sticker_shipping(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let border_w = rgb_hex(0xf4f7fau32)
+    let sky_top = rgb_hex(0x1a1538u32)
+    let sky_bot = rgb_hex(0x3b1328u32)
+    let crimson = rgb_hex(0xe5484du32)
+    let silver_hi = rgb_hex(0xf3f5fau32)
+    let silver_lo = rgb_hex(0x9ca5b8u32)
+    let cyan = rgb_hex(0x55e6ffu32)
+    let gold = rgb_hex(0xffdf6bu32)
+    let orange = rgb_hex(0xff7236u32)
+    let white = rgb_hex(0xffffffu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            blend_px(mut c, x, y, border_w, aa_cov(sd_round_box(u, v, 0.0, 0.0, 0.86, 0.86, 0.42), px))
+            let icov = aa_cov(sd_round_box(u, v, 0.0, 0.0, 0.79, 0.79, 0.37), px)
+            if icov > 0.001 {
+                blend_px(mut c, x, y, rgb_lerp(sky_top, sky_bot, std.f32.clamp((v + 0.8) * 0.65, 0.0, 1.0)), icov)
+                let sl = std.f32.min(sd_segment(u, v, -0.58, 0.14, -0.26, -0.18, 0.018), sd_segment(u, v, 0.24, 0.54, 0.56, 0.22, 0.018))
+                blend_px(mut c, x, y, rgb_hex(0x8892c4u32), aa_cov(sl, px) * icov * 0.55)
+
+                let ru = u * 0.743 + v * 0.669
+                let rv = -u * 0.669 + v * 0.743
+                blend_px(mut c, x, y, orange, aa_cov(sd_drop(ru, -rv + 0.74, 0.0, 0.22, 0.52), px) * icov)
+                blend_px(mut c, x, y, gold, aa_cov(sd_drop(ru, -rv + 0.66, 0.0, 0.20, 0.32), px) * icov)
+                let fl = sd_triangle(ru, rv, -0.19, 0.04, -0.45, 0.38, -0.15, 0.32) - 0.02
+                let fr = sd_triangle(ru, rv, 0.19, 0.04, 0.15, 0.32, 0.45, 0.38) - 0.02
+                blend_px(mut c, x, y, crimson, aa_cov(std.f32.min(fl, fr), px) * icov)
+
+                let bcov = aa_cov(std.f32.max(sd_ellipse(ru, rv, 0.0, -0.04, 0.24, 0.55), rv - 0.34), px) * icov
+                if bcov > 0.001 {
+                    blend_px(mut c, x, y, rgb_lerp(silver_hi, silver_lo, std.f32.clamp((ru + 0.24) / 0.48, 0.0, 1.0) * 0.8), bcov)
+                    if rv < -0.30 { blend_px(mut c, x, y, crimson, std.f32.smoothstep(-0.28, -0.33, rv) * bcov) }
+                    blend_px(mut c, x, y, rgb_hex(0x2d3345u32), aa_cov(sd_circle(ru, rv, 0.0, -0.07, 0.125), px) * bcov)
+                    blend_px(mut c, x, y, cyan, aa_cov(sd_circle(ru, rv, 0.0, -0.07, 0.088), px) * bcov)
+                }
+                blend_px(mut c, x, y, gold, aa_cov(sd_sparkle4(u, v, -0.48, -0.48, 0.14), px) * icov)
+                blend_px(mut c, x, y, white, aa_cov(sd_sparkle4(u, v, 0.54, -0.14, 0.12), px) * icov)
+                blend_px(mut c, x, y, cyan, aa_cov(std.f32.min(sd_circle(u, v, -0.18, -0.60, 0.032), sd_circle(u, v, 0.28, 0.60, 0.032)), px) * icov)
+            }
+        }
+    }
+    c
+}
+
+priv fn render_sticker_vibes(size: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let border_w = rgb_hex(0xfaf4f0u32)
+    let sky_top = rgb_hex(0x1f1442u32)
+    let sky_mid = rgb_hex(0x6b2259u32)
+    let sea_bot = rgb_hex(0x130e2bu32)
+    let sun_top = rgb_hex(0xffe478u32)
+    let sun_mid = rgb_hex(0xff6b6bu32)
+    let sun_bot = rgb_hex(0xd93878u32)
+    let cyan = rgb_hex(0x4de8ffu32)
+    let white = rgb_hex(0xffffffu32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            blend_px(mut c, x, y, border_w, aa_cov(sd_round_box(u, v, 0.0, 0.0, 0.88, 0.82, 0.30), px))
+            let icov = aa_cov(sd_round_box(u, v, 0.0, 0.0, 0.81, 0.75, 0.25), px)
+            if icov > 0.001 {
+                let bg = if v <= 0.24 {
+                    rgb_lerp(sky_top, sky_mid, std.f32.clamp((v + 0.75) / 1.0, 0.0, 1.0))
+                } else {
+                    rgb_lerp(rgb_hex(0x2a1448u32), sea_bot, std.f32.clamp((v - 0.24) / 0.55, 0.0, 1.0))
+                }
+                blend_px(mut c, x, y, bg, icov)
+
+                let sun = sd_circle(u, v, 0.0, -0.02, 0.44)
+                if sun > 0.0 && sun < 0.24 && v < 0.26 {
+                    let g = 1.0 - sun / 0.24
+                    blend_px(mut c, x, y, sun_mid, g * g * 0.38 * icov)
+                }
+                if v < 0.24 {
+                    let scov = aa_cov(sun, px) * icov
+                    let cut = (v > 0.02 && v < 0.055) || (v > 0.10 && v < 0.145) || (v > 0.185 && v < 0.225)
+                    if scov > 0.001 && !cut {
+                        let st = std.f32.clamp((v + 0.46) / 0.72, 0.0, 1.0)
+                        let scol = if st < 0.5 { rgb_lerp(sun_top, sun_mid, st * 2.0) } else { rgb_lerp(sun_mid, sun_bot, (st - 0.5) * 2.0) }
+                        blend_px(mut c, x, y, scol, scov)
+                    }
+                }
+                blend_px(mut c, x, y, cyan, aa_cov(sd_segment(u, v, -0.78, 0.24, 0.78, 0.24, 0.018), px) * icov * 0.95)
+                let grid = std.f32.min(
+                    std.f32.min(sd_segment(u, v, -0.78, 0.38, 0.78, 0.38, 0.012), sd_segment(u, v, -0.78, 0.54, 0.78, 0.54, 0.012)),
+                    std.f32.min(sd_segment(u, v, 0.0, 0.24, 0.0, 0.74, 0.011), std.f32.min(sd_segment(u, v, -0.22, 0.24, -0.58, 0.74, 0.011), sd_segment(u, v, 0.22, 0.24, 0.58, 0.74, 0.011))),
+                )
+                blend_px(mut c, x, y, cyan, aa_cov(grid, px) * icov * 0.55)
+                blend_px(mut c, x, y, white, aa_cov(sd_sparkle4(u, v, -0.54, -0.44, 0.14), px) * icov * 0.95)
+                blend_px(mut c, x, y, sun_top, aa_cov(sd_sparkle4(u, v, 0.56, -0.46, 0.12), px) * icov * 0.95)
+                blend_px(mut c, x, y, cyan, aa_cov(std.f32.min(sd_circle(u, v, -0.26, -0.56, 0.028), sd_circle(u, v, 0.36, -0.56, 0.026)), px) * icov * 0.85)
+            }
+        }
+    }
+    c
+}
+
+priv fn render_user_avatar(size: u32, bg_a_hex: u32, bg_b_hex: u32, accent_hex: u32, badge: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let bg_a = rgb_hex(bg_a_hex)
+    let bg_b = rgb_hex(bg_b_hex)
+    let accent = rgb_hex(accent_hex)
+    let fg_hi = rgb_hex(0xf8fafcu32)
+    let fg_lo = rgb_hex(0xdbe2f0u32)
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let base = rgb_lerp(bg_a, bg_b, std.f32.clamp((u * 0.45 + v * 0.65 + 1.1) * 0.48, 0.0, 1.0))
+            let glow = std.f32.clamp(1.0 - std.f32.hypot(u + 0.45, v + 0.52) / 1.15, 0.0, 1.0)
+            blend_px(mut c, x, y, rgb_lerp(base, accent, glow * glow * 0.42), 1.0)
+
+            let fcov = aa_cov(std.f32.min(sd_ellipse(u, v, 0.0, 0.92, 0.64, 0.48), sd_circle(u, v, 0.0, -0.14, 0.30)), px)
+            if fcov > 0.001 {
+                blend_px(mut c, x, y, rgb_lerp(fg_hi, fg_lo, std.f32.clamp((v + 0.5) * 0.7, 0.0, 1.0)), fcov * 0.94)
+            }
+            if badge == 0u32 {
+                blend_px(mut c, x, y, rgb_hex(0xff7b86u32), aa_cov(sd_drop(u, v, 0.58, -0.52, 0.28), px) * 0.95)
+            } else if badge == 1u32 {
+                blend_px(mut c, x, y, accent, aa_cov(sd_sparkle4(u, v, 0.56, -0.54, 0.24), px) * 0.95)
+            } else if badge == 2u32 {
+                blend_px(mut c, x, y, accent, aa_cov(sd_ring(u, v, 0.54, -0.54, 0.16, 0.04), px) * 0.92)
+            } else if badge == 3u32 {
+                blend_px(mut c, x, y, accent, aa_cov(sd_star5(u, v, 0.56, -0.54, 0.20, 0.085, 0.1), px) * 0.95)
+            } else {
+                blend_px(mut c, x, y, accent, aa_cov(sd_triangle(u, v, 0.56, -0.72, 0.38, -0.40, 0.74, -0.40) - 0.02, px) * 0.95)
+            }
+        }
+    }
+    c
+}
+
+priv fn render_space_avatar(size: u32, kind: u32) -> RgbaCanvas {
+    let c = RgbaCanvas.new(size, size)
+    let px = 2.0 / size.to_f32()
+    let white = rgb_hex(0xffffffu32)
+    let (bg_a, bg_b, accent) = if kind == 0u32 {
+        (rgb_hex(0x2a141bu32), rgb_hex(0x11131bu32), rgb_hex(0xf2555au32))
+    } else if kind == 1u32 {
+        (rgb_hex(0x5226a8u32), rgb_hex(0x1d1645u32), rgb_hex(0x55e6ffu32))
+    } else {
+        (rgb_hex(0x145348u32), rgb_hex(0x111e2bu32), rgb_hex(0xf5b942u32))
+    }
+
+    for y in 0u32..size {
+        let v = ((y.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+        for x in 0u32..size {
+            let u = ((x.to_f32() + 0.5) / size.to_f32()) * 2.0 - 1.0
+            let glow = std.f32.clamp(1.0 - std.f32.hypot(u + 0.35, v + 0.35) / 1.2, 0.0, 1.0)
+            let bg = rgb_lerp(rgb_lerp(bg_a, bg_b, std.f32.clamp((u * 0.35 + v * 0.65 + 1.0) * 0.5, 0.0, 1.0)), accent, glow * glow * 0.32)
+            blend_px(mut c, x, y, bg, 1.0)
+
+            if kind == 0u32 {
+                let chev = std.f32.min(sd_segment(u, v, -0.44, -0.26, -0.10, 0.0, 0.075), sd_segment(u, v, -0.10, 0.0, -0.44, 0.26, 0.075))
+                blend_px(mut c, x, y, white, aa_cov(chev, px))
+                blend_px(mut c, x, y, accent, aa_cov(sd_segment(u, v, 0.04, 0.28, 0.46, 0.28, 0.072), px))
+            } else if kind == 1u32 {
+                blend_px(mut c, x, y, rgb_hex(0xe879f9u32), aa_cov(sd_ring(u, v, -0.18, 0.04, 0.34, 0.055), px) * 0.92)
+                blend_px(mut c, x, y, accent, aa_cov(sd_ring(u, v, 0.18, -0.04, 0.34, 0.055), px) * 0.92)
+                blend_px(mut c, x, y, white, aa_cov(sd_sparkle4(u, v, 0.0, 0.0, 0.22), px))
+            } else {
+                blend_px(mut c, x, y, rgb_hex(0x3dd68cu32), aa_cov(sd_ring(u, v, 0.0, 0.0, 0.62, 0.032), px) * 0.65)
+                blend_px(mut c, x, y, accent, aa_cov(sd_star5(u, v, 0.0, 0.04, 0.44, 0.19, 0.0), px))
+            }
+        }
+    }
+    c
+}
+
+/// Generates all 22 procedural demo assets (11 custom emojis incl. 4-frame animated `:pulse_star:`,
+/// 3 high-res 160x160 stickers, and 8 user/space avatars).
+pub fn build_demo_assets() -> Vec<crimson.DecodedAsset> {
+    let assets: Vec<crimson.DecodedAsset> = []
+    assets.push(static_asset("mxc://demo.crimson/blood_drop", render_blood_drop(64u32)))
+    assets.push(static_asset("mxc://demo.crimson/shipit", render_shipit(64u32)))
+    assets.push(static_asset("mxc://demo.crimson/party_blob", render_party_blob(64u32)))
+    assets.push(static_asset("mxc://demo.crimson/matrix_cat", render_matrix_cat(64u32)))
+    assets.push(static_asset("mxc://demo.crimson/galaxy_brain", render_galaxy_brain(64u32)))
+    assets.push(static_asset("mxc://demo.crimson/coffee_dev", render_coffee_dev(64u32)))
+    assets.push(static_asset("mxc://demo.crimson/fire_spark", render_fire_spark(64u32)))
+    assets.push(static_asset("mxc://demo.crimson/heart_pulse", render_heart_pulse(64u32)))
+    assets.push(static_asset("mxc://demo.crimson/neon_check", render_neon_check(64u32)))
+    assets.push(static_asset("mxc://demo.crimson/rocket_launch", render_rocket_launch(64u32)))
+    assets.push(build_pulse_star_asset())
+
+    assets.push(static_asset("mxc://demo.crimson/sticker_lgtm", render_sticker_lgtm(160u32)))
+    assets.push(static_asset("mxc://demo.crimson/sticker_shipping", render_sticker_shipping(160u32)))
+    assets.push(static_asset("mxc://demo.crimson/sticker_vibes", render_sticker_vibes(160u32)))
+
+    assets.push(static_asset("mxc://demo.crimson/avatar_stan", render_user_avatar(64u32, 0xc9313au32, 0x3b121cu32, 0xff7b86u32, 0u32)))
+    assets.push(static_asset("mxc://demo.crimson/avatar_elena", render_user_avatar(64u32, 0x7c3aedu32, 0x2a1452u32, 0x4de8ffu32, 1u32)))
+    assets.push(static_asset("mxc://demo.crimson/avatar_marcus", render_user_avatar(64u32, 0x1d68c4u32, 0x0f2547u32, 0xf7b955u32, 2u32)))
+    assets.push(static_asset("mxc://demo.crimson/avatar_priya", render_user_avatar(64u32, 0x158056u32, 0x0d2b22u32, 0xffdf6bu32, 3u32)))
+    assets.push(static_asset("mxc://demo.crimson/avatar_kai", render_user_avatar(64u32, 0xd96b27u32, 0x3e1a18u32, 0x8eaaffu32, 4u32)))
+    assets.push(static_asset("mxc://demo.crimson/avatar_space_eng", render_space_avatar(64u32, 0u32)))
+    assets.push(static_asset("mxc://demo.crimson/avatar_space_design", render_space_avatar(64u32, 1u32)))
+    assets.push(static_asset("mxc://demo.crimson/avatar_space_personal", render_space_avatar(64u32, 2u32)))
+    assets
+}
+
+// ============================================================================
+// Realistic Matrix Demo Workspace Seeder (via SyncResponse + apply_sync)
+// ============================================================================
+
+priv struct DemoUser {
+    id: str
+    name: str
+    avatar: str
+}
+
+priv fn state_ev(
+    event_id: str,
+    room_id: str,
+    sender: str,
+    ts: i64,
+    event_type: str,
+    state_key: str,
+    raw_content: str,
+) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: event_id.clone()
+        room_id: room_id.clone()
+        sender: sender.clone()
+        event_type: event_type.clone()
+        state_key: .Some(state_key.clone())
+        origin_server_ts: ts
+        msgtype: .State
+        raw_content: raw_content.clone()
+    }
+}
+
+priv fn member_ev(
+    event_id: str,
+    room_id: str,
+    user: DemoUser,
+    membership: str,
+    is_direct: bool,
+    ts: i64,
+) -> matrix.types.TimelineEvent {
+    let dir_s = if is_direct { "true" } else { "false" }
+    let raw = "{\"membership\":\"${membership}\",\"displayname\":\"${user.name}\",\"avatar_url\":\"${user.avatar}\",\"is_direct\":${dir_s}}"
+    state_ev(event_id, room_id, user.id, ts, "m.room.member", user.id, raw)
+}
+
+priv fn text_msg_ev(
+    event_id: str,
+    room_id: str,
+    sender: str,
+    ts: i64,
+    body: str,
+    formatted_body: str,
+) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: event_id.clone()
+        room_id: room_id.clone()
+        sender: sender.clone()
+        event_type: "m.room.message"
+        origin_server_ts: ts
+        msgtype: .Text
+        body: body.clone()
+        formatted_body: formatted_body.clone()
+    }
+}
+
+priv fn reaction_ev(
+    event_id: str,
+    room_id: str,
+    sender: str,
+    ts: i64,
+    target_event_id: str,
+    key: str,
+) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: event_id.clone()
+        room_id: room_id.clone()
+        sender: sender.clone()
+        event_type: "m.reaction"
+        origin_server_ts: ts
+        msgtype: .Other { raw: "m.reaction" }
+        relation: matrix.types.EventRelation {
+            kind: .Annotation
+            event_id: target_event_id.clone()
+            key: key.clone()
+        }
+    }
+}
+
+priv fn thread_reply_ev(
+    event_id: str,
+    room_id: str,
+    sender: str,
+    ts: i64,
+    root_event_id: str,
+    body: str,
+    formatted_body: str,
+) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: event_id.clone()
+        room_id: room_id.clone()
+        sender: sender.clone()
+        event_type: "m.room.message"
+        origin_server_ts: ts
+        msgtype: .Text
+        body: body.clone()
+        formatted_body: formatted_body.clone()
+        relation: matrix.types.EventRelation {
+            kind: .Thread
+            event_id: root_event_id.clone()
+            is_falling_back: true
+            reply_to_event_id: root_event_id.clone()
+        }
+    }
+}
+
+priv fn emote_img_tag(shortcode: str, mxc_url: str) -> str {
+    "<img data-mx-emoticon src=\"${mxc_url}\" alt=\":${shortcode}:\" title=\":${shortcode}:\" height=\"32\">"
+}
+
+priv fn make_emote(
+    shortcode: str,
+    mxc_url: str,
+    body: str,
+    usage: matrix.types.EmoteUsage,
+    size: u32,
+    mimetype: str,
+) -> matrix.types.CustomEmote {
+    matrix.types.CustomEmote {
+        shortcode: shortcode.clone()
+        url: mxc_url.clone()
+        body: body.clone()
+        usage
+        info: matrix.types.EmoteInfo {
+            w: size
+            h: size
+            mimetype: mimetype.clone()
+            size: (size.to_u64() * size.to_u64() * 4u64)
+        }
+    }
+}
+
+priv fn build_crimson_core_pack_json() -> str {
+    let pack = matrix.types.EmotePack {
+        id: "crimson_pack"
+        display_name: "Crimson Core"
+        avatar_url: "mxc://demo.crimson/blood_drop"
+        attribution: "Crimson Native Team"
+        room_id: "!eng_crimson:matrix.example.org"
+        emotes: [
+            make_emote("blood_drop", "mxc://demo.crimson/blood_drop", "Ruby Blood Drop", .Emoticon, 64u32, "image/png"),
+            make_emote("shipit", "mxc://demo.crimson/shipit", "Ship It Launch Badge", .Emoticon, 64u32, "image/png"),
+            make_emote("pulse_star", "mxc://demo.crimson/pulse_star", "Animated Pulse Star", .Emoticon, 64u32, "image/gif"),
+            make_emote("fire_spark", "mxc://demo.crimson/fire_spark", "Fire Spark", .Emoticon, 64u32, "image/png"),
+            make_emote("neon_check", "mxc://demo.crimson/neon_check", "Neon Checkmark", .Emoticon, 64u32, "image/png"),
+            make_emote("rocket_launch", "mxc://demo.crimson/rocket_launch", "Rocket Launch", .Emoticon, 64u32, "image/png"),
+            make_emote("party_blob", "mxc://demo.crimson/party_blob", "Party Blob", .Emoticon, 64u32, "image/png"),
+        ]
+    }
+    matrix.types.encode_emote_pack_json(pack)
+}
+
+priv fn build_user_emotes_pack_json() -> str {
+    let pack = matrix.types.EmotePack {
+        id: "user"
+        display_name: "My Emotes"
+        avatar_url: "mxc://demo.crimson/party_blob"
+        attribution: "Alex"
+        is_user_pack: true
+        emotes: [
+            make_emote("party_blob", "mxc://demo.crimson/party_blob", "Party Blob", .Emoticon, 64u32, "image/png"),
+            make_emote("coffee_dev", "mxc://demo.crimson/coffee_dev", "Espresso Dev Mug", .Emoticon, 64u32, "image/png"),
+            make_emote("galaxy_brain", "mxc://demo.crimson/galaxy_brain", "Galaxy Brain", .Emoticon, 64u32, "image/png"),
+            make_emote("heart_pulse", "mxc://demo.crimson/heart_pulse", "Heart Pulse", .Emoticon, 64u32, "image/png"),
+            make_emote("matrix_cat", "mxc://demo.crimson/matrix_cat", "Matrix Cat", .Emoticon, 64u32, "image/png"),
+        ]
+    }
+    matrix.types.encode_emote_pack_json(pack)
+}
+
+priv fn build_design_stickers_pack_json() -> str {
+    let pack = matrix.types.EmotePack {
+        id: "design_stickers"
+        display_name: "Design Stickers"
+        avatar_url: "mxc://demo.crimson/sticker_lgtm"
+        attribution: "Design & Motion Studio"
+        room_id: "!design_motion:matrix.example.org"
+        emotes: [
+            make_emote("sticker_lgtm", "mxc://demo.crimson/sticker_lgtm", "LGTM Approved!", .Sticker, 160u32, "image/png"),
+            make_emote("sticker_shipping", "mxc://demo.crimson/sticker_shipping", "Shipping to Prod!", .Sticker, 160u32, "image/png"),
+            make_emote("sticker_vibes", "mxc://demo.crimson/sticker_vibes", "Synthwave Vibes", .Sticker, 160u32, "image/png"),
+            make_emote("matrix_cat", "mxc://demo.crimson/matrix_cat", "Matrix Cat", .Both, 64u32, "image/png"),
+            make_emote("galaxy_brain", "mxc://demo.crimson/galaxy_brain", "Galaxy Brain", .Both, 64u32, "image/png"),
+            make_emote("pulse_star", "mxc://demo.crimson/pulse_star", "Animated Pulse Star", .Both, 64u32, "image/gif"),
+        ]
+    }
+    matrix.types.encode_emote_pack_json(pack)
+}
+
+/// Builds a rich, realistic Matrix demo workspace via `SyncResponse` + `MatrixStore.apply_sync`,
+/// returning `(store, procedural_decoded_assets, default_active_room_id)`.
+pub fn seed_demo_workspace() -> (matrix.store.MatrixStore, Vec<crimson.DecodedAsset>, str) {
+    let me = "@alex:matrix.example.org"
+    let elena = "@elena:matrix.example.org"
+    let marcus = "@marcus:matrix.example.org"
+    let priya = "@priya:matrix.example.org"
+    let kai = "@kai:matrix.example.org"
+
+    let av_stan = "mxc://demo.crimson/avatar_stan"
+    let av_elena = "mxc://demo.crimson/avatar_elena"
+    let av_marcus = "mxc://demo.crimson/avatar_marcus"
+    let av_priya = "mxc://demo.crimson/avatar_priya"
+    let av_kai = "mxc://demo.crimson/avatar_kai"
+
+    let u_stan = DemoUser { id: me.clone(), name: "Alex", avatar: av_stan }
+    let u_elena = DemoUser { id: elena.clone(), name: "Elena", avatar: av_elena }
+    let u_marcus = DemoUser { id: marcus.clone(), name: "Marcus", avatar: av_marcus }
+    let u_priya = DemoUser { id: priya.clone(), name: "Priya", avatar: av_priya }
+    let u_kai = DemoUser { id: kai.clone(), name: "Kai", avatar: av_kai }
+
+    let sp_eng = "!space_eng:matrix.example.org"
+    let sp_design = "!space_design:matrix.example.org"
+    let sp_personal = "!space_personal:matrix.example.org"
+
+    let rm_crimson = "!eng_crimson:matrix.example.org"
+    let rm_protocol = "!eng_protocol:matrix.example.org"
+    let rm_motion = "!design_motion:matrix.example.org"
+    let dm_elena = "!dm_elena:matrix.example.org"
+    let dm_marcus = "!dm_marcus:matrix.example.org"
+    let dm_priya = "!dm_priya:matrix.example.org"
+    let rm_random = "!low_random:matrix.example.org"
+    let rm_invite = "!invite_rust:matrix.example.org"
+
+    let base_ts: i64 = 1747215600000i64
+    let m: i64 = 60000i64
+
+    // --- 3 Spaces ---
+    let space_eng_sync = matrix.types.JoinedRoomSync {
+        room_id: sp_eng.clone()
+        state_events: [
+            state_ev("$$sp_e_cr", sp_eng, me, base_ts - 900i64 * m, "m.room.create", "", "{\"type\":\"m.space\"}"),
+            state_ev("$$sp_e_nm", sp_eng, me, base_ts - 899i64 * m, "m.room.name", "", "{\"name\":\"Engineering\"}"),
+            state_ev("$$sp_e_tp", sp_eng, me, base_ts - 898i64 * m, "m.room.topic", "", "{\"topic\":\"Native macOS client, Metal GPU pipeline & Matrix protocol\"}"),
+            state_ev("$$sp_e_av", sp_eng, me, base_ts - 897i64 * m, "m.room.avatar", "", "{\"url\":\"mxc://demo.crimson/avatar_space_eng\"}"),
+            member_ev("$$sp_e_m1", sp_eng, u_stan, "join", false, base_ts - 896i64 * m),
+            member_ev("$$sp_e_m2", sp_eng, u_elena, "join", false, base_ts - 895i64 * m),
+            member_ev("$$sp_e_m3", sp_eng, u_marcus, "join", false, base_ts - 894i64 * m),
+            state_ev("$$sp_e_c1", sp_eng, me, base_ts - 893i64 * m, "m.space.child", rm_crimson, "{\"via\":[\"matrix.example.org\"]}"),
+            state_ev("$$sp_e_c2", sp_eng, me, base_ts - 892i64 * m, "m.space.child", rm_protocol, "{\"via\":[\"matrix.example.org\"]}"),
+        ]
+    }
+
+    let space_design_sync = matrix.types.JoinedRoomSync {
+        room_id: sp_design.clone()
+        state_events: [
+            state_ev("$$sp_d_cr", sp_design, elena, base_ts - 880i64 * m, "m.room.create", "", "{\"type\":\"m.space\"}"),
+            state_ev("$$sp_d_nm", sp_design, elena, base_ts - 879i64 * m, "m.room.name", "", "{\"name\":\"Design & Motion\"}"),
+            state_ev("$$sp_d_tp", sp_design, elena, base_ts - 878i64 * m, "m.room.topic", "", "{\"topic\":\"Liquid Glass surfaces, springs, typography & sticker packs\"}"),
+            state_ev("$$sp_d_av", sp_design, elena, base_ts - 877i64 * m, "m.room.avatar", "", "{\"url\":\"mxc://demo.crimson/avatar_space_design\"}"),
+            member_ev("$$sp_d_m1", sp_design, u_stan, "join", false, base_ts - 876i64 * m),
+            member_ev("$$sp_d_m2", sp_design, u_elena, "join", false, base_ts - 875i64 * m),
+            member_ev("$$sp_d_m3", sp_design, u_priya, "join", false, base_ts - 874i64 * m),
+            state_ev("$$sp_d_c1", sp_design, elena, base_ts - 873i64 * m, "m.space.child", rm_crimson, "{\"via\":[\"matrix.example.org\"]}"),
+            state_ev("$$sp_d_c2", sp_design, elena, base_ts - 872i64 * m, "m.space.child", rm_motion, "{\"via\":[\"matrix.example.org\"]}"),
+        ]
+    }
+
+    let space_personal_sync = matrix.types.JoinedRoomSync {
+        room_id: sp_personal.clone()
+        state_events: [
+            state_ev("$$sp_p_cr", sp_personal, me, base_ts - 860i64 * m, "m.room.create", "", "{\"type\":\"m.space\"}"),
+            state_ev("$$sp_p_nm", sp_personal, me, base_ts - 859i64 * m, "m.room.name", "", "{\"name\":\"Personal\"}"),
+            state_ev("$$sp_p_tp", sp_personal, me, base_ts - 858i64 * m, "m.room.topic", "", "{\"topic\":\"Coffee, side projects & weekend hangouts\"}"),
+            state_ev("$$sp_p_av", sp_personal, me, base_ts - 857i64 * m, "m.room.avatar", "", "{\"url\":\"mxc://demo.crimson/avatar_space_personal\"}"),
+            member_ev("$$sp_p_m1", sp_personal, u_stan, "join", false, base_ts - 856i64 * m),
+            state_ev("$$sp_p_c1", sp_personal, me, base_ts - 855i64 * m, "m.space.child", rm_random, "{\"via\":[\"matrix.example.org\"]}"),
+        ]
+    }
+
+    // --- Default Active Room: #crimson-native ---
+    let img_drop = emote_img_tag("blood_drop", "mxc://demo.crimson/blood_drop")
+    let img_fire = emote_img_tag("fire_spark", "mxc://demo.crimson/fire_spark")
+    let img_coffee = emote_img_tag("coffee_dev", "mxc://demo.crimson/coffee_dev")
+    let img_ship = emote_img_tag("shipit", "mxc://demo.crimson/shipit")
+    let img_star = emote_img_tag("pulse_star", "mxc://demo.crimson/pulse_star")
+    let img_blob = emote_img_tag("party_blob", "mxc://demo.crimson/party_blob")
+    let img_rocket = emote_img_tag("rocket_launch", "mxc://demo.crimson/rocket_launch")
+    let img_check = emote_img_tag("neon_check", "mxc://demo.crimson/neon_check")
+
+    let blood_snippet = "pub fn trigger_carry(mut s: crimson.AppState, row_h: f32, now_ns: u64) {\n    let curve = ui.motion.Curve.resolve(\n        .Spring(motion.REFLOW.enter),\n        s.motion_pref,\n        .Geometry,\n        .None,\n    )\n    s.carry.shift(row_h, curve, now_ns, 0.01)\n}"
+    let blood_snippet_html = "<p>Wired the OpenCode-style spring carry into our Metal timeline pass:</p><pre><code class=\"language-blood\">${blood_snippet}</code></pre>"
+
+    let crimson_room_sync = matrix.types.JoinedRoomSync {
+        room_id: rm_crimson.clone()
+        prev_batch: "t_crimson_prev_001"
+        typing_users: ["Elena"]
+        unread_count: 0u64
+        highlight_count: 0u64
+        account_data: [
+            matrix.types.AccountDataEvent {
+                event_type: "m.tag"
+                content_json: "{\"tags\":{\"m.favourite\":{\"order\":0.1}}}"
+            },
+        ]
+        state_events: [
+            state_ev("$$cr_nm", rm_crimson, me, base_ts - 500i64 * m, "m.room.name", "", "{\"name\":\"crimson-native\"}"),
+            state_ev("$$cr_al", rm_crimson, me, base_ts - 499i64 * m, "m.room.canonical_alias", "", "{\"alias\":\"#crimson-native:matrix.example.org\"}"),
+            state_ev("$$cr_tp", rm_crimson, me, base_ts - 498i64 * m, "m.room.topic", "", "{\"topic\":\"Flagship native macOS Matrix client in Blood — Metal GPU, Liquid Glass & MSC2545 emotes\"}"),
+            state_ev("$$cr_av", rm_crimson, me, base_ts - 497i64 * m, "m.room.avatar", "", "{\"url\":\"mxc://demo.crimson/blood_drop\"}"),
+            state_ev("$$cr_enc", rm_crimson, me, base_ts - 496i64 * m, "m.room.encryption", "", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}"),
+            state_ev("$$cr_p1", rm_crimson, me, base_ts - 495i64 * m, "m.space.parent", sp_eng, "{\"via\":[\"matrix.example.org\"]}"),
+            state_ev("$$cr_p2", rm_crimson, me, base_ts - 494i64 * m, "m.space.parent", sp_design, "{\"via\":[\"matrix.example.org\"]}"),
+            member_ev("$$cr_m1", rm_crimson, u_stan, "join", false, base_ts - 493i64 * m),
+            member_ev("$$cr_m2", rm_crimson, u_elena, "join", false, base_ts - 492i64 * m),
+            member_ev("$$cr_m3", rm_crimson, u_marcus, "join", false, base_ts - 491i64 * m),
+            member_ev("$$cr_m4", rm_crimson, u_priya, "join", false, base_ts - 490i64 * m),
+            state_ev("$$cr_pl", rm_crimson, me, base_ts - 489i64 * m, "m.room.power_levels", "", "{\"users_default\":0,\"users\":{\"@alex:matrix.example.org\":100,\"@elena:matrix.example.org\":50,\"@marcus:matrix.example.org\":50,\"@priya:matrix.example.org\":50}}"),
+            state_ev("$$cr_pin", rm_crimson, me, base_ts - 488i64 * m, "m.room.pinned_events", "", "{\"pinned\":[\"$$ev_cr_01\",\"$$ev_cr_04\"]}"),
+            state_ev("$$cr_pack", rm_crimson, me, base_ts - 487i64 * m, "im.ponies.room_emotes", "crimson_pack", build_crimson_core_pack_json()),
+        ]
+        receipts: [
+            matrix.types.ReceiptUpdate { event_id: "$$ev_cr_07", user_id: elena.clone(), ts: base_ts + 22i64 * m },
+            matrix.types.ReceiptUpdate { event_id: "$$ev_cr_07", user_id: marcus.clone(), ts: base_ts + 22i64 * m },
+            matrix.types.ReceiptUpdate { event_id: "$$ev_cr_07", user_id: priya.clone(), ts: base_ts + 22i64 * m },
+        ]
+        timeline_events: [
+            text_msg_ev(
+                "$$ev_cr_01", rm_crimson, elena, base_ts,
+                "Morning team! Crimson v0.1 GPU texture uploads & MSC2545 custom emotes are live :blood_drop: :fire_spark:",
+                "<p>Morning team! <strong>Crimson v0.1</strong> GPU texture uploads &amp; MSC2545 custom emotes are live ${img_drop} ${img_fire}</p>",
+            ),
+            text_msg_ev(
+                "$$ev_cr_02", rm_crimson, elena, base_ts + 1i64 * m,
+                "Grabbed an espresso :coffee_dev: and verified 0.5pt hairlines + GlassRim sheen in both Obsidian Dark and Warm Alabaster Light.",
+                "<p>Grabbed an espresso ${img_coffee} and verified <code>0.5pt</code> hairlines + <code>GlassRim</code> sheen in both Obsidian Dark and Warm Alabaster Light.</p>",
+            ),
+            text_msg_ev(
+                "$$ev_cr_03", rm_crimson, marcus, base_ts + 4i64 * m,
+                "Incremental /sync reduction + Megolm session caching passed all 148 tests! Animated GIF textures swap cleanly via sh.replace_image without stalling the render thread :shipit:",
+                "<p>Incremental <code>/sync</code> reduction + Megolm session caching passed all <strong>148 tests</strong>! Animated GIF textures swap cleanly via <code>sh.replace_image</code> without stalling the render thread ${img_ship}</p>",
+            ),
+            // Active MSC3440 Thread on $ev_cr_03 (3 replies)
+            thread_reply_ev(
+                "$$ev_th_01", rm_crimson, priya, base_ts + 5i64 * m, "$$ev_cr_03",
+                "Checked GPU memory footprint with 24-frame GIFs capped at 512px — stays under 18 MB total across all rooms!",
+                "<p>Checked GPU memory footprint with 24-frame GIFs capped at <code>512px</code> — stays under <strong>18 MB</strong> total across all rooms!</p>",
+            ),
+            thread_reply_ev(
+                "$$ev_th_02", rm_crimson, me, base_ts + 6i64 * m, "$$ev_cr_03",
+                "Love it. Premultiplied-alpha box downscaling also eliminated dark halos around transparent custom emojis :blood_drop:",
+                "<p>Love it. Premultiplied-alpha box downscaling also eliminated dark halos around transparent custom emojis ${img_drop}</p>",
+            ),
+            thread_reply_ev(
+                "$$ev_th_03", rm_crimson, elena, base_ts + 7i64 * m, "$$ev_cr_03",
+                "Verified on Retina 2x — edges look razor crisp :neon_check:",
+                "<p>Verified on Retina 2x — edges look razor crisp ${img_check}</p>",
+            ),
+            // Unicode + custom mxc:// reactions on $ev_cr_03 (me_reacted=true on blood_drop & rocket)
+            reaction_ev("$$rx_01", rm_crimson, me, base_ts + 5i64 * m, "$$ev_cr_03", "mxc://demo.crimson/blood_drop"),
+            reaction_ev("$$rx_02", rm_crimson, elena, base_ts + 5i64 * m + 1000i64, "$$ev_cr_03", "mxc://demo.crimson/blood_drop"),
+            reaction_ev("$$rx_03", rm_crimson, priya, base_ts + 5i64 * m + 2000i64, "$$ev_cr_03", "mxc://demo.crimson/blood_drop"),
+            reaction_ev("$$rx_04", rm_crimson, elena, base_ts + 6i64 * m, "$$ev_cr_03", "mxc://demo.crimson/shipit"),
+            reaction_ev("$$rx_05", rm_crimson, priya, base_ts + 6i64 * m + 1000i64, "$$ev_cr_03", "mxc://demo.crimson/shipit"),
+            reaction_ev("$$rx_06", rm_crimson, priya, base_ts + 6i64 * m + 2000i64, "$$ev_cr_03", "mxc://demo.crimson/party_blob"),
+            reaction_ev("$$rx_07", rm_crimson, elena, base_ts + 6i64 * m + 3000i64, "$$ev_cr_03", "🔥"),
+            reaction_ev("$$rx_08", rm_crimson, marcus, base_ts + 6i64 * m + 4000i64, "$$ev_cr_03", "🔥"),
+            reaction_ev("$$rx_09", rm_crimson, me, base_ts + 6i64 * m + 5000i64, "$$ev_cr_03", "🚀"),
+            // Syntax-highlighted Blood code block
+            text_msg_ev(
+                "$$ev_cr_04", rm_crimson, me, base_ts + 10i64 * m,
+                "Wired the OpenCode-style spring carry into our Metal timeline pass:\n```blood\n${blood_snippet}\n```",
+                blood_snippet_html,
+            ),
+            reaction_ev("$$rx_10", rm_crimson, elena, base_ts + 11i64 * m, "$$ev_cr_04", "mxc://demo.crimson/shipit"),
+            // Rich reply referencing $ev_cr_04 + spoiler span + animated :pulse_star:
+            matrix.types.TimelineEvent {
+                event_id: "$$ev_cr_05"
+                room_id: rm_crimson.clone()
+                sender: priya.clone()
+                event_type: "m.room.message"
+                origin_server_ts: base_ts + 14i64 * m
+                msgtype: .Text
+                body: "That spring glide feels buttery at 120Hz! Latest frame time (benchmark spoiler): 0.18 ms/frame on Metal M4 :pulse_star:"
+                formatted_body: "<p>That spring glide feels buttery at 120Hz! Latest frame time: <span data-mx-spoiler=\"benchmark\">0.18 ms/frame on Metal M4</span> ${img_star}</p>"
+                relation: matrix.types.EventRelation {
+                    kind: .Reply
+                    event_id: "$$ev_cr_04"
+                    reply_to_event_id: "$$ev_cr_04"
+                }
+            },
+            // JUMBO custom emoji-only celebration message
+            text_msg_ev(
+                "$$ev_cr_06", rm_crimson, me, base_ts + 17i64 * m,
+                ":party_blob: :rocket_launch: :pulse_star:",
+                "<p>${img_blob} ${img_rocket} ${img_star}</p>",
+            ),
+            // m.sticker message
+            matrix.types.TimelineEvent {
+                event_id: "$$ev_cr_07"
+                room_id: rm_crimson.clone()
+                sender: priya.clone()
+                event_type: "m.sticker"
+                origin_server_ts: base_ts + 20i64 * m
+                msgtype: .Sticker
+                body: "LGTM Approved!"
+                media_url: "mxc://demo.crimson/sticker_lgtm"
+                media_info: matrix.types.MediaInfo {
+                    mimetype: "image/png"
+                    size: 102400u64
+                    w: 160u32
+                    h: 160u32
+                }
+            },
+            reaction_ev("$$rx_11", rm_crimson, me, base_ts + 21i64 * m, "$$ev_cr_07", "mxc://demo.crimson/pulse_star"),
+        ]
+    }
+
+    // --- #matrix-protocol ---
+    let protocol_room_sync = matrix.types.JoinedRoomSync {
+        room_id: rm_protocol.clone()
+        unread_count: 4u64
+        highlight_count: 1u64
+        state_events: [
+            state_ev("$$pr_nm", rm_protocol, marcus, base_ts - 450i64 * m, "m.room.name", "", "{\"name\":\"matrix-protocol\"}"),
+            state_ev("$$pr_al", rm_protocol, marcus, base_ts - 449i64 * m, "m.room.canonical_alias", "", "{\"alias\":\"#matrix-protocol:matrix.example.org\"}"),
+            state_ev("$$pr_tp", rm_protocol, marcus, base_ts - 448i64 * m, "m.room.topic", "", "{\"topic\":\"Olm/Megolm E2EE, /sync v3 state resolution & MSC2545\"}"),
+            state_ev("$$pr_enc", rm_protocol, marcus, base_ts - 447i64 * m, "m.room.encryption", "", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}"),
+            state_ev("$$pr_p1", rm_protocol, marcus, base_ts - 446i64 * m, "m.space.parent", sp_eng, "{\"via\":[\"matrix.example.org\"]}"),
+            member_ev("$$pr_m1", rm_protocol, u_stan, "join", false, base_ts - 445i64 * m),
+            member_ev("$$pr_m2", rm_protocol, u_marcus, "join", false, base_ts - 444i64 * m),
+            member_ev("$$pr_m3", rm_protocol, u_elena, "join", false, base_ts - 443i64 * m),
+        ]
+        timeline_events: [
+            text_msg_ev("$$ev_pr_01", rm_protocol, marcus, base_ts - 25i64 * m, "Finished audited Megolm ratchet advancement tests and SQLite snapshot roundtrips.", "<p>Finished Megolm ratchet advancement tests and SQLite snapshot roundtrips.</p>"),
+            text_msg_ev("$$ev_pr_02", rm_protocol, elena, base_ts - 10i64 * m, "@alex:matrix.example.org Ready for your review on the authenticated media download fallback!", "<p><a href=\"https://matrix.to/#/@alex:matrix.example.org\">Stanislas</a> Ready for your review on the authenticated media download fallback!</p>"),
+        ]
+    }
+
+    // --- #motion-craft (hosts subscribed "Design Stickers" pack) ---
+    let motion_room_sync = matrix.types.JoinedRoomSync {
+        room_id: rm_motion.clone()
+        unread_count: 2u64
+        highlight_count: 0u64
+        state_events: [
+            state_ev("$$mo_nm", rm_motion, elena, base_ts - 420i64 * m, "m.room.name", "", "{\"name\":\"motion-craft\"}"),
+            state_ev("$$mo_al", rm_motion, elena, base_ts - 419i64 * m, "m.room.canonical_alias", "", "{\"alias\":\"#motion-craft:matrix.example.org\"}"),
+            state_ev("$$mo_tp", rm_motion, elena, base_ts - 418i64 * m, "m.room.topic", "", "{\"topic\":\"Apple Liquid Glass surfaces, micro-interactions & bespoke sticker art\"}"),
+            state_ev("$$mo_p1", rm_motion, elena, base_ts - 417i64 * m, "m.space.parent", sp_design, "{\"via\":[\"matrix.example.org\"]}"),
+            member_ev("$$mo_m1", rm_motion, u_stan, "join", false, base_ts - 416i64 * m),
+            member_ev("$$mo_m2", rm_motion, u_elena, "join", false, base_ts - 415i64 * m),
+            member_ev("$$mo_m3", rm_motion, u_priya, "join", false, base_ts - 414i64 * m),
+            state_ev("$$mo_pack", rm_motion, priya, base_ts - 413i64 * m, "im.ponies.room_emotes", "design_stickers", build_design_stickers_pack_json()),
+        ]
+        timeline_events: [
+            text_msg_ev("$$ev_mo_01", rm_motion, priya, base_ts - 18i64 * m, "Uploaded the new 160x160 die-cut Design Stickers pack (LGTM, Shipping, Synthwave Vibes)!", "<p>Uploaded the new <code>160×160</code> die-cut <strong>Design Stickers</strong> pack (LGTM, Shipping, Synthwave Vibes)!</p>"),
+            matrix.types.TimelineEvent {
+                event_id: "$$ev_mo_02"
+                room_id: rm_motion.clone()
+                sender: elena.clone()
+                event_type: "m.sticker"
+                origin_server_ts: base_ts - 12i64 * m
+                msgtype: .Sticker
+                body: "Shipping to Prod!"
+                media_url: "mxc://demo.crimson/sticker_shipping"
+                media_info: matrix.types.MediaInfo { mimetype: "image/png", size: 102400u64, w: 160u32, h: 160u32 }
+            },
+        ]
+    }
+
+    // --- DMs: Elena, Marcus, Priya ---
+    let dm_elena_sync = matrix.types.JoinedRoomSync {
+        room_id: dm_elena.clone()
+        unread_count: 1u64
+        highlight_count: 0u64
+        account_data: [
+            matrix.types.AccountDataEvent { event_type: "m.tag", content_json: "{\"tags\":{\"m.favourite\":{\"order\":0.2}}}" },
+        ]
+        state_events: [
+            state_ev("$$de_enc", dm_elena, elena, base_ts - 360i64 * m, "m.room.encryption", "", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}"),
+            member_ev("$$de_m1", dm_elena, u_stan, "join", true, base_ts - 359i64 * m),
+            member_ev("$$de_m2", dm_elena, u_elena, "join", true, base_ts - 358i64 * m),
+        ]
+        timeline_events: [
+            text_msg_ev("$$ev_de_01", dm_elena, me, base_ts - 9i64 * m, "How does the asymmetric lead/trail spring on the Space Rail look on your MacBook?", "<p>How does the asymmetric lead/trail spring on the Space Rail look on your MacBook?</p>"),
+            text_msg_ev("$$ev_de_02", dm_elena, elena, base_ts - 3i64 * m, "Super tactile! The subtle trail overshoot feels straight out of macOS Sequoia :pulse_star:", "<p>Super tactile! The subtle trail overshoot feels straight out of macOS Sequoia ${img_star}</p>"),
+        ]
+    }
+
+    let dm_marcus_sync = matrix.types.JoinedRoomSync {
+        room_id: dm_marcus.clone()
+        state_events: [
+            state_ev("$$dm_enc", dm_marcus, marcus, base_ts - 340i64 * m, "m.room.encryption", "", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}"),
+            member_ev("$$dm_m1", dm_marcus, u_stan, "join", true, base_ts - 339i64 * m),
+            member_ev("$$dm_m2", dm_marcus, u_marcus, "join", true, base_ts - 338i64 * m),
+        ]
+        timeline_events: [
+            text_msg_ev("$$ev_dm_01", dm_marcus, marcus, base_ts - 42i64 * m, "Stepping into a quick protocol review — ping me if the device cross-signing test flakes.", "<p>Stepping into a quick protocol review — ping me if the device cross-signing test flakes.</p>"),
+        ]
+    }
+
+    let dm_priya_sync = matrix.types.JoinedRoomSync {
+        room_id: dm_priya.clone()
+        state_events: [
+            member_ev("$$dp_m1", dm_priya, u_stan, "join", true, base_ts - 320i64 * m),
+            member_ev("$$dp_m2", dm_priya, u_priya, "join", true, base_ts - 319i64 * m),
+        ]
+        timeline_events: [
+            text_msg_ev("$$ev_dp_01", dm_priya, priya, base_ts - 30i64 * m, "Testing the synthwave vibes sticker in DMs!", "<p>Testing the synthwave vibes sticker in DMs!</p>"),
+            matrix.types.TimelineEvent {
+                event_id: "$$ev_dp_02"
+                room_id: dm_priya.clone()
+                sender: priya.clone()
+                event_type: "m.sticker"
+                origin_server_ts: base_ts - 29i64 * m
+                msgtype: .Sticker
+                body: "Synthwave Vibes"
+                media_url: "mxc://demo.crimson/sticker_vibes"
+                media_info: matrix.types.MediaInfo { mimetype: "image/png", size: 102400u64, w: 160u32, h: 160u32 }
+            },
+        ]
+    }
+
+    // --- #watercooler (Low Priority, in Personal) ---
+    let random_room_sync = matrix.types.JoinedRoomSync {
+        room_id: rm_random.clone()
+        account_data: [
+            matrix.types.AccountDataEvent { event_type: "m.tag", content_json: "{\"tags\":{\"m.lowpriority\":{\"order\":0.9}}}" },
+        ]
+        state_events: [
+            state_ev("$$wc_nm", rm_random, me, base_ts - 300i64 * m, "m.room.name", "", "{\"name\":\"watercooler\"}"),
+            state_ev("$$wc_tp", rm_random, me, base_ts - 299i64 * m, "m.room.topic", "", "{\"topic\":\"Coffee spots, playlists & off-topic banter\"}"),
+            state_ev("$$wc_p1", rm_random, me, base_ts - 298i64 * m, "m.space.parent", sp_personal, "{\"via\":[\"matrix.example.org\"]}"),
+            member_ev("$$wc_m1", rm_random, u_stan, "join", false, base_ts - 297i64 * m),
+            member_ev("$$wc_m2", rm_random, u_elena, "join", false, base_ts - 296i64 * m),
+            member_ev("$$wc_m3", rm_random, u_priya, "join", false, base_ts - 295i64 * m),
+        ]
+        timeline_events: [
+            text_msg_ev("$$ev_wc_01", rm_random, elena, base_ts - 90i64 * m, "Found an unreal single-origin Ethiopian pour-over down the street :coffee_dev:", "<p>Found an unreal single-origin Ethiopian pour-over down the street ${img_coffee}</p>"),
+        ]
+    }
+
+    // --- Invited Room: "gpu-shaders" from @kai:matrix.example.org ---
+    let invite_sync = matrix.types.InvitedRoomSync {
+        room_id: rm_invite.clone()
+        stripped_state: [
+            state_ev("$$inv_nm", rm_invite, kai, base_ts - 15i64 * m, "m.room.name", "", "{\"name\":\"gpu-shaders\"}"),
+            state_ev("$$inv_tp", rm_invite, kai, base_ts - 14i64 * m, "m.room.topic", "", "{\"topic\":\"Metal & WGSL SDF shaders, glass refraction & instanced quads\"}"),
+            member_ev("$$inv_m1", rm_invite, u_kai, "join", false, base_ts - 13i64 * m),
+            member_ev("$$inv_m2", rm_invite, u_stan, "invite", false, base_ts - 12i64 * m),
+        ]
+    }
+
+    let m_direct_json = "{\"@elena:matrix.example.org\":[\"!dm_elena:matrix.example.org\"],\"@marcus:matrix.example.org\":[\"!dm_marcus:matrix.example.org\"],\"@priya:matrix.example.org\":[\"!dm_priya:matrix.example.org\"]}"
+    let emote_rooms_json = "{\"rooms\":{\"!design_motion:matrix.example.org\":{\"design_stickers\":{}}}}"
+
+    let sync_resp = matrix.types.SyncResponse {
+        next_batch: "s_demo_crimson_001"
+        account_data: [
+            matrix.types.AccountDataEvent { event_type: "m.direct", content_json: m_direct_json },
+            matrix.types.AccountDataEvent { event_type: "im.ponies.user_emotes", content_json: build_user_emotes_pack_json() },
+            matrix.types.AccountDataEvent { event_type: "im.ponies.emote_rooms", content_json: emote_rooms_json },
+        ]
+        presence_events: [
+            matrix.types.PresenceEvent { sender: me.clone(), presence: "online", status_msg: "Building Crimson on Metal", currently_active: true },
+            matrix.types.PresenceEvent { sender: elena.clone(), presence: "online", status_msg: "Tuning spring physics", currently_active: true },
+            matrix.types.PresenceEvent { sender: marcus.clone(), presence: "unavailable", status_msg: "In protocol review", last_active_ago: 420000u64 },
+            matrix.types.PresenceEvent { sender: priya.clone(), presence: "online", status_msg: "Crafting sticker packs", currently_active: true },
+            matrix.types.PresenceEvent { sender: kai.clone(), presence: "online", status_msg: "Writing Metal SDF shaders", currently_active: true },
+        ]
+        joined_rooms: [
+            move space_eng_sync,
+            move space_design_sync,
+            move space_personal_sync,
+            move crimson_room_sync,
+            move protocol_room_sync,
+            move motion_room_sync,
+            move dm_elena_sync,
+            move dm_marcus_sync,
+            move dm_priya_sync,
+            move random_room_sync,
+        ]
+        invited_rooms: [move invite_sync]
+    }
+
+    let store = matrix.store.MatrixStore.new(me)
+    store.apply_sync(sync_resp)
+
+    store.emotes.record_recent("party_blob")
+    store.emotes.record_recent("pulse_star")
+    store.emotes.record_recent("shipit")
+    store.emotes.record_recent("blood_drop")
+
+    let assets = build_demo_assets()
+    (move store, move assets, rm_crimson)
+}

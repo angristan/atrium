@@ -1,0 +1,426 @@
+namespace crimson.media
+
+/// Maximum GPU texture dimension (width or height) kept for decoded media assets.
+pub const MAX_GPU_IMAGE_DIM: u32 = 512u32
+
+/// Maximum animation frames decoded from an animated GIF to keep GPU memory bounded.
+pub const MAX_GIF_FRAMES: u64 = 24u64
+
+/// Default frame delay (ms) when a GIF frame reports `0ms`.
+pub const DEFAULT_GIF_DELAY_MS: u32 = 80u32
+
+/// Minimum frame delay (ms) to prevent busy-looping degenerate GIF timings.
+pub const MIN_GIF_DELAY_MS: u32 = 20u32
+
+/// Returns true iff `bytes` begins with a GIF87a or GIF89a header.
+priv fn is_gif_header(bytes: [u8]) -> bool {
+    if bytes.len() < 6u64 {
+        return false
+    }
+    bytes[0u64] == 71u8
+        && bytes[1u64] == 73u8
+        && bytes[2u64] == 70u8
+        && bytes[3u64] == 56u8
+        && (bytes[4u64] == 55u8 || bytes[4u64] == 57u8)
+        && bytes[5u64] == 97u8
+}
+
+/// Copies a raw `[u8]` slice into an owned `Vec<u8>`.
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Computes aspect-preserving target dimensions bounded by `max_dim`.
+priv fn fit_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    if w == 0u32 || h == 0u32 || max_dim == 0u32 {
+        return (0u32, 0u32)
+    }
+    if w <= max_dim && h <= max_dim {
+        return (w, h)
+    }
+    if w >= h {
+        let out_w = max_dim
+        let scaled_h = (h.to_u64() * max_dim.to_u64() + (w.to_u64() / 2u64)) / w.to_u64()
+        let out_h = if scaled_h < 1u64 { 1u32 } else { scaled_h.to_u32() }
+        (out_w, out_h)
+    } else {
+        let out_h = max_dim
+        let scaled_w = (w.to_u64() * max_dim.to_u64() + (h.to_u64() / 2u64)) / h.to_u64()
+        let out_w = if scaled_w < 1u64 { 1u32 } else { scaled_w.to_u32() }
+        (out_w, out_h)
+    }
+}
+
+/// Downscales an RGBA8 image into `(out_w, out_h)` using premultiplied-alpha box/bilinear filtering
+/// so anti-aliased custom emojis, stickers, and photos stay crisp without dark edge halos.
+pub fn downscale_rgba(rgba: [u8], w: u32, h: u32, out_w: u32, out_h: u32) -> Vec<u8> {
+    if w == 0u32 || h == 0u32 || out_w == 0u32 || out_h == 0u32 {
+        return []
+    }
+    let expected = w.to_u64() * h.to_u64() * 4u64
+    if rgba.len() < expected {
+        return []
+    }
+    if w == out_w && h == out_h {
+        return copy_bytes(rgba)
+    }
+
+    let dst_len = out_w.to_u64() * out_h.to_u64() * 4u64
+    let dst = Vec.with_capacity<u8>(dst_len)
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let owf = out_w.to_f32()
+    let ohf = out_h.to_f32()
+    let sx_scale = wf / owf
+    let sy_scale = hf / ohf
+
+    for dy in 0u64..out_h.to_u64() {
+        let y0f = dy.to_f32() * sy_scale
+        let y1f = (dy + 1u64).to_f32() * sy_scale
+        let y0 = std.f32.floor(y0f).to_u64()
+        let y1_raw = std.f32.ceil(y1f).to_u64()
+        let y1 = if y1_raw > h.to_u64() {
+            h.to_u64()
+        } else if y1_raw <= y0 {
+            y0 + 1u64
+        } else {
+            y1_raw
+        }
+
+        for dx in 0u64..out_w.to_u64() {
+            let x0f = dx.to_f32() * sx_scale
+            let x1f = (dx + 1u64).to_f32() * sx_scale
+            let x0 = std.f32.floor(x0f).to_u64()
+            let x1_raw = std.f32.ceil(x1f).to_u64()
+            let x1 = if x1_raw > w.to_u64() {
+                w.to_u64()
+            } else if x1_raw <= x0 {
+                x0 + 1u64
+            } else {
+                x1_raw
+            }
+
+            let sum_r = 0.0
+            let sum_g = 0.0
+            let sum_b = 0.0
+            let sum_a = 0.0
+            let sum_w = 0.0
+
+            for sy in y0..y1 {
+                let syf = sy.to_f32()
+                let wy_lo = std.f32.max(y0f, syf)
+                let wy_hi = std.f32.min(y1f, syf + 1.0)
+                let wy = std.f32.max(0.0, wy_hi - wy_lo)
+                if wy <= 0.0 {
+                    continue
+                }
+                let row_off = sy * w.to_u64() * 4u64
+                for sx in x0..x1 {
+                    let sxf = sx.to_f32()
+                    let wx_lo = std.f32.max(x0f, sxf)
+                    let wx_hi = std.f32.min(x1f, sxf + 1.0)
+                    let wx = std.f32.max(0.0, wx_hi - wx_lo)
+                    let wt = wx * wy
+                    if wt <= 0.0 {
+                        continue
+                    }
+                    let idx = row_off + sx * 4u64
+                    let a = rgba[idx + 3u64].to_f32() / 255.0
+                    let pa = a * wt
+                    sum_r += rgba[idx].to_f32() * pa
+                    sum_g += rgba[idx + 1u64].to_f32() * pa
+                    sum_b += rgba[idx + 2u64].to_f32() * pa
+                    sum_a += pa
+                    sum_w += wt
+                }
+            }
+
+            if sum_w <= 0.0 || sum_a <= 0.00001 {
+                dst.push(0u8)
+                dst.push(0u8)
+                dst.push(0u8)
+                dst.push(0u8)
+            } else {
+                let r = std.f32.clamp(std.f32.round(sum_r / sum_a), 0.0, 255.0).to_u8()
+                let g = std.f32.clamp(std.f32.round(sum_g / sum_a), 0.0, 255.0).to_u8()
+                let b = std.f32.clamp(std.f32.round(sum_b / sum_a), 0.0, 255.0).to_u8()
+                let a = std.f32.clamp(std.f32.round((sum_a / sum_w) * 255.0), 0.0, 255.0).to_u8()
+                dst.push(r)
+                dst.push(g)
+                dst.push(b)
+                dst.push(a)
+            }
+        }
+    }
+    dst
+}
+
+/// Downscales an RGBA8 buffer if either dimension exceeds `max_dim`, preserving aspect ratio.
+pub fn downscale_rgba_if_needed(rgba: [u8], w: u32, h: u32, max_dim: u32) -> (u32, u32, Vec<u8>) {
+    let (out_w, out_h) = fit_dimensions(w, h, max_dim)
+    if out_w == 0u32 || out_h == 0u32 {
+        return (0u32, 0u32, [])
+    }
+    let scaled = downscale_rgba(rgba, w, h, out_w, out_h)
+    (out_w, out_h, move scaled)
+}
+
+/// Normalizes a GIF frame delay into safe playback bounds.
+priv fn normalize_delay_ms(delay_ms: u32) -> u32 {
+    if delay_ms == 0u32 {
+        DEFAULT_GIF_DELAY_MS
+    } else if delay_ms < MIN_GIF_DELAY_MS {
+        MIN_GIF_DELAY_MS
+    } else {
+        delay_ms
+    }
+}
+
+/// Decodes an animated or static GIF using `image.gif_open` / `image.gif_next`.
+priv fn decode_gif_asset(mxc_url: str, bytes: [u8], caps: image.Caps) -> Option<crimson.DecodedAsset> {
+    let reader = match try image.gif_open(bytes, caps) {
+        .Ok(r) => move r
+        .Err(_) => return .None
+    }
+
+    let out_w = 0u32
+    let out_h = 0u32
+    let frames: Vec<Vec<u8>> = []
+    let delays: Vec<u32> = []
+
+    while frames.len() < MAX_GIF_FRAMES {
+        let next_res = try image.gif_next(bytes, mut reader)
+        let .Ok(.Some(gf)) = next_res else {
+            break
+        }
+        let fr = reader.frame()
+        let expected = fr.w.to_u64() * fr.h.to_u64() * 4u64
+        if fr.w == 0u32 || fr.h == 0u32 || fr.pixels.len() < expected {
+            continue
+        }
+        if frames.is_empty() {
+            let (tw, th, scaled) = downscale_rgba_if_needed(
+                fr.pixels.view_of(),
+                fr.w,
+                fr.h,
+                MAX_GPU_IMAGE_DIM,
+            )
+            if tw == 0u32 || th == 0u32 || scaled.len() != tw.to_u64() * th.to_u64() * 4u64 {
+                return .None
+            }
+            out_w = tw
+            out_h = th
+            frames.push(move scaled)
+            delays.push(normalize_delay_ms(gf.delay_ms))
+        } else {
+            let scaled = downscale_rgba(fr.pixels.view_of(), fr.w, fr.h, out_w, out_h)
+            if scaled.len() == out_w.to_u64() * out_h.to_u64() * 4u64 {
+                frames.push(move scaled)
+                delays.push(normalize_delay_ms(gf.delay_ms))
+            }
+        }
+    }
+
+    if frames.is_empty() {
+        return .None
+    }
+
+    .Some(crimson.DecodedAsset {
+        mxc_url: mxc_url.clone()
+        width: out_w
+        height: out_h
+        frames: move frames
+        delays_ms: move delays
+    })
+}
+
+/// Decodes raw Matrix media bytes (animated GIF or static PNG / JPEG / WebP / BMP)
+/// into a GPU-ready RGBA8 `crimson.DecodedAsset`, downscaling images wider or taller than 512px.
+pub fn decode_media_bytes(mxc_url: str, bytes: [u8]) -> Option<crimson.DecodedAsset> {
+    if bytes.is_empty() {
+        return .None
+    }
+    let caps = image.Caps.default()
+
+    if is_gif_header(bytes) {
+        if decode_gif_asset(mxc_url, bytes, caps) is .Some(gif_asset) {
+            return .Some(move gif_asset)
+        }
+    }
+
+    let img = match try image.decode(bytes, caps) {
+        .Ok(decoded) => move decoded
+        .Err(_) => return .None
+    }
+    let expected = img.w.to_u64() * img.h.to_u64() * 4u64
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < expected {
+        return .None
+    }
+
+    let (out_w, out_h, pixels) = downscale_rgba_if_needed(
+        img.pixels.view_of(),
+        img.w,
+        img.h,
+        MAX_GPU_IMAGE_DIM,
+    )
+    if out_w == 0u32 || out_h == 0u32 || pixels.len() != out_w.to_u64() * out_h.to_u64() * 4u64 {
+        return .None
+    }
+
+    let frames: Vec<Vec<u8>> = []
+    frames.push(move pixels)
+    let delays: Vec<u32> = [0u32]
+
+    .Some(crimson.DecodedAsset {
+        mxc_url: mxc_url.clone()
+        width: out_w
+        height: out_h
+        frames: move frames
+        delays_ms: move delays
+    })
+}
+
+/// Uploads all decoded assets queued in `s.pending_uploads` to GPU textures via `sh.upload_image`,
+/// registers them in `s.gpu_images`, and starts animation tracking for multi-frame assets.
+pub fn flush_pending_uploads(mut s: crimson.AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    if s.pending_uploads.is_empty() {
+        return
+    }
+    let pending = std.mem.take(mut s.pending_uploads)
+
+    for i in 0u64..pending.len() {
+        let asset = pending[i]
+        if asset.mxc_url.is_empty() || asset.width == 0u32 || asset.height == 0u32 || asset.frames.is_empty() {
+            continue
+        }
+        let expected = asset.width.to_u64() * asset.height.to_u64() * 4u64
+        if asset.frames[0u64].len() != expected {
+            continue
+        }
+
+        // Release any previous texture stored under the same mxc:// key to avoid GPU leaks.
+        if s.gpu_images.lookup(asset.mxc_url) is .Some(old_id) {
+            if !old_id.is_none() {
+                sh.release_image(old_id)
+            }
+        }
+        let kept_anims: Vec<crimson.AnimatedGpuImage> = []
+        for j in 0u64..s.animated_images.len() {
+            if s.animated_images[j].mxc_url != asset.mxc_url {
+                kept_anims.push(s.animated_images[j].clone())
+            }
+        }
+        s.animated_images = move kept_anims
+
+        let img_id = sh.upload_image(
+            asset.frames[0u64].view_of(),
+            asset.width.to_u64(),
+            asset.height.to_u64(),
+        )
+        if img_id.is_none() {
+            continue
+        }
+
+        s.gpu_images.insert(asset.mxc_url.clone(), img_id)
+
+        if asset.frames.len() > 1u64 {
+            let valid_frames: Vec<Vec<u8>> = []
+            let valid_delays: Vec<u32> = []
+            for f in 0u64..asset.frames.len() {
+                if asset.frames[f].len() == expected {
+                    valid_frames.push(asset.frames[f].clone())
+                    let raw_delay = if f < asset.delays_ms.len() {
+                        asset.delays_ms[f]
+                    } else {
+                        DEFAULT_GIF_DELAY_MS
+                    }
+                    valid_delays.push(normalize_delay_ms(raw_delay))
+                }
+            }
+            if valid_frames.len() > 1u64 {
+                s.animated_images.push(crimson.AnimatedGpuImage {
+                    mxc_url: asset.mxc_url.clone()
+                    image_id: img_id
+                    width: asset.width
+                    height: asset.height
+                    frames: move valid_frames
+                    delays_ms: move valid_delays
+                    frame_ix: 0u64
+                    last_swap_ns: 0u64
+                })
+            }
+        }
+    }
+}
+
+/// Advances any animated GPU textures whose frame delay has elapsed at `now_ns`.
+/// Returns true if at least one texture swapped frames so the caller can trigger a redraw.
+pub fn tick_animated_images(
+    mut s: crimson.AppState,
+    mut sh: ui.Window,
+    now_ns: u64,
+) -> bool needs { ui.WindowHost } {
+    let swapped = false
+    for i in 0u64..s.animated_images.len() {
+        let frame_count = s.animated_images[i].frames.len()
+        if frame_count <= 1u64 || s.animated_images[i].image_id.is_none() {
+            continue
+        }
+        if s.animated_images[i].last_swap_ns == 0u64 {
+            s.animated_images[i].last_swap_ns = now_ns
+            continue
+        }
+
+        let cur_ix = s.animated_images[i].frame_ix % frame_count
+        let delay_ms = if cur_ix < s.animated_images[i].delays_ms.len() {
+            normalize_delay_ms(s.animated_images[i].delays_ms[cur_ix])
+        } else {
+            DEFAULT_GIF_DELAY_MS
+        }
+        let delay_ns = delay_ms.to_u64() * 1_000_000u64
+        let last_ns = s.animated_images[i].last_swap_ns
+
+        if now_ns >= last_ns && (now_ns - last_ns) >= delay_ns {
+            let next_ix = (cur_ix + 1u64) % frame_count
+            let w = s.animated_images[i].width.to_u64()
+            let h = s.animated_images[i].height.to_u64()
+            let next_id = sh.replace_image(
+                s.animated_images[i].image_id,
+                s.animated_images[i].frames[next_ix].view_of(),
+                w,
+                h,
+            )
+            s.animated_images[i].image_id = next_id
+            s.animated_images[i].frame_ix = next_ix
+            s.animated_images[i].last_swap_ns = now_ns
+            let url = s.animated_images[i].mxc_url.clone()
+            s.gpu_images.insert(move url, next_id)
+            swapped = true
+        }
+    }
+    swapped
+}
+
+/// Releases every GPU texture currently tracked in `s.gpu_images` and clears all media caches.
+pub fn release_all_images(mut s: crimson.AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let keys = s.gpu_images.keys_view()
+    let ids: Vec<ui.ImageId> = []
+    for i in 0u64..keys.len() {
+        if s.gpu_images.lookup(keys[i]) is .Some(id) {
+            if !id.is_none() {
+                ids.push(id)
+            }
+        }
+    }
+    for i in 0u64..ids.len() {
+        sh.release_image(ids[i])
+    }
+    s.gpu_images = Map.new()
+    s.animated_images = []
+    s.pending_uploads = []
+    s.requested_mxc = Set.new()
+}
