@@ -14,6 +14,7 @@ struct LaunchOptions {
     pub start_picker: bool = false
     pub start_switcher: bool = false
     pub start_modal: str = ""
+    pub start_settings_tab: Option<SettingsTab> = .None
     pub start_autocomplete: bool = false
     pub screenshot_path: str = ""
     pub frames: u64 = 4u64
@@ -33,6 +34,16 @@ fn parse_launch_options(args: [str]) -> LaunchOptions {
         else if a == "--modal" && i + 1u64 < args.len() {
             i += 1u64
             opts.start_modal = args[i].clone()
+        } else if a == "--settings-tab" && i + 1u64 < args.len() {
+            i += 1u64
+            let t = std.text.ascii_lower_str(args[i])
+            opts.start_settings_tab = if t == "account" { .Some(.Account) }
+                else if t == "appearance" { .Some(.Appearance) }
+                else if t == "notifications" || t == "privacy" || t == "notificationsprivacy" { .Some(.NotificationsPrivacy) }
+                else if t == "security" || t == "e2ee" { .Some(.Security) }
+                else if t == "emotes" || t == "emoji" { .Some(.Emotes) }
+                else if t == "sync" || t == "shortcuts" || t == "syncshortcuts" { .Some(.SyncShortcuts) }
+                else { .None }
         } else if a == "--drawer" && i + 1u64 < args.len() {
             i += 1u64
             let d = args[i]
@@ -68,8 +79,10 @@ fn init_demo_state(now_ms: i64 = 0i64) -> AppState {
     s.store = move store
     s.store_revision = 1u64
     s.pending_uploads = move assets
-    s.active_room_id = default_room
+    s.active_room_id = default_room.clone()
     s.sync_status = "Demo · E2EE Ready"
+    s.my_display_name = "Alex"
+    s.my_avatar_url = "mxc://demo.crimson/avatar_stan"
     s.timeline_stick_bottom = true
     s.pending_scroll_bottom = true
     s.pending_focus = .Composer
@@ -81,9 +94,38 @@ fn init_demo_state(now_ms: i64 = 0i64) -> AppState {
         ed_seed,
         cv_seed,
     )
-    s.device_fingerprint = crimson.theme.format_fingerprint(acc.ed25519_key_b64())
-    s.device_curve25519 = crimson.theme.format_fingerprint(acc.curve25519_key_b64())
-    s.crypto = .Some(matrix.crypto.CryptoMachine.new(move acc))
+    let ed_b64 = acc.ed25519_key_b64()
+    let cv_b64 = acc.curve25519_key_b64()
+    s.device_fingerprint = crimson.theme.format_fingerprint(ed_b64)
+    s.device_curve25519 = crimson.theme.format_fingerprint(cv_b64)
+    s.device_ed25519_b64 = move ed_b64
+    s.device_curve25519_b64 = move cv_b64
+    let crypto = matrix.crypto.CryptoMachine.new(move acc)
+    if !default_room.is_empty() {
+        let b0 = std.bytes.of_str("demo-megolm-r0:${default_room}")
+        let b1 = std.bytes.of_str("demo-megolm-r1:${default_room}")
+        let b2 = std.bytes.of_str("demo-megolm-r2:${default_room}")
+        let b3 = std.bytes.of_str("demo-megolm-r3:${default_room}")
+        let bs = std.bytes.of_str("demo-megolm-sign:${default_room}")
+        let init_r: [[u8; 32]; 4] = [
+            std.crypto.sha256(b0.view_of()),
+            std.crypto.sha256(b1.view_of()),
+            std.crypto.sha256(b2.view_of()),
+            std.crypto.sha256(b3.view_of()),
+        ]
+        let demo_sess = matrix.crypto.OutboundGroupSession.from_seed(
+            default_room,
+            init_r,
+            std.crypto.sha256(bs.view_of()),
+        )
+        match try crypto.set_outbound_session(default_room, move demo_sess) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    s.megolm_inbound_count = crypto.inbound_sessions.len()
+    s.megolm_outbound_count = crypto.outbound_sessions.len()
+    s.crypto = .Some(move crypto)
     let msgs = s.store.aggregated_timeline(s.active_room_id)
     for m in msgs {
         if m.thread is .Some(th) {
@@ -150,15 +192,29 @@ priv fn scroll_range_for(w: ui.Scene<Msg>, key: u64) -> Option<ui.engine.ScrollR
 }
 
 priv fn update_chat_pane_width(mut app: AppState, w: ui.Scene<Msg>) {
-    let drawer_w = if app.drawer_tab is .None { 0.0 } else { 356.0 }
+    let live_w = app.drawer_w.sample(app.clock.now_ns()).x
+    let drawer_w = if (app.drawer_tab is .None) && live_w < 2.0 { 0.0 } else { 356.0 }
     let avail = w.vp().w - 80.0 - 284.0 - drawer_w
     app.chat_pane_width = if avail > 240.0 { avail } else { 240.0 }
 }
 
 priv fn has_active_typing(app: AppState) -> bool {
     if !(app.screen is .Workspace) { return false }
+    if !app.show_typing_indicators || !(app.motion_pref is .Full) { return false }
     for r in app.store.rooms.values_view() {
         if !r.typing_users.is_empty() { return true }
+    }
+    false
+}
+
+priv fn has_fading_toast(app: AppState, now_ns: u64) -> bool {
+    for t in app.toasts {
+        if now_ns >= t.created_ns {
+            let age = now_ns - t.created_ns
+            if age >= 3_500_000_000u64 && age < TOAST_LIFETIME_NS {
+                return true
+            }
+        }
     }
     false
 }
@@ -170,6 +226,22 @@ priv fn is_dismiss_backdrop(hid: ui.Id) -> bool {
         || hid == root.child("emoji-picker-overlay").child("picker-backdrop")
 }
 
+/// Returns true iff `hid` is a message row container (`msg-<event_id>` / `msg-ix-<i>`)
+/// under `timeline_scroll_id()`, which uses `on_click(Noop)` solely for hover tracking.
+fn is_timeline_row_id(app: AppState, hid: ui.Id) -> bool {
+    if hid.is_none() || app.active_room_id.is_empty() { return false }
+    let parent = timeline_scroll_id()
+    let msgs = app.store.aggregated_timeline(app.active_room_id)
+    for i in 0u64..msgs.len() {
+        let eid = msgs[i].event.event_id
+        let row_key = if !eid.is_empty() { "msg-${eid}" } else { "msg-ix-${i}" }
+        if hid == parent.child(row_key) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn is_hovered_text_field(w: ui.Scene<Msg>, hid: ui.Id) -> bool {
     if w.field_route(hid).is_some() { return true }
     for fr in w.latch.routes().fields {
@@ -178,13 +250,13 @@ priv fn is_hovered_text_field(w: ui.Scene<Msg>, hid: ui.Id) -> bool {
     false
 }
 
-priv fn sync_pointer_cursor(mut sh: ui.Window, w: ui.Scene<Msg>) needs { ui.WindowHost } {
+priv fn sync_pointer_cursor(app: AppState, mut sh: ui.Window, w: ui.Scene<Msg>) needs { ui.WindowHost } {
     let hid = w.hovered()
     let cursor = if hid.is_none() {
         ui.PointerCursor.Default
     } else if is_hovered_text_field(w, hid) {
         ui.PointerCursor.Text
-    } else if is_dismiss_backdrop(hid) {
+    } else if is_dismiss_backdrop(hid) || is_timeline_row_id(app, hid) {
         ui.PointerCursor.Default
     } else if w.control(hid).is_some() {
         ui.PointerCursor.Pointer
@@ -205,6 +277,37 @@ priv fn sync_timeline_scroll(
     let scroll_id = timeline_scroll_id()
     let .Some(rng) = scroll_range_for(w, scroll_id.bits) else { return cur_kind }
     let max_scroll = ui.nonneg_f32(rng.most)
+    if !app.pending_jump_event_id.is_empty() {
+        let target_eid = std.mem.replace(mut app.pending_jump_event_id, "")
+        let row_id = scroll_id.child("msg-${target_eid}")
+        if w.rect_of(scroll_id) is .Some(vp_rect) {
+            if w.rect_of(row_id) is .Some(row_rect) {
+                let cur_pose = w.eph.scroll_at(scroll_id, w.now_ns)
+                let desired_raw = cur_pose.x + (row_rect.y - vp_rect.y) - (vp_rect.h * 0.30)
+                let desired = if desired_raw < 0.0 { 0.0 }
+                    else if desired_raw > max_scroll { max_scroll }
+                    else { desired_raw }
+                let delta = desired - cur_pose.x
+                if std.f32.abs(delta) > 0.5 {
+                    let trans: ui.Transition = if force_snap {
+                        .Snap
+                    } else {
+                        match ui.motion.Curve.resolve(.Spring(motion.REFLOW.enter), app.motion_pref, .Scroll, .None) {
+                            .Spring(sp) => .Curve(sp)
+                            _ => .Snap
+                        }
+                    }
+                    let _ = w.eph.scroll_by(scroll_id, delta, max_scroll, w.now_ns)
+                    w.motion.animate(scroll_id, ui.Prop.Scroll, cur_pose, desired, w.now_ns, trans)
+                    w.invalidate()
+                    if trans is .Snap {
+                        return w.step_host_with(app, mut sh, draw)
+                    }
+                }
+            }
+        }
+        return cur_kind
+    }
     if app.pending_scroll_bottom {
         app.pending_scroll_bottom = false
         app.timeline_stick_bottom = true
@@ -260,28 +363,34 @@ priv fn apply_pending_focus(
 }
 
 priv fn compute_idle_wait_ms(app: AppState, w: ui.Scene<Msg>, now_ns: u64) -> u64 {
-    if crimson.theme.any_motion_active(app, now_ns) || w.wants_frame() || app.pending_scroll_bottom {
+    if crimson.theme.any_motion_active(app, now_ns) || w.wants_frame() || app.pending_scroll_bottom || !app.pending_jump_event_id.is_empty() {
         return 8u64
     }
-    if has_active_typing(app) {
+    if has_active_typing(app) || app.highlight_until_ns > now_ns {
         return 16u64
     }
     let best_ms = ui.app.DEFAULT_IDLE_WAIT_MS
-    for anim in app.animated_images {
-        if anim.frames.len() <= 1u64 { continue }
-        let cur_ix = anim.frame_ix % anim.frames.len()
-        let delay_ms = if cur_ix < anim.delays_ms.len() { anim.delays_ms[cur_ix].to_u64() } else { crimson.media.DEFAULT_GIF_DELAY_MS.to_u64() }
-        let target_ns = anim.last_swap_ns + (delay_ms * 1_000_000u64)
-        let rem_ms = if anim.last_swap_ns == 0u64 || now_ns >= target_ns { 16u64 } else {
-            let m = ((target_ns - now_ns) + 999_999u64) / 1_000_000u64
-            if m < 16u64 { 16u64 } else { m }
+    if (app.motion_pref is .Full) && !(app.screen is .Login) {
+        for anim in app.animated_images {
+            if anim.frames.len() <= 1u64 { continue }
+            let cur_ix = anim.frame_ix % anim.frames.len()
+            let delay_ms = if cur_ix < anim.delays_ms.len() { anim.delays_ms[cur_ix].to_u64() } else { crimson.media.DEFAULT_GIF_DELAY_MS.to_u64() }
+            let target_ns = anim.last_swap_ns + (delay_ms * 1_000_000u64)
+            let rem_ms = if anim.last_swap_ns == 0u64 || now_ns >= target_ns { 16u64 } else {
+                let m = ((target_ns - now_ns) + 999_999u64) / 1_000_000u64
+                if m < 16u64 { 16u64 } else { m }
+            }
+            if rem_ms < best_ms { best_ms = rem_ms }
         }
-        if rem_ms < best_ms { best_ms = rem_ms }
     }
     for t in app.toasts {
-        let expire_ns = t.created_ns + TOAST_LIFETIME_NS
-        let rem_ms = if now_ns >= expire_ns { 16u64 } else {
-            let m = ((expire_ns - now_ns) + 999_999u64) / 1_000_000u64
+        let age_ns = if now_ns >= t.created_ns { now_ns - t.created_ns } else { 0u64 }
+        if age_ns >= 3_500_000_000u64 {
+            return 16u64
+        }
+        let fade_start_ns = t.created_ns + 3_500_000_000u64
+        let rem_ms = if now_ns >= fade_start_ns { 16u64 } else {
+            let m = ((fade_start_ns - now_ns) + 999_999u64) / 1_000_000u64
             if m < 16u64 { 16u64 } else { m }
         }
         if rem_ms < best_ms { best_ms = rem_ms }
@@ -292,11 +401,25 @@ priv fn compute_idle_wait_ms(app: AppState, w: ui.Scene<Msg>, now_ns: u64) -> u6
 priv fn apply_launch_options(mut s: AppState, opts: LaunchOptions) {
     if opts.start_light { s.theme = .Light }
     if opts.start_login { s.screen = .Login; s.pending_focus = .LoginInput; return }
-    if !(opts.start_drawer is .None) { s.drawer_tab = opts.start_drawer; s.drawer_w = ui.motion.Track.rest(356.0) }
+    if !(opts.start_drawer is .None) {
+        s.drawer_tab = opts.start_drawer
+        s.last_drawer_tab = opts.start_drawer
+        s.drawer_w = ui.motion.Track.rest(356.0)
+    }
     if opts.start_picker { s.picker_open = true; s.picker_alpha = ui.motion.Track.rest(1.0) }
     if opts.start_switcher { s.modal = .QuickSwitcher; s.modal_scale = ui.motion.Track.rest(1.0); s.pending_focus = .Switcher }
-    if opts.start_modal == "settings" { s.modal = .Settings; s.modal_scale = ui.motion.Track.rest(1.0) }
-    else if opts.start_modal == "create" { s.modal = .CreateJoinRoom; s.modal_scale = ui.motion.Track.rest(1.0); s.pending_focus = .CreateRoomName }
+    if opts.start_modal == "settings" || opts.start_settings_tab is .Some(_) {
+        s.modal = .Settings
+        s.modal_scale = ui.motion.Track.rest(1.0)
+        seed_settings_drafts(mut s)
+        if opts.start_settings_tab is .Some(tab) {
+            s.settings_tab = tab
+        }
+    } else if opts.start_modal == "create" {
+        s.modal = .CreateJoinRoom
+        s.modal_scale = ui.motion.Track.rest(1.0)
+        s.pending_focus = .CreateRoomName
+    }
     if opts.start_autocomplete { s.draft = "Shipping native Metal glass with :bl"; refresh_shortcode_autocomplete(mut s) }
 }
 
@@ -334,6 +457,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
 } {
     let app = init_demo_state(crimson.overlays.wall_time_ms())
     app.local_tz_offset_secs = crimson.overlays.local_tz_offset_secs()
+    apply_user_prefs(mut app, crimson.overlays.load_user_prefs())
 
     let restored_session: Option<matrix.types.Session> = if !opts.start_login && opts.screenshot_path.is_empty() {
         crimson.overlays.load_session_keychain()
@@ -346,6 +470,12 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         app.crypto = .None
         app.device_fingerprint = ""
         app.device_curve25519 = ""
+        app.device_ed25519_b64 = ""
+        app.device_curve25519_b64 = ""
+        app.my_display_name = ""
+        app.my_avatar_url = ""
+        app.megolm_inbound_count = 0u64
+        app.megolm_outbound_count = 0u64
         app.demo_mode = false
         app.active_room_id = ""
         app.pending_uploads = []
@@ -376,8 +506,12 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     )
     let text = ui.OutlineText { advance: 7.5 }
 
-    let secs = app.store.organize_sidebar(.None)
-    crimson.overlays.sync_dock_badge(secs.total_unread, secs.total_highlights)
+    if app.dock_unread_badge {
+        let secs = app.store.organize_sidebar(.None)
+        crimson.overlays.sync_dock_badge(secs.total_unread, secs.total_highlights)
+    } else {
+        crimson.overlays.sync_dock_badge(0u64, 0u64)
+    }
 
     if !opts.screenshot_path.is_empty() {
         let shot_room = ""
@@ -386,7 +520,9 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             let tick_ns = (f + 1u64) * 16_666_667u64
             let _ = app.clock.advance(tick_ns)
             if !app.pending_uploads.is_empty() { crimson.media.flush_pending_uploads(mut app, mut sh) }
-            let _ = crimson.media.tick_animated_images(mut app, mut sh, tick_ns)
+            if (app.motion_pref is .Full) && !(app.screen is .Login) {
+                let _ = crimson.media.tick_animated_images(mut app, mut sh, tick_ns)
+            }
             update_chat_pane_width(mut app, w)
             w.input_with(mut app, .Tick { now_ns: tick_ns }, draw, handle_msg)
             let kind = w.step_host_with(app, mut sh, draw)
@@ -427,6 +563,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     let start_ns = std.sys.Clock.now()
     let last_theme = app.theme
     let last_motion_pref = app.motion_pref
+    let last_dock_badge = app.dock_unread_badge
     let last_session_gen = app.session_gen
     let last_scrolled_room = ""
     let presented_first = false
@@ -458,15 +595,21 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                     crimson.overlays.notify_message(rname, sender, body, rid)
                 }
                 if eff.sync_badge {
-                    let cur_secs = app.store.organize_sidebar(.None)
-                    crimson.overlays.sync_dock_badge(cur_secs.total_unread, cur_secs.total_highlights)
+                    if app.dock_unread_badge {
+                        let cur_secs = app.store.organize_sidebar(.None)
+                        crimson.overlays.sync_dock_badge(cur_secs.total_unread, cur_secs.total_highlights)
+                    } else {
+                        crimson.overlays.sync_dock_badge(0u64, 0u64)
+                    }
                 }
             }
             w.invalidate()
         }
 
         if prune_expired_toasts(mut app, now_ns) { w.invalidate() }
-        if crimson.media.tick_animated_images(mut app, mut sh, now_ns) { w.invalidate() }
+        if (app.motion_pref is .Full) && !(app.screen is .Login) {
+            if crimson.media.tick_animated_images(mut app, mut sh, now_ns) { w.invalidate() }
+        }
         flush_worker_cmds(mut app, worker)
 
         let wait_ms = if !presented_first { 0u64 } else { compute_idle_wait_ms(app, w, now_ns) }
@@ -480,6 +623,11 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             let _ = app.clock.advance(post_ns)
             app.wall_time_ms = crimson.overlays.wall_time_ms()
 
+            if app.prefs_dirty {
+                app.prefs_dirty = false
+                crimson.overlays.save_user_prefs(user_prefs_from_state(app))
+            }
+
             if app.theme != last_theme {
                 last_theme = app.theme
                 let _ = sh.set_theme(if app.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
@@ -487,6 +635,15 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             if app.motion_pref != last_motion_pref {
                 last_motion_pref = app.motion_pref
                 w.prefer(app.motion_pref)
+            }
+            if app.dock_unread_badge != last_dock_badge {
+                last_dock_badge = app.dock_unread_badge
+                if app.dock_unread_badge {
+                    let cur_secs = app.store.organize_sidebar(.None)
+                    crimson.overlays.sync_dock_badge(cur_secs.total_unread, cur_secs.total_highlights)
+                } else {
+                    crimson.overlays.sync_dock_badge(0u64, 0u64)
+                }
             }
 
             if app.session_gen != last_session_gen {
@@ -497,8 +654,12 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                     crimson.media.release_all_images(mut app, mut sh)
                     app.pending_uploads = move demo_uploads
                     last_scrolled_room = ""
-                    let demo_secs = app.store.organize_sidebar(.None)
-                    crimson.overlays.sync_dock_badge(demo_secs.total_unread, demo_secs.total_highlights)
+                    if app.dock_unread_badge {
+                        let demo_secs = app.store.organize_sidebar(.None)
+                        crimson.overlays.sync_dock_badge(demo_secs.total_unread, demo_secs.total_highlights)
+                    } else {
+                        crimson.overlays.sync_dock_badge(0u64, 0u64)
+                    }
                     w.invalidate()
                 }
             }
@@ -531,11 +692,24 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                     }
                 }
             }
+            if app.pending_pick_avatar {
+                app.pending_pick_avatar = false
+                if crimson.overlays.pick_avatar_path() is .Some(path) {
+                    dispatch_profile_avatar(mut app, path, post_ns)
+                    w.invalidate()
+                }
+            }
             if app.pending_paste_png {
                 app.pending_paste_png = false
                 if crimson.overlays.read_clipboard_png() is .Some(png_bytes) {
                     dispatch_attachment(mut app, "clipboard-${app.wall_time_ms}.png", "image/png", move png_bytes, true, post_ns)
                     w.invalidate()
+                } else if sh.clipboard_read() is .Some(clip_txt) {
+                    if !clip_txt.is_empty() {
+                        let next_draft = "${app.draft}${clip_txt}"
+                        let _ = handle_msg(mut app, .SetDraft(move next_draft), ui.Cmds.new<Msg>())
+                        w.invalidate()
+                    }
                 }
             }
 
@@ -548,7 +722,14 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             update_chat_pane_width(mut app, w)
             let motion_active = crimson.theme.any_motion_active(app, post_ns)
             let typing_active = has_active_typing(app)
-            if motion_active || typing_active {
+            let highlight_active = app.highlight_until_ns > post_ns
+            let toast_fading = has_fading_toast(app, post_ns)
+            if app.highlight_until_ns > 0u64 && post_ns >= app.highlight_until_ns {
+                app.highlight_until_ns = 0u64
+                app.highlighted_event_id = ""
+                w.invalidate()
+            }
+            if motion_active || typing_active || highlight_active || toast_fading {
                 w.input_with(mut app, .Tick { now_ns: post_ns }, draw, handle_msg)
                 w.invalidate()
             }
@@ -557,10 +738,10 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             kind = sync_timeline_scroll(mut app, mut w, mut sh, mut last_scrolled_room, !presented_first, kind)
             kind = apply_pending_focus(mut app, mut w, mut sh, kind)
 
-            sync_pointer_cursor(mut sh, w)
+            sync_pointer_cursor(app, mut sh, w)
 
             if !(kind is ui.engine.FrameKind.Idle) {
-                let _ = sh.present(mut w, kind, w.wants_frame() || motion_active || typing_active)
+                let _ = sh.present(mut w, kind, w.wants_frame() || motion_active || typing_active || highlight_active || toast_fading)
                 presented_first = true
             }
         }

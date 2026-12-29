@@ -461,7 +461,13 @@ test "Space rail safe-zone coordinates, critically damped 356pt drawer, and typi
     update_chat_pane_width(mut s, w)
     assert std.f32.abs(s.chat_pane_width - (1320.0 - 80.0 - 284.0 - 356.0)) < 0.01
 
+    // While drawer is still sliding shut (drawer_w >= 2.0), keep chat pane width stable so timeline doesn't jump
     s.drawer_tab = .None
+    update_chat_pane_width(mut s, w)
+    assert std.f32.abs(s.chat_pane_width - (1320.0 - 80.0 - 284.0 - 356.0)) < 0.01
+
+    // Once drawer_w settles < 2.0, reclaim full width
+    s.drawer_w = ui.motion.Track.rest(0.0)
     update_chat_pane_width(mut s, w)
     assert std.f32.abs(s.chat_pane_width - (1320.0 - 80.0 - 284.0)) < 0.01
 
@@ -855,4 +861,284 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
         assert got_echo_sync
         assert got_media
     }
+}
+
+// ============================================================================
+// Preferences, Settings Tabs, Audit Fixes, and JumpToEvent Unit Tests
+// ============================================================================
+
+test "UserPrefs JSON and file persistence roundtrip preserves every preference" {
+    provide { std.sys.Host } {
+        let s = init_demo_state()
+        s.theme = .Light
+        s.motion_pref = .Reduced
+        s.font_scale = .Comfortable
+        s.compact_mode = true
+        s.use_24h_clock = false
+        s.show_read_receipts = false
+        s.show_typing_indicators = false
+        s.desktop_notifications = false
+        s.dock_unread_badge = false
+        s.send_read_receipts = false
+        s.private_read_receipts = true
+        s.send_typing_indicators = false
+        s.auto_load_media = false
+
+        let prefs = user_prefs_from_state(s)
+        let tmp_path = "/tmp/crimson-test-prefs-roundtrip.json"
+        crimson.overlays.save_user_prefs_to(tmp_path, prefs)
+        let loaded = crimson.overlays.load_user_prefs_from(tmp_path)
+        assert loaded == prefs
+
+        let s2 = init_demo_state()
+        apply_user_prefs(mut s2, loaded)
+        assert s2.theme == .Light
+        assert s2.motion_pref == .Reduced
+        assert s2.font_scale == .Comfortable
+        assert s2.compact_mode
+        assert !s2.use_24h_clock
+        assert !s2.show_read_receipts
+        assert !s2.show_typing_indicators
+        assert !s2.desktop_notifications
+        assert !s2.dock_unread_badge
+        assert !s2.send_read_receipts
+        assert s2.private_read_receipts
+        assert !s2.send_typing_indicators
+        assert !s2.auto_load_media
+        match try std.sys.Fs.remove(tmp_path) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+test "SelectRoom unconditionally clears active_thread_root_id and gates/types read receipts" {
+    let s = init_demo_state()
+    assert !s.active_thread_root_id.is_empty()
+    s.drawer_tab = .None
+
+    // Switching rooms with drawer closed MUST clear active_thread_root_id
+    let _ = handle_msg(mut s, .CycleRoom(1), ui.Cmds.new<Msg>())
+    assert s.active_thread_root_id.is_empty()
+
+    // Live mode read receipt respects send_read_receipts & private_read_receipts
+    s.demo_mode = false
+    s.send_read_receipts = false
+    s.pending_worker_cmds = []
+    let _ = handle_msg(mut s, .CycleRoom(1), ui.Cmds.new<Msg>())
+    let saw_receipt = false
+    for cmd in s.pending_worker_cmds {
+        if cmd is .SendReadReceipt { .. } { saw_receipt = true }
+    }
+    assert !saw_receipt
+
+    s.send_read_receipts = true
+    s.private_read_receipts = true
+    s.pending_worker_cmds = []
+    let target_rid = s.active_room_id.clone()
+    let real_ev = matrix.types.TimelineEvent {
+        event_id: "$$real_server_ev_1"
+        room_id: target_rid.clone()
+        sender: "@elena:example.org"
+        event_type: "m.room.message"
+        origin_server_ts: 1_750_000_000_000i64
+        msgtype: .Text
+        body: "Server event"
+    }
+    append_local_event(mut s, target_rid, move real_ev)
+    let _ = handle_msg(mut s, .SelectRoom(target_rid.clone()), ui.Cmds.new<Msg>())
+    let got_private = false
+    for cmd in s.pending_worker_cmds {
+        if cmd is .SendReadReceipt { receipt_type, .. } {
+            if receipt_type == "m.read.private" { got_private = true }
+        }
+    }
+    assert got_private
+}
+
+test "CancelComposerMode and CloseModal restore prior_draft when canceling Edit" {
+    let s = init_demo_state()
+    let _ = handle_msg(mut s, .SetDraft("WIP unsent thought"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .StartEdit { event_id: "$$ev_edit", body: "Old sent message" }, ui.Cmds.new<Msg>())
+    assert s.draft == "Old sent message"
+    assert s.composer_mode == .Edit {
+        event_id: "$$ev_edit"
+        original_body: "Old sent message"
+        prior_draft: "WIP unsent thought"
+    }
+
+    let _ = handle_msg(mut s, .CancelComposerMode, ui.Cmds.new<Msg>())
+    assert s.composer_mode == .Normal
+    assert s.draft == "WIP unsent thought"
+
+    // CloseModal (Escape) also restores prior_draft
+    let _ = handle_msg(mut s, .StartEdit { event_id: "$$ev_edit2", body: "Another old msg" }, ui.Cmds.new<Msg>())
+    assert s.draft == "Another old msg"
+    let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    assert s.composer_mode == .Normal
+    assert s.draft == "WIP unsent thought"
+}
+
+test "OpenSettingsTab sets tab, closes picker, and seeds display/pack name drafts" {
+    let s = init_demo_state()
+    s.picker_open = true
+    s.picker_query = "blood"
+
+    let _ = handle_msg(mut s, .OpenSettingsTab(.Security), ui.Cmds.new<Msg>())
+    assert s.modal == .Settings
+    assert s.settings_tab == .Security
+    assert !s.picker_open
+    assert s.picker_query.is_empty()
+    assert s.settings_display_name_draft == "Alex"
+    assert !s.settings_pack_name_draft.is_empty()
+
+    let _ = handle_msg(mut s, .SetSettingsTab(.Emotes), ui.Cmds.new<Msg>())
+    assert s.settings_tab == .Emotes
+
+    let _ = handle_msg(mut s, .OpenEmojiStudioFromSettings, ui.Cmds.new<Msg>())
+    assert s.modal == .None
+    assert s.drawer_tab == .Emotes
+    assert s.last_drawer_tab == .Emotes
+}
+
+test "RemoveEmoteFromUserPack and SaveUserPackName mutate personal emote pack cleanly" {
+    let s = init_demo_state()
+    let em = matrix.types.CustomEmote {
+        shortcode: "crimson_test"
+        url: "mxc://demo.crimson/crimson_test"
+        body: "Crimson Test"
+    }
+    let _ = handle_msg(mut s, .StealEmoteToMyPack(move em), ui.Cmds.new<Msg>())
+
+    let _ = handle_msg(mut s, .SetSettingsPackName("Stan's Favorites"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SaveUserPackName, ui.Cmds.new<Msg>())
+    match s.store.emotes.user_pack {
+        .Some(up) => {
+            assert up.display_name == "Stan's Favorites"
+            let found = false
+            for e in up.emotes {
+                if e.shortcode == "crimson_test" { found = true }
+            }
+            assert found
+        }
+        .None => assert false
+    }
+
+    let _ = handle_msg(mut s, .RemoveEmoteFromUserPack("crimson_test"), ui.Cmds.new<Msg>())
+    match s.store.emotes.user_pack {
+        .Some(up) => {
+            let found = false
+            for e in up.emotes {
+                if e.shortcode == "crimson_test" { found = true }
+            }
+            assert !found
+        }
+        .None => assert false
+    }
+}
+
+test "UnignoreUser removes user from store.ignored_users and enqueues SaveIgnoredUsers in live mode" {
+    let s = init_demo_state()
+    let _ = s.store.ignored_users.insert("@spam:example.org")
+    let _ = s.store.ignored_users.insert("@keep:example.org")
+    s.demo_mode = false
+    s.pending_worker_cmds = []
+
+    let _ = handle_msg(mut s, .UnignoreUser("@spam:example.org"), ui.Cmds.new<Msg>())
+    assert !s.store.ignored_users.contains("@spam:example.org")
+    assert s.store.ignored_users.contains("@keep:example.org")
+    let saw_save = false
+    for cmd in s.pending_worker_cmds {
+        if cmd is .SaveIgnoredUsers { user_ids } {
+            assert user_ids.len() == 1u64
+            assert user_ids[0u64] == "@keep:example.org"
+            saw_save = true
+        }
+    }
+    assert saw_save
+}
+
+test "Preference toggles set prefs_dirty and update fields accurately" {
+    let s = init_demo_state()
+    s.prefs_dirty = false
+    let _ = handle_msg(mut s, .ToggleDockUnreadBadge, ui.Cmds.new<Msg>())
+    assert !s.dock_unread_badge
+    assert s.prefs_dirty
+
+    s.prefs_dirty = false
+    let _ = handle_msg(mut s, .ToggleAutoLoadMedia, ui.Cmds.new<Msg>())
+    assert !s.auto_load_media
+    assert s.prefs_dirty
+
+    s.prefs_dirty = false
+    let _ = handle_msg(mut s, .Toggle24hClock, ui.Cmds.new<Msg>())
+    assert !s.use_24h_clock
+    assert s.prefs_dirty
+
+    s.prefs_dirty = false
+    let _ = handle_msg(mut s, .SetFontScale(.Comfortable), ui.Cmds.new<Msg>())
+    assert s.font_scale == .Comfortable
+    assert s.prefs_dirty
+
+    s.prefs_dirty = false
+    let _ = handle_msg(mut s, .ToggleShowTypingIndicators, ui.Cmds.new<Msg>())
+    assert !s.show_typing_indicators
+    assert s.prefs_dirty
+    assert !has_active_typing(s)
+}
+
+test "JumpToEvent sets pending jump, highlight window, and idle wake cadence" {
+    let s = init_demo_state()
+    let _ = s.clock.advance(0u64)
+    let _ = s.clock.advance(1_000_000_000u64)
+    let _ = handle_msg(mut s, .JumpToEvent("$$ev_target_42"), ui.Cmds.new<Msg>())
+    assert s.pending_jump_event_id == "$$ev_target_42"
+    assert s.highlighted_event_id == "$$ev_target_42"
+    assert s.highlight_until_ns == 3_200_000_000u64
+    assert !s.timeline_stick_bottom
+    assert !s.pending_scroll_bottom
+
+    // Toast fade wake cadence: between 3.5s and 4.0s idle wait must be 16ms
+    let s_idle = AppState.empty()
+    s_idle.pending_scroll_bottom = false
+    s_idle.push_toast("Fading soon", false, 1_000_000_000u64)
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(256u64, WIN_W, WIN_H)
+    let text = ui.OutlineText { advance: 7.5 }
+    let _ = w.step_with(s_idle, mut sh, text, draw)
+    assert compute_idle_wait_ms(s_idle, w, 4_600_000_000u64) == 16u64
+}
+
+test "is_timeline_row_id identifies msg-* rows and excludes child buttons and non-rows" {
+    let s = init_demo_state()
+    let msgs = s.store.aggregated_timeline(s.active_room_id)
+    assert !msgs.is_empty()
+    let first_eid = msgs[0u64].event.event_id.clone()
+    let row_id = timeline_scroll_id().child("msg-${first_eid}")
+    assert is_timeline_row_id(s, row_id)
+    assert !is_timeline_row_id(s, row_id.child("reply-btn"))
+    assert !is_timeline_row_id(s, timeline_scroll_id())
+    assert !is_timeline_row_id(s, ui.Id.none())
+}
+
+test "Audit fixes: Search Cmd+F refocuses, demo DM deduplicates, and --settings-tab parses" {
+    let s = init_demo_state()
+    let _ = handle_msg(mut s, .OpenDrawer(.Search), ui.Cmds.new<Msg>())
+    assert s.drawer_tab == .Search
+    s.pending_focus = .None
+    let _ = handle_msg(mut s, .OpenDrawer(.Search), ui.Cmds.new<Msg>())
+    assert s.drawer_tab == .Search
+    assert s.pending_focus == .RoomSearch
+
+    let dm_count_before = s.store.rooms.len()
+    let _ = handle_msg(mut s, .StartDmWith("@elena:matrix.example.org"), ui.Cmds.new<Msg>())
+    assert s.store.rooms.len() == dm_count_before
+
+    let args: Vec<str> = ["--modal", "settings", "--settings-tab", "security"]
+    let opts = parse_launch_options(args.view_of())
+    assert opts.start_modal == "settings"
+    assert opts.start_settings_tab == .Some(.Security)
+    apply_launch_options(mut s, opts)
+    assert s.modal == .Settings
+    assert s.settings_tab == .Security
 }

@@ -313,7 +313,7 @@ priv fn init_and_upload_crypto(
     db_path: str,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.os.Fd,
-) -> (Option<matrix.crypto.CryptoMachine>, str, str) needs {
+) -> (Option<matrix.crypto.CryptoMachine>, str, str, str) needs {
     http.Client, std.sys.Net, std.sys.Random, std.sys.Fs,
 } {
     let dev_id = if sess.device_id.is_empty() { "CRIMSON_DEV" } else { sess.device_id.clone() }
@@ -323,7 +323,7 @@ priv fn init_and_upload_crypto(
             emit_event(ev_sink, wake_tx, .StatusToast {
                 message: "E2EE identity init failed: ${err}", is_error: true,
             })
-            return (.None, "", "")
+            return (.None, "", "", "")
         }
     }
     match try acc.generate_one_time_keys(32u64) {
@@ -338,7 +338,8 @@ priv fn init_and_upload_crypto(
             message: "E2EE fallback keygen failed: ${err}", is_error: true,
         })
     }
-    let fp = crimson.theme.format_fingerprint(acc.ed25519_key_b64(), 0u64)
+    let ed_b64 = acc.ed25519_key_b64()
+    let fp = crimson.theme.format_fingerprint(ed_b64, 0u64)
     let curve_key = acc.curve25519_key_b64()
     let payload_res = try acc.build_keys_upload_json()
     let crypto = matrix.crypto.CryptoMachine.new(move acc)
@@ -349,7 +350,7 @@ priv fn init_and_upload_crypto(
             crypto.mark_keys_as_published()
         }
     }
-    (.Some(move crypto), move fp, move curve_key)
+    (.Some(move crypto), move fp, move curve_key, move ed_b64)
 }
 
 priv fn maybe_replenish_otks(
@@ -509,12 +510,12 @@ priv fn process_sync_e2ee(
     move resp: matrix.types.SyncResponse,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.os.Fd,
-) -> (matrix.types.SyncResponse, u64) needs { http.Client, std.sys.Net, std.sys.Random } {
+) -> (matrix.types.SyncResponse, u64, u64) needs { http.Client, std.sys.Net, std.sys.Random } {
     for u in resp.changed_device_lists { let _ = st.peer_keys.remove(u) }
     for u in resp.left_device_lists { let _ = st.peer_keys.remove(u) }
 
     let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
-        return (move resp, 0u64)
+        return (move resp, 0u64, 0u64)
     }
     for td in resp.to_device_events {
         let _ = crypto.process_to_device_event(td)
@@ -528,13 +529,14 @@ priv fn process_sync_e2ee(
         }
         resp.joined_rooms[i].timeline_events = move dec_evs
     }
-    let megolm_count = crypto.inbound_sessions.len()
+    let megolm_in = crypto.inbound_sessions.len()
+    let megolm_out = crypto.outbound_sessions.len()
     st.crypto = .Some(move crypto)
 
     if !resp.one_time_keys_count.is_empty() {
         maybe_replenish_otks(mut st, sess, resp.one_time_keys_count, ev_sink, wake_tx)
     }
-    (move resp, megolm_count)
+    (move resp, megolm_in, megolm_out)
 }
 
 priv fn fetch_missing_peer_keys(
@@ -985,7 +987,11 @@ priv fn activate_session_http(
         .None => matrix.store.MatrixStore.new(norm_sess.user_id)
     }
 
-    let (crypto_opt, fp, curve_key) = init_and_upload_crypto(norm_sess, db_path, ev_sink, wake_tx)
+    let (crypto_opt, fp, curve_key, ed_b64) = init_and_upload_crypto(norm_sess, db_path, ev_sink, wake_tx)
+    let (in_count, out_count) = match crypto_opt {
+        .Some(c) => (c.inbound_sessions.len(), c.outbound_sessions.len())
+        .None => (0u64, 0u64)
+    }
     st.crypto = move crypto_opt
     st.session = .Some(norm_sess.clone())
     st.db_path = db_path.clone()
@@ -999,11 +1005,23 @@ priv fn activate_session_http(
     st.peer_keys = Map.new()
     st.shared_sessions = Map.new()
 
+    let prof_cfg = make_client_cfg(norm_sess, 8_000u64)
+    let (display_name, avatar_url) = match try matrix.api.get_profile(prof_cfg, norm_sess.user_id) {
+        .Ok((dn, av)) => (move dn, move av)
+        .Err(_) => ("", "")
+    }
+
     emit_event(ev_sink, wake_tx, .LoginOk {
         session: move norm_sess
         cached_store: move cached_opt
         device_fingerprint: move fp
         device_curve25519: move curve_key
+        device_ed25519_b64: move ed_b64
+        db_path: db_path.clone()
+        display_name: move display_name
+        avatar_url: move avatar_url
+        megolm_inbound_count: in_count
+        megolm_outbound_count: out_count
         session_gen: st.active_session_gen
     })
 }
@@ -1234,8 +1252,14 @@ priv fn handle_cmd_http(
             let .Some(sess) = st.session.clone() else { return }
             let cfg = make_client_cfg(sess, 12_000u64)
             let json = matrix.types.encode_emote_pack_json(pack)
-            if (try matrix.api.put_account_data(cfg, sess.user_id, "im.ponies.user_emotes", json)) is .Err(err) {
-                emit_event(ev_sink, wake_tx, .StatusToast { message: "Save emote pack failed: ${err}", is_error: true })
+            match try matrix.api.put_account_data(cfg, sess.user_id, "im.ponies.user_emotes", json) {
+                .Ok(_) => {
+                    st.store.emotes.set_user_pack(move pack)
+                    save_store_wal(mut st, ev_sink, wake_tx)
+                }
+                .Err(err) => {
+                    emit_event(ev_sink, wake_tx, .StatusToast { message: "Save emote pack failed: ${err}", is_error: true })
+                }
             }
         }
 
@@ -1316,13 +1340,175 @@ priv fn handle_cmd_http(
             }
         }
 
-        .SendReadReceipt { room_id, event_id, thread_id } => {
+        .SendReadReceipt { room_id, event_id, receipt_type, thread_id } => {
             let .Some(sess) = st.session.clone() else { return }
             if room_id.is_empty() || event_id.is_empty() { return }
             let cfg = make_client_cfg(sess, 8_000u64)
-            match try matrix.api.send_read_receipt(cfg, room_id, event_id, "m.read", thread_id) {
+            let rtype = if receipt_type.is_empty() { "m.read" } else { receipt_type.clone() }
+            match try matrix.api.send_read_receipt(cfg, room_id, event_id, rtype, thread_id) {
                 .Ok(_) => {}
                 .Err(_) => {}
+            }
+        }
+
+        .SendTyping { room_id, typing, timeout_ms } => {
+            let .Some(sess) = st.session.clone() else { return }
+            if room_id.is_empty() { return }
+            let cfg = make_client_cfg(sess, 6_000u64)
+            match try matrix.api.send_typing(cfg, room_id, sess.user_id, typing, timeout_ms) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+
+        .SetDisplayName { display_name } => {
+            let .Some(sess) = st.session.clone() else {
+                emit_event(ev_sink, wake_tx, .ProfileErr {
+                    message: "Not signed in", session_gen: st.active_session_gen,
+                })
+                return
+            }
+            let cfg = make_client_cfg(sess, 12_000u64)
+            match try matrix.api.set_display_name(cfg, sess.user_id, display_name) {
+                .Ok(_) => emit_event(ev_sink, wake_tx, .ProfileUpdated {
+                    display_name: .Some(move display_name)
+                    avatar_url: .None
+                    session_gen: st.active_session_gen
+                })
+                .Err(err) => emit_event(ev_sink, wake_tx, .ProfileErr {
+                    message: "Update display name failed: ${err}"
+                    session_gen: st.active_session_gen
+                })
+            }
+        }
+
+        .UploadAndSetAvatar { filename, mime_type, data } => {
+            let .Some(sess) = st.session.clone() else {
+                emit_event(ev_sink, wake_tx, .ProfileErr {
+                    message: "Not signed in", session_gen: st.active_session_gen,
+                })
+                return
+            }
+            let cfg = make_client_cfg(sess, 30_000u64)
+            let raw_copy = data.clone()
+            let mxc_uri = match try matrix.api.upload_media(cfg, mime_type, filename, move data) {
+                .Ok(u) => move u.content_uri
+                .Err(err) => {
+                    emit_event(ev_sink, wake_tx, .ProfileErr {
+                        message: "Avatar upload failed: ${err}"
+                        session_gen: st.active_session_gen
+                    })
+                    return
+                }
+            }
+            match try matrix.api.set_avatar_url(cfg, sess.user_id, mxc_uri) {
+                .Ok(_) => {
+                    if crimson.media.decode_media_bytes(mxc_uri, raw_copy.view_of()) is .Some(asset) {
+                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
+                    }
+                    emit_event(ev_sink, wake_tx, .ProfileUpdated {
+                        display_name: .None
+                        avatar_url: .Some(move mxc_uri)
+                        session_gen: st.active_session_gen
+                    })
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .ProfileErr {
+                    message: "Set avatar failed: ${err}"
+                    session_gen: st.active_session_gen
+                })
+            }
+        }
+
+        .ClearAvatar => {
+            let .Some(sess) = st.session.clone() else {
+                emit_event(ev_sink, wake_tx, .ProfileErr {
+                    message: "Not signed in", session_gen: st.active_session_gen,
+                })
+                return
+            }
+            let cfg = make_client_cfg(sess, 12_000u64)
+            match try matrix.api.set_avatar_url(cfg, sess.user_id, "") {
+                .Ok(_) => emit_event(ev_sink, wake_tx, .ProfileUpdated {
+                    display_name: .None
+                    avatar_url: .Some("")
+                    session_gen: st.active_session_gen
+                })
+                .Err(err) => emit_event(ev_sink, wake_tx, .ProfileErr {
+                    message: "Clear avatar failed: ${err}"
+                    session_gen: st.active_session_gen
+                })
+            }
+        }
+
+        .SaveIgnoredUsers { user_ids } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 12_000u64)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("ignored_users")
+            w.begin_object()
+            for uid in user_ids {
+                if !uid.is_empty() {
+                    w.key(uid)
+                    w.begin_object()
+                    w.end_object()
+                }
+            }
+            w.end_object()
+            w.end_object()
+            match try matrix.api.put_account_data(cfg, sess.user_id, "m.ignored_user_list", w.finish()) {
+                .Ok(_) => {
+                    let next_ign: Set<str> = Set.new()
+                    for uid in user_ids {
+                        if !uid.is_empty() { let _ = next_ign.insert(uid.clone()) }
+                    }
+                    st.store.ignored_users = move next_ign
+                    save_store_wal(mut st, ev_sink, wake_tx)
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
+                    message: "Save ignored users failed: ${err}", is_error: true,
+                })
+            }
+        }
+
+        .RotateRoomMegolmSession { room_id } => {
+            let .Some(sess) = st.session.clone() else { return }
+            if room_id.is_empty() { return }
+            if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
+                let _ = crypto.discard_outbound_session(room_id)
+                st.crypto = .Some(move crypto)
+            } else {
+                emit_event(ev_sink, wake_tx, .StatusToast {
+                    message: "E2EE crypto engine not initialized", is_error: true,
+                })
+                return
+            }
+            clear_shared_sessions_for_room(mut st, room_id)
+            match try ensure_room_keys_shared(mut st, sess, room_id) {
+                .Ok(_) => {
+                    let (sid, in_cnt, out_cnt) = if std.mem.replace(mut st.crypto, .None) is .Some(c) {
+                        let s_id = match c.outbound_sessions.get_view(room_id) {
+                            .Some(v) => v.session_id.clone()
+                            .None => ""
+                        }
+                        let ic = c.inbound_sessions.len()
+                        let oc = c.outbound_sessions.len()
+                        st.crypto = .Some(move c)
+                        (move s_id, ic, oc)
+                    } else {
+                        ("", 0u64, 0u64)
+                    }
+                    emit_event(ev_sink, wake_tx, .MegolmRotated {
+                        room_id: move room_id
+                        session_id: move sid
+                        megolm_inbound_count: in_cnt
+                        megolm_outbound_count: out_cnt
+                        session_gen: st.active_session_gen
+                    })
+                }
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
+                    message: "Megolm key rotation failed: ${err}", is_error: true,
+                })
             }
         }
 
@@ -1466,14 +1652,15 @@ priv fn run_sync_step_http(
             st.force_sync_now = false
             st.next_sync_allowed_ns = 0u64
 
-            let (dec_resp, megolm_count) = process_sync_e2ee(mut st, sess, move resp, ev_sink, wake_tx)
+            let (dec_resp, megolm_in, megolm_out) = process_sync_e2ee(mut st, sess, move resp, ev_sink, wake_tx)
             st.store.apply_sync(dec_resp)
             save_store_wal(mut st, ev_sink, wake_tx)
             st.has_initial_sync = true
             emit_event(ev_sink, wake_tx, .SyncOk {
                 sync: move dec_resp
                 is_initial: is_initial
-                megolm_session_count: megolm_count
+                megolm_session_count: megolm_in
+                megolm_outbound_count: megolm_out
                 session_gen: st.active_session_gen
             })
         }
