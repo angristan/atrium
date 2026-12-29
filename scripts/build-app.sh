@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_DIR="${ROOT_DIR}/Crimson.app"
+BIN_PATH="${APP_DIR}/Contents/MacOS/crimson"
+RES_DIR="${APP_DIR}/Contents/Resources"
+
+export PATH="$HOME/.blood/bin:$PATH"
+cd "$ROOT_DIR"
+
+echo "Building Crimson native Metal binary..."
+blood build -o "${ROOT_DIR}/crimson"
+
+echo "Assembling ${APP_DIR}..."
+rm -rf "$APP_DIR"
+mkdir -p "${APP_DIR}/Contents/MacOS" "$RES_DIR"
+cp "${ROOT_DIR}/crimson" "$BIN_PATH"
+chmod +x "$BIN_PATH"
+cp "${ROOT_DIR}/assets/Crimson.icns" "${RES_DIR}/Crimson.icns"
+
+cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Crimson</string>
+    <key>CFBundleExecutable</key>
+    <string>crimson</string>
+    <key>CFBundleIconFile</key>
+    <string>Crimson</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.crimson.matrix</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Crimson</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+touch "$APP_DIR"
+echo "Built ${APP_DIR}"
