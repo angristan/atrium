@@ -38,6 +38,7 @@ priv linear struct WorkerLaunch {
     cmd_ch: std.sync.Channel<crimson.WorkerCmd>
     ev_sink: std.sync.Sink<crimson.WorkerEvent>
     wake_tx: std.sync.Sink<u8>
+    done_sink: std.sync.Sink<u8>
 }
 
 /// Owned, non-blocking OS-thread Matrix worker handle.
@@ -47,6 +48,7 @@ priv linear struct WorkerLaunch {
 pub linear struct MatrixWorker {
     priv cmd_sink: std.sync.Sink<crimson.WorkerCmd>
     priv ev_ch: std.sync.Channel<crimson.WorkerEvent>
+    priv done_ch: std.sync.Channel<u8>
     priv wake_rx: std.os.Fd
     priv thread: std.sys.Thread<()>
     priv waker_thread: std.sys.Thread<()>
@@ -198,11 +200,15 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     let ev_sink = ev_ch.sink()
     let wake_ch = std.sync.Channel.unbounded<u8>()
     let wake_sink = wake_ch.sink()
+    let done_ch = std.sync.Channel.unbounded<u8>()
+    let done_sink = done_ch.sink()
 
     let pair_res = try std.sys.Unix.pair_nonblocking()
     let (wake_rx, wake_fd) = match move pair_res {
         .Ok((rx, tx)) => (move rx, move tx)
         .Err(err) => {
+            done_sink.release()
+            done_ch.release()
             wake_sink.release()
             wake_ch.release()
             cmd_sink.release()
@@ -221,6 +227,8 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         .Ok(t) => move t
         .Err(err) => {
             let WakerLaunch { wake_ch: wc, wake_fd: wf } = move err.arg
+            done_sink.release()
+            done_ch.release()
             wake_sink.release()
             wc.release()
             close_fd_quietly(move wf)
@@ -237,6 +245,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         cmd_ch: move cmd_ch
         ev_sink: move ev_sink
         wake_tx: move wake_sink
+        done_sink: move done_sink
     }
     let opts = std.sys.Thread.Options { name: .Some("crimson-matrix") }
     let thread = match std.sys.Thread.spawn(move launch, opts, { move arg =>
@@ -244,7 +253,9 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     }) {
         .Ok(t) => move t
         .Err(err) => {
-            let WorkerLaunch { cmd_ch: c, ev_sink: e, wake_tx: ws } = move err.arg
+            let WorkerLaunch { cmd_ch: c, ev_sink: e, wake_tx: ws, done_sink: ds } = move err.arg
+            ds.release()
+            done_ch.release()
             c.release()
             e.release()
             ws.close()
@@ -260,6 +271,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     MatrixWorker {
         cmd_sink: move cmd_sink
         ev_ch: move ev_ch
+        done_ch: move done_ch
         wake_rx: move wake_rx
         thread: move thread
         waker_thread: move waker_thread
@@ -297,14 +309,48 @@ pub fn MatrixWorker.drain_wake(w: MatrixWorker) needs { std.sys.Net } {
 
 /// Gracefully shuts down the background worker thread and releases all channels and descriptors.
 pub fn MatrixWorker.shutdown(move w: MatrixWorker) needs { std.sys.Net } {
-    let MatrixWorker { cmd_sink, ev_ch, wake_rx, thread, waker_thread } = move w
+    let MatrixWorker { cmd_sink, ev_ch, done_ch, wake_rx, thread, waker_thread } = move w
     let _ = cmd_sink.send(.Shutdown)
     cmd_sink.close()
     cmd_sink.release()
     let _ = std.sys.Thread.join(move thread)
     let _ = std.sys.Thread.join(move waker_thread)
     close_fd_quietly(move wake_rx)
+    done_ch.release()
     ev_ch.release()
+}
+
+/// Bounded shutdown for interactive desktop app exit: waits up to `max_wait_ms` for the
+/// background thread to exit cleanly, then terminates the process immediately so Cmd+Q never
+/// hangs behind an in-flight `/sync` or media download socket.
+pub fn MatrixWorker.shutdown_for_app_exit(
+    move w: MatrixWorker,
+    max_wait_ms: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let MatrixWorker { cmd_sink, ev_ch, done_ch, wake_rx, thread, waker_thread } = move w
+    let _ = cmd_sink.send(.Shutdown)
+    cmd_sink.close()
+    cmd_sink.release()
+    close_fd_quietly(move wake_rx)
+    ev_ch.release()
+
+    let exited = false
+    let waited: u64 = 0u64
+    let step_ms: u64 = 10u64
+    while waited < max_wait_ms {
+        if done_ch.try_recv().is_ok() || done_ch.is_closed() {
+            exited = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(step_ms.to_i64()))
+        waited += step_ms
+    }
+    if !exited {
+        std.sys.Process.exit(0u8)
+    }
+    let _ = std.sys.Thread.join(move thread)
+    let _ = std.sys.Thread.join(move waker_thread)
+    done_ch.release()
 }
 
 // ---------------------------------------------------------------------------
@@ -3228,6 +3274,8 @@ priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
         wake_tx.release()
     }
     while (try job_ch.recv()) is .Ok(job) {
+        // Drop remaining buffered media downloads immediately when shutdown closes the pool.
+        if job_ch.is_closed() { break }
         if job.allow_local_http {
             provide {
                 http.LiteralLookup,
@@ -3280,7 +3328,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
-    let WorkerLaunch { cmd_ch, ev_sink, wake_tx } = move launch
+    let WorkerLaunch { cmd_ch, ev_sink, wake_tx, done_sink } = move launch
 
     // Spawn 6 parallel media worker threads so custom emoji packs, avatars, and encrypted
     // images load concurrently without ever waiting on the 2.5s /sync long-poll.
@@ -3363,4 +3411,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     ev_sink.release()
     wake_tx.close()
     wake_tx.release()
+    let _ = done_sink.send(1u8)
+    done_sink.close()
+    done_sink.release()
 }
