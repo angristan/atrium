@@ -1602,6 +1602,7 @@ priv fn build_message_content_json(
     formatted_body: str,
     mode: crimson.ComposerMode,
     thread_root_id: str = "",
+    thread_reply_to: str = "",
 ) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -1649,14 +1650,16 @@ priv fn build_message_content_json(
                 w.field_str("formatted_body", formatted_body)
             }
             if !thread_root_id.is_empty() {
+                let is_fallback = thread_reply_to.is_empty()
+                let reply_target = if is_fallback { thread_root_id } else { thread_reply_to }
                 w.key("m.relates_to")
                 w.begin_object()
                 w.field_str("rel_type", "m.thread")
                 w.field_str("event_id", thread_root_id)
-                w.field_bool("is_falling_back", true)
+                w.field_bool("is_falling_back", is_fallback)
                 w.key("m.in_reply_to")
                 w.begin_object()
-                w.field_str("event_id", thread_root_id)
+                w.field_str("event_id", reply_target)
                 w.end_object()
                 w.end_object()
             }
@@ -1969,14 +1972,14 @@ priv fn handle_cmd_http(
             }
         }
 
-        .SendThreadReply { room_id, txn_id, root_event_id, body, formatted_body, encrypted } => {
+        .SendThreadReply { room_id, txn_id, root_event_id, reply_to_event_id, body, formatted_body, encrypted } => {
             let .Some(sess) = st.session.clone() else {
                 emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in" })
                 return
             }
 
             if encrypted {
-                let content_json = build_message_content_json(body, formatted_body, .Normal, root_event_id)
+                let content_json = build_message_content_json(body, formatted_body, .Normal, root_event_id, reply_to_event_id)
                 send_encrypted_room_event(mut st, ev_sink, wake_tx, sess, move EncryptedRoomPayload {
                     room_id: move room_id
                     txn_id: move txn_id
@@ -1988,7 +1991,9 @@ priv fn handle_cmd_http(
             }
 
             let cfg = make_client_cfg(sess, 15_000u64)
-            match try matrix.api.send_thread_reply(cfg, room_id, txn_id, root_event_id, root_event_id, body, formatted_body, true) {
+            let is_fallback = reply_to_event_id.is_empty()
+            let target_id = if is_fallback { root_event_id.clone() } else { reply_to_event_id }
+            match try matrix.api.send_thread_reply(cfg, room_id, txn_id, root_event_id, target_id, body, formatted_body, is_fallback) {
                 .Ok(ev_id) => {
                     emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id })
                     st.force_sync_now = true
@@ -2204,6 +2209,13 @@ priv fn handle_cmd_http(
             match try matrix.api.send_read_receipt(cfg, room_id, event_id, rtype, thread_id) {
                 .Ok(_) => {}
                 .Err(_) => {}
+            }
+            // For main-timeline reads, also advance m.fully_read so other clients clear the room unread state.
+            if thread_id.is_empty() || thread_id == "main" {
+                match try matrix.api.set_read_marker(cfg, room_id, event_id, "", "") {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
             }
         }
 
@@ -2513,6 +2525,78 @@ priv fn handle_cmd_http(
                         session_gen: session_gen
                     })
                 }
+            }
+        }
+
+        .LoadThreadReplies { room_id, root_event_id, session_gen } => {
+            if session_gen != st.active_session_gen || room_id.is_empty() || root_event_id.is_empty() { return }
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 15_000u64)
+            if (try matrix.api.get_relations(cfg, room_id, root_event_id, "m.thread", "", "", 50u64)) is .Ok(page) {
+                if !page.chunk.is_empty() {
+                    let dec_evs: Vec<matrix.types.TimelineEvent> = if st.crypto is .Some {
+                        if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
+                            let out: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(page.chunk.len())
+                            for ev in move page.chunk {
+                                out.push(decrypt_timeline_event(mut crypto, room_id, move ev))
+                            }
+                            st.crypto = .Some(move crypto)
+                            move out
+                        } else { move page.chunk }
+                    } else { move page.chunk }
+                    let added = st.store.merge_room_events(room_id, dec_evs.view_of())
+                    if added > 0u64 {
+                        save_store_wal(mut st, ev_sink, wake_tx)
+                        emit_event(ev_sink, wake_tx, .ThreadRepliesLoaded {
+                            room_id: move room_id
+                            root_event_id: move root_event_id
+                            store: st.store.clone()
+                            session_gen: session_gen
+                        })
+                    }
+                }
+            }
+        }
+
+        .DownloadAndOpenFile { mxc_url, filename, encrypted_file } => {
+            let .Some(sess) = st.session.clone() else { return }
+            let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
+                emit_event(ev_sink, wake_tx, .StatusToast { message: "Invalid media URL", is_error: true })
+                return
+            }
+            let cfg = make_client_cfg(sess, 30_000u64)
+            let raw = match try matrix.api.download_media(cfg, mxc.server, mxc.media_id) {
+                .Ok(b) => move b
+                .Err(err) => {
+                    emit_event(ev_sink, wake_tx, .StatusToast { message: "Download failed: ${err}", is_error: true })
+                    return
+                }
+            }
+            let plain = match encrypted_file {
+                .Some(ef) => match try matrix.crypto.decrypt_attachment(raw.view_of(), ef) {
+                    .Ok(p) => move p
+                    .Err(err) => {
+                        emit_event(ev_sink, wake_tx, .StatusToast { message: "Could not decrypt file: ${err}", is_error: true })
+                        return
+                    }
+                }
+                .None => move raw
+            }
+            let safe_name = sanitize_attachment_filename(filename, mxc.media_id)
+            let base_dir = if !st.db_path.is_empty() {
+                let pdir = media_cache_dir_for_db(st.db_path)
+                if !pdir.is_empty() { "${pdir}-files" } else { "/tmp/crimson-attachments" }
+            } else {
+                "/tmp/crimson-attachments"
+            }
+            match try std.sys.Fs.make_dir_all(base_dir) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            let out_path = "${base_dir}/${safe_name}"
+            match try std.sys.Fs.write_atomic(out_path, plain.view_of()) {
+                .Ok(_) => emit_event(ev_sink, wake_tx, .FileReadyToOpen { path: move out_path, filename: move filename })
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Could not save file: ${err}", is_error: true })
             }
         }
 
@@ -2860,6 +2944,29 @@ priv fn drain_priority_cmds(
     for cmd in move urgent {
         dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
         if st.should_stop { break }
+    }
+}
+
+priv fn sanitize_attachment_filename(raw: str, fallback_id: str) -> str {
+    let base = crimson.overlays.file_basename(raw).trim().clone()
+    let out = std.bytes.Bytes.with_capacity(base.len() + 16u64)
+    for i in 0u64..base.len() {
+        let b = base.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 46u8 || b == 95u8 || b == 32u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    let clean = std.text.from_utf8_lossy(out.view_of()).trim().clone()
+    if clean.is_empty() || clean == "." || clean == ".." {
+        if !fallback_id.is_empty() { "attachment-${fallback_id}" } else { "attachment.bin" }
+    } else {
+        move clean
     }
 }
 

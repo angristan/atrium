@@ -954,10 +954,14 @@ priv fn draw_header_tab_btn(
 // Scrollable Message Timeline (Pagination + Grouping + Unread + Receipts + Carry)
 // ============================================================================
 
-priv fn build_receipts_by_event(
+/// Maps each visible message's `event_id` to the users whose latest read receipt lands on it.
+/// Pass `thread_scope = ""` (or `"main"`) for the main room timeline, or `thread_scope = "$root"`
+/// for an MSC3771 thread timeline.
+pub fn build_receipts_by_event(
     s: crimson.AppState,
     room_id: str,
     visible_msgs: [matrix.types.AggregatedMessage],
+    thread_scope: str = "",
 ) -> Map<str, Vec<str>> {
     let by_event: Map<str, Vec<str>> = Map.new()
     let .Some(rmap) = s.store.receipts.get_view_str(room_id) else { return by_event }
@@ -988,12 +992,20 @@ priv fn build_receipts_by_event(
         }
     }
 
-    // Pick each other user's latest main-timeline read receipt (unthreaded `""` or MSC3771 `"main"`).
+    let is_thread = !thread_scope.is_empty() && thread_scope != "main"
     let best_per_user: Map<str, (u64, i64, str)> = Map.new()
     for entry in rmap.values_view() {
         if entry.event_id.is_empty() || entry.user_id.is_empty() { continue }
         if entry.user_id == s.store.me_user_id { continue }
-        if !entry.thread_id.is_empty() && entry.thread_id != "main" { continue }
+        if entry.receipt_type == "m.read.private" { continue }
+
+        if is_thread {
+            let matches_thread = entry.thread_id == thread_scope
+                || (entry.thread_id.is_empty() && visible_ids.contains(entry.event_id))
+            if !matches_thread { continue }
+        } else {
+            if !entry.thread_id.is_empty() && entry.thread_id != "main" { continue }
+        }
 
         let target_id = if visible_ids.contains(entry.event_id) {
             entry.event_id.clone()
@@ -1559,11 +1571,12 @@ priv fn draw_message_row(
     }
 }
 
-priv fn draw_read_receipts_row(
+pub fn draw_read_receipts_row(
     s: crimson.AppState,
     pal: crimson.theme.Palette,
     readers: [str],
     mut v: ui.View<crimson.Msg>,
+    left_pad: f32 = 46.0,
 ) {
     let shown = if readers.len() > 5u64 { 5u64 } else { readers.len() }
     let extra = if readers.len() > 5u64 { readers.len() - 5u64 } else { 0u64 }
@@ -1581,7 +1594,7 @@ priv fn draw_read_receipts_row(
         justify: .End
         align: .Center
         gap: 3.0
-        pad: ui.Insets { left: 46.0, right: 4.0, top: 0.0, bottom: 0.0 }
+        pad: ui.Insets { left: left_pad, right: 4.0, top: 0.0, bottom: 0.0 }
     }) { mut v =>
         for r_ix in 0u64..shown {
             let uid = readers[r_ix]
@@ -1808,13 +1821,26 @@ priv fn draw_file_attachment(
     ev: matrix.types.TimelineEvent,
     mut v: ui.View<crimson.Msg>,
 ) {
-    let card_st = v.style(ui.Style {
-        bg: .Some(pal.bg_card)
-        border: .Some(pal.border_subtle)
-        border_w: 0.5
-        radius: 10.0
-        squircle: true
-    })
+    let can_open = !s.demo_mode && !ev.media_url.is_empty() && ev.media_url.starts_with("mxc://")
+    let card_st = if can_open {
+        v.style(ui.Style {
+            bg: .Some(pal.bg_card)
+            hover_bg: .Some(pal.bg_hover)
+            pressed_bg: .Some(pal.bg_active)
+            border: .Some(pal.border_subtle)
+            border_w: 0.5
+            radius: 10.0
+            squircle: true
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.bg_card)
+            border: .Some(pal.border_subtle)
+            border_w: 0.5
+            radius: 10.0
+            squircle: true
+        })
+    }
     let name_st = crimson.theme.text_style(
         mut v,
         pal.ink_primary,
@@ -1859,10 +1885,20 @@ priv fn draw_file_attachment(
         gap: 9.0
         align: .Center
     }) { mut v =>
+        if can_open {
+            v.on_click(crimson.Msg.OpenFileAttachment {
+                mxc_url: ev.media_url.clone()
+                filename: fname.clone()
+                encrypted_file: ev.encrypted_file.clone()
+            })
+        }
         crimson.theme.sf_icon(mut v, "fc-ico", sym, 18.0, 16.0, pal.accent, false)
         v.col("fc-meta", ui.Box { w: .Hug, h: .Hug, gap: 1.5 }) { mut v =>
             v.text("fc-name", crimson.theme.truncate_ellipsis(fname, 56u64), name_st)
             v.text("fc-mime", subtitle, meta_st)
+        }
+        if can_open {
+            crimson.theme.sf_icon(mut v, "fc-dl", "arrow.down.circle", 15.0, 13.5, pal.ink_muted, false)
         }
     }
 }
@@ -2940,12 +2976,49 @@ pub fn draw_reactions_bar(
     }
 }
 
+/// Returns true when the given thread has replies from other users newer than our own
+/// MSC3771 threaded read receipt (`thread_id == root_event_id`).
+pub fn thread_has_unread(s: crimson.AppState, room_id: str, root_event_id: str) -> bool {
+    if s.demo_mode || room_id.is_empty() || root_event_id.is_empty() { return false }
+    if s.active_room_id == room_id && s.drawer_tab is .Thread && s.active_thread_root_id == root_event_id {
+        return false
+    }
+    let items = s.store.thread_timeline(room_id, root_event_id)
+    let start_ix = if items.len() > 0u64 && items[0].event.event_id == root_event_id { 1u64 } else { 0u64 }
+    if items.len() <= start_ix { return false }
+
+    // Find the latest non-self reply in the thread.
+    let latest_other_ix: Option<u64> = .None
+    let k = items.len()
+    while k > start_ix {
+        k -= 1u64
+        let ev = items[k].event
+        if !ev.is_local_echo && ev.sender != s.store.me_user_id {
+            latest_other_ix = .Some(k)
+            break
+        }
+    }
+    let .Some(target_ix) = latest_other_ix else { return false }
+    let target_ts = items[target_ix].event.origin_server_ts
+
+    // Check our own threaded receipt (m.read or m.read.private) for this thread.
+    if s.store.receipt_for(room_id, s.store.me_user_id, root_event_id) is .Some(rc) {
+        if rc.event_id == items[target_ix].event.event_id { return false }
+        for idx in target_ix..items.len() {
+            if items[idx].event.event_id == rc.event_id { return false }
+        }
+        if rc.ts > 0i64 && target_ts > 0i64 && rc.ts >= target_ts { return false }
+    }
+    true
+}
+
 priv fn draw_thread_chip(
     s: crimson.AppState,
     mut v: ui.View<crimson.Msg>,
     th: matrix.types.ThreadSummary,
     pal: crimson.theme.Palette,
 ) {
+    let unread = thread_has_unread(s, s.active_room_id, th.root_event_id)
     // Collect up to 3 unique thread reply participants for mini avatar previews.
     let participants: Vec<(str, str, str)> = [] // (user_id, display_name, avatar_url)
     let seen: Set<str> = Set.new()
@@ -3001,6 +3074,10 @@ priv fn draw_thread_chip(
                 crimson.theme.sf_icon(mut v, "th-ico", "bubble.left.and.text.bubble.right", 15.0, 13.0, accent_fg, false)
             }
             v.text("th-cnt", "${th.reply_count} ${noun}", cnt_st)
+            if unread {
+                let dot_st = v.style(ui.Style { bg: .Some(pal.accent), radius: 3.5 })
+                v.rect("th-unread-dot", ui.Box { style: dot_st, w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
+            }
             if !th.latest_sender.is_empty() {
                 v.text("th-who", "Last reply from ${th.latest_sender}", latest_st)
             }

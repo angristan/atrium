@@ -277,12 +277,36 @@ priv fn emit_latest_read_receipt(mut s: AppState, room_id: str) {
     let latest = latest_ev.event_id.clone()
     if !latest.is_empty() && !latest_ev.is_local_echo {
         let rtype = if s.private_read_receipts { "m.read.private" } else { "m.read" }
+        s.store.record_receipt(room_id, latest, s.store.me_user_id, rtype, "main", s.wall_time_ms)
         s.pending_worker_cmds.push(.SendReadReceipt {
             room_id: room_id.clone()
             event_id: move latest
             receipt_type: rtype
-            thread_id: ""
+            thread_id: "main"
         })
+    }
+}
+
+priv fn emit_latest_thread_read_receipt(mut s: AppState, room_id: str, root_event_id: str) {
+    if s.demo_mode || !s.send_read_receipts || room_id.is_empty() || root_event_id.is_empty() { return }
+    let items = s.store.thread_timeline(room_id, root_event_id)
+    if items.is_empty() { return }
+    let k = items.len()
+    while k > 0u64 {
+        k -= 1u64
+        let ev = items[k].event
+        if !ev.event_id.is_empty() && !ev.is_local_echo {
+            let rtype = if s.private_read_receipts { "m.read.private" } else { "m.read" }
+            s.store.record_receipt(room_id, ev.event_id, s.store.me_user_id, rtype, root_event_id, s.wall_time_ms)
+            bump_store_rev(mut s)
+            s.pending_worker_cmds.push(.SendReadReceipt {
+                room_id: room_id.clone()
+                event_id: ev.event_id.clone()
+                receipt_type: rtype
+                thread_id: root_event_id.clone()
+            })
+            return
+        }
     }
 }
 
@@ -858,6 +882,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.fetched_reply_previews = Map.new()
             s.requested_reply_events = Set.new()
             s.loaded_members_rooms = Set.new()
+            s.loaded_threads = Set.new()
+            s.thread_reply_to = .None
             s.pending_uploads = []
             s.unlock_banner_dismissed = false
             s.prefs_dirty = true
@@ -1312,6 +1338,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .OpenThread(root_id) => {
             save_active_thread_draft(mut s)
             s.active_thread_root_id = root_id.clone()
+            s.thread_reply_to = .None
             s.thread_draft = if !root_id.is_empty() && !s.active_room_id.is_empty() {
                 s.thread_drafts.lookup(thread_draft_key(s.active_room_id, root_id)) ?? ""
             } else {
@@ -1322,12 +1349,53 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             crimson.theme.trigger_drawer(mut s, true, now)
             if !root_id.is_empty() {
                 s.pending_focus = .ThreadComposer
+                s.pending_thread_scroll_bottom = true
+                emit_latest_thread_read_receipt(mut s, s.active_room_id.clone(), root_id)
+                if !s.demo_mode && !s.active_room_id.is_empty() {
+                    let tkey = "${s.active_room_id}|${root_id}"
+                    if !s.loaded_threads.contains(tkey) {
+                        let _ = s.loaded_threads.insert(move tkey)
+                        s.pending_worker_cmds.push(.LoadThreadReplies {
+                            room_id: s.active_room_id.clone()
+                            root_event_id: root_id.clone()
+                            session_gen: s.session_gen
+                        })
+                    }
+                }
                 queue_unseen_media_downloads(mut s)
             }
         }
         .SetThreadDraft(text) => {
             s.thread_draft = move text
             save_active_thread_draft(mut s)
+        }
+        .StartThreadReplyTo { event_id, sender, preview } => {
+            s.thread_reply_to = .Some((move event_id, move sender, move preview))
+            s.pending_focus = .ThreadComposer
+        }
+        .ClearThreadReplyTo => {
+            s.thread_reply_to = .None
+            s.pending_focus = .ThreadComposer
+        }
+        .OpenThreadEmojiPicker => {
+            s.picker_target = .ThreadComposer
+            s.picker_open = true
+            s.picker_has_anchor = false
+            s.picker_query = ""
+            s.picker_selected_ix = 0u64
+            s.pending_focus = .PickerSearch
+            queue_unseen_media_downloads(mut s)
+            crimson.theme.trigger_picker(mut s, true, now)
+        }
+        .OpenFileAttachment { mxc_url, filename, encrypted_file } => {
+            if !s.demo_mode && !mxc_url.is_empty() {
+                s.push_toast("Downloading ${filename}…", false, now)
+                s.pending_worker_cmds.push(.DownloadAndOpenFile {
+                    mxc_url: move mxc_url
+                    filename: move filename
+                    encrypted_file: move encrypted_file
+                })
+            }
         }
         .SendThreadDraft => {
             let raw = s.thread_draft.trim().clone()
@@ -1338,6 +1406,12 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 let txn_id = s.alloc_txn_id()
                 let rid = s.active_room_id.clone()
                 let root_id = s.active_thread_root_id.clone()
+                let reply_target = match std.mem.replace(mut s.thread_reply_to, .None) {
+                    .Some((tid, _, _)) => move tid
+                    .None => ""
+                }
+                let is_fallback = reply_target.is_empty()
+                let in_reply_to = if is_fallback { root_id.clone() } else { reply_target.clone() }
                 let is_enc = room_is_encrypted(s, rid)
                 let ev = matrix.types.TimelineEvent {
                     event_id: "$$thr_${txn_id}"
@@ -1349,19 +1423,30 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     msgtype: .Text
                     body: composed.body.clone()
                     formatted_body: html.clone()
-                    relation: matrix.types.EventRelation { kind: .Thread, event_id: root_id.clone(), is_falling_back: true, reply_to_event_id: root_id.clone() }
+                    relation: matrix.types.EventRelation {
+                        kind: .Thread
+                        event_id: root_id.clone()
+                        is_falling_back: is_fallback
+                        reply_to_event_id: in_reply_to
+                    }
                     is_encrypted: is_enc
                     is_local_echo: !s.demo_mode
                 }
                 if !s.demo_mode {
                     s.pending_worker_cmds.push(.SendThreadReply {
-                        room_id: rid.clone(), txn_id: move txn_id, root_event_id: root_id.clone(),
-                        body: composed.body, formatted_body: move html, encrypted: is_enc,
+                        room_id: rid.clone()
+                        txn_id: move txn_id
+                        root_event_id: root_id.clone()
+                        reply_to_event_id: move reply_target
+                        body: composed.body
+                        formatted_body: move html
+                        encrypted: is_enc
                     })
                 }
                 append_local_event(mut s, rid.clone(), move ev)
                 s.thread_draft = ""
                 let _ = s.thread_drafts.remove(thread_draft_key(rid, root_id))
+                s.pending_thread_scroll_bottom = true
                 s.pending_focus = .ThreadComposer
             }
         }
@@ -1511,6 +1596,11 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     s.draft.push(emoji)
                     refresh_shortcode_autocomplete(mut s)
                 }
+                .ThreadComposer => {
+                    s.thread_draft.push(emoji)
+                    save_active_thread_draft(mut s)
+                    s.pending_focus = .ThreadComposer
+                }
                 .Reaction { event_id } => {
                     return handle_msg(mut s, .ToggleReaction { event_id, key: move emoji }, move cmds)
                 }
@@ -1530,6 +1620,12 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     if !s.draft.is_empty() && !s.draft.ends_with(" ") { s.draft.push(" ") }
                     s.draft.push(":${emote.shortcode}: ")
                     refresh_shortcode_autocomplete(mut s)
+                }
+                .ThreadComposer => {
+                    if !s.thread_draft.is_empty() && !s.thread_draft.ends_with(" ") { s.thread_draft.push(" ") }
+                    s.thread_draft.push(":${emote.shortcode}: ")
+                    save_active_thread_draft(mut s)
+                    s.pending_focus = .ThreadComposer
                 }
                 .Reaction { event_id } => {
                     return handle_msg(mut s, .ToggleReaction { event_id, key: emote.url }, move cmds)
@@ -2115,6 +2211,8 @@ fn apply_worker_event(
             s.is_syncing = true
             s.has_initial_sync = false
             s.loaded_members_rooms = Set.new()
+            s.loaded_threads = Set.new()
+            s.thread_reply_to = .None
             s.backup_checked = false
             s.backup_available = false
             s.backup_version = ""
@@ -2185,10 +2283,19 @@ fn apply_worker_event(
         .SyncOk { sync, is_initial, megolm_session_count, megolm_outbound_count, session_gen } => {
             if session_gen != s.session_gen { return move eff }
             let active_had_new = false
+            let active_thread_had_new = false
             if !is_initial {
                 for jr in sync.joined_rooms {
                     if jr.room_id == s.active_room_id {
                         if !jr.timeline_events.is_empty() { active_had_new = true }
+                        if (s.drawer_tab is .Thread) && !s.active_thread_root_id.is_empty() {
+                            for tev in jr.timeline_events {
+                                if tev.relation.kind == .Thread && tev.relation.event_id == s.active_thread_root_id {
+                                    active_thread_had_new = true
+                                    break
+                                }
+                            }
+                        }
                         continue
                     }
                     if s.desktop_notifications {
@@ -2198,7 +2305,9 @@ fn apply_worker_event(
                         }
                         for tev in jr.timeline_events {
                             if tev.sender != s.store.me_user_id && !tev.body.is_empty() {
-                                eff.notifications.push((room_label.clone(), tev.sender.clone(), tev.body.clone(), jr.room_id.clone()))
+                                let (dn, _) = find_member_profile(s, tev.sender)
+                                let sender_lbl = if !dn.is_empty() { move dn } else { tev.sender.clone() }
+                                eff.notifications.push((room_label.clone(), move sender_lbl, tev.body.clone(), jr.room_id.clone()))
                             }
                         }
                     }
@@ -2221,6 +2330,14 @@ fn apply_worker_event(
                 }
             } else if active_had_new && s.timeline_stick_bottom {
                 s.pending_scroll_bottom = true
+                if !is_initial {
+                    clear_room_unread(mut s, s.active_room_id.clone())
+                    emit_latest_read_receipt(mut s, s.active_room_id.clone())
+                }
+            }
+            if active_thread_had_new && !s.active_room_id.is_empty() && !s.active_thread_root_id.is_empty() {
+                s.pending_thread_scroll_bottom = true
+                emit_latest_thread_read_receipt(mut s, s.active_room_id.clone(), s.active_thread_root_id.clone())
             }
             s.megolm_inbound_count = megolm_session_count
             s.megolm_outbound_count = megolm_outbound_count
@@ -2254,6 +2371,20 @@ fn apply_worker_event(
             s.store = move store
             bump_store_rev(mut s)
             eff.queue_media = true
+        }
+        .ThreadRepliesLoaded { room_id, root_event_id, store, session_gen } => {
+            if session_gen != s.session_gen { return move eff }
+            s.store = move store
+            bump_store_rev(mut s)
+            eff.queue_media = true
+            if s.active_room_id == room_id && s.active_thread_root_id == root_event_id && (s.drawer_tab is .Thread) {
+                s.pending_thread_scroll_bottom = true
+                emit_latest_thread_read_receipt(mut s, room_id, root_event_id)
+            }
+        }
+        .FileReadyToOpen { path, filename } => {
+            s.pending_open_file = .Some(move path)
+            s.push_toast("Opening ${filename}", false, now_ns)
         }
         .ProfileUpdated { display_name, avatar_url, session_gen } => {
             if session_gen != s.session_gen { return move eff }
