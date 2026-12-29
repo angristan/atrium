@@ -71,6 +71,9 @@ priv struct WorkerState {
     pub unwedged_olm_peers: Set<str> = Set.new()
     pub deferred_media: Vec<crimson.WorkerCmd> = []
     pub deferred_media_head: u64 = 0u64
+    /// Maps `"${room_id}|${target_event_id}|${norm_key}"` -> confirmed server reaction event ID
+    /// so rapid add-then-remove toggles always redact the canonical server event ID.
+    pub sent_reaction_ids: Map<str, str> = Map.new()
     pub txn_seq: u64 = 1u64
     pub should_stop: bool = false
 }
@@ -1861,6 +1864,7 @@ priv fn activate_session_http(
     st.peer_keys = Map.new()
     st.shared_sessions = Map.new()
     st.unwedged_olm_peers = Set.new()
+    st.sent_reaction_ids = Map.new()
     st.deferred_media.clear()
     st.deferred_media_head = 0u64
 
@@ -2029,17 +2033,70 @@ priv fn handle_cmd_http(
         .ToggleReaction { room_id, txn_id, event_id, key, remove_event_id } => {
             let .Some(sess) = st.session.clone() else { return }
             let cfg = make_client_cfg(sess, 12_000u64)
-            let res = if !remove_event_id.is_empty() {
-                try matrix.api.redact_event(cfg, room_id, remove_event_id, txn_id, "")
+            let cache_key = "${room_id}|${event_id}|${crimson.normalize_reaction_key(key)}"
+
+            // Resolve synthetic local-echo IDs (`$react_...`) to the confirmed server reaction ID.
+            let target_remove = if remove_event_id.starts_with("$$react_") {
+                match st.sent_reaction_ids.get_view_str(cache_key) {
+                    .Some(real_id) => real_id.to_owned()
+                    .None => find_my_reaction_on_server(cfg, sess.user_id, room_id, event_id, key)
+                }
             } else {
-                try crimson.overlays.live_send_reaction(sess, room_id, txn_id, event_id, key)
+                remove_event_id.clone()
             }
-            match move res {
+
+            if !target_remove.is_empty() {
+                match try matrix.api.redact_event(cfg, room_id, target_remove, txn_id, "") {
+                    .Ok(ev_id) => {
+                        let _ = st.sent_reaction_ids.remove(cache_key)
+                        emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id })
+                        st.force_sync_now = true
+                    }
+                    .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Reaction removal failed: ${err}", is_error: true })
+                }
+                return
+            }
+
+            match try crimson.overlays.live_send_reaction(sess, room_id, txn_id, event_id, key) {
                 .Ok(ev_id) => {
+                    st.sent_reaction_ids.insert(cache_key, ev_id.clone())
                     emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id })
                     st.force_sync_now = true
                 }
-                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Reaction failed: ${err}", is_error: true })
+                .Err(err) => {
+                    // If the homeserver says we already reacted (e.g. reaction outside our local
+                    // timeline window), look up our reaction via /relations and redact it cleanly.
+                    let is_dup = match err {
+                        .Http { errcode, .. } => errcode == "M_DUPLICATE_ANNOTATION"
+                        _ => false
+                    }
+                    if is_dup {
+                        let srv_id = match st.sent_reaction_ids.get_view_str(cache_key) {
+                            .Some(cached) => cached.to_owned()
+                            .None => find_my_reaction_on_server(cfg, sess.user_id, room_id, event_id, key)
+                        }
+                        if !srv_id.is_empty() {
+                            match try matrix.api.redact_event(cfg, room_id, srv_id, "${txn_id}-unreact", "") {
+                                .Ok(red_id) => {
+                                    let _ = st.sent_reaction_ids.remove(cache_key)
+                                    emit_event(ev_sink, wake_tx, .ReactionFallbackRedacted {
+                                        room_id: move room_id
+                                        txn_id: move txn_id
+                                        reacted_event_id: move srv_id
+                                        redaction_event_id: move red_id
+                                    })
+                                    st.force_sync_now = true
+                                    return
+                                }
+                                .Err(rerr) => {
+                                    emit_event(ev_sink, wake_tx, .StatusToast { message: "Reaction removal failed: ${rerr}", is_error: true })
+                                    return
+                                }
+                            }
+                        }
+                    }
+                    emit_event(ev_sink, wake_tx, .StatusToast { message: "Reaction failed: ${err}", is_error: true })
+                }
             }
         }
 
@@ -2945,6 +3002,38 @@ priv fn drain_priority_cmds(
         dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
         if st.should_stop { break }
     }
+}
+
+priv fn find_my_reaction_on_server(
+    cfg: matrix.api.ClientConfig,
+    me_user_id: str,
+    room_id: str,
+    target_event_id: str,
+    key: str,
+) -> str needs { http.Client } {
+    if me_user_id.is_empty() || room_id.is_empty() || target_event_id.is_empty() {
+        return ""
+    }
+    let from = ""
+    // Paginate up to 5 pages of /relations (500 annotations) to locate our own matching reaction.
+    for _ in 0u64..5u64 {
+        let .Ok(page) = (try matrix.api.get_relations(cfg, room_id, target_event_id, "m.annotation", "m.reaction", from, 100u64)) else {
+            return ""
+        }
+        for ev in page.chunk {
+            if ev.sender == me_user_id
+                && !ev.event_id.is_empty()
+                && crimson.reaction_keys_match(ev.relation.key, key)
+            {
+                return ev.event_id.clone()
+            }
+        }
+        if page.next_batch.is_empty() || page.next_batch == from {
+            break
+        }
+        from = page.next_batch.clone()
+    }
+    ""
 }
 
 priv fn sanitize_attachment_filename(raw: str, fallback_id: str) -> str {

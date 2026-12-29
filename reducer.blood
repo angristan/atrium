@@ -410,6 +410,45 @@ priv fn space_pill_target_y(s: AppState) -> f32 {
     56.0
 }
 
+/// Finds the current user's active (non-redacted) `m.reaction` event ID for `(room_id, target_event_id, key)`
+/// across the full raw room timeline, including main-timeline messages, thread roots, and thread replies.
+/// Prefers a confirmed server event ID over a pending local echo.
+priv fn find_my_reaction_event_id(
+    store: matrix.store.MatrixStore,
+    room_id: str,
+    target_event_id: str,
+    key: str,
+) -> str {
+    if room_id.is_empty() || target_event_id.is_empty() || key.is_empty() || store.me_user_id.is_empty() {
+        return ""
+    }
+    let .Some(evs) = store.timelines.get_view_str(room_id) else { return "" }
+    let redacted: Set<str> = Set.new()
+    for ev in evs {
+        if ev.event_type == "m.room.redaction" && !ev.redacts.is_empty() {
+            let _ = redacted.insert(ev.redacts.clone())
+        }
+    }
+    let fallback_echo = ""
+    let i = evs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let ev = evs[i]
+        if ev.event_type != "m.reaction" { continue }
+        if ev.sender != store.me_user_id { continue }
+        if ev.relation.kind != .Annotation || ev.relation.event_id != target_event_id { continue }
+        if ev.event_id.is_empty() || redacted.contains(ev.event_id) { continue }
+        if !reaction_keys_match(ev.relation.key, key) { continue }
+        if !ev.is_local_echo && !ev.event_id.starts_with("$$react_") {
+            return ev.event_id.clone()
+        }
+        if fallback_echo.is_empty() {
+            fallback_echo = ev.event_id.clone()
+        }
+    }
+    move fallback_echo
+}
+
 priv fn append_local_event(mut s: AppState, room_id: str, move ev: matrix.types.TimelineEvent) {
     if ev.is_local_echo {
         s.store.add_local_echo(move ev)
@@ -1168,7 +1207,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     sender: s.store.me_user_id.clone()
                     event_type: "m.room.redaction"
                     origin_server_ts: ts_ms
+                    txn_id: move txn_id
                     redacts: move target_id
+                    is_local_echo: !s.demo_mode
                 }
                 append_local_event(mut s, rid, move ev)
                 s.push_toast("Message deleted", false, now)
@@ -1176,16 +1217,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .ToggleReaction { event_id, key } => {
             if !s.active_room_id.is_empty() {
-                let msgs = s.store.aggregated_timeline(s.active_room_id)
-                let existing_id = ""
-                for m in msgs {
-                    if m.event.event_id == event_id {
-                        for r in m.reactions {
-                            if r.key == key && r.me_reacted { existing_id = r.my_event_id.clone(); break }
-                        }
-                        break
-                    }
-                }
+                let existing_id = find_my_reaction_event_id(s.store, s.active_room_id, event_id, key)
                 let txn_id = s.alloc_txn_id()
                 let rid = s.active_room_id.clone()
                 if !s.demo_mode {
@@ -1204,7 +1236,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                         sender: s.store.me_user_id.clone()
                         event_type: "m.room.redaction"
                         origin_server_ts: ts_ms
+                        txn_id: move txn_id
                         redacts: move existing_id
+                        is_local_echo: !s.demo_mode
                     }
                     append_local_event(mut s, rid, move red)
                 } else {
@@ -1214,7 +1248,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                         sender: s.store.me_user_id.clone()
                         event_type: "m.reaction"
                         origin_server_ts: ts_ms
+                        txn_id: move txn_id
                         relation: matrix.types.EventRelation { kind: .Annotation, event_id: event_id.clone(), key: key.clone() }
+                        is_local_echo: !s.demo_mode
                     }
                     append_local_event(mut s, rid, move react_ev)
                     crimson.theme.trigger_reaction_pop(mut s, "${event_id}|${key}", now)
@@ -2447,6 +2483,22 @@ fn apply_worker_event(
         }
         .SendConfirmed { room_id, txn_id, event_id } => {
             let _ = s.store.confirm_local_echo(room_id, txn_id, event_id)
+            bump_store_rev(mut s)
+        }
+        .ReactionFallbackRedacted { room_id, txn_id, reacted_event_id, redaction_event_id } => {
+            // Confirm the optimistic reaction echo to the server's pre-existing reaction ID, then
+            // record the confirmed redaction so the reaction disappears cleanly from the UI.
+            let _ = s.store.confirm_local_echo(room_id, txn_id, reacted_event_id)
+            let red = matrix.types.TimelineEvent {
+                event_id: move redaction_event_id
+                room_id: room_id.clone()
+                sender: s.store.me_user_id.clone()
+                event_type: "m.room.redaction"
+                origin_server_ts: effective_ts_ms(s)
+                redacts: move reacted_event_id
+            }
+            let red_list: Vec<matrix.types.TimelineEvent> = [move red]
+            let _ = s.store.merge_room_events(room_id, red_list.view_of())
             bump_store_rev(mut s)
         }
         .SendFailed { room_id, txn_id, error } => {
