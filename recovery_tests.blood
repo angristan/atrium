@@ -301,3 +301,89 @@ test "resolve_reply_quote falls back to fetched preview, legacy quote, or earlie
     assert sn2 == "Bob"
     assert bd2 == "did it ship?"
 }
+
+priv fn test_key_32(seed: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = seed ^ (i.to_u8() * 7u8)
+    }
+    out
+}
+
+test "Olm state persistence roundtrip preserves published OTKs, fallback keys, and live Olm sessions across restarts" {
+    provide { std.sys.Host } {
+        let alice_acc = matrix.crypto.OlmAccount.from_seeds("@alice:srv", "ALICE1", test_key_32(11u8), test_key_32(12u8))
+        let bob_acc = matrix.crypto.OlmAccount.from_seeds("@bob:srv", "BOB1", test_key_32(21u8), test_key_32(22u8))
+        let carol_acc = matrix.crypto.OlmAccount.from_seeds("@carol:srv", "CAROL1", test_key_32(31u8), test_key_32(32u8))
+
+        let otk1_sk = test_key_32(41u8)
+        let otk2_sk = test_key_32(42u8)
+        bob_acc.add_one_time_key("OTK1", otk1_sk)
+        bob_acc.add_one_time_key("OTK2", otk2_sk)
+        bob_acc.set_fallback_key("FB1", test_key_32(43u8))
+        bob_acc.next_otk_id = 500_000u64
+        bob_acc.mark_keys_as_published()
+
+        let bob_curve = bob_acc.curve25519_key_b64()
+        let bob_ed = bob_acc.ed25519_key_b64()
+        let otk1_pub = std.enc.base64_str(std.crypto.x25519_public(otk1_sk), .StandardNoPad)
+        let otk2_pub = std.enc.base64_str(std.crypto.x25519_public(otk2_sk), .StandardNoPad)
+
+        let alice = matrix.crypto.CryptoMachine.new(move alice_acc)
+        let bob = matrix.crypto.CryptoMachine.new(move bob_acc)
+        let carol = matrix.crypto.CryptoMachine.new(move carol_acc)
+
+        // 1. Alice sends PreKey m.room_key #1 before Bob restarts.
+        alice.create_outbound_olm_session(bob_curve, otk1_pub, test_key_32(51u8))?
+        let _ = alice.ensure_outbound_session("!r1:srv")?
+        let rk1 = alice.share_room_key_to_device("!r1:srv", "@bob:srv", bob_curve, bob_ed)?
+        assert bob.process_to_device_event(rk1)
+        assert bob.olm_session_count(alice.account.curve25519_key_b64()) == 1u64
+
+        // 2. Persist Bob's Olm state and restore into a brand-new CryptoMachine (simulated restart).
+        let json = crimson.worker.export_olm_state_json(bob)
+        let .Some(bob_restarted) = crimson.worker.import_olm_state_json(json, "@bob:srv", "BOB1") else {
+            assert false
+            return
+        }
+        assert bob_restarted.account.next_otk_id == 500_000u64
+        assert bob_restarted.account.one_time_keys.contains("OTK2")
+        assert bob_restarted.account.published_otk_ids.contains("OTK2")
+        assert bob_restarted.account.fallback_key_id == .Some("FB1")
+        assert bob_restarted.account.fallback_key_published
+
+        // 3. Alice sends a follow-up normal Olm message over the existing session after Bob restarted!
+        let _ = alice.ensure_outbound_session("!r2:srv")?
+        let rk2 = alice.share_room_key_to_device("!r2:srv", "@bob:srv", bob_curve, bob_ed)?
+        assert bob_restarted.process_to_device_event(rk2)
+
+        // 4. Carol claims Bob's pre-restart published OTK2 and sends a PreKey m.room_key!
+        carol.create_outbound_olm_session(bob_curve, otk2_pub, test_key_32(61u8))?
+        let _ = carol.ensure_outbound_session("!r3:srv")?
+        let rk3 = carol.share_room_key_to_device("!r3:srv", "@bob:srv", bob_curve, bob_ed)?
+        assert bob_restarted.process_to_device_event(rk3)
+    }
+}
+
+test "should_show_unlock_banner hides once backup is restored or dismissed" {
+    let s = crimson.AppState {
+        demo_mode: false
+        backup_checked: true
+        backup_available: true
+        backup_count: 3172u64
+        megolm_inbound_count: 0u64
+        unlock_banner_dismissed: false
+    }
+    assert crimson.timeline.should_show_unlock_banner(s, true)
+    assert !crimson.timeline.should_show_unlock_banner(s, false)
+
+    // Already restored server backup -> do not nag even if 1 isolated message is undecryptable.
+    s.megolm_inbound_count = 3172u64
+    assert !crimson.timeline.should_show_unlock_banner(s, true)
+
+    // Dismissed banner stays hidden even on a fresh device.
+    s.megolm_inbound_count = 0u64
+    s.unlock_banner_dismissed = true
+    assert !crimson.timeline.should_show_unlock_banner(s, true)
+}
+

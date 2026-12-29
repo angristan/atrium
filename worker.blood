@@ -42,6 +42,7 @@ priv struct WorkerState {
     pub crypto: Option<matrix.crypto.CryptoMachine> = .None
     pub peer_keys: Map<str, Vec<PeerDevice>> = Map.new()
     pub shared_sessions: Map<str, Set<str>> = Map.new()
+    pub unwedged_olm_peers: Set<str> = Set.new()
     pub deferred_media: Vec<crimson.WorkerCmd> = []
     pub deferred_media_head: u64 = 0u64
     pub txn_seq: u64 = 1u64
@@ -55,6 +56,79 @@ priv struct PersistedOlmIdentity {
     pub device_id: str
     pub ed25519_seed: str
     pub curve25519_seed: str
+}
+
+/// Persisted Curve25519 one-time key entry inside `${db_path}.olmstate.json`.
+@derive(std.Json)
+priv struct PersistedOtk {
+    pub key_id: str
+    pub secret: str
+    pub published: bool = false
+}
+
+/// Persisted Olm Double Ratchet receiving chain.
+@derive(std.Json)
+priv struct PersistedOlmRecvChain {
+    pub ratchet_key: str
+    pub chain_key: str
+    pub chain_index: u32
+}
+
+/// Persisted skipped Olm message key entry.
+@derive(std.Json)
+priv struct PersistedSkippedKey {
+    pub id: str
+    pub key: str
+}
+
+/// Persisted FIFO order record for a skipped Olm message key.
+@derive(std.Json)
+priv struct PersistedSkippedOrder {
+    pub rk_b64: str
+    pub idx: u32
+}
+
+/// Persisted Olm v1 Double Ratchet session.
+@derive(std.Json)
+priv struct PersistedOlmSession {
+    pub root_key: str
+    pub send_ratchet_secret: str
+    pub send_ratchet_pub: str
+    pub send_chain_key: str
+    pub send_chain_index: u32
+    pub has_send_chain: bool
+    pub recv_chains: Vec<PersistedOlmRecvChain> = []
+    pub skipped_keys: Vec<PersistedSkippedKey> = []
+    pub skipped_order: Vec<PersistedSkippedOrder> = []
+    pub received_message: bool
+    pub local_identity_pub: str
+    pub peer_identity_pub: str
+    pub peer_otk_pub: str
+    pub base_key_pub: str
+}
+
+/// All persisted Olm sessions with a single peer Curve25519 device key.
+@derive(std.Json)
+priv struct PersistedPeerOlmSessions {
+    pub peer_curve25519_b64: str
+    pub sessions: Vec<PersistedOlmSession> = []
+}
+
+/// Full persisted Olm account (identity keys, OTKs, fallback keys, next key ID) + active Olm sessions.
+@derive(std.Json)
+priv struct PersistedOlmState {
+    pub user_id: str
+    pub device_id: str
+    pub ed25519_seed: str
+    pub curve25519_seed: str
+    pub next_otk_id: u64 = 1u64
+    pub one_time_keys: Vec<PersistedOtk> = []
+    pub fallback_key_id: str = ""
+    pub fallback_key_secret: str = ""
+    pub fallback_key_published: bool = false
+    pub prev_fallback_key_id: str = ""
+    pub prev_fallback_key_secret: str = ""
+    pub olm_sessions: Vec<PersistedPeerOlmSessions> = []
 }
 
 /// Closes a non-blocking wake socket descriptor without propagating teardown errors.
@@ -310,6 +384,211 @@ priv fn load_or_create_olm_account(
     move acc
 }
 
+priv fn olm_state_path(db_path: str) -> str {
+    if db_path.is_empty() { "" } else { "${db_path}.olmstate.json" }
+}
+
+/// Serializes the full `OlmAccount` (identity seeds, published/unpublished OTKs, fallback keys,
+/// `next_otk_id`) and all active `olm_sessions` to JSON so restarts never break live Olm channels.
+pub fn export_olm_state_json(crypto: matrix.crypto.CryptoMachine) -> str {
+    let acc = crypto.account
+    let otks: Vec<PersistedOtk> = []
+    acc.one_time_keys.for_each { kid, sk =>
+        otks.push(PersistedOtk {
+            key_id: kid.clone()
+            secret: std.enc.hex_32(sk)
+            published: acc.published_otk_ids.contains(kid)
+        })
+    }
+
+    let fb_id = match acc.fallback_key_id {
+        .Some(id) => id.clone()
+        .None => ""
+    }
+    let fb_sk = match acc.fallback_key_secret {
+        .Some(sk) => std.enc.hex_32(sk)
+        .None => ""
+    }
+    let prev_fb_id = match acc.prev_fallback_key_id {
+        .Some(id) => id.clone()
+        .None => ""
+    }
+    let prev_fb_sk = match acc.prev_fallback_key_secret {
+        .Some(sk) => std.enc.hex_32(sk)
+        .None => ""
+    }
+
+    let peer_list: Vec<PersistedPeerOlmSessions> = []
+    for peer_k in crypto.olm_sessions.keys_view() {
+        let .Some(slist) = crypto.olm_sessions.get_view(peer_k) else { continue }
+        let out_sessions: Vec<PersistedOlmSession> = []
+        for s in slist {
+            let rcs: Vec<PersistedOlmRecvChain> = []
+            for rc in s.recv_chains {
+                rcs.push(PersistedOlmRecvChain {
+                    ratchet_key: std.enc.hex_32(rc.ratchet_key)
+                    chain_key: std.enc.hex_32(rc.chain_key)
+                    chain_index: rc.chain_index
+                })
+            }
+            let sks: Vec<PersistedSkippedKey> = []
+            s.skipped_keys.for_each { id, k =>
+                sks.push(PersistedSkippedKey { id: id.clone(), key: std.enc.hex_32(k) })
+            }
+            let sko: Vec<PersistedSkippedOrder> = []
+            for (rk_b64, idx) in s.skipped_order {
+                sko.push(PersistedSkippedOrder { rk_b64: rk_b64.clone(), idx: idx })
+            }
+            out_sessions.push(PersistedOlmSession {
+                root_key: std.enc.hex_32(s.root_key)
+                send_ratchet_secret: std.enc.hex_32(s.send_ratchet_secret)
+                send_ratchet_pub: std.enc.hex_32(s.send_ratchet_pub)
+                send_chain_key: std.enc.hex_32(s.send_chain_key)
+                send_chain_index: s.send_chain_index
+                has_send_chain: s.has_send_chain
+                recv_chains: move rcs
+                skipped_keys: move sks
+                skipped_order: move sko
+                received_message: s.received_message
+                local_identity_pub: std.enc.hex_32(s.local_identity_pub)
+                peer_identity_pub: std.enc.hex_32(s.peer_identity_pub)
+                peer_otk_pub: std.enc.hex_32(s.peer_otk_pub)
+                base_key_pub: std.enc.hex_32(s.base_key_pub)
+            })
+        }
+        peer_list.push(PersistedPeerOlmSessions {
+            peer_curve25519_b64: peer_k.clone()
+            sessions: move out_sessions
+        })
+    }
+
+    let state = PersistedOlmState {
+        user_id: acc.user_id.clone()
+        device_id: acc.device_id.clone()
+        ed25519_seed: std.enc.hex_32(acc.ed25519_seed)
+        curve25519_seed: std.enc.hex_32(acc.curve25519_secret)
+        next_otk_id: acc.next_otk_id
+        one_time_keys: move otks
+        fallback_key_id: move fb_id
+        fallback_key_secret: move fb_sk
+        fallback_key_published: acc.fallback_key_published
+        prev_fallback_key_id: move prev_fb_id
+        prev_fallback_key_secret: move prev_fb_sk
+        olm_sessions: move peer_list
+    }
+    std.json.encode(state)
+}
+
+/// Restores a `CryptoMachine` (OlmAccount + active OlmSessions) from JSON when matching `(user_id, device_id)`.
+pub fn import_olm_state_json(
+    raw: str,
+    expected_user_id: str,
+    expected_device_id: str,
+) -> Option<matrix.crypto.CryptoMachine> {
+    let .Ok(st) = try std.json.decode<PersistedOlmState>(raw) else { return .None }
+    if st.user_id != expected_user_id || st.device_id != expected_device_id { return .None }
+    let .Some(ed_seed) = decode_seed_32(st.ed25519_seed) else { return .None }
+    let .Some(cv_seed) = decode_seed_32(st.curve25519_seed) else { return .None }
+
+    let acc = matrix.crypto.OlmAccount.from_seeds(st.user_id, st.device_id, ed_seed, cv_seed)
+    acc.next_otk_id = if st.next_otk_id > 0u64 { st.next_otk_id } else { 1u64 }
+    for o in st.one_time_keys {
+        if decode_seed_32(o.secret) is .Some(sk) {
+            acc.one_time_keys.insert(o.key_id.clone(), sk)
+            if o.published {
+                acc.published_otk_ids.insert(o.key_id.clone(), true)
+            }
+        }
+    }
+    if !st.fallback_key_id.is_empty() {
+        if decode_seed_32(st.fallback_key_secret) is .Some(fb_sk) {
+            acc.fallback_key_id = .Some(st.fallback_key_id.clone())
+            acc.fallback_key_secret = .Some(fb_sk)
+            acc.fallback_key_published = st.fallback_key_published
+        }
+    }
+    if !st.prev_fallback_key_id.is_empty() {
+        if decode_seed_32(st.prev_fallback_key_secret) is .Some(pfb_sk) {
+            acc.prev_fallback_key_id = .Some(st.prev_fallback_key_id.clone())
+            acc.prev_fallback_key_secret = .Some(pfb_sk)
+        }
+    }
+
+    let crypto = matrix.crypto.CryptoMachine.new(move acc)
+    for peer in st.olm_sessions {
+        let slist: Vec<matrix.crypto.OlmSession> = []
+        for ps in peer.sessions {
+            let .Some(root_key) = decode_seed_32(ps.root_key) else { continue }
+            let .Some(send_ratchet_secret) = decode_seed_32(ps.send_ratchet_secret) else { continue }
+            let .Some(send_ratchet_pub) = decode_seed_32(ps.send_ratchet_pub) else { continue }
+            let .Some(send_chain_key) = decode_seed_32(ps.send_chain_key) else { continue }
+            let .Some(local_identity_pub) = decode_seed_32(ps.local_identity_pub) else { continue }
+            let .Some(peer_identity_pub) = decode_seed_32(ps.peer_identity_pub) else { continue }
+            let .Some(peer_otk_pub) = decode_seed_32(ps.peer_otk_pub) else { continue }
+            let .Some(base_key_pub) = decode_seed_32(ps.base_key_pub) else { continue }
+            let rcs: Vec<matrix.crypto.OlmRecvChain> = []
+            for prc in ps.recv_chains {
+                let .Some(rk) = decode_seed_32(prc.ratchet_key) else { continue }
+                let .Some(ck) = decode_seed_32(prc.chain_key) else { continue }
+                rcs.push(matrix.crypto.OlmRecvChain {
+                    ratchet_key: rk
+                    chain_key: ck
+                    chain_index: prc.chain_index
+                })
+            }
+            let sks: Map<str, [u8; 32]> = Map.new()
+            for psk in ps.skipped_keys {
+                if decode_seed_32(psk.key) is .Some(k) {
+                    sks.insert(psk.id.clone(), k)
+                }
+            }
+            let sko: Vec<(str, u32)> = []
+            for po in ps.skipped_order {
+                sko.push((po.rk_b64.clone(), po.idx))
+            }
+            slist.push(matrix.crypto.OlmSession {
+                root_key: root_key
+                send_ratchet_secret: send_ratchet_secret
+                send_ratchet_pub: send_ratchet_pub
+                send_chain_key: send_chain_key
+                send_chain_index: ps.send_chain_index
+                has_send_chain: ps.has_send_chain
+                recv_chains: move rcs
+                skipped_keys: move sks
+                skipped_order: move sko
+                received_message: ps.received_message
+                local_identity_pub: local_identity_pub
+                peer_identity_pub: peer_identity_pub
+                peer_otk_pub: peer_otk_pub
+                base_key_pub: base_key_pub
+            })
+        }
+        if !slist.is_empty() {
+            crypto.olm_sessions.insert(peer.peer_curve25519_b64.clone(), move slist)
+        }
+    }
+    .Some(move crypto)
+}
+
+/// Atomically persists the full Olm account and session state to `${db_path}.olmstate.json`.
+priv fn save_persisted_olm_state(
+    crypto: matrix.crypto.CryptoMachine,
+    db_path: str,
+) needs { std.sys.Fs } {
+    let path = olm_state_path(db_path)
+    if path.is_empty() { return }
+    let payload = std.bytes.of_str(export_olm_state_json(crypto))
+    match try std.sys.Fs.write_atomic(path, payload.view_of()) {
+        .Ok(_) => {}
+        .Err(_) => {
+            match try std.sys.Fs.write(path, payload) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
 priv fn init_and_upload_crypto(
     sess: matrix.types.Session,
     db_path: str,
@@ -319,40 +598,79 @@ priv fn init_and_upload_crypto(
     http.Client, std.sys.Net, std.sys.Random, std.sys.Fs,
 } {
     let dev_id = if sess.device_id.is_empty() { "CRIMSON_DEV" } else { sess.device_id.clone() }
-    let acc = match try load_or_create_olm_account(sess.user_id, dev_id, db_path) {
-        .Ok(a) => move a
-        .Err(err) => {
-            emit_event(ev_sink, wake_tx, .StatusToast {
-                message: "E2EE identity init failed: ${err}", is_error: true,
-            })
-            return (.None, "", "", "")
+
+    // 1. Prefer full persisted Olm state (keeps published OTKs, fallback key, next_otk_id, and Olm sessions).
+    let loaded_from_state = false
+    let crypto_opt: Option<matrix.crypto.CryptoMachine> = .None
+    let state_path = olm_state_path(db_path)
+    if !state_path.is_empty() {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(state_path)
+        if raw_opt is .Some(raw) {
+            if import_olm_state_json(raw, sess.user_id, dev_id) is .Some(restored) {
+                crypto_opt = .Some(move restored)
+                loaded_from_state = true
+            }
         }
     }
-    match try acc.generate_one_time_keys(32u64) {
-        .Ok(_) => {}
-        .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
-            message: "E2EE one-time keygen failed: ${err}", is_error: true,
-        })
+
+    let crypto = match move crypto_opt {
+        .Some(c) => move c
+        .None => {
+            let acc = match try load_or_create_olm_account(sess.user_id, dev_id, db_path) {
+                .Ok(a) => move a
+                .Err(err) => {
+                    emit_event(ev_sink, wake_tx, .StatusToast {
+                        message: "E2EE identity init failed: ${err}", is_error: true,
+                    })
+                    return (.None, "", "", "")
+                }
+            }
+            // Start OTK IDs from a random high offset on fresh/migrated accounts so newly generated
+            // keys never collide with key IDs previously uploaded to the homeserver.
+            if (try random_32()) is .Ok(rb) {
+                let hi = (rb[0].to_u64() << 16u64) | (rb[1].to_u64() << 8u64) | rb[2].to_u64()
+                acc.next_otk_id = 100_000u64 + (hi % 10_000_000u64)
+            }
+            matrix.crypto.CryptoMachine.new(move acc)
+        }
     }
-    match try acc.generate_fallback_key() {
-        .Ok(_) => {}
-        .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
-            message: "E2EE fallback keygen failed: ${err}", is_error: true,
-        })
+
+    // 2. Ensure enough local OTKs and a fallback key exist without replacing already-published keys.
+    if crypto.account.one_time_keys.len() < 20u64 {
+        let need = 32u64 - crypto.account.one_time_keys.len()
+        match try crypto.account.generate_one_time_keys(need) {
+            .Ok(_) => {}
+            .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
+                message: "E2EE one-time keygen failed: ${err}", is_error: true,
+            })
+        }
     }
-    let ed_b64 = acc.ed25519_key_b64()
+    if crypto.account.fallback_key_id.is_none() {
+        match try crypto.account.generate_fallback_key() {
+            .Ok(_) => {}
+            .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
+                message: "E2EE fallback keygen failed: ${err}", is_error: true,
+            })
+        }
+    }
+
+    let ed_b64 = crypto.account.ed25519_key_b64()
     let fp = crimson.theme.format_fingerprint(ed_b64, 0u64)
-    let curve_key = acc.curve25519_key_b64()
-    let payload_res = try acc.build_keys_upload_json()
-    let crypto = matrix.crypto.CryptoMachine.new(move acc)
+    let curve_key = crypto.account.curve25519_key_b64()
     load_persisted_megolm_sessions(mut crypto, db_path)
 
-    if payload_res is .Ok(payload_json) {
-        let cfg = make_client_cfg(sess, 10_000u64)
-        if (try matrix.api.upload_keys(cfg, payload_json)).is_ok() {
-            crypto.mark_keys_as_published()
+    let needs_upload = !loaded_from_state
+        || crypto.account.unpublished_one_time_key_count() > 0u64
+        || !crypto.account.fallback_key_published
+    if needs_upload {
+        if (try crypto.account.build_keys_upload_json()) is .Ok(payload_json) {
+            let cfg = make_client_cfg(sess, 10_000u64)
+            if (try matrix.api.upload_keys(cfg, payload_json)).is_ok() {
+                crypto.mark_keys_as_published()
+            }
         }
     }
+    save_persisted_olm_state(crypto, db_path)
     (.Some(move crypto), move fp, move curve_key, move ed_b64)
 }
 
@@ -697,7 +1015,7 @@ priv fn maybe_replenish_otks(
     counts: Map<str, u64>,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.os.Fd,
-) needs { http.Client, std.sys.Net, std.sys.Random } {
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
     let .Some(cur_count) = counts.lookup("signed_curve25519") else { return }
     if cur_count >= 25u64 { return }
     let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { return }
@@ -712,6 +1030,7 @@ priv fn maybe_replenish_otks(
         let cfg = make_client_cfg(sess, 10_000u64)
         if (try matrix.api.upload_keys(cfg, payload_json)).is_ok() {
             crypto.mark_keys_as_published()
+            save_persisted_olm_state(crypto, st.db_path)
         }
     }
     st.crypto = .Some(move crypto)
@@ -854,6 +1173,97 @@ priv fn decrypt_timeline_event(
     move ev
 }
 
+priv fn parse_olm_sender_key(content_json: str) -> Option<str> {
+    if content_json.is_empty() { return .None }
+    let b = std.bytes.of_str(content_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let alg = (try { cur.field("algorithm")?.as_str()? }).ok() ?? ""
+    if alg != "m.olm.v1.curve25519-aes-sha2" { return .None }
+    let sk = (try { cur.field("sender_key")?.as_str()? }).ok() ?? ""
+    if sk.is_empty() { .None } else { .Some(move sk) }
+}
+
+/// Matrix spec §11.12.9: when an inbound Olm to-device message cannot be decrypted (e.g. a peer
+/// holds a wedged Olm session from before state persistence), establish a fresh outbound Olm
+/// session and send an encrypted `m.dummy` so future `m.room_key` messages decrypt cleanly.
+priv fn maybe_unwedge_olm_peer(
+    mut st: WorkerState,
+    sess: matrix.types.Session,
+    sender_user_id: str,
+    sender_key: str,
+) needs { http.Client, std.sys.Random, std.sys.Fs } {
+    if sender_user_id.is_empty() || sender_key.is_empty() { return }
+    let peer_tag = "${sender_user_id}|${sender_key}"
+    if st.unwedged_olm_peers.contains(peer_tag) { return }
+    let _ = st.unwedged_olm_peers.insert(move peer_tag)
+
+    let cfg = make_client_cfg(sess, 10_000u64)
+    let _ = st.peer_keys.remove(sender_user_id)
+    if (try fetch_missing_peer_keys(mut st, cfg, [sender_user_id.clone()])).is_err() { return }
+    let target_dev: Option<PeerDevice> = .None
+    if st.peer_keys.get_view(sender_user_id) is .Some(devs) {
+        for d in devs {
+            if d.curve25519_b64 == sender_key {
+                target_dev = .Some(d.clone())
+                break
+            }
+        }
+    }
+    let .Some(dev) = target_dev else { return }
+
+    let cw = std.json.Writer.new()
+    cw.begin_object()
+    cw.key("one_time_keys")
+    cw.begin_object()
+    cw.key(dev.user_id)
+    cw.begin_object()
+    cw.field_str(dev.device_id, "signed_curve25519")
+    cw.end_object()
+    cw.end_object()
+    cw.end_object()
+
+    let .Ok(cres) = try matrix.api.claim_keys(cfg, cw.finish()) else { return }
+    let otk_b64 = ""
+    let otk_bytes = std.bytes.of_str(cres.one_time_keys_json)
+    let otk_root = std.json.Cursor.new(otk_bytes.view_of())
+    if ((try { otk_root.field(dev.user_id)?.field(dev.device_id)? }).ok()) is .Some(otk_map) {
+        let iter = otk_map
+        while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+            otk_b64 = (try { f.value.field("key")?.as_str()? }).ok() ?? ""
+            if !otk_b64.is_empty() { break }
+        }
+    }
+    if otk_b64.is_empty() { return }
+    let .Ok(eph) = try random_32() else { return }
+
+    let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { return }
+    let enc_res: Option<matrix.types.ToDeviceEvent> =
+        if (try crypto.create_outbound_olm_session(dev.curve25519_b64, otk_b64, eph)).is_ok() {
+            (try crypto.encrypt_to_device_event(
+                dev.user_id, dev.curve25519_b64, dev.ed25519_b64, "m.dummy", "{}",
+            )).ok()
+        } else {
+            .None
+        }
+    if enc_res is .Some(td_ev) {
+        let tdw = std.json.Writer.new()
+        tdw.begin_object()
+        tdw.key("messages")
+        tdw.begin_object()
+        tdw.key(dev.user_id)
+        tdw.begin_object()
+        if (try tdw.field_raw(dev.device_id, td_ev.content_json)).is_ok() {
+            tdw.end_object()
+            tdw.end_object()
+            tdw.end_object()
+            let td_txn = alloc_worker_txn(mut st, "dummy")
+            let _ = try matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())
+            save_persisted_olm_state(crypto, st.db_path)
+        }
+    }
+    st.crypto = .Some(move crypto)
+}
+
 priv fn process_sync_e2ee(
     mut st: WorkerState,
     sess: matrix.types.Session,
@@ -868,8 +1278,15 @@ priv fn process_sync_e2ee(
         return (move resp, 0u64, 0u64, false)
     }
     let prev_in = crypto.inbound_sessions.len()
+    let had_to_device = !resp.to_device_events.is_empty()
+    let failed_olm_peers: Vec<(str, str)> = []
     for td in resp.to_device_events {
-        let _ = crypto.process_to_device_event(td)
+        let ok = crypto.process_to_device_event(td)
+        if !ok && td.event_type == "m.room.encrypted" {
+            if parse_olm_sender_key(td.content_json) is .Some(sk) {
+                failed_olm_peers.push((td.sender.clone(), move sk))
+            }
+        }
     }
     let got_new_keys = crypto.inbound_sessions.len() > prev_in
     for i in 0u64..resp.joined_rooms.len() {
@@ -886,7 +1303,14 @@ priv fn process_sync_e2ee(
     if got_new_keys {
         save_persisted_megolm_sessions(crypto, st.db_path)
     }
+    if had_to_device {
+        save_persisted_olm_state(crypto, st.db_path)
+    }
     st.crypto = .Some(move crypto)
+
+    for (sender_uid, sender_key) in failed_olm_peers {
+        maybe_unwedge_olm_peer(mut st, sess, sender_uid, sender_key)
+    }
 
     if !resp.one_time_keys_count.is_empty() {
         maybe_replenish_otks(mut st, sess, resp.one_time_keys_count, ev_sink, wake_tx)
@@ -956,7 +1380,7 @@ priv fn ensure_room_keys_shared(
     mut st: WorkerState,
     sess: matrix.types.Session,
     room_id: str,
-) needs { http.Client, std.sys.Random } fails { matrix.types.MatrixError } {
+) needs { http.Client, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
     let cfg = make_client_cfg(sess, 12_000u64)
     let members = st.store.room_members(room_id)
     let member_ids: Vec<str> = []
@@ -1097,6 +1521,7 @@ priv fn ensure_room_keys_shared(
 
     let td_txn = alloc_worker_txn(mut st, "td")
     let send_res = try matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())
+    save_persisted_olm_state(crypto, st.db_path)
     st.crypto = .Some(move crypto)
     send_res?
 
@@ -1265,7 +1690,7 @@ priv fn send_encrypted_room_event(
     wake_tx: std.os.Fd,
     sess: matrix.types.Session,
     move payload: EncryptedRoomPayload,
-) needs { http.Client, std.sys.Net, std.sys.Random } {
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
     let EncryptedRoomPayload { room_id, txn_id, event_type, content_json, err_prefix } = move payload
     if (try ensure_room_keys_shared(mut st, sess, room_id)) is .Err(err) {
         let msg = "${err}"
@@ -1364,6 +1789,7 @@ priv fn activate_session_http(
     st.next_sync_allowed_ns = 0u64
     st.peer_keys = Map.new()
     st.shared_sessions = Map.new()
+    st.unwedged_olm_peers = Set.new()
     st.deferred_media.clear()
     st.deferred_media_head = 0u64
 
