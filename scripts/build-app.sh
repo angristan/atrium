@@ -55,4 +55,24 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
 PLIST
 
 touch "$APP_DIR"
+
+# Sign with a stable local code-signing identity when available so macOS
+# Keychain ACLs match across rebuilds instead of pinning to a per-build cdhash.
+SIGN_IDENTITY="${CRIMSON_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk '/Apple Development:/ { print $2; exit }')"
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk '/^[[:space:]]*[0-9]+\)/ { print $2; exit }')"
+fi
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    echo "Signing ${APP_DIR} with identity ${SIGN_IDENTITY}..."
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+else
+    echo "No code-signing identity found; ad-hoc signing ${APP_DIR}..."
+    codesign --force --deep --sign - "$APP_DIR"
+fi
+
 echo "Built ${APP_DIR}"
