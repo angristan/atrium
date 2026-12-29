@@ -454,6 +454,93 @@ priv fn redecrypt_store_events(
     unlocked_total
 }
 
+/// Reconciles legacy server `unread_notifications.notification_count` against the user's
+/// actual read receipts (`m.read` / `m.read.private`, including MSC3771 `thread_id: "main"`),
+/// `m.fully_read` markers, and own-sent events in each room's timeline.
+///
+/// Matrix homeservers frequently leave legacy unthreaded `notification_count` inflated when
+/// other clients send threaded read receipts (`thread_id: "main"` / `"$root"`). When any of
+/// the user's own read markers or own events appears in the room timeline, clamp `unread_count`
+/// to the actual number of visible messages from other users strictly after that watermark.
+pub fn reconcile_unread_counts(mut store: matrix.store.MatrixStore) -> bool {
+    let me = store.me_user_id.clone()
+    if me.is_empty() { return false }
+
+    let changed = false
+    let room_ids: Vec<str> = []
+    for rid in store.rooms.keys_view() { room_ids.push(rid.clone()) }
+
+    for rid in room_ids {
+        let .Some(room_v) = store.rooms.get_view_str(rid) else { continue }
+        if room_v.membership != "join" { continue }
+        if room_v.unread_count == 0u64 && room_v.highlight_count == 0u64 { continue }
+        let fully_read = room_v.fully_read_event_id.clone()
+        let marked_unread = room_v.marked_unread
+        let cur_unread = room_v.unread_count
+        let cur_hl = room_v.highlight_count
+
+        let .Some(evs) = store.timelines.get_view_str(rid) else { continue }
+        if evs.is_empty() { continue }
+
+        let my_read_events: Set<str> = Set.new()
+        if !fully_read.is_empty() {
+            let _ = my_read_events.insert(fully_read.clone())
+        }
+        if store.receipts.get_view_str(rid) is .Some(rmap) {
+            for rc in rmap.values_view() {
+                if rc.user_id == me && !rc.event_id.is_empty() {
+                    let _ = my_read_events.insert(rc.event_id.clone())
+                }
+            }
+        }
+
+        // Highest timeline index covered by our own read marker, read receipt, or own event.
+        let read_idx: Option<u64> = .None
+        for i in 0u64..evs.len() {
+            let ev = evs[i]
+            if ev.sender == me || (!ev.event_id.is_empty() && my_read_events.contains(ev.event_id)) {
+                read_idx = .Some(i)
+            }
+        }
+
+        let .Some(ri) = read_idx else { continue }
+
+        // Count visible messages from other users strictly after the read watermark.
+        let actual_unread: u64 = 0u64
+        let k = ri + 1u64
+        while k < evs.len() {
+            let ev = evs[k]
+            let is_msg = ev.event_type == "m.room.message"
+                || ev.event_type == "m.sticker"
+                || ev.event_type == "m.room.encrypted"
+            let is_edit = ev.relation.kind is .Replace
+            if is_msg && !is_edit && !ev.is_local_echo && ev.sender != me {
+                actual_unread += 1u64
+            }
+            k += 1u64
+        }
+
+        let clamped_unread = if actual_unread < cur_unread { actual_unread } else { cur_unread }
+        let clamped_hl = if clamped_unread == 0u64 && !marked_unread {
+            0u64
+        } else if cur_hl > clamped_unread {
+            clamped_unread
+        } else {
+            cur_hl
+        }
+
+        if clamped_unread != cur_unread || clamped_hl != cur_hl {
+            if store.rooms.remove(rid) is .Some(room) {
+                room.unread_count = clamped_unread
+                room.highlight_count = clamped_hl
+                store.rooms.insert(rid.clone(), move room)
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
 /// Issues an authenticated Matrix CS-API GET request and returns `(status, body_text)`.
 priv fn matrix_get_json(
     sess: matrix.types.Session,
@@ -741,6 +828,18 @@ priv fn decrypt_timeline_event(
                 v: move f_v
             })
         }
+    }
+    let fn_field = (try cur.str_or("filename", "")).ok() ?? ""
+    if !fn_field.is_empty() { ev.media_info.filename = move fn_field }
+    if ((try cur.opt_field("info")).ok() ?? .None) is .Some(ic) {
+        let iw = (try ic.u64_or("w", 0u64)).ok() ?? 0u64
+        let ih = (try ic.u64_or("h", 0u64)).ok() ?? 0u64
+        let isize = (try ic.u64_or("size", 0u64)).ok() ?? 0u64
+        let imime = (try ic.str_or("mimetype", "")).ok() ?? ""
+        if iw > 0u64 { ev.media_info.w = iw.to_u32() }
+        if ih > 0u64 { ev.media_info.h = ih.to_u32() }
+        if isize > 0u64 { ev.media_info.size = isize }
+        if !imime.is_empty() { ev.media_info.mimetype = move imime }
     }
     ev.relation = parse_decrypted_relation(cur)
 
@@ -1235,7 +1334,12 @@ priv fn activate_session_http(
 
     let cached_opt: Option<matrix.store.MatrixStore> = if !db_path.is_empty() {
         let exists = (try std.sys.Fs.exists(db_path)).ok() ?? false
-        if exists { (try matrix.store.load_from_sqlite(db_path, norm_sess.user_id)).ok() } else { .None }
+        if exists {
+            if (try matrix.store.load_from_sqlite(db_path, norm_sess.user_id)) is .Ok(loaded) {
+                let _ = reconcile_unread_counts(mut loaded)
+                .Some(move loaded)
+            } else { .None }
+        } else { .None }
     } else { .None }
 
     st.store = match cached_opt.clone() {
@@ -1773,8 +1877,11 @@ priv fn handle_cmd_http(
         .LoadOlderMessages { room_id, from_token } => {
             let .Some(sess) = st.session.clone() else { return }
             let cfg = make_client_cfg(sess, 15_000u64)
-            match try matrix.get_messages(cfg, room_id, from_token, "b", 40u64) {
+            match try matrix.get_messages(cfg, room_id, from_token, "b", 50u64) {
                 .Ok(page) => {
+                    if page.chunk.is_empty() || page.end == from_token {
+                        page.end = ""
+                    }
                     let dec_page = if st.crypto is .Some {
                         let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
                             emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move page })
@@ -1795,31 +1902,102 @@ priv fn handle_cmd_http(
             }
         }
 
-        .DownloadMedia { mxc_url, is_thumbnail, width, height } => {
+        .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file } => {
             let .Some(sess) = st.session.clone() else { return }
             let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
                 emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
                 return
             }
-            let cfg = make_client_cfg(sess, 6_000u64)
+            let is_enc = encrypted_file is .Some(_)
+            let cfg = make_client_cfg(sess, if is_enc { 20_000u64 } else { 6_000u64 })
             let w = if width > 0u32 { width } else { 128u32 }
             let h = if height > 0u32 { height } else { 128u32 }
-            let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_thumbnail {
+            let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_enc || !is_thumbnail {
+                try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
+            } else {
                 let t = try matrix.api.download_thumbnail(cfg, mxc.server, mxc.media_id, w, h, "scale")
                 if t is .Ok(bytes) { .Ok(move bytes) } else { try matrix.api.download_media(cfg, mxc.server, mxc.media_id) }
-            } else {
-                try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
             }
             match move dl_res {
                 .Ok(raw) => {
-                    if crimson.media.decode_media_bytes(mxc_url, raw.view_of()) is .Some(asset) {
-                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
-                    } else {
-                        emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
+                    let plain_res: Result<Vec<u8>, matrix.types.MatrixError> = match encrypted_file {
+                        .Some(ef) => try matrix.crypto.decrypt_attachment(raw.view_of(), ef)
+                        .None => .Ok(move raw)
+                    }
+                    match move plain_res {
+                        .Ok(plain) => {
+                            if crimson.media.decode_media_bytes(mxc_url, plain.view_of()) is .Some(asset) {
+                                emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
+                            } else {
+                                emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
+                            }
+                        }
+                        .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
                     }
                 }
                 .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
             }
+        }
+
+        .FetchEventPreview { room_id, event_id } => {
+            let .Some(sess) = st.session.clone() else { return }
+            if room_id.is_empty() || event_id.is_empty() { return }
+            let r_enc = percent_encode_segment(room_id)
+            let e_enc = percent_encode_segment(event_id)
+            let (status, body_json) = match try matrix_get_json(sess, "/_matrix/client/v3/rooms/${r_enc}/event/${e_enc}", 8_000u64, 512u64 * 1024u64) {
+                .Ok(v) => move v
+                .Err(_) => return
+            }
+            if status < 200u16 || status >= 300u16 { return }
+            let raw_b = std.bytes.of_str(body_json)
+            let cur = std.json.Cursor.new(raw_b.view_of())
+            let sender = (try cur.str_or("sender", "")).ok() ?? ""
+            let ev_type = (try cur.str_or("type", "")).ok() ?? ""
+            let content_json = match (try cur.opt_field("content")).ok() ?? .None {
+                .Some(cc) => match try cc.raw() {
+                    .Ok(rb) => std.text.from_utf8_lossy(rb)
+                    .Err(_) => ""
+                }
+                .None => ""
+            }
+            if content_json.is_empty() { return }
+
+            let preview_body = ""
+            if ev_type == "m.room.encrypted" {
+                if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
+                    let stub = matrix.types.TimelineEvent {
+                        event_id: event_id.clone()
+                        room_id: room_id.clone()
+                        sender: sender.clone()
+                        event_type: "m.room.encrypted"
+                        is_encrypted: true
+                        raw_content: content_json.clone()
+                    }
+                    let dec = decrypt_timeline_event(mut crypto, room_id, move stub)
+                    st.crypto = .Some(move crypto)
+                    if dec.decrypted_ok {
+                        preview_body = if !dec.body.is_empty() { dec.body.clone() }
+                            else if dec.msgtype == .Image { "Image" }
+                            else if dec.msgtype == .Sticker { "Sticker" }
+                            else { "Attachment" }
+                    } else {
+                        preview_body = "Encrypted message"
+                    }
+                }
+            } else {
+                let cb = std.bytes.of_str(content_json)
+                let ccur = std.json.Cursor.new(cb.view_of())
+                preview_body = (try ccur.str_or("body", "")).ok() ?? ""
+            }
+            if preview_body.is_empty() {
+                preview_body = "[Message]"
+            }
+            emit_event(ev_sink, wake_tx, .EventPreviewFetched {
+                room_id: move room_id
+                event_id: move event_id
+                sender: move sender
+                body: move preview_body
+            })
         }
 
         .ProbeKeyBackup { session_gen } => {
@@ -1911,6 +2089,7 @@ priv fn handle_cmd_http(
                 return
             }
             let decrypted = redecrypt_store_events(mut crypto, mut st.store)
+            let _ = reconcile_unread_counts(mut st.store)
             save_persisted_megolm_sessions(crypto, st.db_path)
             let in_count = crypto.inbound_sessions.len()
             let out_count = crypto.outbound_sessions.len()
@@ -1951,6 +2130,7 @@ priv fn handle_cmd_http(
             }
             let imported = crimson.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
             let decrypted = redecrypt_store_events(mut crypto, mut st.store)
+            let _ = reconcile_unread_counts(mut st.store)
             save_persisted_megolm_sessions(crypto, st.db_path)
             let in_count = crypto.inbound_sessions.len()
             let out_count = crypto.outbound_sessions.len()
@@ -2070,7 +2250,8 @@ priv fn run_sync_step_http(
                     st.crypto = .Some(move crypto)
                 }
             }
-            if redec_count > 0u64 && !st.db_path.is_empty() {
+            let unread_clamped = reconcile_unread_counts(mut st.store)
+            if (redec_count > 0u64 || unread_clamped) && !st.db_path.is_empty() {
                 match try matrix.store.save_to_sqlite(st.store, st.db_path) {
                     .Ok(_) => {}
                     .Err(_) => {}
@@ -2159,8 +2340,8 @@ priv fn drain_priority_cmds(
     let urgent: Vec<crimson.WorkerCmd> = []
     for cmd in move drained {
         match move cmd {
-            .DownloadMedia { mxc_url, is_thumbnail, width, height } => {
-                st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height })
+            .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file } => {
+                st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file })
             }
             other => urgent.push(move other)
         }
