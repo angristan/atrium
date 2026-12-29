@@ -154,7 +154,7 @@ fn init_login_state(now_ms: i64 = 0i64) -> AppState {
     s.wall_time_ms = now_ms
     s.store = matrix.store.MatrixStore.new("")
     s.store_revision = 1u64
-    s.sync_status = "Signed out"
+    s.sync_phase = .Disconnected
     s.pending_focus = .LoginInput
     s
 }
@@ -180,10 +180,9 @@ fn init_startup_state(
             s.store = matrix.store.MatrixStore.new(sess.user_id)
             bump_store_rev(mut s)
             s.timeline_stick_bottom = true
-            s.pending_scroll_bottom = true
+            s.scroll_intent = .SnapToBottom
             s.pending_focus = .Composer
-            s.sync_status = "Connecting…"
-            s.is_syncing = true
+            s.sync_phase = .InitialSyncing
             return s
         }
     }
@@ -201,11 +200,11 @@ fn init_demo_state(now_ms: i64 = 0i64) -> AppState {
     s.store_revision = 1u64
     s.pending_uploads = move assets
     s.active_room_id = default_room.clone()
-    s.sync_status = "Demo · E2EE Ready"
+    s.sync_phase = .Live { megolm_in: 0u64, megolm_out: 0u64 }
     s.my_display_name = "Alex"
     s.my_avatar_url = "mxc://demo.crimson/avatar_stan"
     s.timeline_stick_bottom = true
-    s.pending_scroll_bottom = true
+    s.scroll_intent = .SnapToBottom
     s.pending_focus = .Composer
     let ed_seed: [u8; 32] = [0x42u8; 32]
     let cv_seed: [u8; 32] = [0x24u8; 32]
@@ -325,7 +324,7 @@ priv fn space_rail_scroll_id() -> ui.Id {
 }
 
 priv fn update_chat_pane_width(mut app: AppState, mut w: ui.Scene<Msg>) {
-    let live_w = if app.drawer_resizing {
+    let live_w = if app.active_resize is .Drawer { .. } {
         std.f32.clamp(app.drawer_target_w, 0.0, 620.0)
     } else {
         std.f32.clamp(app.drawer_w.sample(app.clock.now_ns()).x, 0.0, 620.0)
@@ -347,7 +346,7 @@ priv fn update_chat_pane_width(mut app: AppState, mut w: ui.Scene<Msg>) {
 
 /// Anchors a newly opened `.Reaction` emoji picker near the clicked message / trigger pointer.
 priv fn sync_picker_anchor(mut app: AppState, mut w: ui.Scene<Msg>) {
-    if !app.picker_open || app.picker_has_anchor { return }
+    if !app.picker_open || (app.picker_anchor is .Point { .. }) { return }
     let .Reaction { event_id } = app.picker_target else { return }
 
     // Prefer the live pointer position when inside the viewport (right on the clicked button).
@@ -355,9 +354,7 @@ priv fn sync_picker_anchor(mut app: AppState, mut w: ui.Scene<Msg>) {
     let py = w.eph.pointer_y
     let vp = w.vp()
     if px > 1.0 && py > 1.0 && px < vp.w && py < vp.h {
-        app.picker_anchor_x = px
-        app.picker_anchor_y = py
-        app.picker_has_anchor = true
+        app.picker_anchor = .Point { x: px, y: py }
         w.invalidate()
         return
     }
@@ -365,9 +362,7 @@ priv fn sync_picker_anchor(mut app: AppState, mut w: ui.Scene<Msg>) {
     // Fallback (e.g. keyboard/headless): anchor to the target message's rect in timeline or thread drawer.
     let tl_row = timeline_scroll_id().child("msg-${event_id}")
     if w.rect_of(tl_row) is .Some(r) {
-        app.picker_anchor_x = r.x + r.w - 24.0
-        app.picker_anchor_y = r.y + 20.0
-        app.picker_has_anchor = true
+        app.picker_anchor = .Point { x: r.x + r.w - 24.0, y: r.y + 20.0 }
         w.invalidate()
         return
     }
@@ -383,9 +378,7 @@ priv fn sync_picker_anchor(mut app: AppState, mut w: ui.Scene<Msg>) {
             th_body.child("th-replies-indent").child("th-rep-${event_id}")
         }
         if w.rect_of(card_id) is .Some(r) {
-            app.picker_anchor_x = r.x + r.w - 20.0
-            app.picker_anchor_y = r.y + 20.0
-            app.picker_has_anchor = true
+            app.picker_anchor = .Point { x: r.x + r.w - 20.0, y: r.y + 20.0 }
             w.invalidate()
         }
     }
@@ -423,8 +416,12 @@ priv fn is_dismiss_backdrop(hid: ui.Id) -> bool {
 
 /// Returns true iff `hid` is a message row container (`msg-<event_id>` / `msg-ix-<i>`)
 /// under `timeline_scroll_id()`, which uses `on_click(Noop)` solely for hover tracking.
+/// Uses the O(1) revision-cached `active_row_ids` set so 120Hz mouse motion never re-aggregates.
 fn is_timeline_row_id(app: AppState, hid: ui.Id) -> bool {
     if hid.is_none() || app.active_room_id.is_empty() { return false }
+    if app.cache.store_rev == app.store_revision && app.cache.timeline_room_id == app.active_room_id {
+        return app.cache.active_row_ids.contains(hid.bits)
+    }
     let parent = timeline_scroll_id()
     let msgs = app.store.aggregated_timeline(app.active_room_id)
     for i in 0u64..msgs.len() {
@@ -463,8 +460,7 @@ priv fn drawer_resize_handle_id() -> ui.Id {
 
 priv fn sync_pointer_cursor(app: AppState, mut sh: ui.Window, w: ui.Scene<Msg>) needs { ui.WindowHost } {
     let hid = w.hovered()
-    let on_resize = app.sidebar_resizing
-        || app.drawer_resizing
+    let on_resize = !(app.active_resize is .None)
         || (app.screen is .Workspace && (hid == sidebar_resize_handle_id() || hid == drawer_resize_handle_id()))
     let cursor = if on_resize {
         ui.PointerCursor.ResizeEW
@@ -517,15 +513,14 @@ priv fn composer_ime_cursor(app: AppState, w: ui.Scene<Msg>) -> ui.ImeCursor {
 /// Automatically triggers backward pagination when the active room has fewer than ~2.5 extra
 /// viewports of scrollback (`max_scroll <= 2000pt`) or the reader scrolls within `1200pt` of the top.
 priv fn maybe_auto_load_history(mut app: AppState, cur_y: f32, max_scroll: f32) -> bool {
-    if app.demo_mode || !app.has_initial_sync || app.active_room_id.is_empty() { return false }
-    if app.loading_history || !app.history_error.is_empty() { return false }
+    if app.demo_mode || !app.sync_phase.has_initial_sync() || app.active_room_id.is_empty() { return false }
+    if !(app.history_state is .Idle) { return false }
     if max_scroll > 2000.0 && cur_y > 1200.0 { return false }
     let .Some(r) = app.store.rooms.get_view_str(app.active_room_id) else { return false }
     if r.prev_batch.is_empty() { return false }
     let token = r.prev_batch.clone()
     let rid = app.active_room_id.clone()
-    app.loading_history = true
-    app.loading_history_room = rid.clone()
+    app.history_state = .Loading { room_id: rid.clone() }
     app.pending_worker_cmds.push(.LoadOlderMessages {
         room_id: move rid
         from_token: move token
@@ -548,74 +543,78 @@ priv fn sync_timeline_scroll(
     let cur_y = w.scroll_of(scroll_id)
     let room_changed = app.active_room_id != last_scrolled_room
 
-    if !app.pending_jump_event_id.is_empty() {
-        let target_eid = std.mem.replace(mut app.pending_jump_event_id, "")
-        let row_id = scroll_id.child("msg-${target_eid}")
-        app.prev_timeline_max_scroll = max_scroll
-        if w.rect_of(scroll_id) is .Some(vp_rect) {
-            if w.rect_of(row_id) is .Some(row_rect) {
-                let cur_pose = w.eph.scroll_at(scroll_id, w.now_ns)
-                let desired_raw = cur_pose.x + (row_rect.y - vp_rect.y) - (vp_rect.h * 0.30)
-                let desired = std.f32.clamp(desired_raw, 0.0, max_scroll)
-                let delta = desired - cur_pose.x
-                if std.f32.abs(delta) > 0.5 {
-                    let _ = w.eph.scroll_by(scroll_id, delta, max_scroll, w.now_ns)
+    match std.mem.replace(mut app.scroll_intent, .None) {
+        .JumpToEvent { event_id: target_eid } => {
+            let row_id = scroll_id.child("msg-${target_eid}")
+            app.prev_timeline_max_scroll = max_scroll
+            if w.rect_of(scroll_id) is .Some(vp_rect) {
+                if w.rect_of(row_id) is .Some(row_rect) {
+                    let cur_pose = w.eph.scroll_at(scroll_id, w.now_ns)
+                    let desired_raw = cur_pose.x + (row_rect.y - vp_rect.y) - (vp_rect.h * 0.30)
+                    let desired = std.f32.clamp(desired_raw, 0.0, max_scroll)
+                    let delta = desired - cur_pose.x
+                    if std.f32.abs(delta) > 0.5 {
+                        let _ = w.eph.scroll_by(scroll_id, delta, max_scroll, w.now_ns)
+                        w.invalidate()
+                        return w.step_host_with(app, mut sh, draw)
+                    }
+                    return cur_kind
+                }
+            }
+            // If history is still backfilling for this room, preserve the jump intent until it arrives.
+            if app.is_loading_history_for(app.active_room_id) {
+                app.scroll_intent = .JumpToEvent { event_id: move target_eid }
+            }
+            return cur_kind
+        }
+        .AnchorHistoryPrepend => {
+            if !room_changed {
+                app.prev_timeline_max_scroll = max_scroll
+                let next_y = if app.timeline_stick_bottom {
+                    // Reader is at the bottom (e.g. initial channel open backfill): lock flush to bottom
+                    // so the newest messages stay anchored at the exact same pixel above the composer.
+                    let delta = max_scroll - cur_y
+                    if std.f32.abs(delta) > 0.5 {
+                        let _ = w.eph.scroll_by(scroll_id, delta, max_scroll, w.now_ns)
+                    }
+                    max_scroll
+                } else {
+                    let growth = max_scroll - prev_max
+                    if growth > 0.5 {
+                        let _ = w.eph.scroll_by(scroll_id, growth, max_scroll, w.now_ns)
+                        cur_y + growth
+                    } else {
+                        cur_y
+                    }
+                }
+                let moved = std.f32.abs(next_y - cur_y) > 0.5
+                let queued = maybe_auto_load_history(mut app, next_y, max_scroll)
+                if moved || queued {
                     w.invalidate()
                     return w.step_host_with(app, mut sh, draw)
                 }
+                return cur_kind
             }
         }
-        return cur_kind
-    }
-
-    if app.pending_history_anchor && !room_changed {
-        app.pending_history_anchor = false
-        app.prev_timeline_max_scroll = max_scroll
-        let next_y = if app.timeline_stick_bottom {
-            // Reader is at the bottom (e.g. initial channel open backfill): lock flush to bottom
-            // so the newest messages stay anchored at the exact same pixel above the composer.
-            let delta = max_scroll - cur_y
-            if std.f32.abs(delta) > 0.5 {
+        .SnapToBottom => {
+            app.timeline_stick_bottom = true
+            last_scrolled_room = app.active_room_id.clone()
+            app.prev_timeline_max_scroll = max_scroll
+            let cur_pose = w.eph.scroll_at(scroll_id, w.now_ns)
+            let delta = max_scroll - cur_pose.x
+            let _ = force_snap
+            let scrolled = std.f32.abs(delta) > 0.5
+            if scrolled {
                 let _ = w.eph.scroll_by(scroll_id, delta, max_scroll, w.now_ns)
             }
-            max_scroll
-        } else {
-            let growth = max_scroll - prev_max
-            if growth > 0.5 {
-                let _ = w.eph.scroll_by(scroll_id, growth, max_scroll, w.now_ns)
-                cur_y + growth
-            } else {
-                cur_y
+            let queued = maybe_auto_load_history(mut app, max_scroll, max_scroll)
+            if scrolled || queued {
+                w.invalidate()
+                return w.step_host_with(app, mut sh, draw)
             }
+            return cur_kind
         }
-        let moved = std.f32.abs(next_y - cur_y) > 0.5
-        let queued = maybe_auto_load_history(mut app, next_y, max_scroll)
-        if moved || queued {
-            w.invalidate()
-            return w.step_host_with(app, mut sh, draw)
-        }
-        return cur_kind
-    }
-    app.pending_history_anchor = false
-
-    if app.pending_scroll_bottom {
-        app.pending_scroll_bottom = false
-        app.timeline_stick_bottom = true
-        last_scrolled_room = app.active_room_id.clone()
-        app.prev_timeline_max_scroll = max_scroll
-        let cur_pose = w.eph.scroll_at(scroll_id, w.now_ns)
-        let delta = max_scroll - cur_pose.x
-        let _ = force_snap
-        let scrolled = std.f32.abs(delta) > 0.5
-        if scrolled {
-            let _ = w.eph.scroll_by(scroll_id, delta, max_scroll, w.now_ns)
-        }
-        let queued = maybe_auto_load_history(mut app, max_scroll, max_scroll)
-        if scrolled || queued {
-            w.invalidate()
-            return w.step_host_with(app, mut sh, draw)
-        }
-        return cur_kind
+        .None => {}
     }
 
     // Keep the reader pinned to the bottom when content or dock height changes while already at the bottom.
@@ -695,7 +694,9 @@ priv fn apply_pending_focus(
 
 priv fn compute_idle_wait_ms(app: AppState, w: ui.Scene<Msg>, now_ns: u64) -> u64 {
     let has_timeline = (app.screen is .Workspace) && !app.active_room_id.is_empty()
-    let pending_scroll = has_timeline && (app.pending_scroll_bottom || !app.pending_jump_event_id.is_empty())
+    let waiting_for_jump_history = (app.scroll_intent is .JumpToEvent { .. })
+        && app.is_loading_history_for(app.active_room_id)
+    let pending_scroll = has_timeline && !(app.scroll_intent is .None) && !waiting_for_jump_history
     if crimson.theme.any_motion_active(app, now_ns) || w.wants_frame() || pending_scroll {
         return 8u64
     }
@@ -706,6 +707,7 @@ priv fn compute_idle_wait_ms(app: AppState, w: ui.Scene<Msg>, now_ns: u64) -> u6
     if (app.motion_pref is .Full) && !(app.screen is .Login) {
         for anim in app.animated_images {
             if anim.frames.len() <= 1u64 { continue }
+            if !app.is_mxc_currently_visible(anim.mxc_url) { continue }
             let cur_ix = anim.frame_ix % anim.frames.len()
             let delay_ms = if cur_ix < anim.delays_ms.len() { anim.delays_ms[cur_ix].to_u64() } else { crimson.media.DEFAULT_GIF_DELAY_MS.to_u64() }
             let target_ns = anim.last_swap_ns + (delay_ms * 1_000_000u64)
@@ -905,12 +907,14 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         while f < opts.frames {
             let tick_ns = (f + 1u64) * 16_666_667u64
             let _ = app.clock.advance(tick_ns)
+            app.refresh_derived_cache()
             if !app.pending_uploads.is_empty() { crimson.media.flush_pending_uploads(mut app, mut sh) }
             if (app.motion_pref is .Full) && !(app.screen is .Login) {
                 let _ = crimson.media.tick_animated_images(mut app, mut sh, tick_ns)
             }
             update_chat_pane_width(mut app, mut w)
             w.input_with(mut app, .Tick { now_ns: tick_ns }, draw, handle_msg)
+            app.refresh_derived_cache()
             let kind = w.step_host_with(app, mut sh, draw)
             kind = sync_timeline_scroll(mut app, mut w, mut sh, mut shot_room, true, kind)
             if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, w.wants_frame()) }
@@ -987,6 +991,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             w.invalidate()
         }
 
+        app.refresh_derived_cache()
         if prune_expired_toasts(mut app, now_ns) { w.invalidate() }
         if (app.motion_pref is .Full) && !(app.screen is .Login) {
             if crimson.media.tick_animated_images(mut app, mut sh, now_ns) { w.invalidate() }
@@ -1049,64 +1054,63 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 }
             }
 
-            if app.pending_clear_keychain {
-                app.pending_clear_keychain = false
-                crimson.overlays.clear_session_keychain()
-                crimson.media.release_all_images(mut app, mut sh)
-                crimson.overlays.sync_dock_badge(0u64, 0u64)
-                last_scrolled_room = ""
-                w.invalidate()
-            }
-            if std.mem.replace(mut app.pending_clipboard_write, .None) is .Some(clip_text) {
-                let _ = sh.clipboard_write(clip_text)
-            }
-            if std.mem.replace(mut app.pending_open_url, .None) is .Some(url) {
-                crimson.overlays.open_url_safely(url)
-            }
-            if std.mem.replace(mut app.pending_open_file, .None) is .Some(fpath) {
-                crimson.overlays.open_local_file(fpath)
-            }
-            if app.pending_pick_file {
-                app.pending_pick_file = false
-                if crimson.overlays.pick_attachment_path() is .Some(path) {
-                    match try std.sys.Fs.read(path) {
-                        .Ok(bytes) => {
-                            let fname = crimson.overlays.file_basename(path)
-                            let (mime, is_img) = crimson.overlays.guess_mime_and_is_image(fname, bytes.view_of())
-                            dispatch_attachment(mut app, fname, mime, move bytes, is_img, post_ns)
+            for action in std.mem.take(mut app.pending_host_actions) {
+                match action {
+                    .ClearKeychain => {
+                        crimson.overlays.clear_session_keychain()
+                        crimson.media.release_all_images(mut app, mut sh)
+                        crimson.overlays.sync_dock_badge(0u64, 0u64)
+                        last_scrolled_room = ""
+                        w.invalidate()
+                    }
+                    .WriteClipboard(clip_text) => {
+                        let _ = sh.clipboard_write(clip_text)
+                    }
+                    .OpenUrl(url) => {
+                        crimson.overlays.open_url_safely(url)
+                    }
+                    .OpenLocalFile(fpath) => {
+                        crimson.overlays.open_local_file(fpath)
+                    }
+                    .PickAttachment => {
+                        if crimson.overlays.pick_attachment_path() is .Some(path) {
+                            match try std.sys.Fs.read(path) {
+                                .Ok(bytes) => {
+                                    let fname = crimson.overlays.file_basename(path)
+                                    let (mime, is_img) = crimson.overlays.guess_mime_and_is_image(fname, bytes.view_of())
+                                    dispatch_attachment(mut app, fname, mime, move bytes, is_img, post_ns)
+                                    w.invalidate()
+                                }
+                                .Err(err) => { app.push_toast("Could not read file: ${err}", true, post_ns); w.invalidate() }
+                            }
+                        }
+                    }
+                    .PickAvatar => {
+                        if crimson.overlays.pick_avatar_path() is .Some(path) {
+                            dispatch_profile_avatar(mut app, path, post_ns)
                             w.invalidate()
                         }
-                        .Err(err) => { app.push_toast("Could not read file: ${err}", true, post_ns); w.invalidate() }
                     }
-                }
-            }
-            if app.pending_pick_avatar {
-                app.pending_pick_avatar = false
-                if crimson.overlays.pick_avatar_path() is .Some(path) {
-                    dispatch_profile_avatar(mut app, path, post_ns)
-                    w.invalidate()
-                }
-            }
-            if app.pending_pick_key_file {
-                app.pending_pick_key_file = false
-                if crimson.overlays.pick_key_file_path() is .Some(path) {
-                    app.unlock_file_path = move path
-                    app.unlock_error = ""
-                    app.pending_focus = .UnlockKeyInput
-                    w.invalidate()
-                }
-            }
-            if app.pending_paste_png {
-                app.pending_paste_png = false
-                if crimson.overlays.read_clipboard_png() is .Some(png_bytes) {
-                    dispatch_attachment(mut app, "clipboard-${app.wall_time_ms}.png", "image/png", move png_bytes, true, post_ns)
-                    w.invalidate()
-                } else if sh.clipboard_read() is .Some(clip_txt) {
-                    if !clip_txt.is_empty() {
-                        let sel = draft_sel_clamped(app)
-                        let first_line = app.composer_scroll_line
-                        let _ = handle_msg(mut app, .Composer { first_line, op: .Replace { start: sel.lo(), end: sel.hi(), text: move clip_txt } }, ui.Cmds.new<Msg>())
-                        w.invalidate()
+                    .PickKeyFile => {
+                        if crimson.overlays.pick_key_file_path() is .Some(path) {
+                            app.unlock_file_path = move path
+                            if !(app.recovery_op is .Recovering) { app.recovery_op = .Idle }
+                            app.pending_focus = .UnlockKeyInput
+                            w.invalidate()
+                        }
+                    }
+                    .PasteClipboardPng => {
+                        if crimson.overlays.read_clipboard_png() is .Some(png_bytes) {
+                            dispatch_attachment(mut app, "clipboard-${app.wall_time_ms}.png", "image/png", move png_bytes, true, post_ns)
+                            w.invalidate()
+                        } else if sh.clipboard_read() is .Some(clip_txt) {
+                            if !clip_txt.is_empty() {
+                                let sel = draft_sel_clamped(app)
+                                let first_line = app.composer_scroll_line
+                                let _ = handle_msg(mut app, .Composer { first_line, op: .Replace { start: sel.lo(), end: sel.hi(), text: move clip_txt } }, ui.Cmds.new<Msg>())
+                                w.invalidate()
+                            }
+                        }
                     }
                 }
             }
@@ -1134,6 +1138,18 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 w.invalidate()
             }
 
+            if check_state_invariants(app) is .Some(_) {
+                if !(app.modal is .None) && app.picker_open {
+                    app.picker_open = false
+                    app.picker_anchor = .None
+                }
+                if app.active_thread_root_id.is_empty() {
+                    app.thread_reply_to = .None
+                }
+                app.sidebar_w = std.f32.clamp(app.sidebar_w, 200.0, 420.0)
+                app.drawer_target_w = std.f32.clamp(app.drawer_target_w, 280.0, 620.0)
+            }
+            app.refresh_derived_cache()
             let kind = w.step_host_with(app, mut sh, draw)
             kind = sync_timeline_scroll(mut app, mut w, mut sh, mut last_scrolled_room, !presented_first, kind)
             flush_worker_cmds(mut app, worker)
@@ -1156,7 +1172,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     // Close the native window BEFORE tearing down background network threads so Cmd+Q / close
     // removes the window immediately, then bound worker shutdown to 120ms.
     sh.close()
-    worker.shutdown_for_app_exit(120u64)
+    worker.shutdown(.Some(120u64))
     0u8
 }
 

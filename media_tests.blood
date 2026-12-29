@@ -337,3 +337,109 @@ test "seed_demo_workspace populates spaces, rooms, custom reactions, thread, jum
     assert found_jumbo_emote
     assert found_sticker
 }
+
+priv fn solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4u64)
+    for _ in 0u64..n {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+    }
+    out
+}
+
+test "decode_media_bytes_bounded caps decoded dimensions and GPU LRU evicts off-screen textures" {
+    let rgba = solid_rgba(16u32, 8u32, 220u8, 40u8, 60u8, 255u8)
+    let enc_res = try image.png_encode(image.Image { w: 16u32, h: 8u32, pixels: move rgba })
+    assert enc_res.is_ok()
+    let .Ok(png_bytes) = move enc_res else { return }
+
+    let bounded = decode_media_bytes_bounded("mxc://test/av", png_bytes.view_of(), 8u32)
+    assert bounded.is_some()
+    let .Some(asset) = move bounded else { return }
+    assert asset.width == 8u32
+    assert asset.height == 4u32
+
+    // Seed MAX_GPU_TEXTURES + 4 off-screen textures -> LRU must evict oldest 4 and cap at MAX_GPU_TEXTURES.
+    let s = crimson.AppState.empty()
+    s.screen = .Workspace
+    s.active_room_id = "!r:srv"
+    s.store = matrix.store.MatrixStore.new("@me:srv")
+    s.store_revision = 1u64
+    s.refresh_derived_cache()
+    let sh = ui.Window.headless(.Dark)
+    for i in 0u64..(MAX_GPU_TEXTURES + 4u64) {
+        let u = "mxc://lru/tex_${i}"
+        s.gpu_images.insert(u.clone(), ui.ImageId { raw: (i + 1u64).to_u32() })
+        s.gpu_image_dims.insert(u.clone(), (2u32, 2u32))
+        touch_lru(mut s, u)
+    }
+    provide { ui.WindowHost } {
+        enforce_texture_budgets(mut s, mut sh)
+    }
+    assert s.gpu_images.len() == MAX_GPU_TEXTURES
+    assert s.gpu_images.lookup("mxc://lru/tex_0") is .None
+    assert s.gpu_images.lookup("mxc://lru/tex_3") is .None
+    assert s.gpu_images.lookup("mxc://lru/tex_4") is .Some(_)
+    assert s.gpu_images.lookup("mxc://lru/tex_${MAX_GPU_TEXTURES + 3u64}") is .Some(_)
+}
+
+test "Off-screen animated GIFs do not tick when hidden behind another room or closed picker" {
+    let s = crimson.AppState.empty()
+    s.screen = .Workspace
+    s.motion_pref = .Full
+    s.active_room_id = "!room_a:srv"
+    s.store = matrix.store.MatrixStore.new("@me:srv")
+    s.store.rooms.insert("!room_a:srv", matrix.types.RoomSummary { room_id: "!room_a:srv", membership: "join" })
+    s.store.timelines.insert("!room_a:srv", [
+        matrix.types.TimelineEvent {
+            event_id: "$$e1"
+            room_id: "!room_a:srv"
+            sender: "@alice:srv"
+            event_type: "m.room.message"
+            msgtype: .Image
+            body: "onscreen.gif"
+            media_url: "mxc://gif/onscreen"
+            origin_server_ts: 1000i64
+        }
+    ])
+    s.store_revision = 1u64
+    s.refresh_derived_cache()
+
+    let sh = ui.Window.headless(.Dark)
+    let f1 = solid_rgba(2u32, 2u32, 255u8, 0u8, 0u8, 255u8)
+    let f2 = solid_rgba(2u32, 2u32, 0u8, 255u8, 0u8, 255u8)
+    let f3 = solid_rgba(2u32, 2u32, 0u8, 0u8, 255u8, 255u8)
+    let f4 = solid_rgba(2u32, 2u32, 255u8, 255u8, 0u8, 255u8)
+    s.animated_images.push(crimson.AnimatedGpuImage {
+        mxc_url: "mxc://gif/offscreen"
+        image_id: ui.ImageId { raw: 10u32 }
+        width: 2u32
+        height: 2u32
+        frames: [move f1, move f2]
+        delays_ms: [40u32, 40u32]
+        frame_ix: 0u64
+        last_swap_ns: 0u64
+    })
+    s.animated_images.push(crimson.AnimatedGpuImage {
+        mxc_url: "mxc://gif/onscreen"
+        image_id: ui.ImageId { raw: 11u32 }
+        width: 2u32
+        height: 2u32
+        frames: [move f3, move f4]
+        delays_ms: [40u32, 40u32]
+        frame_ix: 0u64
+        last_swap_ns: 0u64
+    })
+    assert !s.is_mxc_currently_visible("mxc://gif/offscreen")
+    assert s.is_mxc_currently_visible("mxc://gif/onscreen")
+
+    provide { ui.WindowHost } {
+        // Tick initializes onscreen last_swap_ns while skipping offscreen entirely.
+        let _ = tick_animated_images(mut s, mut sh, 100_000_000u64)
+        assert s.animated_images[0u64].last_swap_ns == 0u64
+        assert s.animated_images[1u64].last_swap_ns == 100_000_000u64
+    }
+}

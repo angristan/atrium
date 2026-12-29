@@ -76,7 +76,7 @@ test "CycleRoom navigates Alt+Down and Alt+Up with wrap-around" {
     assert !next_room.is_empty()
     assert next_room != start_room
     assert s.timeline_stick_bottom
-    assert s.pending_scroll_bottom
+    assert s.scroll_intent is .SnapToBottom
 
     // Cycle backward (Alt+Up) returns to starting room
     let _ = handle_msg(mut s, .CycleRoom(-1), ui.Cmds.new<Msg>())
@@ -132,7 +132,12 @@ test "SignOut performs full state reset and queues keychain clear and worker sig
     assert !s.picker_open
     assert s.revealed_spoilers.is_empty()
     assert s.requested_mxc.is_empty()
-    assert s.pending_clear_keychain
+    let saw_clear_kc = false
+    for a in s.pending_host_actions {
+        if a is .ClearKeychain { saw_clear_kc = true }
+    }
+    assert saw_clear_kc
+    assert check_state_invariants(s) is .None
     assert s.pending_focus == .LoginInput
     assert !s.pending_worker_cmds.is_empty()
     match s.pending_worker_cmds[s.pending_worker_cmds.len() - 1u64] {
@@ -144,17 +149,19 @@ test "SignOut performs full state reset and queues keychain clear and worker sig
 test "Clipboard copy, JumpToLatest, ToggleLoginRevealSecret, and desktop helpers" {
     let s = init_demo_state()
     s.timeline_stick_bottom = false
-    s.pending_scroll_bottom = false
+    s.scroll_intent = .None
 
     let _ = handle_msg(mut s, .JumpToLatest, ui.Cmds.new<Msg>())
     assert s.timeline_stick_bottom
-    assert s.pending_scroll_bottom
+    assert s.scroll_intent is .SnapToBottom
 
     let _ = handle_msg(mut s, .CopyCodeBlock("let x = 42"), ui.Cmds.new<Msg>())
-    assert s.pending_clipboard_write == .Some("let x = 42")
+    assert s.pending_host_actions.len() == 1u64
+    assert s.pending_host_actions[0u64] == .WriteClipboard("let x = 42")
 
     let _ = handle_msg(mut s, .CopyMessageBody("hello world"), ui.Cmds.new<Msg>())
-    assert s.pending_clipboard_write == .Some("hello world")
+    assert s.pending_host_actions.len() == 2u64
+    assert s.pending_host_actions[1u64] == .WriteClipboard("hello world")
 
     assert !s.login_reveal_secret
     let _ = handle_msg(mut s, .ToggleLoginRevealSecret, ui.Cmds.new<Msg>())
@@ -213,7 +220,7 @@ test "SelectRoom saves and restores per-room drafts and resets transient room st
     let _ = handle_msg(mut s, .SetDraft("Draft in room A"), ui.Cmds.new<Msg>())
     s.thread_draft = "Thread reply"
     s.room_search_query = "needle"
-    s.loading_history = true
+    s.history_state = .Loading { room_id: room_a.clone() }
     s.picker_open = true
     s.picker_query = "star"
 
@@ -224,7 +231,7 @@ test "SelectRoom saves and restores per-room drafts and resets transient room st
     assert s.draft.is_empty()
     assert s.thread_draft.is_empty()
     assert s.room_search_query.is_empty()
-    assert !s.loading_history
+    assert !s.is_loading_history()
     assert !s.picker_open
     assert s.picker_query.is_empty()
 
@@ -244,18 +251,18 @@ test "SelectRoom saves and restores per-room drafts and resets transient room st
 test "Stale session_gen WorkerEvents are ignored while matching gen applies cleanly" {
     let s = init_demo_state()
     s.session_gen = 5u64
-    s.login_busy = true
-    s.sync_status = "Waiting"
+    s.login_op = .Submitting
+    s.sync_phase = .InitialSyncing
     let retries: Map<str, u8> = Map.new()
 
     // Stale LoginErr (gen 4) must be ignored
     let _ = apply_worker_event(mut s, .LoginErr { message: "stale err", session_gen: 4u64 }, 10u64, mut retries)
-    assert s.login_busy
-    assert s.login_error.is_empty()
+    assert s.login_op.is_busy()
+    assert s.login_op.error_text().is_empty()
 
     // Stale SyncErr (gen 4) must be ignored
     let _ = apply_worker_event(mut s, .SyncErr { message: "stale timeout", retry_after_ms: 2_000u64, session_gen: 4u64 }, 20u64, mut retries)
-    assert s.sync_status == "Waiting"
+    assert s.sync_phase is .InitialSyncing
 
     // Stale SyncOk (gen 4) must be ignored
     let _ = apply_worker_event(
@@ -264,8 +271,8 @@ test "Stale session_gen WorkerEvents are ignored while matching gen applies clea
         30u64,
         mut retries,
     )
-    assert s.sync_status == "Waiting"
-    assert !s.has_initial_sync
+    assert s.sync_phase is .InitialSyncing
+    assert !s.sync_phase.has_initial_sync()
 
     // Stale SignedOut (gen 4) must be ignored
     let stale_out = apply_worker_event(mut s, .SignedOut { session_gen: 4u64 }, 40u64, mut retries)
@@ -320,17 +327,18 @@ test "Stale session_gen WorkerEvents are ignored while matching gen applies clea
         70u64,
         mut retries,
     )
-    assert s.has_initial_sync
-    assert s.sync_status.contains("12")
+    assert s.sync_phase.has_initial_sync()
+    assert s.sync_status_text().contains("12")
 
-    // Matching SyncErr (gen 5) surfaces message in sync_status
+    // Matching SyncErr (gen 5) surfaces message in sync_status_text() and preserves had_initial
     let _ = apply_worker_event(
         mut s,
         .SyncErr { message: "gateway timeout", retry_after_ms: 3_000u64, session_gen: 5u64 },
         80u64,
         mut retries,
     )
-    assert s.sync_status.contains("gateway timeout")
+    assert s.sync_phase.has_initial_sync()
+    assert s.sync_status_text().contains("gateway timeout")
 
     // MediaFailed allows up to 3 retries then stops removing from requested_mxc
     let mxc = "mxc://example/retry_me"
@@ -483,14 +491,14 @@ test "Space rail safe-zone coordinates, critically damped 356pt drawer, and typi
     let w3 = ui.Scene.open<Msg>(256u64, 1320.0, 840.0)
     let text3 = ui.OutlineText { advance: 7.5 }
     let s3 = init_demo_state()
-    s3.pending_scroll_bottom = false
+    s3.scroll_intent = .None
     let _ = w3.step_with(s3, mut sh3, text3, draw)
     assert has_active_typing(s3)
     assert compute_idle_wait_ms(s3, w3, 5_000_000_000u64) == 16u64
 
     // Once no room has typing users, idle wait returns to DEFAULT_IDLE_WAIT_MS
     let s_idle = AppState.empty()
-    s_idle.pending_scroll_bottom = false
+    s_idle.scroll_intent = .None
     assert !has_active_typing(s_idle)
     assert compute_idle_wait_ms(s_idle, w3, 5_000_000_000u64) == ui.app.DEFAULT_IDLE_WAIT_MS
 }
@@ -1093,15 +1101,14 @@ test "JumpToEvent sets pending jump, highlight window, and idle wake cadence" {
     let _ = s.clock.advance(0u64)
     let _ = s.clock.advance(1_000_000_000u64)
     let _ = handle_msg(mut s, .JumpToEvent("$$ev_target_42"), ui.Cmds.new<Msg>())
-    assert s.pending_jump_event_id == "$$ev_target_42"
+    assert s.scroll_intent == .JumpToEvent { event_id: "$$ev_target_42" }
     assert s.highlighted_event_id == "$$ev_target_42"
     assert s.highlight_until_ns == 3_200_000_000u64
     assert !s.timeline_stick_bottom
-    assert !s.pending_scroll_bottom
 
     // Toast fade wake cadence: between 3.5s and 4.0s idle wait must be 16ms
     let s_idle = AppState.empty()
-    s_idle.pending_scroll_bottom = false
+    s_idle.scroll_intent = .None
     s_idle.push_toast("Fading soon", false, 1_000_000_000u64)
     let sh = ui.Window.headless(.Dark)
     let w = ui.Scene.open<Msg>(256u64, WIN_W, WIN_H)
@@ -1161,11 +1168,11 @@ test "Dragging sb-resize-handle resizes the sidebar and double-clicking resets t
     let cy = hr.y + hr.h * 0.5
 
     w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, draw, handle_msg)
-    assert s.sidebar_resizing
+    assert s.active_resize is .Sidebar { .. }
     w.input_with(mut s, ui.Input.Move { x: cx + 60.0, y: cy }, draw, handle_msg)
     assert s.sidebar_w >= 327.0 && s.sidebar_w <= 329.0
     w.input_with(mut s, ui.Input.Up { x: cx + 60.0, y: cy }, draw, handle_msg)
-    assert !s.sidebar_resizing
+    assert s.active_resize is .None
     assert s.prefs_dirty
 
     // Re-layout and double-click handle within 350ms to reset to default 268pt.
@@ -1184,7 +1191,7 @@ test "Dragging sb-resize-handle resizes the sidebar and double-clicking resets t
     let _ = s.clock.advance(600_000_000u64)
     w.input_with(mut s, ui.Input.Down { x: cx2, y: cy2 }, draw, handle_msg)
     assert s.sidebar_w == 268.0
-    assert !s.sidebar_resizing
+    assert s.active_resize is .None
 }
 
 test "Dragging drawer-resize-handle resizes the thread drawer and double-clicking resets to 356pt" {
@@ -1208,11 +1215,11 @@ test "Dragging drawer-resize-handle resizes the thread drawer and double-clickin
 
     // Dragging the left edge of the right drawer leftward by 80pt widens it from 356pt to 436pt.
     w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, draw, handle_msg)
-    assert s.drawer_resizing
+    assert s.active_resize is .Drawer { .. }
     w.input_with(mut s, ui.Input.Move { x: cx - 80.0, y: cy }, draw, handle_msg)
     assert s.drawer_target_w >= 435.0 && s.drawer_target_w <= 437.0
     w.input_with(mut s, ui.Input.Up { x: cx - 80.0, y: cy }, draw, handle_msg)
-    assert !s.drawer_resizing
+    assert s.active_resize is .None
     assert s.prefs_dirty
 
     // Re-layout and double-click handle within 350ms to reset to default 356pt.
@@ -1230,7 +1237,7 @@ test "Dragging drawer-resize-handle resizes the thread drawer and double-clickin
     let _ = s.clock.advance(600_000_000u64)
     w.input_with(mut s, ui.Input.Down { x: cx2, y: cy2 }, draw, handle_msg)
     assert s.drawer_target_w == 356.0
-    assert !s.drawer_resizing
+    assert s.active_resize is .None
 }
 
 test "Reaction emoji picker anchors near the triggering message instead of the composer" {
@@ -1248,9 +1255,7 @@ test "Reaction emoji picker anchors near the triggering message instead of the c
     let _ = handle_msg(mut s, .OpenReactionPicker(eid), ui.Cmds.new<Msg>())
     s.picker_alpha = ui.motion.Track.rest(1.0)
     update_chat_pane_width(mut s, mut w)
-    assert s.picker_has_anchor
-    assert s.picker_anchor_x == 640.0
-    assert s.picker_anchor_y == 180.0
+    assert s.picker_anchor == .Point { x: 640.0, y: 180.0 }
 
     let _ = w.step_with(s, mut sh, text, draw)
     let card_id = ui.Id.root()
@@ -1296,7 +1301,9 @@ test "OpenThread sends threaded read receipt, queues LoadThreadReplies, and scro
     let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
     assert s.active_thread_root_id == "$$root"
     assert s.pending_thread_scroll_bottom
-    assert !crimson.timeline.thread_has_unread(s, "!r:srv", "$$root")
+    let agg_t = s.store.aggregated_timeline("!r:srv")
+    let .Some(th_t) = agg_t[0u64].thread else { assert false; return }
+    assert !crimson.timeline.thread_summary_has_unread(s, "!r:srv", th_t)
 
     let saw_load = false
     let saw_receipt = false
@@ -1608,7 +1615,7 @@ test "Short timeline anchors messages to the bottom of timeline-scroll and colla
 test "Selecting a room with sparse cached history immediately queues LoadOlderMessages" {
     let s = AppState {
         demo_mode: false
-        has_initial_sync: true
+        sync_phase: .Live { megolm_in: 0u64, megolm_out: 0u64 }
         active_room_id: "!a:srv"
     }
     s.store = matrix.store.MatrixStore.new("@me:srv")
@@ -1630,8 +1637,7 @@ test "Selecting a room with sparse cached history immediately queues LoadOlderMe
     ])
 
     let _ = handle_msg(mut s, .SelectRoom("!b:srv"), ui.Cmds.new<Msg>())
-    assert s.loading_history
-    assert s.loading_history_room == "!b:srv"
+    assert s.history_state == .Loading { room_id: "!b:srv" }
     let saw_load = false
     for cmd in s.pending_worker_cmds {
         if cmd is .LoadOlderMessages { room_id, from_token } {
@@ -1641,6 +1647,149 @@ test "Selecting a room with sparse cached history immediately queues LoadOlderMe
         }
     }
     assert saw_load
+}
+
+test "State machine invariants hold across full login, workspace, drawer, modal, picker, resize, and signout walkthrough" {
+    // 1. Fresh signed-out login screen
+    let s = init_login_state(1_700_000_000_000i64)
+    assert check_state_invariants(s) is .None
+
+    // 2. Empty submit fails cleanly, then valid submit enters Submitting and ignores duplicate submits
+    let _ = handle_msg(mut s, .SubmitLogin, ui.Cmds.new<Msg>())
+    assert s.login_op is .Failed(_)
+    assert check_state_invariants(s) is .None
+
+    let _ = handle_msg(mut s, .SetLoginHomeserver("https://matrix.example"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SetLoginUser("alice"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SetLoginPassword("secret"), ui.Cmds.new<Msg>())
+    assert s.login_op is .Idle
+    let _ = handle_msg(mut s, .SubmitLogin, ui.Cmds.new<Msg>())
+    assert s.login_op is .Submitting
+    let cmds_after_first = s.pending_worker_cmds.len()
+    let _ = handle_msg(mut s, .SubmitLogin, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == cmds_after_first
+    assert check_state_invariants(s) is .None
+
+    // 3. LoginOk -> InitialSyncing -> SyncOk -> Live -> SyncErr -> Backoff(had_initial: true)
+    let retries: Map<str, u8> = Map.new()
+    let sess = matrix.types.Session {
+        homeserver: "https://matrix.example"
+        user_id: "@alice:example"
+        access_token: "tok"
+        device_id: "DEV"
+    }
+    let _ = apply_worker_event(
+        mut s,
+        .LoginOk { session: move sess, cached_store: .None, device_fingerprint: "FP", session_gen: s.session_gen },
+        10u64,
+        mut retries,
+    )
+    assert s.screen == .Workspace
+    assert s.login_op is .Idle
+    assert s.sync_phase is .InitialSyncing
+    assert check_state_invariants(s) is .None
+
+    let _ = apply_worker_event(
+        mut s,
+        .SyncOk { sync: matrix.types.SyncResponse { next_batch: "b1" }, is_initial: true, megolm_session_count: 4u64, megolm_outbound_count: 2u64, session_gen: s.session_gen },
+        20u64,
+        mut retries,
+    )
+    assert s.sync_phase == .Live { megolm_in: 4u64, megolm_out: 2u64 }
+    assert check_state_invariants(s) is .None
+
+    let _ = apply_worker_event(
+        mut s,
+        .SyncErr { message: "network hiccup", retry_after_ms: 2_000u64, session_gen: s.session_gen },
+        30u64,
+        mut retries,
+    )
+    assert s.sync_phase.has_initial_sync()
+    assert check_state_invariants(s) is .None
+
+    // 4. Demo workspace exhaustive interaction walkthrough
+    let d = init_demo_state(1_700_000_000_000i64)
+    assert check_state_invariants(d) is .None
+    let _ = handle_msg(mut d, .OpenDrawer(.Members), ui.Cmds.new<Msg>())
+    assert check_state_invariants(d) is .None
+    let _ = handle_msg(mut d, .OpenDrawer(.Thread), ui.Cmds.new<Msg>())
+    assert check_state_invariants(d) is .None
+    let _ = handle_msg(mut d, .ToggleEmojiPicker, ui.Cmds.new<Msg>())
+    assert check_state_invariants(d) is .None
+    let _ = handle_msg(mut d, .CloseEmojiPicker, ui.Cmds.new<Msg>())
+    assert check_state_invariants(d) is .None
+    let _ = handle_msg(mut d, .OpenUnlockKeys, ui.Cmds.new<Msg>())
+    assert check_state_invariants(d) is .None
+    let _ = handle_msg(mut d, .CloseModal, ui.Cmds.new<Msg>())
+    assert check_state_invariants(d) is .None
+    let _ = handle_msg(mut d, .SidebarResizeStart, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut d, .SidebarResizeMove { dx: 20.0 }, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut d, .SidebarResizeEnd, ui.Cmds.new<Msg>())
+    assert check_state_invariants(d) is .None
+    let _ = handle_msg(mut d, .SignOut, ui.Cmds.new<Msg>())
+    assert check_state_invariants(d) is .None
+}
+
+test "Off-screen animated GIFs keep idle wait at DEFAULT_IDLE_WAIT_MS and emote downloads are bounded" {
+    let s = AppState.empty()
+    s.screen = .Workspace
+    s.demo_mode = false
+    s.session = .Some(matrix.types.Session {
+        homeserver: "https://matrix.example"
+        user_id: "@me:srv"
+        access_token: "tok"
+        device_id: "D1"
+    })
+    s.active_room_id = "!r:srv"
+    s.store = matrix.store.MatrixStore.new("@me:srv")
+    s.store.rooms.insert("!r:srv", matrix.types.RoomSummary { room_id: "!r:srv", membership: "join" })
+    // Seed 150 custom emotes in a pack and open the picker: downloads must be capped at 64.
+    let emotes: Vec<matrix.types.CustomEmote> = []
+    for i in 0u64..150u64 {
+        emotes.push(matrix.types.CustomEmote {
+            shortcode: "em_${i}"
+            url: "mxc://pack/em_${i}"
+            usage: .Emoticon
+        })
+    }
+    s.store.emotes.user_pack = .Some(matrix.types.EmotePack {
+        id: "huge_pack"
+        display_name: "Huge"
+        room_id: "!r:srv"
+        is_user_pack: true
+        emotes: move emotes
+    })
+    s.store_revision = 1u64
+    s.refresh_derived_cache()
+
+    let _ = handle_msg(mut s, .ToggleEmojiPicker, ui.Cmds.new<Msg>())
+    let dl_count: u64 = 0u64
+    for c in s.pending_worker_cmds {
+        if c is .DownloadMedia { .. } { dl_count += 1u64 }
+    }
+    assert dl_count == 64u64
+
+    // Close picker and register an off-screen animated GIF -> idle wait must stay at DEFAULT_IDLE_WAIT_MS.
+    let _ = handle_msg(mut s, .CloseEmojiPicker, ui.Cmds.new<Msg>())
+    s.scroll_intent = .None
+    s.picker_alpha = ui.motion.Track.rest(0.0)
+    let gf1: Vec<u8> = [0u8, 0u8, 0u8, 255u8]
+    let gf2: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+    s.animated_images.push(AnimatedGpuImage {
+        mxc_url: "mxc://pack/offscreen_gif"
+        image_id: ui.ImageId.none()
+        width: 1u32
+        height: 1u32
+        frames: [move gf1, move gf2]
+        delays_ms: [40u32, 40u32]
+        frame_ix: 0u64
+        last_swap_ns: 1_000_000u64
+    })
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(256u64, WIN_W, WIN_H)
+    let text = ui.OutlineText { advance: 7.5 }
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert compute_idle_wait_ms(s, w, 5_000_000_000u64) == ui.app.DEFAULT_IDLE_WAIT_MS
 }
 
 

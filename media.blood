@@ -3,6 +3,15 @@ namespace crimson.media
 /// Maximum GPU texture dimension (width or height) kept for decoded media assets.
 pub const MAX_GPU_IMAGE_DIM: u32 = 512u32
 
+/// Maximum dimension kept for animated GIF frames (256x256x24x4 = 6 MB worst-case vs 25 MB at 512px).
+pub const MAX_GIF_IMAGE_DIM: u32 = 256u32
+
+/// Maximum number of live GPU textures retained before LRU eviction frees the oldest off-screen textures.
+pub const MAX_GPU_TEXTURES: u64 = 256u64
+
+/// Maximum number of multi-frame animated GIFs kept in CPU frame memory simultaneously.
+pub const MAX_ANIMATED_IMAGES: u64 = 32u64
+
 /// Maximum animation frames decoded from an animated GIF to keep GPU memory bounded.
 pub const MAX_GIF_FRAMES: u64 = 24u64
 
@@ -170,7 +179,8 @@ priv fn normalize_delay_ms(delay_ms: u32) -> u32 {
 }
 
 /// Decodes an animated or static GIF using `image.gif_open` / `image.gif_next`.
-priv fn decode_gif_asset(mxc_url: str, bytes: [u8], caps: image.Caps) -> Option<crimson.DecodedAsset> {
+priv fn decode_gif_asset(mxc_url: str, bytes: [u8], caps: image.Caps, max_dim: u32) -> Option<crimson.DecodedAsset> {
+    let gif_cap = if max_dim > 0u32 && max_dim < MAX_GIF_IMAGE_DIM { max_dim } else { MAX_GIF_IMAGE_DIM }
     let reader = match try image.gif_open(bytes, caps) {
         .Ok(r) => move r
         .Err(_) => return .None
@@ -196,7 +206,7 @@ priv fn decode_gif_asset(mxc_url: str, bytes: [u8], caps: image.Caps) -> Option<
                 fr.pixels.view_of(),
                 fr.w,
                 fr.h,
-                MAX_GPU_IMAGE_DIM,
+                gif_cap,
             )
             if tw == 0u32 || th == 0u32 || scaled.len() != tw.to_u64() * th.to_u64() * 4u64 {
                 return .None
@@ -228,15 +238,16 @@ priv fn decode_gif_asset(mxc_url: str, bytes: [u8], caps: image.Caps) -> Option<
 }
 
 /// Decodes raw Matrix media bytes (animated GIF or static PNG / JPEG / WebP / BMP)
-/// into a GPU-ready RGBA8 `crimson.DecodedAsset`, downscaling images wider or taller than 512px.
-pub fn decode_media_bytes(mxc_url: str, bytes: [u8]) -> Option<crimson.DecodedAsset> {
+/// into a GPU-ready RGBA8 `crimson.DecodedAsset`, downscaling images wider or taller than `max_dim`.
+pub fn decode_media_bytes_bounded(mxc_url: str, bytes: [u8], max_dim: u32) -> Option<crimson.DecodedAsset> {
     if bytes.is_empty() {
         return .None
     }
+    let cap = if max_dim == 0u32 || max_dim > MAX_GPU_IMAGE_DIM { MAX_GPU_IMAGE_DIM } else { max_dim }
     let caps = image.Caps.default()
 
     if is_gif_header(bytes) {
-        if decode_gif_asset(mxc_url, bytes, caps) is .Some(gif_asset) {
+        if decode_gif_asset(mxc_url, bytes, caps, cap) is .Some(gif_asset) {
             return .Some(move gif_asset)
         }
     }
@@ -254,7 +265,7 @@ pub fn decode_media_bytes(mxc_url: str, bytes: [u8]) -> Option<crimson.DecodedAs
         img.pixels.view_of(),
         img.w,
         img.h,
-        MAX_GPU_IMAGE_DIM,
+        cap,
     )
     if out_w == 0u32 || out_h == 0u32 || pixels.len() != out_w.to_u64() * out_h.to_u64() * 4u64 {
         return .None
@@ -273,72 +284,173 @@ pub fn decode_media_bytes(mxc_url: str, bytes: [u8]) -> Option<crimson.DecodedAs
     })
 }
 
+/// Decodes raw Matrix media bytes up to `MAX_GPU_IMAGE_DIM` (512px).
+pub fn decode_media_bytes(mxc_url: str, bytes: [u8]) -> Option<crimson.DecodedAsset> {
+    decode_media_bytes_bounded(mxc_url, bytes, MAX_GPU_IMAGE_DIM)
+}
+
+/// Removes `mxc_url` from `s.animated_images` by move (never cloning other GIFs' pixel buffers).
+priv fn remove_animated_by_url(mut s: crimson.AppState, mxc_url: str) {
+    let found = for i in 0u64..s.animated_images.len() {
+        if s.animated_images[i].mxc_url == mxc_url {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found { return }
+    let old = std.mem.take(mut s.animated_images)
+    let kept: Vec<crimson.AnimatedGpuImage> = Vec.with_capacity(old.len())
+    for anim in move old {
+        if anim.mxc_url != mxc_url {
+            kept.push(move anim)
+        }
+    }
+    s.animated_images = move kept
+}
+
+/// Records `mxc_url` as most-recently-uploaded in `s.gpu_image_lru`.
+priv fn touch_lru(mut s: crimson.AppState, mxc_url: str) {
+    let exists = for i in 0u64..s.gpu_image_lru.len() {
+        if s.gpu_image_lru[i] == mxc_url {
+            break true
+        }
+    } else {
+        false
+    }
+    if exists {
+        let old = std.mem.take(mut s.gpu_image_lru)
+        let kept: Vec<str> = Vec.with_capacity(old.len())
+        for u in move old {
+            if u != mxc_url { kept.push(move u) }
+        }
+        kept.push(mxc_url.clone())
+        s.gpu_image_lru = move kept
+    } else {
+        s.gpu_image_lru.push(mxc_url.clone())
+    }
+}
+
+/// Evicts oldest off-screen GPU textures and animated frame buffers once caps are exceeded.
+priv fn enforce_texture_budgets(mut s: crimson.AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    if s.animated_images.len() > MAX_ANIMATED_IMAGES {
+        let drop_n = s.animated_images.len() - MAX_ANIMATED_IMAGES
+        let old = std.mem.take(mut s.animated_images)
+        let kept: Vec<crimson.AnimatedGpuImage> = Vec.with_capacity(MAX_ANIMATED_IMAGES)
+        let dropped: u64 = 0u64
+        for anim in move old {
+            if dropped < drop_n && !s.is_mxc_currently_visible(anim.mxc_url) {
+                dropped += 1u64
+            } else {
+                kept.push(move anim)
+            }
+        }
+        if kept.len() > MAX_ANIMATED_IMAGES {
+            let extra = kept.len() - MAX_ANIMATED_IMAGES
+            let trimmed: Vec<crimson.AnimatedGpuImage> = Vec.with_capacity(MAX_ANIMATED_IMAGES)
+            let ix: u64 = 0u64
+            for anim in move kept {
+                if ix >= extra { trimmed.push(move anim) }
+                ix += 1u64
+            }
+            s.animated_images = move trimmed
+        } else {
+            s.animated_images = move kept
+        }
+    }
+
+    if s.gpu_images.len() <= MAX_GPU_TEXTURES { return }
+    let to_evict = s.gpu_images.len() - MAX_GPU_TEXTURES
+    let evicted: u64 = 0u64
+    let old_lru = std.mem.take(mut s.gpu_image_lru)
+    let next_lru: Vec<str> = Vec.with_capacity(old_lru.len())
+    for u in move old_lru {
+        if evicted < to_evict && u != s.my_avatar_url && !s.is_mxc_currently_visible(u) {
+            if s.gpu_images.lookup(u) is .Some(old_id) {
+                if !old_id.is_none() {
+                    sh.release_image(old_id)
+                }
+            }
+            let _ = s.gpu_images.remove(u)
+            let _ = s.gpu_image_dims.remove(u)
+            let _ = s.requested_mxc.remove(u)
+            remove_animated_by_url(mut s, u)
+            evicted += 1u64
+        } else {
+            next_lru.push(move u)
+        }
+    }
+    s.gpu_image_lru = move next_lru
+}
+
 /// Uploads all decoded assets queued in `s.pending_uploads` to GPU textures via `sh.upload_image`,
-/// registers them in `s.gpu_images`, and starts animation tracking for multi-frame assets.
+/// registers them in `s.gpu_images`, enforces LRU texture/GIF caps, and moves animation frames
+/// without cloning existing animated assets.
 pub fn flush_pending_uploads(mut s: crimson.AppState, mut sh: ui.Window) needs { ui.WindowHost } {
     if s.pending_uploads.is_empty() {
         return
     }
     let pending = std.mem.take(mut s.pending_uploads)
 
-    for i in 0u64..pending.len() {
-        let asset = pending[i]
-        if asset.mxc_url.is_empty() || asset.width == 0u32 || asset.height == 0u32 || asset.frames.is_empty() {
+    for asset in move pending {
+        let mxc_url = asset.mxc_url
+        let width = asset.width
+        let height = asset.height
+        let frames = asset.frames
+        let delays_ms = asset.delays_ms
+        if mxc_url.is_empty() || width == 0u32 || height == 0u32 || frames.is_empty() {
             continue
         }
-        let expected = asset.width.to_u64() * asset.height.to_u64() * 4u64
-        if asset.frames[0u64].len() != expected {
+        let expected = width.to_u64() * height.to_u64() * 4u64
+        if frames[0u64].len() != expected {
             continue
         }
 
         let img_id = sh.upload_image(
-            asset.frames[0u64].view_of(),
-            asset.width.to_u64(),
-            asset.height.to_u64(),
+            frames[0u64].view_of(),
+            width.to_u64(),
+            height.to_u64(),
         )
         if img_id.is_none() {
             continue
         }
 
         // Release any previous texture only after the replacement upload succeeds.
-        if s.gpu_images.lookup(asset.mxc_url) is .Some(old_id) {
+        if s.gpu_images.lookup(mxc_url) is .Some(old_id) {
             if !old_id.is_none() {
                 sh.release_image(old_id)
             }
         }
-        let kept_anims: Vec<crimson.AnimatedGpuImage> = []
-        for j in 0u64..s.animated_images.len() {
-            if s.animated_images[j].mxc_url != asset.mxc_url {
-                kept_anims.push(s.animated_images[j].clone())
-            }
-        }
-        s.animated_images = move kept_anims
+        remove_animated_by_url(mut s, mxc_url)
 
-        s.gpu_images.insert(asset.mxc_url.clone(), img_id)
-        s.gpu_image_dims.insert(asset.mxc_url.clone(), (asset.width, asset.height))
-        let _ = s.failed_mxc.remove(asset.mxc_url)
+        s.gpu_images.insert(mxc_url.clone(), img_id)
+        s.gpu_image_dims.insert(mxc_url.clone(), (width, height))
+        touch_lru(mut s, mxc_url)
+        let _ = s.failed_mxc.remove(mxc_url)
         s.media_revision += 1u64
 
-        if asset.frames.len() > 1u64 {
-            let valid_frames: Vec<Vec<u8>> = []
-            let valid_delays: Vec<u32> = []
-            for f in 0u64..asset.frames.len() {
-                if asset.frames[f].len() == expected {
-                    valid_frames.push(asset.frames[f].clone())
-                    let raw_delay = if f < asset.delays_ms.len() {
-                        asset.delays_ms[f]
+        if frames.len() > 1u64 {
+            let valid_frames: Vec<Vec<u8>> = Vec.with_capacity(frames.len())
+            let valid_delays: Vec<u32> = Vec.with_capacity(frames.len())
+            let fi: u64 = 0u64
+            for fr in move frames {
+                if fr.len() == expected {
+                    valid_frames.push(move fr)
+                    let raw_delay = if fi < delays_ms.len() {
+                        delays_ms[fi]
                     } else {
                         DEFAULT_GIF_DELAY_MS
                     }
                     valid_delays.push(normalize_delay_ms(raw_delay))
                 }
+                fi += 1u64
             }
             if valid_frames.len() > 1u64 {
                 s.animated_images.push(crimson.AnimatedGpuImage {
-                    mxc_url: asset.mxc_url.clone()
+                    mxc_url: move mxc_url
                     image_id: img_id
-                    width: asset.width
-                    height: asset.height
+                    width: width
+                    height: height
                     frames: move valid_frames
                     delays_ms: move valid_delays
                     frame_ix: 0u64
@@ -347,12 +459,11 @@ pub fn flush_pending_uploads(mut s: crimson.AppState, mut sh: ui.Window) needs {
             }
         }
     }
+    enforce_texture_budgets(mut s, mut sh)
 }
 
-/// Advances any animated GPU textures whose frame delay has elapsed at `now_ns`.
-/// Returns true if at least one texture swapped frames so the caller can trigger a redraw.
-/// Gated on full motion preference and non-Login screen so Reduced/Instant motion and Login
-/// never spin GIF frames.
+/// Advances any currently-visible animated GPU textures whose frame delay has elapsed at `now_ns`.
+/// Off-screen GIFs (other rooms, closed emoji picker) are paused so idle CPU stays near 0%.
 pub fn tick_animated_images(
     mut s: crimson.AppState,
     mut sh: ui.Window,
@@ -365,6 +476,9 @@ pub fn tick_animated_images(
     for i in 0u64..s.animated_images.len() {
         let frame_count = s.animated_images[i].frames.len()
         if frame_count <= 1u64 || s.animated_images[i].image_id.is_none() {
+            continue
+        }
+        if !s.is_mxc_currently_visible(s.animated_images[i].mxc_url) {
             continue
         }
         if s.animated_images[i].last_swap_ns == 0u64 {
@@ -421,6 +535,7 @@ pub fn release_all_images(mut s: crimson.AppState, mut sh: ui.Window) needs { ui
     }
     s.gpu_images = Map.new()
     s.gpu_image_dims = Map.new()
+    s.gpu_image_lru = []
     s.animated_images = []
     s.pending_uploads = []
     s.requested_mxc = Set.new()

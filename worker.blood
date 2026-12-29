@@ -307,25 +307,13 @@ pub fn MatrixWorker.drain_wake(w: MatrixWorker) needs { std.sys.Net } {
     }
 }
 
-/// Gracefully shuts down the background worker thread and releases all channels and descriptors.
-pub fn MatrixWorker.shutdown(move w: MatrixWorker) needs { std.sys.Net } {
-    let MatrixWorker { cmd_sink, ev_ch, done_ch, wake_rx, thread, waker_thread } = move w
-    let _ = cmd_sink.send(.Shutdown)
-    cmd_sink.close()
-    cmd_sink.release()
-    let _ = std.sys.Thread.join(move thread)
-    let _ = std.sys.Thread.join(move waker_thread)
-    close_fd_quietly(move wake_rx)
-    done_ch.release()
-    ev_ch.release()
-}
-
-/// Bounded shutdown for interactive desktop app exit: waits up to `max_wait_ms` for the
-/// background thread to exit cleanly, then terminates the process immediately so Cmd+Q never
-/// hangs behind an in-flight `/sync` or media download socket.
-pub fn MatrixWorker.shutdown_for_app_exit(
+/// Shuts down the background worker thread and releases channels/descriptors.
+/// When `max_wait_ms` is `.None`, joins threads synchronously (used in tests).
+/// When `max_wait_ms` is `.Some(limit)`, waits up to `limit` ms for the worker to signal exit
+/// and terminates the process promptly if in-flight sockets are still blocked so Cmd+Q never hangs.
+pub fn MatrixWorker.shutdown(
     move w: MatrixWorker,
-    max_wait_ms: u64,
+    max_wait_ms: Option<u64> = .None,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
     let MatrixWorker { cmd_sink, ev_ch, done_ch, wake_rx, thread, waker_thread } = move w
     let _ = cmd_sink.send(.Shutdown)
@@ -334,20 +322,23 @@ pub fn MatrixWorker.shutdown_for_app_exit(
     close_fd_quietly(move wake_rx)
     ev_ch.release()
 
-    let exited = false
-    let waited: u64 = 0u64
-    let step_ms: u64 = 10u64
-    while waited < max_wait_ms {
-        if done_ch.try_recv().is_ok() || done_ch.is_closed() {
-            exited = true
-            break
+    if max_wait_ms is .Some(limit_ms) {
+        let exited = false
+        let waited: u64 = 0u64
+        let step_ms: u64 = 10u64
+        while waited < limit_ms {
+            if done_ch.try_recv().is_ok() || done_ch.is_closed() {
+                exited = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(step_ms.to_i64()))
+            waited += step_ms
         }
-        std.sys.Clock.sleep(std.time.millis(step_ms.to_i64()))
-        waited += step_ms
+        if !exited {
+            std.sys.Process.exit(0u8)
+        }
     }
-    if !exited {
-        std.sys.Process.exit(0u8)
-    }
+
     let _ = std.sys.Thread.join(move thread)
     let _ = std.sys.Thread.join(move waker_thread)
     done_ch.release()
@@ -361,7 +352,7 @@ priv fn emit_event(
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
     move ev: crimson.WorkerEvent,
-) needs { std.sys.Net } {
+) {
     let _ = ev_sink.send(move ev)
     let _ = wake_tx.send(1u8)
 }
@@ -424,7 +415,7 @@ priv fn save_store_wal(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { std.sys.Net, std.sys.Fs } {
+) needs { std.sys.Fs } {
     if st.db_path.is_empty() { return }
     match try matrix.store.save_incremental_to_sqlite(mut st.store, st.db_path) {
         .Ok(_) => {}
@@ -712,7 +703,7 @@ priv fn init_and_upload_crypto(
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) -> (Option<matrix.crypto.CryptoMachine>, str, str, str) needs {
-    http.Client, std.sys.Net, std.sys.Random, std.sys.Fs,
+    http.Client, std.sys.Random, std.sys.Fs,
 } {
     let dev_id = if sess.device_id.is_empty() { "CRIMSON_DEV" } else { sess.device_id.clone() }
 
@@ -1082,7 +1073,7 @@ priv fn probe_key_backup_http(
     st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client, std.sys.Net } {
+) needs { http.Client } {
     let .Some(sess) = st.session.clone() else { return }
     let ad = st.store.account_data.clone()
     ensure_ssss_account_data(sess, mut ad)
@@ -1132,7 +1123,7 @@ priv fn maybe_replenish_otks(
     counts: Map<str, u64>,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+) needs { http.Client, std.sys.Random, std.sys.Fs } {
     let .Some(cur_count) = counts.lookup("signed_curve25519") else { return }
     if cur_count >= 25u64 { return }
     let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { return }
@@ -1374,8 +1365,9 @@ priv fn maybe_unwedge_olm_peer(
             tdw.end_object()
             tdw.end_object()
             let td_txn = alloc_worker_txn(mut st, "dummy")
-            let _ = try matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())
-            save_persisted_olm_state(crypto, st.db_path)
+            if (try matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())).is_ok() {
+                save_persisted_olm_state(crypto, st.db_path)
+            }
         }
     }
     st.crypto = .Some(move crypto)
@@ -1810,7 +1802,7 @@ priv fn send_encrypted_room_event(
     wake_tx: std.sync.Sink<u8>,
     sess: matrix.types.Session,
     move payload: EncryptedRoomPayload,
-) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+) needs { http.Client, std.sys.Random, std.sys.Fs } {
     let EncryptedRoomPayload { room_id, txn_id, event_type, content_json, err_prefix } = move payload
     if (try ensure_room_keys_shared(mut st, sess, room_id)) is .Err(err) {
         let msg = "${err}"
@@ -2672,7 +2664,7 @@ priv fn handle_cmd_http(
                     save_store_wal(mut st, ev_sink, wake_tx)
                     emit_event(ev_sink, wake_tx, .RoomMembersLoaded {
                         room_id: move room_id
-                        store: st.store.clone()
+                        member_events: move members
                         session_gen: session_gen
                     })
                 }
@@ -2701,7 +2693,7 @@ priv fn handle_cmd_http(
                         emit_event(ev_sink, wake_tx, .ThreadRepliesLoaded {
                             room_id: move room_id
                             root_event_id: move root_event_id
-                            store: st.store.clone()
+                            events: move dec_evs
                             session_gen: session_gen
                         })
                     }
@@ -3197,7 +3189,7 @@ priv fn run_media_job_http(
     job: MediaDownloadJob,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client, std.sys.Net, std.sys.Fs } {
+) needs { http.Client, std.sys.Fs } {
     let mxc_url = job.mxc_url.clone()
     let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
         emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
@@ -3206,6 +3198,10 @@ priv fn run_media_job_http(
     let is_enc = job.encrypted_file is .Some(_)
     let w = if job.width > 0u32 { job.width } else { 128u32 }
     let h = if job.height > 0u32 { job.height } else { 128u32 }
+    let req_max = if w > h { w } else { h }
+    // Keep avatars and custom emotes compact (128px max, crisp at 2x Retina) while preserving
+    // full 512px resolution for timeline photos and stickers.
+    let decode_cap = if req_max <= 128u32 { 128u32 } else { crimson.media.MAX_GPU_IMAGE_DIM }
     let cache_path = if !is_enc {
         media_cache_file_path(job.cache_dir, mxc_url, job.is_thumbnail, w, h)
     } else {
@@ -3216,7 +3212,7 @@ priv fn run_media_job_http(
     if !cache_path.is_empty() {
         if (try std.sys.Fs.read(cache_path)) is .Ok(cached_bytes) {
             if !cached_bytes.is_empty() {
-                if crimson.media.decode_media_bytes(mxc_url, cached_bytes.view_of()) is .Some(asset) {
+                if crimson.media.decode_media_bytes_bounded(mxc_url, cached_bytes.view_of(), decode_cap) is .Some(asset) {
                     emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
                     return
                 }
@@ -3250,7 +3246,7 @@ priv fn run_media_job_http(
                             .Err(_) => {}
                         }
                     }
-                    if crimson.media.decode_media_bytes(mxc_url, plain.view_of()) is .Some(asset) {
+                    if crimson.media.decode_media_bytes_bounded(mxc_url, plain.view_of(), decode_cap) is .Some(asset) {
                         emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
                     } else {
                         emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
