@@ -1,0 +1,610 @@
+namespace crimson.recovery
+
+// ============================================================================
+// Matrix E2EE Key Recovery: Base58 Security Key, SSSS (m.secret_storage.v1),
+// Server Key Backup (m.megolm_backup.v1.curve25519-aes-sha2), and Element
+// Exported Room Keys File (MEGOLM SESSION DATA).
+// ============================================================================
+
+/// A decrypted Megolm room session ready to import into `matrix.crypto.CryptoMachine`
+/// and persist to disk.
+@derive(Eq, Show, std.Json)
+pub struct ImportedRoomKey {
+    pub room_id: str
+    pub sender_key: str
+    pub session_id: str
+    pub session_key: str
+    pub sender_claimed_ed25519_key: str = ""
+    pub forwarding_chain: Vec<str> = []
+}
+
+/// Recovery error with a user-actionable message.
+@derive(Eq, Show)
+pub enum RecoveryError {
+    InvalidKey { message: str }
+    WrongKey { message: str }
+    Malformed { message: str }
+    Unsupported { message: str }
+}
+
+priv const BASE58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn b58_value(b: u8) -> Option<u32> {
+    if b >= 49u8 && b <= 57u8 { return .Some((b - 49u8).to_u32()) }          // '1'..'9' -> 0..8
+    if b >= 65u8 && b <= 72u8 { return .Some((b - 65u8 + 9u8).to_u32()) }    // 'A'..'H' -> 9..16
+    if b >= 74u8 && b <= 78u8 { return .Some((b - 74u8 + 17u8).to_u32()) }   // 'J'..'N' -> 17..21
+    if b >= 80u8 && b <= 90u8 { return .Some((b - 80u8 + 22u8).to_u32()) }   // 'P'..'Z' -> 22..32
+    if b >= 97u8 && b <= 107u8 { return .Some((b - 97u8 + 33u8).to_u32()) }  // 'a'..'k' -> 33..43
+    if b >= 109u8 && b <= 122u8 { return .Some((b - 109u8 + 44u8).to_u32()) } // 'm'..'z' -> 44..57
+    .None
+}
+
+/// Decodes a Bitcoin Base58 string (ignoring ASCII whitespace).
+pub fn base58_decode(raw: str) -> Vec<u8> fails { RecoveryError } {
+    let cleaned: Vec<u8> = []
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 45u8 { continue }
+        cleaned.push(b)
+    }
+    if cleaned.is_empty() {
+        fail .InvalidKey { message: "Empty recovery key" }
+    }
+
+    let leading_zeros: u64 = 0u64
+    while leading_zeros < cleaned.len() && cleaned[leading_zeros] == 49u8 {
+        leading_zeros += 1u64
+    }
+
+    // Base256 big-endian accumulator (length upper bound ~ len * 733 / 1000 + 2).
+    let cap = (cleaned.len() * 733u64) / 1000u64 + 2u64
+    let digits: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0u64..cap { digits.push(0u8) }
+
+    for i in 0u64..cleaned.len() {
+        let .Some(val) = b58_value(cleaned[i]) else {
+            fail .InvalidKey { message: "Recovery key contains an invalid Base58 character" }
+        }
+        let carry: u32 = val
+        let j = cap
+        while j > 0u64 {
+            j -= 1u64
+            let acc = (digits[j].to_u32() * 58u32) + carry
+            digits[j] = (acc & 0xFFu32).to_u8()
+            carry = acc >> 8u32
+        }
+        if carry != 0u32 {
+            fail .InvalidKey { message: "Recovery key is too long" }
+        }
+    }
+
+    let first_nz: u64 = 0u64
+    while first_nz < cap && digits[first_nz] == 0u8 {
+        first_nz += 1u64
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(leading_zeros + (cap - first_nz))
+    for _ in 0u64..leading_zeros { out.push(0u8) }
+    for i in first_nz..cap { out.push(digits[i]) }
+    out
+}
+
+/// Decodes a Matrix Base58 Security/Recovery Key (`Es...`, 35 bytes: `[0x8B, 0x01, key(32), xor_parity]`).
+/// Also accepts a raw 32-byte Base64 or 64-char hex key when pasted directly.
+pub fn decode_recovery_key(input: str) -> [u8; 32] fails { RecoveryError } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        fail .InvalidKey { message: "Enter your Matrix Recovery Key or passphrase" }
+    }
+
+    // 1. Standard Matrix Base58 recovery key (`0x8B 0x01` + 32 bytes + XOR parity).
+    if (try base58_decode(trimmed)) is .Ok(raw) {
+        if raw.len() == 35u64 && raw[0] == 0x8Bu8 && raw[1] == 0x01u8 {
+            let parity: u8 = 0u8
+            for i in 0u64..34u64 { parity = parity ^ raw[i] }
+            if parity != raw[34] {
+                fail .InvalidKey { message: "Recovery key checksum mismatch — check for a typo" }
+            }
+            let out: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 { out[i] = raw[2u64 + i] }
+            return out
+        }
+    }
+
+    // 2. Fallback: raw 64-char hex key.
+    if trimmed.len() == 64u64 {
+        if (try std.enc.hex_decode_vec(trimmed)) is .Ok(hv) {
+            if hv.len() == 32u64 {
+                let out: [u8; 32] = [0u8; 32]
+                for i in 0u64..32u64 { out[i] = hv[i] }
+                return out
+            }
+        }
+    }
+
+    // 3. Fallback: raw 32-byte Base64 key (standard padded or unpadded).
+    if (try decode_b64_loose(trimmed)) is .Ok(bv) {
+        if bv.len() == 32u64 {
+            let out: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 { out[i] = bv[i] }
+            return out
+        }
+    }
+
+    fail .InvalidKey { message: "Not a valid Matrix Recovery Key (expected Es… Base58 key)" }
+}
+
+/// Decodes standard Base64 with or without `=` padding and ignoring ASCII whitespace.
+pub fn decode_b64_loose(raw: str) -> Vec<u8> fails { RecoveryError } {
+    let clean = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 61u8 { continue }
+        clean.push_byte(b)
+    }
+    let bs = clean.view_of()
+    if bs.len == 0u64 { return [] }
+    std.enc.base64_decode_vec(bs, .StandardNoPad) catch {
+        std.Malformed {} => fail .Malformed { message: "Invalid Base64 data" }
+    }
+}
+
+priv fn slice_to_32(v: [u8]) -> [u8; 32] fails { RecoveryError } {
+    if v.len != 32u64 {
+        fail .Malformed { message: "Expected 32-byte key, got ${v.len} bytes" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = v[i] }
+    out
+}
+
+priv fn slice_to_16(v: [u8]) -> [u8; 16] fails { RecoveryError } {
+    if v.len != 16u64 {
+        fail .Malformed { message: "Expected 16-byte IV, got ${v.len} bytes" }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = v[i] }
+    out
+}
+
+priv fn hmac_sha256_bytes(key: [u8], data: [u8]) -> [u8; 32] {
+    let h = std.crypto.HmacSha256.new(key)
+    h.update(data)
+    h.finish()
+}
+
+priv fn hkdf_sha256_zero_salt(ikm: [u8], info: [u8], out_len: u64) -> Vec<u8> fails { RecoveryError } {
+    let salt: [u8; 32] = [0u8; 32]
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    std.crypto.hkdf_sha256_expand(prk, info, out_len) catch {
+        _ => fail .Malformed { message: "HKDF-SHA256 derivation failed" }
+    }
+}
+
+// ============================================================================
+// Matrix Secret Storage (SSSS — m.secret_storage.v1.aes-hmac-sha2)
+// ============================================================================
+
+/// Derives a 32-byte SSSS key from a user passphrase using Matrix `m.pbkdf2` (PBKDF2-HMAC-SHA512).
+pub fn derive_ssss_key_from_passphrase(
+    passphrase: str,
+    salt: str,
+    iterations: u32,
+    bits: u32 = 256u32,
+) -> [u8; 32] fails { RecoveryError } {
+    if bits != 256u32 {
+        fail .Unsupported { message: "Unsupported SSSS PBKDF2 key size (${bits} bits)" }
+    }
+    if iterations == 0u32 || iterations > 5_000_000u32 {
+        fail .Malformed { message: "Invalid PBKDF2 iteration count" }
+    }
+    let pw_b = std.bytes.of_str(passphrase)
+    let salt_b = std.bytes.of_str(salt)
+    let derived = std.crypto.pbkdf2_hmac_sha512(pw_b.view_of(), salt_b.view_of(), iterations, 32u64) catch {
+        _ => fail .Malformed { message: "PBKDF2 passphrase derivation failed" }
+    }
+    slice_to_32(derived.view_of())?
+}
+
+/// Verifies an SSSS key against `m.secret_storage.key.<id>` (`iv` + `mac` over 32 zero bytes).
+fn verify_ssss_key(key: [u8; 32], iv_b64: str, mac_b64: str) -> bool fails { RecoveryError } {
+    let iv = slice_to_16(decode_b64_loose(iv_b64)?.view_of())?
+    let want_mac = decode_b64_loose(mac_b64)?
+    if want_mac.len() != 32u64 { return false }
+
+    let empty_info: [u8; 0] = []
+    let okm = hkdf_sha256_zero_salt(key, empty_info, 64u64)?
+    let aes_key = slice_to_32(okm.view_of()[0u64..32u64])?
+    let mac_key = slice_to_32(okm.view_of()[32u64..64u64])?
+
+    let zeros: [u8; 32] = [0u8; 32]
+    let ct = matrix.crypto.aes256_ctr_xor(aes_key, iv, zeros)
+    let got_mac = hmac_sha256_bytes(mac_key, ct.view_of())
+    std.crypto.ct_eq(got_mac, want_mac.view_of())
+}
+
+/// Decrypts an SSSS secret (`m.secret_storage.v1.aes-hmac-sha2`) such as `m.megolm_backup.v1`.
+pub fn decrypt_ssss_secret(
+    key: [u8; 32],
+    secret_name: str,
+    iv_b64: str,
+    ciphertext_b64: str,
+    mac_b64: str,
+) -> Vec<u8> fails { RecoveryError } {
+    let iv = slice_to_16(decode_b64_loose(iv_b64)?.view_of())?
+    let ct = decode_b64_loose(ciphertext_b64)?
+    let want_mac = decode_b64_loose(mac_b64)?
+    if want_mac.len() != 32u64 {
+        fail .Malformed { message: "Invalid SSSS MAC length" }
+    }
+
+    let info_b = std.bytes.of_str(secret_name)
+    let okm = hkdf_sha256_zero_salt(key, info_b.view_of(), 64u64)?
+    let aes_key = slice_to_32(okm.view_of()[0u64..32u64])?
+    let mac_key = slice_to_32(okm.view_of()[32u64..64u64])?
+
+    let got_mac = hmac_sha256_bytes(mac_key, ct.view_of())
+    if !std.crypto.ct_eq(got_mac, want_mac.view_of()) {
+        fail .WrongKey { message: "Recovery key or passphrase did not match Secret Storage" }
+    }
+    matrix.crypto.aes256_ctr_xor(aes_key, iv, ct.view_of())
+}
+
+/// Resolves the 32-byte Megolm backup private key from the user's input (Recovery Key or Passphrase)
+/// and account data (`m.secret_storage.default_key`, `m.secret_storage.key.<id>`, `m.megolm_backup.v1`).
+/// Also checks if the user pasted the backup private key directly (matches `expected_pub_b64`).
+pub fn resolve_backup_private_key(
+    user_input: str,
+    expected_pub_b64: str,
+    account_data: Map<str, str>,
+) -> [u8; 32] fails { RecoveryError } {
+    let expected_pub = slice_to_32(decode_b64_loose(expected_pub_b64)?.view_of())?
+
+    // Helper: check whether candidate 32B secret is directly the Curve25519 backup private key.
+    let direct_key: Option<[u8; 32]> = (try decode_recovery_key(user_input)).ok()
+    if direct_key is .Some(dk) {
+        let pub_k = std.crypto.x25519_public(dk)
+        if std.crypto.ct_eq(pub_k, expected_pub) {
+            return dk
+        }
+    }
+
+    // Locate the encrypted `m.megolm_backup.v1` secret in account data.
+    let .Some(backup_ad_json) = account_data.lookup("m.megolm_backup.v1") else {
+        fail .WrongKey {
+            message: "This key does not match the server backup, and no Secret Storage backup key was found in account data"
+        }
+    }
+    let ad_bytes = std.bytes.of_str(backup_ad_json)
+    let ad_root = std.json.Cursor.new(ad_bytes.view_of())
+    let enc_cur_opt = (try ad_root.opt_field("encrypted")).ok() ?? .None
+    let .Some(enc_map) = enc_cur_opt else {
+        fail .Malformed { message: "Account data `m.megolm_backup.v1` has no `encrypted` object" }
+    }
+
+    // Collect candidate SSSS key IDs (default key first, then any other key in `encrypted`).
+    let key_ids: Vec<str> = []
+    if account_data.lookup("m.secret_storage.default_key") is .Some(def_json) {
+        let db = std.bytes.of_str(def_json)
+        let dcur = std.json.Cursor.new(db.view_of())
+        let def_id = (try dcur.str_or("key", "")).ok() ?? ""
+        if !def_id.is_empty() { key_ids.push(move def_id) }
+    }
+    let scan_map = enc_map
+    while ((try scan_map.next_field()).ok() ?? .None) is .Some(f) {
+        let kid = (try f.key_str()).ok() ?? ""
+        if !kid.is_empty() {
+            let dup = for existing in key_ids { if existing == kid { break true } } else { false }
+            if !dup { key_ids.push(move kid) }
+        }
+    }
+
+    let last_err = "Recovery key or passphrase did not unlock the server key backup"
+    for kid in key_ids {
+        let entry_opt = (try enc_map.opt_field(kid)).ok() ?? .None
+        let .Some(entry) = entry_opt else { continue }
+        let iv_b64 = (try entry.str_or("iv", "")).ok() ?? ""
+        let ct_b64 = (try entry.str_or("ciphertext", "")).ok() ?? ""
+        let mac_b64 = (try entry.str_or("mac", "")).ok() ?? ""
+        if iv_b64.is_empty() || ct_b64.is_empty() || mac_b64.is_empty() { continue }
+
+        // Build candidate 32-byte SSSS keys:
+        // (a) decoded Recovery Key (Base58 / Base64 / Hex), and
+        // (b) PBKDF2-derived passphrase key if `m.secret_storage.key.<kid>` has a `passphrase` block.
+        let candidates: Vec<[u8; 32]> = []
+        if direct_key is .Some(dk) { candidates.push(dk) }
+
+        let k_iv = ""
+        let k_mac = ""
+        if account_data.lookup("m.secret_storage.key.${kid}") is .Some(kmeta_json) {
+            let kb = std.bytes.of_str(kmeta_json)
+            let kcur = std.json.Cursor.new(kb.view_of())
+            k_iv = (try kcur.str_or("iv", "")).ok() ?? ""
+            k_mac = (try kcur.str_or("mac", "")).ok() ?? ""
+            if ((try kcur.opt_field("passphrase")).ok() ?? .None) is .Some(pcur) {
+                let palgo = (try pcur.str_or("algorithm", "")).ok() ?? ""
+                let psalt = (try pcur.str_or("salt", "")).ok() ?? ""
+                let piters = (try pcur.u64_or("iterations", 0u64)).ok() ?? 0u64
+                let pbits = (try pcur.u64_or("bits", 256u64)).ok() ?? 256u64
+                if palgo == "m.pbkdf2" && !psalt.is_empty() && piters > 0u64 {
+                    if (try derive_ssss_key_from_passphrase(user_input, psalt, piters.to_u32(), pbits.to_u32())) is .Ok(pk) {
+                        candidates.push(pk)
+                    }
+                }
+            }
+        }
+
+        for cand in candidates {
+            if !k_iv.is_empty() && !k_mac.is_empty() {
+                if !((try verify_ssss_key(cand, k_iv, k_mac)).ok() ?? false) {
+                    continue
+                }
+            }
+            match try decrypt_ssss_secret(cand, "m.megolm_backup.v1", iv_b64, ct_b64, mac_b64) {
+                .Ok(plain_bytes) => {
+                    let plain_str = std.text.from_utf8_lossy(plain_bytes.view_of())
+                    if (try decode_b64_loose(plain_str)) is .Ok(bpriv_vec) {
+                        if (try slice_to_32(bpriv_vec.view_of())) is .Ok(bpriv) {
+                            let pub_k = std.crypto.x25519_public(bpriv)
+                            if std.crypto.ct_eq(pub_k, expected_pub) {
+                                return bpriv
+                            }
+                            last_err = "Secret Storage decrypted, but its backup key does not match the current server backup version"
+                        }
+                    }
+                }
+                .Err(e) => {
+                    match e {
+                        .WrongKey { message } => { last_err = message.clone() }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fail .WrongKey { message: last_err }
+}
+
+// ============================================================================
+// Server Key Backup (`m.megolm_backup.v1.curve25519-aes-sha2`)
+// ============================================================================
+
+/// Decrypts a single backed-up Megolm session from `m.megolm_backup.v1.curve25519-aes-sha2`.
+pub fn decrypt_megolm_backup_session(
+    backup_priv: [u8; 32],
+    room_id: str,
+    session_id: str,
+    ephemeral_b64: str,
+    ciphertext_b64: str,
+    mac_b64: str,
+) -> ImportedRoomKey fails { RecoveryError } {
+    let eph = slice_to_32(decode_b64_loose(ephemeral_b64)?.view_of())?
+    let ct = decode_b64_loose(ciphertext_b64)?
+    let want_mac = decode_b64_loose(mac_b64)?
+    if want_mac.len() != 8u64 {
+        fail .Malformed { message: "Invalid backup MAC length" }
+    }
+
+    let shared = std.crypto.x25519_shared(backup_priv, eph) catch {
+        _ => fail .Malformed { message: "Invalid ephemeral X25519 key in backup" }
+    }
+    let empty_info: [u8; 0] = []
+    let okm = hkdf_sha256_zero_salt(shared, empty_info, 80u64)?
+    let aes_key = slice_to_32(okm.view_of()[0u64..32u64])?
+    let mac_key = slice_to_32(okm.view_of()[32u64..64u64])?
+    let iv = slice_to_16(okm.view_of()[64u64..80u64])?
+
+    let full_mac = hmac_sha256_bytes(mac_key, ct.view_of())
+    if !std.crypto.ct_eq(full_mac[0u64..8u64], want_mac.view_of()) {
+        fail .WrongKey { message: "Backup session MAC mismatch" }
+    }
+
+    let plain = matrix.crypto.aes256_cbc_decrypt_pkcs7(aes_key, iv, ct.view_of()) catch {
+        _ => fail .Malformed { message: "Backup session AES-CBC decryption failed" }
+    }
+    parse_session_payload_json(plain.view_of(), room_id, session_id)?
+}
+
+priv fn parse_session_payload_json(
+    plain: [u8],
+    fallback_room_id: str,
+    fallback_session_id: str,
+) -> ImportedRoomKey fails { RecoveryError } {
+    let cur = std.json.Cursor.new(plain)
+    let algo = (try cur.str_or("algorithm", "")).ok() ?? ""
+    if algo != "m.megolm.v1.aes-sha2" {
+        fail .Unsupported { message: "Unsupported session algorithm: ${algo}" }
+    }
+    let room_id = (try cur.str_or("room_id", fallback_room_id)).ok() ?? fallback_room_id
+    let session_id = (try cur.str_or("session_id", fallback_session_id)).ok() ?? fallback_session_id
+    let sender_key = (try cur.str_or("sender_key", "")).ok() ?? ""
+    let session_key = (try cur.str_or("session_key", "")).ok() ?? ""
+    if room_id.is_empty() || sender_key.is_empty() || session_key.is_empty() {
+        fail .Malformed { message: "Incomplete Megolm session payload" }
+    }
+
+    let claimed_ed = ""
+    if ((try cur.opt_field("sender_claimed_keys")).ok() ?? .None) is .Some(sc) {
+        claimed_ed = (try sc.str_or("ed25519", "")).ok() ?? ""
+    }
+    let chain: Vec<str> = []
+    if ((try cur.opt_field("forwarding_curve25519_key_chain")).ok() ?? .None) is .Some(cc) {
+        let iter = cc
+        while ((try iter.next_elem()).ok() ?? .None) is .Some(el) {
+            let hop = (try el.as_str()).ok() ?? ""
+            if !hop.is_empty() { chain.push(move hop) }
+        }
+    }
+
+    ImportedRoomKey {
+        room_id: move room_id
+        sender_key: move sender_key
+        session_id: move session_id
+        session_key: move session_key
+        sender_claimed_ed25519_key: move claimed_ed
+        forwarding_chain: move chain
+    }
+}
+
+/// Parses and decrypts the full JSON response from `GET /_matrix/client/v3/room_keys/keys`.
+/// Returns `(decrypted_keys, failed_count)`.
+pub fn decrypt_backup_keys_response(
+    backup_priv: [u8; 32],
+    body_json: str,
+) -> (Vec<ImportedRoomKey>, u64) {
+    let bytes = std.bytes.of_str(body_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rooms_opt = (try root.opt_field("rooms")).ok() ?? .None
+    let .Some(rooms_cur) = rooms_opt else {
+        return ([], 0u64)
+    }
+
+    let out: Vec<ImportedRoomKey> = []
+    let failed: u64 = 0u64
+    let r_iter = rooms_cur
+    while ((try r_iter.next_field()).ok() ?? .None) is .Some(rf) {
+        let room_id = (try rf.key_str()).ok() ?? ""
+        if room_id.is_empty() { continue }
+        let sess_opt = (try rf.value.opt_field("sessions")).ok() ?? .None
+        let .Some(sess_cur) = sess_opt else { continue }
+        let s_iter = sess_cur
+        while ((try s_iter.next_field()).ok() ?? .None) is .Some(sf) {
+            let session_id = (try sf.key_str()).ok() ?? ""
+            if session_id.is_empty() { continue }
+            let sd_opt = (try sf.value.opt_field("session_data")).ok() ?? .None
+            let .Some(sd) = sd_opt else { failed += 1u64; continue }
+            let eph = (try sd.str_or("ephemeral", "")).ok() ?? ""
+            let ct = (try sd.str_or("ciphertext", "")).ok() ?? ""
+            let mac = (try sd.str_or("mac", "")).ok() ?? ""
+            if eph.is_empty() || ct.is_empty() || mac.is_empty() { failed += 1u64; continue }
+            match try decrypt_megolm_backup_session(backup_priv, room_id, session_id, eph, ct, mac) {
+                .Ok(k) => out.push(move k)
+                .Err(_) => { failed += 1u64 }
+            }
+        }
+    }
+    (move out, failed)
+}
+
+// ============================================================================
+// Element / Matrix Exported Room Keys File (`MEGOLM SESSION DATA`)
+// ============================================================================
+
+/// Strips `-----BEGIN MEGOLM SESSION DATA-----` / `-----END MEGOLM SESSION DATA-----` armor
+/// and decrypts the Element/Matrix key-export file using `passphrase`.
+pub fn decrypt_key_export_file(raw_text: str, passphrase: str) -> Vec<ImportedRoomKey> fails { RecoveryError } {
+    if passphrase.is_empty() {
+        fail .InvalidKey { message: "Enter the passphrase used when exporting the key file" }
+    }
+    // Strip armor lines (lines starting with "-----").
+    let b64_buf = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n = raw_text.len()
+    while i < n {
+        let start = i
+        while i < n && raw_text.byte(i) != 10u8 && raw_text.byte(i) != 13u8 { i += 1u64 }
+        let line = raw_text[start..i].trim()
+        while i < n && (raw_text.byte(i) == 10u8 || raw_text.byte(i) == 13u8) { i += 1u64 }
+        if !line.is_empty() && !line.starts_with("-----") {
+            let lb = std.bytes.of_str(line)
+            for k in 0u64..lb.len() { b64_buf.push_byte(lb[k]) }
+        }
+    }
+    let b64_str = std.text.from_utf8_lossy(b64_buf.view_of())
+    let raw = decode_b64_loose(b64_str)?
+
+    // Binary header: version(1) + salt(16) + iv(16) + rounds(4 BE) + ciphertext(N) + hmac_sha256(32)
+    if raw.len() < 69u64 {
+        fail .Malformed { message: "File is too short to be a Matrix room-keys export" }
+    }
+    if raw[0] != 1u8 {
+        fail .Unsupported { message: "Unsupported key-export format version (${raw[0]})" }
+    }
+
+    let rv = raw.view_of()
+    let salt = rv[1u64..17u64]
+    let iv = slice_to_16(rv[17u64..33u64])?
+    let rounds: u32 = (rv[33u64].to_u32() << 24u32)
+        | (rv[34u64].to_u32() << 16u32)
+        | (rv[35u64].to_u32() << 8u32)
+        | rv[36u64].to_u32()
+    if rounds == 0u32 || rounds > 5_000_000u32 {
+        fail .Malformed { message: "Invalid PBKDF2 iteration count in key export (${rounds})" }
+    }
+
+    let payload_end = raw.len() - 32u64
+    let ct = rv[37u64..payload_end]
+    let want_mac = rv[payload_end..raw.len()]
+
+    let pw_b = std.bytes.of_str(passphrase)
+    let okm = std.crypto.pbkdf2_hmac_sha512(pw_b.view_of(), salt, rounds, 64u64) catch {
+        _ => fail .Malformed { message: "PBKDF2 key derivation failed" }
+    }
+    let aes_key = slice_to_32(okm.view_of()[0u64..32u64])?
+    let mac_key = slice_to_32(okm.view_of()[32u64..64u64])?
+
+    let got_mac = hmac_sha256_bytes(mac_key, rv[0u64..payload_end])
+    if !std.crypto.ct_eq(got_mac, want_mac) {
+        fail .WrongKey { message: "Wrong passphrase for this room-keys export file" }
+    }
+
+    let plain = matrix.crypto.aes256_ctr_xor(aes_key, iv, ct)
+    let arr = std.json.Cursor.new(plain.view_of())
+    let out: Vec<ImportedRoomKey> = []
+    while ((try arr.next_elem()).ok() ?? .None) is .Some(el) {
+        let algo = (try el.str_or("algorithm", "")).ok() ?? ""
+        if algo != "m.megolm.v1.aes-sha2" { continue }
+        let room_id = (try el.str_or("room_id", "")).ok() ?? ""
+        let sender_key = (try el.str_or("sender_key", "")).ok() ?? ""
+        let session_id = (try el.str_or("session_id", "")).ok() ?? ""
+        let session_key = (try el.str_or("session_key", "")).ok() ?? ""
+        if room_id.is_empty() || sender_key.is_empty() || session_key.is_empty() { continue }
+        let claimed_ed = ""
+        if ((try el.opt_field("sender_claimed_keys")).ok() ?? .None) is .Some(sc) {
+            claimed_ed = (try sc.str_or("ed25519", "")).ok() ?? ""
+        }
+        let chain: Vec<str> = []
+        if ((try el.opt_field("forwarding_curve25519_key_chain")).ok() ?? .None) is .Some(cc) {
+            let iter = cc
+            while ((try iter.next_elem()).ok() ?? .None) is .Some(hop_el) {
+                let hop = (try hop_el.as_str()).ok() ?? ""
+                if !hop.is_empty() { chain.push(move hop) }
+            }
+        }
+        out.push(ImportedRoomKey {
+            room_id: move room_id
+            sender_key: move sender_key
+            session_id: move session_id
+            session_key: move session_key
+            sender_claimed_ed25519_key: move claimed_ed
+            forwarding_chain: move chain
+        })
+    }
+    out
+}
+
+/// Imports decrypted Megolm sessions into `crypto`, returning the count imported.
+/// Accepts both exported v1 keys (165B) and standard signed v2 session keys (229B).
+pub fn import_keys_into_crypto(
+    mut crypto: matrix.crypto.CryptoMachine,
+    keys: [ImportedRoomKey],
+) -> u64 {
+    let imported: u64 = 0u64
+    for k in keys {
+        let sess_res: Result<matrix.crypto.InboundGroupSession, matrix.types.MatrixError> =
+            match try matrix.crypto.InboundGroupSession.import_exported_session_key(k.room_id, k.session_key) {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => try matrix.crypto.InboundGroupSession.import_session_key(k.room_id, k.session_key)
+            }
+        if move sess_res is .Ok(sess) {
+            if !k.session_id.is_empty() && sess.session_id != k.session_id { continue }
+            sess.sender_claimed_ed25519_key = k.sender_claimed_ed25519_key.clone()
+            sess.forwarding_curve25519_key_chain = k.forwarding_chain.clone()
+            if (try crypto.import_inbound_session(k.room_id, k.sender_key, move sess)).is_ok() {
+                imported += 1u64
+            }
+        }
+    }
+    imported
+}

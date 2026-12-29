@@ -1,0 +1,213 @@
+namespace crimson.recovery
+
+priv const TEST_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn test_base58_encode(bytes: [u8]) -> str {
+    let leading_zeros: u64 = 0u64
+    while leading_zeros < bytes.len && bytes[leading_zeros] == 0u8 {
+        leading_zeros += 1u64
+    }
+    let cap = (bytes.len * 138u64) / 100u64 + 2u64
+    let digits: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0u64..cap { digits.push(0u8) }
+
+    for i in leading_zeros..bytes.len {
+        let carry: u32 = bytes[i].to_u32()
+        let j = cap
+        while j > 0u64 {
+            j -= 1u64
+            let acc = (digits[j].to_u32() * 256u32) + carry
+            digits[j] = (acc % 58u32).to_u8()
+            carry = acc / 58u32
+        }
+    }
+
+    let first_nz: u64 = 0u64
+    while first_nz < cap && digits[first_nz] == 0u8 { first_nz += 1u64 }
+
+    let out_bytes = std.bytes.Bytes.new()
+    for _ in 0u64..leading_zeros { out_bytes.push_byte(49u8) }
+    for i in first_nz..cap { out_bytes.push_byte(TEST_B58_ALPHABET.byte(digits[i].to_u64())) }
+    std.text.from_utf8_lossy(out_bytes.view_of())
+}
+
+priv fn encode_recovery_key(key: [u8; 32]) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(35u64)
+    buf.push(0x8Bu8)
+    buf.push(0x01u8)
+    for i in 0u64..32u64 { buf.push(key[i]) }
+    let parity: u8 = 0u8
+    for i in 0u64..34u64 { parity = parity ^ buf[i] }
+    buf.push(parity)
+    let raw = test_base58_encode(buf.view_of())
+    let spaced = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        if i > 0u64 && (i % 4u64) == 0u64 { spaced.push_byte(32u8) }
+        spaced.push_byte(raw.byte(i))
+    }
+    std.text.from_utf8_lossy(spaced.view_of())
+}
+
+priv fn b64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .StandardNoPad)
+}
+
+priv fn hmac256(key: [u8], data: [u8]) -> [u8; 32] {
+    let h = std.crypto.HmacSha256.new(key)
+    h.update(data)
+    h.finish()
+}
+
+test "recovery key Base58 roundtrip and checksum rejection" {
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { key[i] = (i * 7u64 + 3u64).to_u8() }
+    let encoded = encode_recovery_key(key)
+    assert encoded.starts_with("Es")
+    let .Ok(decoded) = try decode_recovery_key(encoded) else { assert false; return }
+    assert std.crypto.ct_eq(decoded, key)
+
+    // Corrupt last character -> checksum must fail.
+    let bad = "${encoded[0u64..encoded.len() - 1u64]}1"
+    if encoded.ends_with("1") { bad = "${encoded[0u64..encoded.len() - 1u64]}2" }
+    let bad_res = try decode_recovery_key(bad)
+    assert bad_res.is_err()
+}
+
+test "SSSS verify, passphrase derivation, and secret decryption roundtrip" {
+    let pw = "correct horse battery staple"
+    let salt = "test-salt-value-16"
+    let .Ok(key) = try derive_ssss_key_from_passphrase(pw, salt, 1000u32, 256u32) else { assert false; return }
+
+    // Build verification iv/mac (info = "")
+    let iv: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let zsalt: [u8; 32] = [0u8; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zsalt, key)
+    let empty: [u8; 0] = []
+    let .Ok(okm) = try std.crypto.hkdf_sha256_expand(prk, empty, 64u64) else { assert false; return }
+    let aes_k: [u8; 32] = [0u8; 32]
+    let mac_k: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { aes_k[i] = okm[i]; mac_k[i] = okm[32u64 + i] }
+    let zeros: [u8; 32] = [0u8; 32]
+    let v_ct = matrix.crypto.aes256_ctr_xor(aes_k, iv, zeros)
+    let v_mac = hmac256(mac_k, v_ct.view_of())
+    let .Ok(verified) = try verify_ssss_key(key, b64(iv), b64(v_mac)) else { assert false; return }
+    assert verified
+
+    // Encrypt a backup private key under secret name `m.megolm_backup.v1`
+    let bpriv: [u8; 32] = [0x33u8; 32]
+    let bpub = std.crypto.x25519_public(bpriv)
+    let secret_plain = std.bytes.of_str(b64(bpriv))
+    let info = std.bytes.of_str("m.megolm_backup.v1")
+    let .Ok(s_okm) = try std.crypto.hkdf_sha256_expand(prk, info.view_of(), 64u64) else { assert false; return }
+    let s_aes: [u8; 32] = [0u8; 32]
+    let s_mac: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { s_aes[i] = s_okm[i]; s_mac[i] = s_okm[32u64 + i] }
+    let s_ct = matrix.crypto.aes256_ctr_xor(s_aes, iv, secret_plain.view_of())
+    let s_tag = hmac256(s_mac, s_ct.view_of())
+
+    let ad: Map<str, str> = Map.new()
+    ad.insert("m.secret_storage.default_key", "{\"key\":\"k1\"}")
+    ad.insert(
+        "m.secret_storage.key.k1",
+        "{\"algorithm\":\"m.secret_storage.v1.aes-hmac-sha2\",\"passphrase\":{\"algorithm\":\"m.pbkdf2\",\"salt\":\"${salt}\",\"iterations\":1000,\"bits\":256}}",
+    )
+    ad.insert(
+        "m.megolm_backup.v1",
+        "{\"encrypted\":{\"k1\":{\"iv\":\"${b64(iv)}\",\"ciphertext\":\"${b64(s_ct.view_of())}\",\"mac\":\"${b64(s_tag)}\"}}}",
+    )
+
+    // Both the Base58 recovery key AND the passphrase must unlock the exact backup private key.
+    let .Ok(from_rk) = try resolve_backup_private_key(encode_recovery_key(key), b64(bpub), ad) else { assert false; return }
+    assert std.crypto.ct_eq(from_rk, bpriv)
+    let .Ok(from_pw) = try resolve_backup_private_key(pw, b64(bpub), ad) else { assert false; return }
+    assert std.crypto.ct_eq(from_pw, bpriv)
+    assert (try resolve_backup_private_key("wrong password", b64(bpub), ad)).is_err()
+}
+
+test "Megolm server backup decryption imports session and decrypts historical message" {
+    let room_id = "!enc:example.org"
+    let sender_key = "senderCurveKeyB64"
+    let seed: [[u8; 32]; 4] = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x44u8; 32]]
+    let sign_seed: [u8; 32] = [0x55u8; 32]
+    let out_sess = matrix.crypto.OutboundGroupSession.from_seed(room_id, seed, sign_seed)
+    let exported_b64 = out_sess.export_session_key_b64()
+    let sid = out_sess.session_id.clone()
+    let .Ok(ct_msg) = try out_sess.encrypt("{\"type\":\"m.room.message\",\"room_id\":\"${room_id}\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"hello from history\"}}") else { assert false; return }
+
+    // Seal session using m.megolm_backup.v1.curve25519-aes-sha2
+    let backup_priv: [u8; 32] = [0x77u8; 32]
+    let backup_pub = std.crypto.x25519_public(backup_priv)
+    let eph_priv: [u8; 32] = [0x88u8; 32]
+    let eph_pub = std.crypto.x25519_public(eph_priv)
+    let .Ok(shared) = try std.crypto.x25519_shared(eph_priv, backup_pub) else { assert false; return }
+    let zsalt: [u8; 32] = [0u8; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zsalt, shared)
+    let empty: [u8; 0] = []
+    let .Ok(okm) = try std.crypto.hkdf_sha256_expand(prk, empty, 80u64) else { assert false; return }
+    let aes_k: [u8; 32] = [0u8; 32]
+    let mac_k: [u8; 32] = [0u8; 32]
+    let iv: [u8; 16] = [0u8; 16]
+    for i in 0u64..32u64 { aes_k[i] = okm[i]; mac_k[i] = okm[32u64 + i] }
+    for i in 0u64..16u64 { iv[i] = okm[64u64 + i] }
+
+    let payload = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"sender_key\":\"${sender_key}\",\"sender_claimed_keys\":{\"ed25519\":\"edPub\"},\"session_key\":\"${exported_b64}\",\"forwarding_curve25519_key_chain\":[]}"
+    let payload_b = std.bytes.of_str(payload)
+    let sealed = matrix.crypto.aes256_cbc_encrypt_pkcs7(aes_k, iv, payload_b.view_of())
+    let tag_full = hmac256(mac_k, sealed.view_of())
+    let tag8 = tag_full[0u64..8u64]
+
+    let resp_json = "{\"rooms\":{\"${room_id}\":{\"sessions\":{\"${sid}\":{\"session_data\":{\"ephemeral\":\"${b64(eph_pub)}\",\"ciphertext\":\"${b64(sealed.view_of())}\",\"mac\":\"${b64(tag8)}\"}}}}}}"
+    let (keys, failed) = decrypt_backup_keys_response(backup_priv, resp_json)
+    assert failed == 0u64
+    assert keys.len() == 1u64
+
+    let acc = matrix.crypto.OlmAccount.from_seeds("@me:example.org", "DEV", [0x10u8; 32], [0x20u8; 32])
+    let crypto = matrix.crypto.CryptoMachine.new(move acc)
+    let imported = import_keys_into_crypto(mut crypto, keys.view_of())
+    assert imported == 1u64
+    let .Ok((etype, plain)) = try crypto.decrypt_room_event(room_id, sender_key, sid, ct_msg) else { assert false; return }
+    assert etype == "m.room.message"
+    assert plain.contains("hello from history")
+}
+
+test "Element key export file decryption roundtrip" {
+    let pw = "export-secret"
+    let salt: [u8; 16] = [0xA1u8; 16]
+    let iv: [u8; 16] = [0xB2u8; 16]
+    let rounds: u32 = 500u32
+    let pw_b = std.bytes.of_str(pw)
+    let .Ok(okm) = try std.crypto.pbkdf2_hmac_sha512(pw_b.view_of(), salt, rounds, 64u64) else { assert false; return }
+    let aes_k: [u8; 32] = [0u8; 32]
+    let mac_k: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { aes_k[i] = okm[i]; mac_k[i] = okm[32u64 + i] }
+
+    let json_arr = "[{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"room_id\":\"!r:e\",\"sender_key\":\"sk\",\"session_id\":\"sid1\",\"session_key\":\"keydata\",\"sender_claimed_keys\":{\"ed25519\":\"ed1\"},\"forwarding_curve25519_key_chain\":[]}]"
+    let jb = std.bytes.of_str(json_arr)
+    let ct = matrix.crypto.aes256_ctr_xor(aes_k, iv, jb.view_of())
+
+    let blob: Vec<u8> = []
+    blob.push(1u8)
+    for b in salt { blob.push(b) }
+    for b in iv { blob.push(b) }
+    blob.push(((rounds >> 24u32) & 0xFFu32).to_u8())
+    blob.push(((rounds >> 16u32) & 0xFFu32).to_u8())
+    blob.push(((rounds >> 8u32) & 0xFFu32).to_u8())
+    blob.push((rounds & 0xFFu32).to_u8())
+    for b in ct { blob.push(b) }
+    let tag = hmac256(mac_k, blob.view_of())
+    for b in tag { blob.push(b) }
+
+    let armored = "-----BEGIN MEGOLM SESSION DATA-----\n${std.enc.base64_str(blob.view_of(), .Standard)}\n-----END MEGOLM SESSION DATA-----\n"
+    let .Ok(keys) = try decrypt_key_export_file(armored, pw) else { assert false; return }
+    assert keys.len() == 1u64
+    assert keys[0].room_id == "!r:e"
+    assert keys[0].session_id == "sid1"
+    assert keys[0].sender_claimed_ed25519_key == "ed1"
+    assert (try decrypt_key_export_file(armored, "wrong")).is_err()
+}
+
+test "initials_of skips punctuation like parentheses" {
+    assert crimson.theme.initials_of("Core (Team)") == "CT"
+    assert crimson.theme.initials_of("Core") == "C"
+    assert crimson.theme.initials_of("Alex Rivera") == "AR"
+}

@@ -343,6 +343,7 @@ priv fn init_and_upload_crypto(
     let curve_key = acc.curve25519_key_b64()
     let payload_res = try acc.build_keys_upload_json()
     let crypto = matrix.crypto.CryptoMachine.new(move acc)
+    load_persisted_megolm_sessions(mut crypto, db_path)
 
     if payload_res is .Ok(payload_json) {
         let cfg = make_client_cfg(sess, 10_000u64)
@@ -351,6 +352,254 @@ priv fn init_and_upload_crypto(
         }
     }
     (.Some(move crypto), move fp, move curve_key, move ed_b64)
+}
+
+priv fn megolm_sessions_path(db_path: str) -> str {
+    if db_path.is_empty() { "" } else { "${db_path}.megolm.json" }
+}
+
+/// Loads persisted inbound Megolm room sessions from `${db_path}.megolm.json`.
+priv fn load_persisted_megolm_sessions(
+    mut crypto: matrix.crypto.CryptoMachine,
+    db_path: str,
+) needs { std.sys.Fs } {
+    let path = megolm_sessions_path(db_path)
+    if path.is_empty() { return }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return }
+    if (try std.json.decode<Vec<crimson.recovery.ImportedRoomKey>>(raw)) is .Ok(keys) {
+        let _ = crimson.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
+    }
+}
+
+/// Atomically persists all inbound Megolm room sessions to `${db_path}.megolm.json`.
+priv fn save_persisted_megolm_sessions(
+    crypto: matrix.crypto.CryptoMachine,
+    db_path: str,
+) needs { std.sys.Fs } {
+    let path = megolm_sessions_path(db_path)
+    if path.is_empty() { return }
+    let recs: Vec<crimson.recovery.ImportedRoomKey> = []
+    for k in crypto.inbound_sessions.keys_view() {
+        if crypto.inbound_sessions.get_view(k) is .Some(sess) {
+            if (try sess.export_session_key_b64(sess.first_index)) is .Ok(exp_b64) {
+                recs.push(crimson.recovery.ImportedRoomKey {
+                    room_id: sess.room_id.clone()
+                    sender_key: sess.sender_key.clone()
+                    session_id: sess.session_id.clone()
+                    session_key: move exp_b64
+                    sender_claimed_ed25519_key: sess.sender_claimed_ed25519_key.clone()
+                    forwarding_chain: sess.forwarding_curve25519_key_chain.clone()
+                })
+            }
+        }
+    }
+    let payload = std.bytes.of_str(std.json.encode(recs))
+    match try std.sys.Fs.write_atomic(path, payload.view_of()) {
+        .Ok(_) => {}
+        .Err(_) => {
+            match try std.sys.Fs.write(path, payload) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+/// Re-decrypts any cached undecrypted Megolm events across every room in `store` and refreshes
+/// each room's sidebar preview (`last_message_body`). Returns the number of events unlocked.
+priv fn redecrypt_store_events(
+    mut crypto: matrix.crypto.CryptoMachine,
+    mut store: matrix.store.MatrixStore,
+) -> u64 {
+    let unlocked_total: u64 = 0u64
+    let room_ids: Vec<str> = []
+    for rid in store.timelines.keys_view() { room_ids.push(rid.clone()) }
+
+    for rid in room_ids {
+        let .Some(evs) = store.timelines.remove(rid) else { continue }
+        let room_unlocked: u64 = 0u64
+        let out_evs: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(evs.len())
+        for ev in move evs {
+            if ev.is_encrypted && !ev.decrypted_ok {
+                let dec = decrypt_timeline_event(mut crypto, rid, move ev)
+                if dec.decrypted_ok { room_unlocked += 1u64 }
+                out_evs.push(move dec)
+            } else {
+                out_evs.push(move ev)
+            }
+        }
+        if room_unlocked > 0u64 {
+            unlocked_total += room_unlocked
+            // Refresh room preview from the latest visible message in this timeline.
+            if store.rooms.remove(rid) is .Some(room) {
+                let i = out_evs.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    let tev = out_evs[i]
+                    if tev.event_type == "m.room.message" && !tev.body.is_empty() && tev.relation.kind != .Replace {
+                        room.last_message_body = tev.body.clone()
+                        room.last_message_sender = tev.sender.clone()
+                        room.last_message_ts = tev.origin_server_ts
+                        break
+                    }
+                }
+                store.rooms.insert(rid.clone(), move room)
+            }
+        }
+        store.timelines.insert(rid.clone(), move out_evs)
+    }
+    unlocked_total
+}
+
+/// Issues an authenticated Matrix CS-API GET request and returns `(status, body_text)`.
+priv fn matrix_get_json(
+    sess: matrix.types.Session,
+    path_and_query: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> (u16, str) needs { http.Client } fails { matrix.types.MatrixError } {
+    let url = "${sess.homeserver}${path_and_query}"
+    let connect_ms = std.num.min(10_000u64, timeout_ms)
+    let req = http.ClientRequest.new(.Get, url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: connect_ms
+            headers_ms: timeout_ms
+            total_ms: timeout_ms + 10_000u64
+            idle_ms: timeout_ms
+        })
+        .with_max_response_bytes(max_bytes)
+        .with_bearer(sess.access_token) catch {
+            _ => fail .Transport { message: "Invalid access token" }
+        }
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Response { status, body, .. } => {
+            let txt = std.text.from_utf8_lossy(body)
+            return (status, move txt)
+        }
+        err => fail .Transport { message: err.describe() }
+    }
+    let txt = std.text.from_utf8_slice(resp.bytes()) catch {
+        _ => fail .Parse { message: "Response body is not valid UTF-8" }
+    }
+    (resp.status, move txt)
+}
+
+priv fn percent_encode_segment(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0Fu8).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed {} => s }
+}
+
+/// Ensures SSSS and `m.megolm_backup.v1` account-data entries are present in `ad`, fetching
+/// any missing ones directly from `/_matrix/client/v3/user/{userId}/account_data/{type}`.
+priv fn ensure_ssss_account_data(
+    sess: matrix.types.Session,
+    mut ad: Map<str, str>,
+) needs { http.Client } {
+    let uid_enc = percent_encode_segment(sess.user_id)
+    let base_types: Vec<str> = ["m.secret_storage.default_key", "m.megolm_backup.v1"]
+    for et in base_types {
+        if ad.lookup(et) is .None {
+            if (try matrix_get_json(sess, "/_matrix/client/v3/user/${uid_enc}/account_data/${et}", 8_000u64, 256u64 * 1024u64)) is .Ok((st, body)) {
+                if st >= 200u16 && st < 300u16 && !body.is_empty() {
+                    ad.insert(et.clone(), move body)
+                }
+            }
+        }
+    }
+    // Fetch `m.secret_storage.key.<id>` for default key + any key listed in `m.megolm_backup.v1`.
+    let key_ids: Vec<str> = []
+    if ad.lookup("m.secret_storage.default_key") is .Some(def_j) {
+        let b = std.bytes.of_str(def_j)
+        let c = std.json.Cursor.new(b.view_of())
+        let kid = (try c.str_or("key", "")).ok() ?? ""
+        if !kid.is_empty() { key_ids.push(move kid) }
+    }
+    if ad.lookup("m.megolm_backup.v1") is .Some(bk_j) {
+        let b = std.bytes.of_str(bk_j)
+        let c = std.json.Cursor.new(b.view_of())
+        if ((try c.opt_field("encrypted")).ok() ?? .None) is .Some(ec) {
+            let iter = ec
+            while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+                let kid = (try f.key_str()).ok() ?? ""
+                if !kid.is_empty() { key_ids.push(move kid) }
+            }
+        }
+    }
+    for kid in key_ids {
+        let kt = "m.secret_storage.key.${kid}"
+        if ad.lookup(kt) is .None {
+            let kt_enc = percent_encode_segment(kt)
+            if (try matrix_get_json(sess, "/_matrix/client/v3/user/${uid_enc}/account_data/${kt_enc}", 8_000u64, 256u64 * 1024u64)) is .Ok((st, body)) {
+                if st >= 200u16 && st < 300u16 && !body.is_empty() {
+                    ad.insert(move kt, move body)
+                }
+            }
+        }
+    }
+}
+
+/// Probes `GET /_matrix/client/v3/room_keys/version` and emits `WorkerEvent.BackupStatus`.
+priv fn probe_key_backup_http(
+    st: WorkerState,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+) needs { http.Client, std.sys.Net } {
+    let .Some(sess) = st.session.clone() else { return }
+    let ad = st.store.account_data.clone()
+    ensure_ssss_account_data(sess, mut ad)
+    let has_ssss = ad.lookup("m.megolm_backup.v1").is_some()
+    match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/version", 10_000u64, 512u64 * 1024u64) {
+        .Ok((status, body)) => {
+            if status >= 200u16 && status < 300u16 {
+                let bytes = std.bytes.of_str(body)
+                let cur = std.json.Cursor.new(bytes.view_of())
+                let ver = (try cur.str_or("version", "")).ok() ?? ""
+                let algo = (try cur.str_or("algorithm", "")).ok() ?? ""
+                let count = (try cur.u64_or("count", 0u64)).ok() ?? 0u64
+                emit_event(ev_sink, wake_tx, .BackupStatus {
+                    available: !ver.is_empty()
+                    version: move ver
+                    algorithm: move algo
+                    count: count
+                    has_ssss: has_ssss
+                    session_gen: st.active_session_gen
+                })
+                return
+            }
+            emit_event(ev_sink, wake_tx, .BackupStatus {
+                available: false, version: "", algorithm: "", count: 0u64, has_ssss: has_ssss,
+                session_gen: st.active_session_gen,
+            })
+        }
+        .Err(_) => emit_event(ev_sink, wake_tx, .BackupStatus {
+            available: false, version: "", algorithm: "", count: 0u64, has_ssss: has_ssss,
+            session_gen: st.active_session_gen,
+        })
+    }
+}
+
+priv fn recovery_err_text(e: crimson.recovery.RecoveryError) -> str {
+    match e {
+        .InvalidKey { message } => message.clone()
+        .WrongKey { message } => message.clone()
+        .Malformed { message } => message.clone()
+        .Unsupported { message } => message.clone()
+    }
 }
 
 priv fn maybe_replenish_otks(
@@ -510,16 +759,18 @@ priv fn process_sync_e2ee(
     move resp: matrix.types.SyncResponse,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.os.Fd,
-) -> (matrix.types.SyncResponse, u64, u64) needs { http.Client, std.sys.Net, std.sys.Random } {
+) -> (matrix.types.SyncResponse, u64, u64, bool) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
     for u in resp.changed_device_lists { let _ = st.peer_keys.remove(u) }
     for u in resp.left_device_lists { let _ = st.peer_keys.remove(u) }
 
     let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
-        return (move resp, 0u64, 0u64)
+        return (move resp, 0u64, 0u64, false)
     }
+    let prev_in = crypto.inbound_sessions.len()
     for td in resp.to_device_events {
         let _ = crypto.process_to_device_event(td)
     }
+    let got_new_keys = crypto.inbound_sessions.len() > prev_in
     for i in 0u64..resp.joined_rooms.len() {
         let rid = resp.joined_rooms[i].room_id.clone()
         let evs = std.mem.replace(mut resp.joined_rooms[i].timeline_events, [])
@@ -531,12 +782,15 @@ priv fn process_sync_e2ee(
     }
     let megolm_in = crypto.inbound_sessions.len()
     let megolm_out = crypto.outbound_sessions.len()
+    if got_new_keys {
+        save_persisted_megolm_sessions(crypto, st.db_path)
+    }
     st.crypto = .Some(move crypto)
 
     if !resp.one_time_keys_count.is_empty() {
         maybe_replenish_otks(mut st, sess, resp.one_time_keys_count, ev_sink, wake_tx)
     }
-    (move resp, megolm_in, megolm_out)
+    (move resp, megolm_in, megolm_out, got_new_keys)
 }
 
 priv fn fetch_missing_peer_keys(
@@ -1564,6 +1818,138 @@ priv fn handle_cmd_http(
             }
         }
 
+        .ProbeKeyBackup { session_gen } => {
+            if session_gen != st.active_session_gen { return }
+            probe_key_backup_http(st, ev_sink, wake_tx)
+        }
+
+        .RecoverFromBackup { key_or_passphrase, session_gen } => {
+            if session_gen != st.active_session_gen { return }
+            let .Some(sess) = st.session.clone() else {
+                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Not signed in", session_gen })
+                return
+            }
+            let (ver_status, ver_body) = match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/version", 12_000u64, 512u64 * 1024u64) {
+                .Ok(v) => move v
+                .Err(err) => {
+                    emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Could not reach server key backup: ${err}", session_gen })
+                    return
+                }
+            }
+            if ver_status < 200u16 || ver_status >= 300u16 {
+                emit_event(ev_sink, wake_tx, .RecoveryErr {
+                    message: "No server key backup exists on this account (HTTP ${ver_status}). Export keys from another client and use Key File instead."
+                    session_gen
+                })
+                return
+            }
+            let vb = std.bytes.of_str(ver_body)
+            let vcur = std.json.Cursor.new(vb.view_of())
+            let version = (try vcur.str_or("version", "")).ok() ?? ""
+            let algo = (try vcur.str_or("algorithm", "")).ok() ?? ""
+            let pub_b64 = ""
+            if ((try vcur.opt_field("auth_data")).ok() ?? .None) is .Some(ad_cur) {
+                pub_b64 = (try ad_cur.str_or("public_key", "")).ok() ?? ""
+            }
+            if version.is_empty() || pub_b64.is_empty() {
+                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Server returned an invalid key backup descriptor", session_gen })
+                return
+            }
+            if algo != "m.megolm_backup.v1.curve25519-aes-sha2" {
+                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Unsupported server backup algorithm: ${algo}", session_gen })
+                return
+            }
+
+            let ad = st.store.account_data.clone()
+            ensure_ssss_account_data(sess, mut ad)
+            let backup_priv = match try crimson.recovery.resolve_backup_private_key(key_or_passphrase, pub_b64, ad) {
+                .Ok(k) => k
+                .Err(e) => {
+                    emit_event(ev_sink, wake_tx, .RecoveryErr { message: recovery_err_text(e), session_gen })
+                    return
+                }
+            }
+
+            let ver_enc = percent_encode_segment(version)
+            let (k_status, k_body) = match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/keys?version=${ver_enc}", 30_000u64, 32u64 * 1024u64 * 1024u64) {
+                .Ok(v) => move v
+                .Err(err) => {
+                    emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Failed to download backed-up keys: ${err}", session_gen })
+                    return
+                }
+            }
+            if k_status < 200u16 || k_status >= 300u16 {
+                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Server refused key backup download (HTTP ${k_status})", session_gen })
+                return
+            }
+
+            let (keys, _failed) = crimson.recovery.decrypt_backup_keys_response(backup_priv, k_body)
+            let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
+                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "E2EE engine is not initialized yet", session_gen })
+                return
+            }
+            let imported = crimson.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
+            let decrypted = redecrypt_store_events(mut crypto, mut st.store)
+            save_persisted_megolm_sessions(crypto, st.db_path)
+            let in_count = crypto.inbound_sessions.len()
+            let out_count = crypto.outbound_sessions.len()
+            st.crypto = .Some(move crypto)
+            if !st.db_path.is_empty() {
+                match try matrix.store.save_to_sqlite(st.store, st.db_path) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            emit_event(ev_sink, wake_tx, .KeysRecovered {
+                store: st.store.clone()
+                imported_keys: imported
+                decrypted_events: decrypted
+                megolm_session_count: in_count
+                megolm_outbound_count: out_count
+                session_gen
+            })
+        }
+
+        .ImportKeyFile { path, passphrase, session_gen } => {
+            if session_gen != st.active_session_gen { return }
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+            let .Some(raw) = raw_opt else {
+                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Could not read key file as UTF-8 text", session_gen })
+                return
+            }
+            let keys = match try crimson.recovery.decrypt_key_export_file(raw, passphrase) {
+                .Ok(v) => move v
+                .Err(e) => {
+                    emit_event(ev_sink, wake_tx, .RecoveryErr { message: recovery_err_text(e), session_gen })
+                    return
+                }
+            }
+            let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
+                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "E2EE engine is not initialized yet", session_gen })
+                return
+            }
+            let imported = crimson.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
+            let decrypted = redecrypt_store_events(mut crypto, mut st.store)
+            save_persisted_megolm_sessions(crypto, st.db_path)
+            let in_count = crypto.inbound_sessions.len()
+            let out_count = crypto.outbound_sessions.len()
+            st.crypto = .Some(move crypto)
+            if !st.db_path.is_empty() {
+                match try matrix.store.save_to_sqlite(st.store, st.db_path) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            emit_event(ev_sink, wake_tx, .KeysRecovered {
+                store: st.store.clone()
+                imported_keys: imported
+                decrypted_events: decrypted
+                megolm_session_count: in_count
+                megolm_outbound_count: out_count
+                session_gen
+            })
+        }
+
         .SignOut { session_gen } => {
             st.active_session_gen = session_gen
             if st.session.clone() is .Some(sess) {
@@ -1652,9 +2038,23 @@ priv fn run_sync_step_http(
             st.force_sync_now = false
             st.next_sync_allowed_ns = 0u64
 
-            let (dec_resp, megolm_in, megolm_out) = process_sync_e2ee(mut st, sess, move resp, ev_sink, wake_tx)
+            let (dec_resp, megolm_in, megolm_out, got_new_keys) = process_sync_e2ee(mut st, sess, move resp, ev_sink, wake_tx)
             st.store.apply_sync(dec_resp)
-            save_store_wal(mut st, ev_sink, wake_tx)
+            let redec_count: u64 = 0u64
+            if got_new_keys {
+                if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
+                    redec_count = redecrypt_store_events(mut crypto, mut st.store)
+                    st.crypto = .Some(move crypto)
+                }
+            }
+            if redec_count > 0u64 && !st.db_path.is_empty() {
+                match try matrix.store.save_to_sqlite(st.store, st.db_path) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            } else {
+                save_store_wal(mut st, ev_sink, wake_tx)
+            }
             st.has_initial_sync = true
             emit_event(ev_sink, wake_tx, .SyncOk {
                 sync: move dec_resp
@@ -1663,6 +2063,19 @@ priv fn run_sync_step_http(
                 megolm_outbound_count: megolm_out
                 session_gen: st.active_session_gen
             })
+            if redec_count > 0u64 {
+                emit_event(ev_sink, wake_tx, .KeysRecovered {
+                    store: st.store.clone()
+                    imported_keys: 0u64
+                    decrypted_events: redec_count
+                    megolm_session_count: megolm_in
+                    megolm_outbound_count: megolm_out
+                    session_gen: st.active_session_gen
+                })
+            }
+            if is_initial {
+                probe_key_backup_http(st, ev_sink, wake_tx)
+            }
         }
         .Err(err) => {
             st.force_sync_now = false
