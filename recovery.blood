@@ -419,8 +419,14 @@ pub fn decrypt_megolm_backup_session(
     let mac_key = slice_to_32(okm.view_of()[32u64..64u64])?
     let iv = slice_to_16(okm.view_of()[64u64..80u64])?
 
-    let full_mac = hmac_sha256_bytes(mac_key, ct.view_of())
-    if !std.crypto.ct_eq(full_mac[0u64..8u64], want_mac.view_of()) {
+    // libolm (and vodozemac PR #171 for bug-for-bug compatibility) computes the
+    // 8-byte PkEncryption MAC over an empty slice rather than the ciphertext.
+    // Accept either the libolm/vodozemac empty-slice MAC or the ciphertext MAC.
+    let libolm_mac = hmac_sha256_bytes(mac_key, empty_info)
+    let ct_mac = hmac_sha256_bytes(mac_key, ct.view_of())
+    let mac_ok = std.crypto.ct_eq(libolm_mac[0u64..8u64], want_mac.view_of())
+        || std.crypto.ct_eq(ct_mac[0u64..8u64], want_mac.view_of())
+    if !mac_ok {
         fail .WrongKey { message: "Backup session MAC mismatch" }
     }
 
@@ -437,7 +443,7 @@ priv fn parse_session_payload_json(
 ) -> ImportedRoomKey fails { RecoveryError } {
     let cur = std.json.Cursor.new(plain)
     let algo = (try cur.str_or("algorithm", "")).ok() ?? ""
-    if algo != "m.megolm.v1.aes-sha2" {
+    if !algo.is_empty() && algo != "m.megolm.v1.aes-sha2" {
         fail .Unsupported { message: "Unsupported session algorithm: ${algo}" }
     }
     let room_id = (try cur.str_or("room_id", fallback_room_id)).ok() ?? fallback_room_id
@@ -472,20 +478,21 @@ priv fn parse_session_payload_json(
 }
 
 /// Parses and decrypts the full JSON response from `GET /_matrix/client/v3/room_keys/keys`.
-/// Returns `(decrypted_keys, failed_count)`.
+/// Returns `(decrypted_keys, failed_count, first_error_message)`.
 pub fn decrypt_backup_keys_response(
     backup_priv: [u8; 32],
     body_json: str,
-) -> (Vec<ImportedRoomKey>, u64) {
+) -> (Vec<ImportedRoomKey>, u64, str) {
     let bytes = std.bytes.of_str(body_json)
     let root = std.json.Cursor.new(bytes.view_of())
     let rooms_opt = (try root.opt_field("rooms")).ok() ?? .None
     let .Some(rooms_cur) = rooms_opt else {
-        return ([], 0u64)
+        return ([], 0u64, "Missing rooms object in backup response")
     }
 
     let out: Vec<ImportedRoomKey> = []
     let failed: u64 = 0u64
+    let first_err = ""
     let r_iter = rooms_cur
     while ((try r_iter.next_field()).ok() ?? .None) is .Some(rf) {
         let room_id = (try rf.key_str()).ok() ?? ""
@@ -497,18 +504,36 @@ pub fn decrypt_backup_keys_response(
             let session_id = (try sf.key_str()).ok() ?? ""
             if session_id.is_empty() { continue }
             let sd_opt = (try sf.value.opt_field("session_data")).ok() ?? .None
-            let .Some(sd) = sd_opt else { failed += 1u64; continue }
+            let .Some(sd) = sd_opt else {
+                if first_err.is_empty() { first_err = "Missing session_data in backup entry" }
+                failed += 1u64
+                continue
+            }
             let eph = (try sd.str_or("ephemeral", "")).ok() ?? ""
             let ct = (try sd.str_or("ciphertext", "")).ok() ?? ""
             let mac = (try sd.str_or("mac", "")).ok() ?? ""
-            if eph.is_empty() || ct.is_empty() || mac.is_empty() { failed += 1u64; continue }
+            if eph.is_empty() || ct.is_empty() || mac.is_empty() {
+                if first_err.is_empty() { first_err = "Incomplete encrypted session_data fields" }
+                failed += 1u64
+                continue
+            }
             match try decrypt_megolm_backup_session(backup_priv, room_id, session_id, eph, ct, mac) {
                 .Ok(k) => out.push(move k)
-                .Err(_) => { failed += 1u64 }
+                .Err(e) => {
+                    if first_err.is_empty() {
+                        first_err = match e {
+                            .InvalidKey { message } => message.clone()
+                            .WrongKey { message } => message.clone()
+                            .Malformed { message } => message.clone()
+                            .Unsupported { message } => message.clone()
+                        }
+                    }
+                    failed += 1u64
+                }
             }
         }
     }
-    (move out, failed)
+    (move out, failed, move first_err)
 }
 
 // ============================================================================
