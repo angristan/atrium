@@ -82,8 +82,10 @@ priv fn should_group_message_tz(
     curr: matrix.types.AggregatedMessage,
     tz_offset_secs: i64,
 ) -> bool {
+    if prev.event.msgtype == .State || curr.event.msgtype == .State { return false }
     if prev.event.sender != curr.event.sender { return false }
     if prev.redacted || curr.redacted { return false }
+    if !prev.reactions.is_empty() || prev.thread is .Some(_) { return false }
     if is_explicit_reply_msg(curr) { return false }
     if crimson.theme.local_day_bucket(prev.event.origin_server_ts, tz_offset_secs)
         != crimson.theme.local_day_bucket(curr.event.origin_server_ts, tz_offset_secs)
@@ -1054,10 +1056,13 @@ priv fn draw_message_scroll(
     }
 
     // 10pt scroll horizontal pad + 10pt row pad aligns message avatars at 20pt with header & composer.
+    // `justify: .End` anchors short rooms cleanly to the bottom above the composer while
+    // allowing full scrollback once content exceeds the viewport height.
     v.scroll("timeline-scroll", ui.Box {
         style: scroll_st
         w: .Fill
         h: .Fill
+        justify: .End
         gap: 0.0
         pad: ui.Insets { left: 10.0, right: 10.0, top: 14.0, bottom: 14.0 }
     }) { mut v =>
@@ -1070,38 +1075,49 @@ priv fn draw_message_scroll(
         }
 
         if !msgs.is_empty() {
+            let last_shown_bucket: i64 = -1i64
             for i in 0u64..msgs.len() {
                 let msg = msgs[i]
-                let prev_bucket = if i > 0u64 {
-                    crimson.theme.local_day_bucket(msgs[i - 1u64].event.origin_server_ts, s.local_tz_offset_secs)
+                let is_state = msg.event.msgtype == .State
+                let state_summary = if is_state {
+                    format_state_event_summary(s, msg)
                 } else {
-                    -1i64
+                    ""
                 }
+                if is_state && state_summary.is_empty() {
+                    continue
+                }
+
                 let cur_bucket = crimson.theme.local_day_bucket(msg.event.origin_server_ts, s.local_tz_offset_secs)
-                if i == 0u64 || cur_bucket != prev_bucket {
+                if last_shown_bucket < 0i64 || cur_bucket != last_shown_bucket {
                     let day_lbl = crimson.theme.format_date_divider(
                         msg.event.origin_server_ts,
                         s.local_tz_offset_secs,
                         s.wall_time_ms,
                     )
                     draw_date_separator(mut v, "day-${cur_bucket}", day_lbl, pal)
+                    last_shown_bucket = cur_bucket
                 }
 
-                let grouped = if i > 0u64 {
-                    should_group_message_tz(msgs[i - 1u64], msg, s.local_tz_offset_secs)
-                } else {
-                    false
-                }
                 let readers: Vec<str> = if receipts_by_event.get_view_str(msg.event.event_id) is .Some(rlist) {
                     rlist.to_owned()
                 } else {
                     []
                 }
 
-                draw_message_row(
-                    s, pal, now, i, msg, grouped, readers.view_of(),
-                    quick_react_key, quick_react_is_mxc, mut v,
-                )
+                if is_state {
+                    draw_state_event_row(s, pal, i, msg, state_summary, readers.view_of(), mut v)
+                } else {
+                    let grouped = if i > 0u64 {
+                        should_group_message_tz(msgs[i - 1u64], msg, s.local_tz_offset_secs)
+                    } else {
+                        false
+                    }
+                    draw_message_row(
+                        s, pal, now, i, msg, grouped, readers.view_of(),
+                        quick_react_key, quick_react_is_mxc, mut v,
+                    )
+                }
 
                 if !unread_target.is_empty()
                     && msg.event.event_id == unread_target
@@ -1299,6 +1315,108 @@ priv fn compute_row_stamp(
     h
 }
 
+priv fn state_json_str(raw: str, field: str) -> str {
+    if raw.is_empty() { return "" }
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    (try cur.str_or(field, "")).ok() ?? ""
+}
+
+/// Formats a room state event (`m.room.member`, `m.room.name`, `m.room.topic`, etc.) into a
+/// compact system notice, or returns `""` for noisy protocol state events that should be hidden.
+pub fn format_state_event_summary(
+    s: crimson.AppState,
+    msg: matrix.types.AggregatedMessage,
+) -> str {
+    let ev = msg.event
+    let sender = if !msg.sender_name.is_empty() { msg.sender_name.clone() } else { resolve_sender_name(s, ev.room_id, ev.sender) }
+    if ev.event_type == "m.room.member" {
+        let membership = state_json_str(ev.raw_content, "membership")
+        let target_uid = match ev.state_key {
+            .Some(sk) => if !sk.is_empty() { sk.clone() } else { ev.sender.clone() }
+            .None => ev.sender.clone()
+        }
+        let target_dn = state_json_str(ev.raw_content, "displayname")
+        let target = if !target_dn.is_empty() { target_dn } else { resolve_sender_name(s, ev.room_id, target_uid) }
+        if membership == "join" { return "${target} joined the room" }
+        if membership == "invite" { return "${sender} invited ${target}" }
+        if membership == "leave" {
+            return if target_uid == ev.sender { "${target} left the room" } else { "${sender} removed ${target}" }
+        }
+        if membership == "ban" { return "${sender} banned ${target}" }
+        if membership == "knock" { return "${target} requested to join" }
+        return ""
+    }
+    if ev.event_type == "m.room.name" {
+        let nm = state_json_str(ev.raw_content, "name")
+        return if !nm.is_empty() { "${sender} renamed the room to \"${nm}\"" } else { "${sender} cleared the room name" }
+    }
+    if ev.event_type == "m.room.topic" {
+        let tp = state_json_str(ev.raw_content, "topic")
+        return if !tp.is_empty() { "${sender} changed the topic" } else { "${sender} cleared the topic" }
+    }
+    if ev.event_type == "m.room.encryption" {
+        return "${sender} enabled end-to-end encryption"
+    }
+    if ev.event_type == "m.room.avatar" {
+        return "${sender} updated the room avatar"
+    }
+    if ev.event_type == "m.room.pinned_events" {
+        return "${sender} updated pinned messages"
+    }
+    if ev.event_type == "m.room.create" {
+        return "${sender} created the room"
+    }
+    ""
+}
+
+priv fn draw_state_event_row(
+    s: crimson.AppState,
+    pal: crimson.theme.Palette,
+    ix: u64,
+    msg: matrix.types.AggregatedMessage,
+    summary: str,
+    readers: [str],
+    mut v: ui.View<crimson.Msg>,
+) {
+    let row_key = if !msg.event.event_id.is_empty() { "msg-${msg.event.event_id}" } else { "msg-ix-${ix}" }
+    let sender_display = if msg.sender_name.is_empty() { msg.event.sender.clone() } else { msg.sender_name.clone() }
+    let time_hm = crimson.theme.format_timestamp_hm(
+        msg.event.origin_server_ts,
+        s.local_tz_offset_secs,
+        s.use_24h_clock,
+    )
+    let txt_st = crimson.theme.text_style(mut v, pal.ink_muted, crimson.theme.scale_pt(12.0, s.font_scale), ui.FACE_REGULAR)
+    let time_st = crimson.theme.text_style(mut v, pal.ink_faint, crimson.theme.scale_pt(10.5, s.font_scale), ui.FACE_TABULAR_MONO)
+
+    v.col(row_key, ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 2.0
+        pad: ui.Insets { left: 10.0, right: 10.0, top: 3.0, bottom: 3.0 }
+    }) { mut v =>
+        v.row("st-line", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0
+            align: .Center
+            pad: ui.Insets { left: 20.0, right: 0.0, top: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            crimson.theme.avatar_view(
+                mut v, "st-av", sender_display, msg.event.sender,
+                s.image_for(msg.sender_avatar), 16.0, false, pal,
+            )
+            v.text("st-txt", summary, txt_st)
+            if !time_hm.is_empty() {
+                v.text("st-ts", time_hm, time_st)
+            }
+        }
+        if s.show_read_receipts && !readers.is_empty() {
+            draw_read_receipts_row(s, pal, readers, mut v)
+        }
+    }
+}
+
 priv fn draw_message_row(
     s: crimson.AppState,
     pal: crimson.theme.Palette,
@@ -1463,21 +1581,21 @@ priv fn draw_read_receipts_row(
         justify: .End
         align: .Center
         gap: 3.0
-        pad: ui.Insets { left: 46.0, right: 2.0, top: 2.0, bottom: 0.0 }
+        pad: ui.Insets { left: 46.0, right: 4.0, top: 0.0, bottom: 0.0 }
     }) { mut v =>
         for r_ix in 0u64..shown {
             let uid = readers[r_ix]
             let (name, av_url) = resolve_member_profile(s, s.active_room_id, uid)
             crimson.theme.avatar_view(
-                mut v, "rc-${r_ix}", name, uid, s.image_for(av_url), 16.0, false, pal,
+                mut v, "rc-${r_ix}", name, uid, s.image_for(av_url), 14.0, false, pal,
             )
         }
         if extra > 0u64 {
             v.row("rc-more", ui.Box {
                 style: extra_st
                 w: .Hug
-                h: .Fixed { pt: 16.0 }
-                pad: ui.Insets.xy(5.0, 0.0)
+                h: .Fixed { pt: 14.0 }
+                pad: ui.Insets.xy(4.0, 0.0)
                 align: .Center
                 justify: .Center
             }) { mut v =>
@@ -1499,44 +1617,43 @@ pub fn draw_reply_quote(
     let can_jump = !reply_to_id.is_empty()
     let card_st = if can_jump {
         v.style(ui.Style {
-            bg: .Some(pal.bg_card.with_alpha(0.55))
+            bg: .None
             hover_bg: .Some(pal.bg_hover)
             pressed_bg: .Some(pal.bg_active)
-            radius: 6.0
+            radius: 5.0
             squircle: true
         })
     } else {
         v.style(ui.Style {
-            bg: .Some(pal.bg_card.with_alpha(0.45))
-            radius: 6.0
+            bg: .None
+            radius: 5.0
         })
     }
-    let bar_st = v.style(ui.Style { bg: .Some(crimson.theme.accent_ink(pal.is_dark).with_alpha(0.75)), radius: 1.0 })
-    let rq_pt = crimson.theme.scale_pt(12.0, scale)
+    let bar_st = v.style(ui.Style { bg: .Some(crimson.theme.accent_ink(pal.is_dark).with_alpha(0.70)), radius: 1.0 })
+    let rq_pt = crimson.theme.scale_pt(11.5, scale)
     let sender_st = crimson.theme.text_style(mut v, pal.ink_secondary, rq_pt, ui.FACE_SEMIBOLD)
     let body_st = crimson.theme.text_style(mut v, pal.ink_muted, rq_pt, ui.FACE_REGULAR)
     let clean_preview = matrix.format.strip_markdown_preview(reply_body)
     let shown_preview = if clean_preview.is_empty() { reply_body.clone() } else { move clean_preview }
 
-    // One line, cut to what is left of the message body after the bar, icon, sender, and insets.
+    // One line, cut to what is left of the message body after the left bar, sender, and insets.
     let body_font = ui.Font.sized(rq_pt, ui.FACE_REGULAR)
-    let sender_w = if reply_sender.is_empty() { 0.0 } else { v.measure_text(reply_sender, ui.Font.sized(rq_pt, ui.FACE_SEMIBOLD)) + 7.0 }
-    let body_max = std.f32.max(60.0, max_w - 2.0 - 6.0 - 16.0 - 7.0 - 10.0 - sender_w)
+    let sender_w = if reply_sender.is_empty() { 0.0 } else { v.measure_text(reply_sender, ui.Font.sized(rq_pt, ui.FACE_SEMIBOLD)) + 6.0 }
+    let body_max = std.f32.max(60.0, max_w - 2.0 - 12.0 - 8.0 - sender_w)
     let body_line = crimson.theme.fit_ellipsis(mut v, shown_preview.replace("\n", " "), body_font, body_max)
 
     v.row("reply-quote", ui.Box {
         style: card_st
         w: .Hug
         h: .Hug
-        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 }
+        pad: ui.Insets { left: 2.0, top: 2.0, right: 6.0, bottom: 2.0 }
         gap: 6.0
         align: .Center
     }) { mut v =>
         if can_jump {
             v.on_click(crimson.Msg.JumpToEvent(reply_to_id.clone()))
         }
-        v.rect("rq-bar", ui.Box { style: bar_st, w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 14.0 } })
-        crimson.theme.sf_icon(mut v, "rq-ico", "arrowshape.turn.up.left.fill", 11.5, 10.0, pal.ink_muted, false)
+        v.rect("rq-bar", ui.Box { style: bar_st, w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 13.0 } })
         if !reply_sender.is_empty() {
             v.text("rq-sender", reply_sender, sender_st)
         }
@@ -2199,11 +2316,11 @@ priv fn atom_measured_width<Msg>(
             v.measure_text(text, ui.Font.sized(base_pt, base_face)) + (if bg.is_empty() { 0.0 } else { 8.0 })
         }
         .Code { text } => {
-            let cp = crimson.theme.scale_pt(13.0, scale)
-            v.measure_text(text, ui.Font.sized(cp, ui.FACE_MONO)) + 14.0
+            let cp = crimson.theme.scale_pt(12.5, scale)
+            v.measure_text(text, ui.Font.sized(cp, ui.FACE_MONO)) + 11.0
         }
         .Link { label, .. } => v.measure_text(label, ui.Font.sized(base_pt, ui.FACE_MEDIUM))
-        .Mention { label, .. } => v.measure_text(label, ui.Font.sized(base_pt, ui.FACE_SEMIBOLD)) + 14.0
+        .Mention { label, .. } => v.measure_text(label, ui.Font.sized(base_pt, ui.FACE_SEMIBOLD)) + 10.0
         .Spoiler { text, .. } => {
             // Hidden and revealed spoilers take the same width, so revealing never reflows.
             v.measure_text(text, ui.Font.sized(base_pt, base_face)) + 2.0 * SPOILER_PAD_X + 4.0
@@ -2359,22 +2476,22 @@ priv fn draw_inline_line(
     let ul_bar_st = v.style(ui.Style { bg: .Some(base_color.with_alpha(0.75)) })
     let script_st = crimson.theme.text_style(mut v, base_color, base_pt * 0.74, ui.FACE_MEDIUM)
     let link_st = crimson.theme.text_style(mut v, pal.blue_link, base_pt, ui.FACE_MEDIUM)
-    let code_box_st = v.style(ui.Style { bg: .Some(pal.bg_inline_code), radius: 5.0 })
+    let code_box_st = v.style(ui.Style { bg: .Some(pal.bg_inline_code), radius: 4.0 })
     let code_txt_st = crimson.theme.text_style(
         mut v,
         pal.ink_primary,
-        crimson.theme.scale_pt(13.0, s.font_scale),
+        crimson.theme.scale_pt(12.5, s.font_scale),
         ui.FACE_MONO,
     )
     let mention_box_st = v.style(ui.Style {
         bg: .Some(pal.bg_mention)
         hover_bg: .Some(pal.accent_soft)
         pressed_bg: .Some(pal.bg_active)
-        radius: 5.0
+        radius: 4.0
     })
     let mention_static_st = v.style(ui.Style {
         bg: .Some(pal.bg_mention)
-        radius: 5.0
+        radius: 4.0
     })
     let mention_txt_st = crimson.theme.text_style(mut v, crimson.theme.accent_ink(pal.is_dark), base_pt, ui.FACE_SEMIBOLD)
     let room_mention_box_st = v.style(ui.Style {
@@ -2475,8 +2592,9 @@ priv fn draw_inline_line(
                             }
                         }
                         .Code { text } => {
-                            v.row("sp-${a_ix}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(2.0, 0.0), align: .Center }) { mut v =>
-                                v.row("cb", ui.Box { style: code_box_st, w: .Hug, h: .Hug, pad: ui.Insets.xy(5.0, 1.0), align: .Center }) { mut v =>
+                            let lp = if is_first { 0.0 } else { 1.0 }
+                            v.row("sp-${a_ix}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: lp, right: 1.0, top: 0.0, bottom: 0.0 }, align: .Center }) { mut v =>
+                                v.row("cb", ui.Box { style: code_box_st, w: .Hug, h: .Hug, pad: ui.Insets.xy(4.5, 0.5), align: .Center }) { mut v =>
                                     v.text("c", text, code_txt_st)
                                 }
                             }
@@ -2495,8 +2613,9 @@ priv fn draw_inline_line(
                                 if has_target { mention_box_st } else { mention_static_st }
                             }
                             let mtxt = if is_room { room_mention_txt_st } else { mention_txt_st }
-                            v.row("sp-${a_ix}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(2.0, 0.0), align: .Center }) { mut v =>
-                                v.row("mb", ui.Box { style: mbox, w: .Hug, h: .Hug, pad: ui.Insets.xy(5.0, 1.0), align: .Center }) { mut v =>
+                            let lp = if is_first { 0.0 } else { 1.0 }
+                            v.row("sp-${a_ix}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: lp, right: 1.0, top: 0.0, bottom: 0.0 }, align: .Center }) { mut v =>
+                                v.row("mb", ui.Box { style: mbox, w: .Hug, h: .Hug, pad: ui.Insets.xy(4.0, 0.5), align: .Center }) { mut v =>
                                     if has_target {
                                         if is_room {
                                             v.on_click(crimson.Msg.SelectRoom(target.clone()))
@@ -2855,32 +2974,38 @@ priv fn draw_thread_chip(
     let latest_st = crimson.theme.text_style(mut v, pal.ink_muted, 12.0, ui.FACE_REGULAR)
     let noun = if th.reply_count == 1u64 { "reply" } else { "replies" }
 
-    v.row("thread-chip", ui.Box {
-        style: chip_st
+    v.row("thread-chip-wrap", ui.Box {
         w: .Hug
-        h: .Fixed { pt: 28.0 }
-        pad: ui.Insets.xy(6.0, 0.0)
-        gap: 6.0
-        align: .Center
+        h: .Hug
+        pad: ui.Insets { left: 0.0, right: 0.0, top: 2.0, bottom: 0.0 }
     }) { mut v =>
-        v.on_click(crimson.Msg.OpenThread(th.root_event_id.clone()))
-        if !participants.is_empty() {
-            v.row("th-avs", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-                for p_ix in 0u64..participants.len() {
-                    let (p_uid, p_name, p_av) = participants[p_ix]
-                    crimson.theme.avatar_view(
-                        mut v, "th-av-${p_ix}", p_name, p_uid, s.image_for(p_av), 18.0, false, pal,
-                    )
+        v.row("thread-chip", ui.Box {
+            style: chip_st
+            w: .Hug
+            h: .Fixed { pt: 26.0 }
+            pad: ui.Insets { left: 2.0, right: 8.0, top: 0.0, bottom: 0.0 }
+            gap: 6.0
+            align: .Center
+        }) { mut v =>
+            v.on_click(crimson.Msg.OpenThread(th.root_event_id.clone()))
+            if !participants.is_empty() {
+                v.row("th-avs", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    for p_ix in 0u64..participants.len() {
+                        let (p_uid, p_name, p_av) = participants[p_ix]
+                        crimson.theme.avatar_view(
+                            mut v, "th-av-${p_ix}", p_name, p_uid, s.image_for(p_av), 20.0, false, pal,
+                        )
+                    }
                 }
+            } else {
+                crimson.theme.sf_icon(mut v, "th-ico", "bubble.left.and.text.bubble.right", 15.0, 13.0, accent_fg, false)
             }
-        } else {
-            crimson.theme.sf_icon(mut v, "th-ico", "bubble.left.and.text.bubble.right", 15.0, 13.0, accent_fg, false)
+            v.text("th-cnt", "${th.reply_count} ${noun}", cnt_st)
+            if !th.latest_sender.is_empty() {
+                v.text("th-who", "Last reply from ${th.latest_sender}", latest_st)
+            }
+            crimson.theme.sf_icon(mut v, "th-chev", "chevron.right", 12.0, 10.5, pal.ink_faint, false)
         }
-        v.text("th-cnt", "${th.reply_count} ${noun}", cnt_st)
-        if !th.latest_sender.is_empty() {
-            v.text("th-who", "Last reply from ${th.latest_sender}", latest_st)
-        }
-        crimson.theme.sf_icon(mut v, "th-chev", "chevron.right", 12.0, 10.5, pal.ink_faint, false)
     }
 }
 
@@ -3014,13 +3139,29 @@ priv fn resolve_sender_name(s: crimson.AppState, room_id: str, user_id: str) -> 
 }
 
 priv fn resolve_member_profile(s: crimson.AppState, room_id: str, user_id: str) -> (str, str) {
+    let best_name = ""
+    let best_avatar = ""
     if s.store.members.get_view_str(room_id) is .Some(rmap) {
         if rmap.get_view_str(user_id) is .Some(m) {
-            let nm = if !m.display_name.is_empty() { m.display_name.clone() } else { user_id.clone() }
-            return (move nm, m.avatar_url.clone())
+            best_name = m.display_name.clone()
+            best_avatar = m.avatar_url.clone()
         }
     }
-    (user_id.clone(), "")
+    if best_name.is_empty() || best_avatar.is_empty() {
+        for rmap in s.store.members.values_view() {
+            if rmap.get_view_str(user_id) is .Some(m) {
+                if best_name.is_empty() && !m.display_name.is_empty() {
+                    best_name = m.display_name.clone()
+                }
+                if best_avatar.is_empty() && !m.avatar_url.is_empty() {
+                    best_avatar = m.avatar_url.clone()
+                }
+                if !best_name.is_empty() && !best_avatar.is_empty() { break }
+            }
+        }
+    }
+    let nm = if !best_name.is_empty() { move best_name } else { user_id.clone() }
+    (move nm, move best_avatar)
 }
 
 priv fn pick_quick_react_key(s: crimson.AppState) -> str {

@@ -8,11 +8,36 @@ priv struct PeerDevice {
     pub ed25519_b64: str
 }
 
+/// Linear launch bundle moved into the dedicated wake-pulse relay thread.
+priv linear struct WakerLaunch {
+    wake_ch: std.sync.Channel<u8>
+    wake_fd: std.os.Fd
+}
+
+/// Self-contained media fetch job executed by one of the parallel `crimson-media` threads.
+priv struct MediaDownloadJob {
+    pub sess: matrix.types.Session
+    pub allow_local_http: bool
+    pub cache_dir: str
+    pub mxc_url: str
+    pub is_thumbnail: bool
+    pub width: u32
+    pub height: u32
+    pub encrypted_file: Option<matrix.types.EncryptedFile> = .None
+}
+
+/// Linear launch bundle moved into each parallel media worker thread.
+priv linear struct MediaWorkerLaunch {
+    job_ch: std.sync.Channel<MediaDownloadJob>
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>
+    wake_tx: std.sync.Sink<u8>
+}
+
 /// Linear launch bundle moved into the dedicated Matrix OS worker thread.
 priv linear struct WorkerLaunch {
     cmd_ch: std.sync.Channel<crimson.WorkerCmd>
     ev_sink: std.sync.Sink<crimson.WorkerEvent>
-    wake_tx: std.os.Fd
+    wake_tx: std.sync.Sink<u8>
 }
 
 /// Owned, non-blocking OS-thread Matrix worker handle.
@@ -24,6 +49,7 @@ pub linear struct MatrixWorker {
     priv ev_ch: std.sync.Channel<crimson.WorkerEvent>
     priv wake_rx: std.os.Fd
     priv thread: std.sys.Thread<()>
+    priv waker_thread: std.sys.Thread<()>
 }
 
 /// Internal worker-thread state owned exclusively by the background OS thread.
@@ -139,7 +165,26 @@ priv fn close_fd_quietly(move fd: std.os.Fd) needs { std.sys.Net } {
     }
 }
 
-/// Spawns the dedicated OS-thread Matrix worker and its non-blocking wake pipe.
+priv fn waker_thread_main(move launch: WakerLaunch) needs { std.sys.Net } {
+    let WakerLaunch { wake_ch, wake_fd } = move launch
+    defer {
+        wake_ch.release()
+        close_fd_quietly(move wake_fd)
+    }
+    let drain_buf: Vec<u8> = []
+    let pulse = std.bytes.Bytes.with_capacity(1u64)
+    pulse.push_byte(1u8)
+    while (try wake_ch.recv()) is .Ok(_) {
+        drain_buf.clear()
+        let _ = wake_ch.drain(mut drain_buf)
+        match try std.sys.Net.send_from(wake_fd, pulse, 0u64) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Spawns the dedicated OS-thread Matrix worker, wake-relay thread, and non-blocking wake pipe.
 pub fn MatrixWorker.start() -> MatrixWorker needs {
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock,
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
@@ -148,11 +193,15 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     let cmd_sink = cmd_ch.sink()
     let ev_ch = std.sync.Channel.unbounded<crimson.WorkerEvent>()
     let ev_sink = ev_ch.sink()
+    let wake_ch = std.sync.Channel.unbounded<u8>()
+    let wake_sink = wake_ch.sink()
 
     let pair_res = try std.sys.Unix.pair_nonblocking()
-    let (wake_rx, wake_tx) = match move pair_res {
+    let (wake_rx, wake_fd) = match move pair_res {
         .Ok((rx, tx)) => (move rx, move tx)
         .Err(err) => {
+            wake_sink.release()
+            wake_ch.release()
             cmd_sink.release()
             cmd_ch.release()
             ev_sink.release()
@@ -161,10 +210,30 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         }
     }
 
+    let waker_launch = WakerLaunch { wake_ch: move wake_ch, wake_fd: move wake_fd }
+    let waker_opts = std.sys.Thread.Options { name: .Some("crimson-waker") }
+    let waker_thread = match std.sys.Thread.spawn(move waker_launch, waker_opts, { move arg =>
+        waker_thread_main(move arg)
+    }) {
+        .Ok(t) => move t
+        .Err(err) => {
+            let WakerLaunch { wake_ch: wc, wake_fd: wf } = move err.arg
+            wake_sink.release()
+            wc.release()
+            close_fd_quietly(move wf)
+            close_fd_quietly(move wake_rx)
+            cmd_sink.release()
+            cmd_ch.release()
+            ev_sink.release()
+            ev_ch.release()
+            fail err.error
+        }
+    }
+
     let launch = WorkerLaunch {
         cmd_ch: move cmd_ch
         ev_sink: move ev_sink
-        wake_tx: move wake_tx
+        wake_tx: move wake_sink
     }
     let opts = std.sys.Thread.Options { name: .Some("crimson-matrix") }
     let thread = match std.sys.Thread.spawn(move launch, opts, { move arg =>
@@ -172,10 +241,12 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     }) {
         .Ok(t) => move t
         .Err(err) => {
-            let WorkerLaunch { cmd_ch: c, ev_sink: e, wake_tx: tx } = move err.arg
+            let WorkerLaunch { cmd_ch: c, ev_sink: e, wake_tx: ws } = move err.arg
             c.release()
             e.release()
-            close_fd_quietly(move tx)
+            ws.close()
+            ws.release()
+            let _ = std.sys.Thread.join(move waker_thread)
             close_fd_quietly(move wake_rx)
             cmd_sink.release()
             ev_ch.release()
@@ -188,6 +259,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         ev_ch: move ev_ch
         wake_rx: move wake_rx
         thread: move thread
+        waker_thread: move waker_thread
     }
 }
 
@@ -222,11 +294,12 @@ pub fn MatrixWorker.drain_wake(w: MatrixWorker) needs { std.sys.Net } {
 
 /// Gracefully shuts down the background worker thread and releases all channels and descriptors.
 pub fn MatrixWorker.shutdown(move w: MatrixWorker) needs { std.sys.Net } {
-    let MatrixWorker { cmd_sink, ev_ch, wake_rx, thread } = move w
+    let MatrixWorker { cmd_sink, ev_ch, wake_rx, thread, waker_thread } = move w
     let _ = cmd_sink.send(.Shutdown)
     cmd_sink.close()
     cmd_sink.release()
     let _ = std.sys.Thread.join(move thread)
+    let _ = std.sys.Thread.join(move waker_thread)
     close_fd_quietly(move wake_rx)
     ev_ch.release()
 }
@@ -237,16 +310,11 @@ pub fn MatrixWorker.shutdown(move w: MatrixWorker) needs { std.sys.Net } {
 
 priv fn emit_event(
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
     move ev: crimson.WorkerEvent,
 ) needs { std.sys.Net } {
     let _ = ev_sink.send(move ev)
-    let pulse = std.bytes.Bytes.with_capacity(1u64)
-    pulse.push_byte(1u8)
-    match try std.sys.Net.send_from(wake_tx, pulse, 0u64) {
-        .Ok(_) => {}
-        .Err(_) => {}
-    }
+    let _ = wake_tx.send(1u8)
 }
 
 priv fn should_use_local_http(homeserver: str, allow_local_http: bool) -> bool {
@@ -306,7 +374,7 @@ priv fn random_8() -> [u8; 8] needs { std.sys.Random } fails { matrix.types.Matr
 priv fn save_store_wal(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
 ) needs { std.sys.Net, std.sys.Fs } {
     if st.db_path.is_empty() { return }
     match try matrix.store.save_incremental_to_sqlite(mut st.store, st.db_path) {
@@ -593,7 +661,7 @@ priv fn init_and_upload_crypto(
     sess: matrix.types.Session,
     db_path: str,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
 ) -> (Option<matrix.crypto.CryptoMachine>, str, str, str) needs {
     http.Client, std.sys.Net, std.sys.Random, std.sys.Fs,
 } {
@@ -964,7 +1032,7 @@ priv fn ensure_ssss_account_data(
 priv fn probe_key_backup_http(
     st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Net } {
     let .Some(sess) = st.session.clone() else { return }
     let ad = st.store.account_data.clone()
@@ -1014,7 +1082,7 @@ priv fn maybe_replenish_otks(
     sess: matrix.types.Session,
     counts: Map<str, u64>,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
     let .Some(cur_count) = counts.lookup("signed_curve25519") else { return }
     if cur_count >= 25u64 { return }
@@ -1269,7 +1337,7 @@ priv fn process_sync_e2ee(
     sess: matrix.types.Session,
     move resp: matrix.types.SyncResponse,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
 ) -> (matrix.types.SyncResponse, u64, u64, bool) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
     for u in resp.changed_device_lists { let _ = st.peer_keys.remove(u) }
     for u in resp.left_device_lists { let _ = st.peer_keys.remove(u) }
@@ -1687,7 +1755,7 @@ priv struct EncryptedRoomPayload {
 priv fn send_encrypted_room_event(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
     sess: matrix.types.Session,
     move payload: EncryptedRoomPayload,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
@@ -1740,7 +1808,7 @@ priv fn send_encrypted_room_event(
 priv fn activate_session_http(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
     sess: matrix.types.Session,
     db_path: str,
     use_local: bool,
@@ -1817,7 +1885,7 @@ priv fn activate_session_http(
 priv fn handle_cmd_http(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
     move cmd: crimson.WorkerCmd,
     use_local: bool,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
@@ -2431,6 +2499,23 @@ priv fn handle_cmd_http(
             probe_key_backup_http(st, ev_sink, wake_tx)
         }
 
+        .LoadRoomMembers { room_id, session_gen } => {
+            if session_gen != st.active_session_gen || room_id.is_empty() { return }
+            let .Some(sess) = st.session.clone() else { return }
+            let cfg = make_client_cfg(sess, 12_000u64)
+            if (try matrix.api.get_room_members(cfg, room_id, "", "", "ban")) is .Ok(members) {
+                if !members.is_empty() {
+                    st.store.apply_member_events(room_id, members.view_of())
+                    save_store_wal(mut st, ev_sink, wake_tx)
+                    emit_event(ev_sink, wake_tx, .RoomMembersLoaded {
+                        room_id: move room_id
+                        store: st.store.clone()
+                        session_gen: session_gen
+                    })
+                }
+            }
+        }
+
         .RecoverFromBackup { key_or_passphrase, session_gen } => {
             if session_gen != st.active_session_gen { return }
             let .Some(sess) = st.session.clone() else {
@@ -2609,7 +2694,7 @@ priv fn handle_cmd_http(
 priv fn dispatch_cmd(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
     move cmd: crimson.WorkerCmd,
 ) needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
@@ -2644,7 +2729,7 @@ priv fn dispatch_cmd(
 priv fn run_sync_step_http(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let .Some(sess) = st.session.clone() else { return }
 
@@ -2724,7 +2809,7 @@ priv fn run_sync_step_http(
 priv fn run_sync_step(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
 ) needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
@@ -2753,7 +2838,7 @@ priv fn drain_priority_cmds(
     mut st: WorkerState,
     cmd_ch: std.sync.Channel<crimson.WorkerCmd>,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.os.Fd,
+    wake_tx: std.sync.Sink<u8>,
     mut batch: Vec<crimson.WorkerCmd>,
 ) needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
@@ -2778,19 +2863,201 @@ priv fn drain_priority_cmds(
     }
 }
 
-priv fn worker_thread_main(move launch: WorkerLaunch) needs {
+priv fn media_cache_dir_for_db(db_path: str) -> str {
+    if db_path.is_empty() { return "" }
+    let i = db_path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if db_path.byte(i) == 47u8 {
+            return "${db_path[0..i]}/media-cache"
+        }
+    }
+    ""
+}
+
+priv fn media_cache_file_path(
+    cache_dir: str,
+    mxc_url: str,
+    is_thumbnail: bool,
+    w: u32,
+    h: u32,
+) -> str {
+    if cache_dir.is_empty() { return "" }
+    let tag = if is_thumbnail { "t" } else { "f" }
+    let key_str = "${mxc_url}|${tag}|${w}x${h}"
+    let kb = std.bytes.of_str(key_str)
+    let digest = std.crypto.sha256(kb.view_of())
+    let hex = std.enc.hex_32(digest)
+    "${cache_dir}/${hex}.bin"
+}
+
+priv fn run_media_job_http(
+    job: MediaDownloadJob,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Net, std.sys.Fs } {
+    let mxc_url = job.mxc_url.clone()
+    let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
+        emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
+        return
+    }
+    let is_enc = job.encrypted_file is .Some(_)
+    let w = if job.width > 0u32 { job.width } else { 128u32 }
+    let h = if job.height > 0u32 { job.height } else { 128u32 }
+    let cache_path = if !is_enc {
+        media_cache_file_path(job.cache_dir, mxc_url, job.is_thumbnail, w, h)
+    } else {
+        ""
+    }
+
+    // 1. Fast path: local disk cache hit for unencrypted avatars/emotes/public media.
+    if !cache_path.is_empty() {
+        if (try std.sys.Fs.read(cache_path)) is .Ok(cached_bytes) {
+            if !cached_bytes.is_empty() {
+                if crimson.media.decode_media_bytes(mxc_url, cached_bytes.view_of()) is .Some(asset) {
+                    emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
+                    return
+                }
+            }
+        }
+    }
+
+    // 2. Network fetch (raw media for E2EE attachments & animated emotes; thumbnail with raw fallback otherwise).
+    let cfg = make_client_cfg(job.sess, if is_enc { 20_000u64 } else { 8_000u64 })
+    let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_enc || !job.is_thumbnail {
+        try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
+    } else {
+        let t = try matrix.api.download_thumbnail(cfg, mxc.server, mxc.media_id, w, h, "scale")
+        if t is .Ok(bytes) { .Ok(move bytes) } else { try matrix.api.download_media(cfg, mxc.server, mxc.media_id) }
+    }
+    match move dl_res {
+        .Ok(raw) => {
+            let plain_res: Result<Vec<u8>, matrix.types.MatrixError> = match job.encrypted_file {
+                .Some(ef) => try matrix.crypto.decrypt_attachment(raw.view_of(), ef)
+                .None => .Ok(move raw)
+            }
+            match move plain_res {
+                .Ok(plain) => {
+                    if !cache_path.is_empty() && !plain.is_empty() {
+                        match try std.sys.Fs.make_dir_all(job.cache_dir) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                        match try std.sys.Fs.write_atomic(cache_path, plain.view_of()) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                    }
+                    if crimson.media.decode_media_bytes(mxc_url, plain.view_of()) is .Some(asset) {
+                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
+                    } else {
+                        emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
+                    }
+                }
+                .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
+            }
+        }
+        .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
+    }
+}
+
+priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
-    let WorkerLaunch { cmd_ch, ev_sink, wake_tx } = move launch
+    let MediaWorkerLaunch { job_ch, ev_sink, wake_tx } = move launch
     defer {
-        cmd_ch.release()
+        job_ch.release()
         ev_sink.release()
-        close_fd_quietly(move wake_tx)
+        wake_tx.release()
+    }
+    while (try job_ch.recv()) is .Ok(job) {
+        if job.allow_local_http {
+            provide {
+                http.LiteralLookup,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            } {
+                run_media_job_http(job, ev_sink, wake_tx)
+            }
+        } else {
+            provide {
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            } {
+                run_media_job_http(job, ev_sink, wake_tx)
+            }
+        }
+    }
+}
+
+priv fn dispatch_deferred_media_to_pool(
+    mut st: WorkerState,
+    media_sinks: [std.sync.Sink<MediaDownloadJob>],
+    mut media_rr: u64,
+) {
+    if media_sinks.is_empty() { return }
+    let .Some(sess) = st.session.clone() else { return }
+    let cache_dir = media_cache_dir_for_db(st.db_path)
+    let jobs = std.mem.replace(mut st.deferred_media, [])
+    st.deferred_media_head = 0u64
+    let n = media_sinks.len()
+    for cmd in move jobs {
+        if move cmd is .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file } {
+            let job = MediaDownloadJob {
+                sess: sess.clone()
+                allow_local_http: st.allow_local_http
+                cache_dir: cache_dir.clone()
+                mxc_url: move mxc_url
+                is_thumbnail: is_thumbnail
+                width: width
+                height: height
+                encrypted_file: move encrypted_file
+            }
+            let slot = media_rr % n
+            media_rr += 1u64
+            let _ = media_sinks[slot].send(move job)
+        }
+    }
+}
+
+priv fn worker_thread_main(move launch: WorkerLaunch) needs {
+    std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+} {
+    let WorkerLaunch { cmd_ch, ev_sink, wake_tx } = move launch
+
+    // Spawn 6 parallel media worker threads so custom emoji packs, avatars, and encrypted
+    // images load concurrently without ever waiting on the 2.5s /sync long-poll.
+    let media_sinks: Vec<std.sync.Sink<MediaDownloadJob>> = []
+    let media_threads: Vec<std.sys.Thread<()>> = []
+    for wi in 0u64..6u64 {
+        let jch = std.sync.Channel.unbounded<MediaDownloadJob>()
+        let jsink = jch.sink()
+        let ml = MediaWorkerLaunch {
+            job_ch: move jch
+            ev_sink: ev_sink.share()
+            wake_tx: wake_tx.share()
+        }
+        let mopts = std.sys.Thread.Options { name: .Some("crimson-media-${wi}") }
+        match std.sys.Thread.spawn(move ml, mopts, { move arg => media_worker_main(move arg) }) {
+            .Ok(mt) => {
+                media_sinks.push(move jsink)
+                media_threads.push(move mt)
+            }
+            .Err(err) => {
+                let MediaWorkerLaunch { job_ch: c, ev_sink: e, wake_tx: w } = move err.arg
+                c.release()
+                e.release()
+                w.release()
+                jsink.close()
+                jsink.release()
+            }
+        }
     }
 
     let st = WorkerState {}
     let batch: Vec<crimson.WorkerCmd> = []
+    let media_rr: u64 = 0u64
 
     while !st.should_stop {
         // 1. Drain and run ALL interactive commands immediately before media or /sync.
@@ -2801,7 +3068,12 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             break
         }
 
-        // 2. When logged out, sleep at 0% CPU until a command arrives.
+        // 2. Hand off all queued media downloads immediately to the 6-thread parallel media pool.
+        if !st.deferred_media.is_empty() && st.session is .Some {
+            dispatch_deferred_media_to_pool(mut st, media_sinks.view_of(), mut media_rr)
+        }
+
+        // 3. When logged out, sleep at 0% CPU until a command arrives.
         if st.session is .None {
             match move (try cmd_ch.recv()) {
                 .Ok(cmd) => dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
@@ -2809,32 +3081,6 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
             continue
         }
-
-        // 3. Process at most a small slice of background media fetches per cycle,
-        //    re-draining priority commands before every single download so user actions preempt immediately.
-        let media_budget: u64 = 0u64
-        while media_budget < 3u64 && st.deferred_media_head < st.deferred_media.len() && !st.should_stop {
-            let idx = st.deferred_media_head
-            st.deferred_media_head += 1u64
-            let mcmd = st.deferred_media[idx].clone()
-            dispatch_cmd(mut st, ev_sink, wake_tx, move mcmd)
-            media_budget += 1u64
-            drain_priority_cmds(mut st, cmd_ch, ev_sink, wake_tx, mut batch)
-        }
-        if st.deferred_media_head >= st.deferred_media.len() {
-            st.deferred_media.clear()
-            st.deferred_media_head = 0u64
-        } else if st.deferred_media_head >= 64u64 {
-            let rem: Vec<crimson.WorkerCmd> = []
-            let k = st.deferred_media_head
-            while k < st.deferred_media.len() {
-                rem.push(st.deferred_media[k].clone())
-                k += 1u64
-            }
-            st.deferred_media = move rem
-            st.deferred_media_head = 0u64
-        }
-        if st.should_stop { break }
 
         // 4. During retry/429 backoff, sleep in short 50ms slices so new commands/Shutdown execute promptly.
         let now_ns = std.sys.Clock.now()
@@ -2848,4 +3094,17 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
         // 5. Perform one short-timeout /sync step.
         run_sync_step(mut st, ev_sink, wake_tx)
     }
+
+    // Tear down parallel media pool cleanly before releasing wake_tx (so waker exits last).
+    for s in move media_sinks {
+        s.close()
+        s.release()
+    }
+    for t in move media_threads {
+        let _ = std.sys.Thread.join(move t)
+    }
+    cmd_ch.release()
+    ev_sink.release()
+    wake_tx.close()
+    wake_tx.release()
 }
