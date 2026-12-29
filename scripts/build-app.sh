@@ -9,8 +9,8 @@ RES_DIR="${APP_DIR}/Contents/Resources"
 export PATH="$HOME/.blood/bin:$PATH"
 cd "$ROOT_DIR"
 
-echo "Building Crimson native Metal binary..."
-blood build -o "${ROOT_DIR}/crimson"
+echo "Building Crimson native Metal binary (release)..."
+blood build --release -o "${ROOT_DIR}/crimson"
 
 echo "Assembling ${APP_DIR}..."
 rm -rf "$APP_DIR"

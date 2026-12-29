@@ -42,6 +42,8 @@ priv struct WorkerState {
     pub crypto: Option<matrix.crypto.CryptoMachine> = .None
     pub peer_keys: Map<str, Vec<PeerDevice>> = Map.new()
     pub shared_sessions: Map<str, Set<str>> = Map.new()
+    pub deferred_media: Vec<crimson.WorkerCmd> = []
+    pub deferred_media_head: u64 = 0u64
     pub txn_seq: u64 = 1u64
     pub should_stop: bool = false
 }
@@ -1258,6 +1260,8 @@ priv fn activate_session_http(
     st.next_sync_allowed_ns = 0u64
     st.peer_keys = Map.new()
     st.shared_sessions = Map.new()
+    st.deferred_media.clear()
+    st.deferred_media_head = 0u64
 
     let prof_cfg = make_client_cfg(norm_sess, 8_000u64)
     let (display_name, avatar_url) = match try matrix.api.get_profile(prof_cfg, norm_sess.user_id) {
@@ -1797,7 +1801,7 @@ priv fn handle_cmd_http(
                 emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
                 return
             }
-            let cfg = make_client_cfg(sess, 20_000u64)
+            let cfg = make_client_cfg(sess, 6_000u64)
             let w = if width > 0u32 { width } else { 128u32 }
             let h = if height > 0u32 { height } else { 128u32 }
             let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_thumbnail {
@@ -1971,6 +1975,8 @@ priv fn handle_cmd_http(
             st.crypto = .None
             st.peer_keys = Map.new()
             st.shared_sessions = Map.new()
+            st.deferred_media.clear()
+            st.deferred_media_head = 0u64
             emit_event(ev_sink, wake_tx, .SignedOut { session_gen: st.active_session_gen })
         }
     }
@@ -2116,6 +2122,38 @@ priv fn run_sync_step(
     }
 }
 
+/// Drains `cmd_ch`, running all interactive/control commands immediately while deferring
+/// low-priority `.DownloadMedia` downloads into `st.deferred_media` so avatars and emotes never
+/// head-of-line block key recovery, message sends, pagination, or shutdown.
+priv fn drain_priority_cmds(
+    mut st: WorkerState,
+    cmd_ch: std.sync.Channel<crimson.WorkerCmd>,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.os.Fd,
+    mut batch: Vec<crimson.WorkerCmd>,
+) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+} {
+    batch.clear()
+    let _ = cmd_ch.drain(mut batch)
+    if batch.is_empty() { return }
+    let drained = std.mem.replace(mut batch, [])
+    let urgent: Vec<crimson.WorkerCmd> = []
+    for cmd in move drained {
+        match move cmd {
+            .DownloadMedia { mxc_url, is_thumbnail, width, height } => {
+                st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height })
+            }
+            other => urgent.push(move other)
+        }
+    }
+    for cmd in move urgent {
+        dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
+        if st.should_stop { break }
+    }
+}
+
 priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
@@ -2131,17 +2169,9 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     let batch: Vec<crimson.WorkerCmd> = []
 
     while !st.should_stop {
-        // 1. Drain ALL pending outbound commands atomically before polling /sync.
-        batch.clear()
-        let _ = cmd_ch.drain(mut batch)
-        if !batch.is_empty() {
-            let drained = std.mem.replace(mut batch, [])
-            for cmd in move drained {
-                dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
-                if st.should_stop { break }
-            }
-            if st.should_stop { break }
-        }
+        // 1. Drain and run ALL interactive commands immediately before media or /sync.
+        drain_priority_cmds(mut st, cmd_ch, ev_sink, wake_tx, mut batch)
+        if st.should_stop { break }
         if cmd_ch.is_closed() {
             st.should_stop = true
             break
@@ -2156,7 +2186,33 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             continue
         }
 
-        // 3. During retry/429 backoff, sleep in short 50ms slices so new commands/Shutdown execute promptly.
+        // 3. Process at most a small slice of background media fetches per cycle,
+        //    re-draining priority commands before every single download so user actions preempt immediately.
+        let media_budget: u64 = 0u64
+        while media_budget < 3u64 && st.deferred_media_head < st.deferred_media.len() && !st.should_stop {
+            let idx = st.deferred_media_head
+            st.deferred_media_head += 1u64
+            let mcmd = st.deferred_media[idx].clone()
+            dispatch_cmd(mut st, ev_sink, wake_tx, move mcmd)
+            media_budget += 1u64
+            drain_priority_cmds(mut st, cmd_ch, ev_sink, wake_tx, mut batch)
+        }
+        if st.deferred_media_head >= st.deferred_media.len() {
+            st.deferred_media.clear()
+            st.deferred_media_head = 0u64
+        } else if st.deferred_media_head >= 64u64 {
+            let rem: Vec<crimson.WorkerCmd> = []
+            let k = st.deferred_media_head
+            while k < st.deferred_media.len() {
+                rem.push(st.deferred_media[k].clone())
+                k += 1u64
+            }
+            st.deferred_media = move rem
+            st.deferred_media_head = 0u64
+        }
+        if st.should_stop { break }
+
+        // 4. During retry/429 backoff, sleep in short 50ms slices so new commands/Shutdown execute promptly.
         let now_ns = std.sys.Clock.now()
         if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
             let rem_ns = st.next_sync_allowed_ns - now_ns
@@ -2165,7 +2221,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             continue
         }
 
-        // 4. Perform one short-timeout /sync step.
+        // 5. Perform one short-timeout /sync step.
         run_sync_step(mut st, ev_sink, wake_tx)
     }
 }

@@ -308,14 +308,11 @@ pub fn resolve_backup_private_key(
         let mac_b64 = (try entry.str_or("mac", "")).ok() ?? ""
         if iv_b64.is_empty() || ct_b64.is_empty() || mac_b64.is_empty() { continue }
 
-        // Build candidate 32-byte SSSS keys:
-        // (a) decoded Recovery Key (Base58 / Base64 / Hex), and
-        // (b) PBKDF2-derived passphrase key if `m.secret_storage.key.<kid>` has a `passphrase` block.
-        let candidates: Vec<[u8; 32]> = []
-        if direct_key is .Some(dk) { candidates.push(dk) }
-
         let k_iv = ""
         let k_mac = ""
+        let pbkdf2_salt = ""
+        let pbkdf2_iters: u64 = 0u64
+        let pbkdf2_bits: u64 = 256u64
         if account_data.lookup("m.secret_storage.key.${kid}") is .Some(kmeta_json) {
             let kb = std.bytes.of_str(kmeta_json)
             let kcur = std.json.Cursor.new(kb.view_of())
@@ -323,40 +320,40 @@ pub fn resolve_backup_private_key(
             k_mac = (try kcur.str_or("mac", "")).ok() ?? ""
             if ((try kcur.opt_field("passphrase")).ok() ?? .None) is .Some(pcur) {
                 let palgo = (try pcur.str_or("algorithm", "")).ok() ?? ""
-                let psalt = (try pcur.str_or("salt", "")).ok() ?? ""
-                let piters = (try pcur.u64_or("iterations", 0u64)).ok() ?? 0u64
-                let pbits = (try pcur.u64_or("bits", 256u64)).ok() ?? 256u64
-                if palgo == "m.pbkdf2" && !psalt.is_empty() && piters > 0u64 {
-                    if (try derive_ssss_key_from_passphrase(user_input, psalt, piters.to_u32(), pbits.to_u32())) is .Ok(pk) {
-                        candidates.push(pk)
+                if palgo == "m.pbkdf2" {
+                    pbkdf2_salt = (try pcur.str_or("salt", "")).ok() ?? ""
+                    pbkdf2_iters = (try pcur.u64_or("iterations", 0u64)).ok() ?? 0u64
+                    pbkdf2_bits = (try pcur.u64_or("bits", 256u64)).ok() ?? 256u64
+                }
+            }
+        }
+
+        // 1. Try the decoded Recovery Key (Base58/Base64/Hex) FIRST — it is instant
+        //    and avoids running 500k-round PBKDF2 when the user pasted an `Es...` key.
+        if direct_key is .Some(dk) {
+            match try try_ssss_candidate(dk, k_iv, k_mac, iv_b64, ct_b64, mac_b64, expected_pub) {
+                .Ok(bpriv) => return bpriv
+                .Err(e) => {
+                    match e {
+                        .WrongKey { message } => { if !message.is_empty() { last_err = message.clone() } }
+                        .Malformed { message } => { if !message.is_empty() { last_err = message.clone() } }
+                        _ => {}
                     }
                 }
             }
         }
 
-        for cand in candidates {
-            if !k_iv.is_empty() && !k_mac.is_empty() {
-                if !((try verify_ssss_key(cand, k_iv, k_mac)).ok() ?? false) {
-                    continue
-                }
-            }
-            match try decrypt_ssss_secret(cand, "m.megolm_backup.v1", iv_b64, ct_b64, mac_b64) {
-                .Ok(plain_bytes) => {
-                    let plain_str = std.text.from_utf8_lossy(plain_bytes.view_of())
-                    if (try decode_b64_loose(plain_str)) is .Ok(bpriv_vec) {
-                        if (try slice_to_32(bpriv_vec.view_of())) is .Ok(bpriv) {
-                            let pub_k = std.crypto.x25519_public(bpriv)
-                            if std.crypto.ct_eq(pub_k, expected_pub) {
-                                return bpriv
-                            }
-                            last_err = "Secret Storage decrypted, but its backup key does not match the current server backup version"
+        // 2. Only fall back to PBKDF2 passphrase derivation if the direct key did not unlock.
+        if !pbkdf2_salt.is_empty() && pbkdf2_iters > 0u64 {
+            if (try derive_ssss_key_from_passphrase(user_input, pbkdf2_salt, pbkdf2_iters.to_u32(), pbkdf2_bits.to_u32())) is .Ok(pk) {
+                match try try_ssss_candidate(pk, k_iv, k_mac, iv_b64, ct_b64, mac_b64, expected_pub) {
+                    .Ok(bpriv) => return bpriv
+                    .Err(e) => {
+                        match e {
+                            .WrongKey { message } => { if !message.is_empty() { last_err = message.clone() } }
+                            .Malformed { message } => { if !message.is_empty() { last_err = message.clone() } }
+                            _ => {}
                         }
-                    }
-                }
-                .Err(e) => {
-                    match e {
-                        .WrongKey { message } => { last_err = message.clone() }
-                        _ => {}
                     }
                 }
             }
@@ -364,6 +361,33 @@ pub fn resolve_backup_private_key(
     }
 
     fail .WrongKey { message: last_err }
+}
+
+priv fn try_ssss_candidate(
+    cand: [u8; 32],
+    k_iv: str,
+    k_mac: str,
+    iv_b64: str,
+    ct_b64: str,
+    mac_b64: str,
+    expected_pub: [u8; 32],
+) -> [u8; 32] fails { RecoveryError } {
+    if !k_iv.is_empty() && !k_mac.is_empty() {
+        if !((try verify_ssss_key(cand, k_iv, k_mac)).ok() ?? false) {
+            fail .WrongKey { message: "" }
+        }
+    }
+    let plain_bytes = decrypt_ssss_secret(cand, "m.megolm_backup.v1", iv_b64, ct_b64, mac_b64)?
+    let plain_str = std.text.from_utf8_lossy(plain_bytes.view_of())
+    let bpriv_vec = decode_b64_loose(plain_str)?
+    let bpriv = slice_to_32(bpriv_vec.view_of())?
+    let pub_k = std.crypto.x25519_public(bpriv)
+    if std.crypto.ct_eq(pub_k, expected_pub) {
+        return bpriv
+    }
+    fail .WrongKey {
+        message: "Secret Storage decrypted, but its backup key does not match the current server backup version"
+    }
 }
 
 // ============================================================================
