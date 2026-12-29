@@ -1,0 +1,168 @@
+namespace crimson
+
+// Composer text model: edits, selection, and undo for `AppState.draft`.
+//
+// The desktop toolkit only edits single-line fields, so the composer owns its text model.
+// Offsets are UTF-8 bytes into `draft`; every edit snaps to grapheme cluster boundaries with
+// the same helpers the toolkit's own fields use (`ui.edit_step`, `ui.edit_snap`).
+
+/// Undo steps kept for the composer draft.
+const DRAFT_UNDO_MAX: u64 = 200u64
+
+/// Replaces the whole draft (room switch, starting or cancelling an edit, sending) and parks the
+/// caret at the end. History is cleared: undo must not resurrect another room's draft.
+fn reset_draft(mut s: AppState, move text: str) {
+    s.draft = move text
+    s.draft_sel = DraftSel.at(s.draft.len())
+    s.draft_preedit = ""
+    s.draft_undo = []
+    s.draft_redo = []
+    s.draft_coalesce = false
+    s.draft_goal_x = -1.0
+    s.composer_scroll_line = 0u64
+    s.composer_follow_caret = true
+}
+
+/// `at` clamped into the draft and moved down to a grapheme boundary.
+fn draft_snap(s: AppState, at: u64) -> u64 {
+    let bytes = std.bytes.of_str(s.draft)
+    ui.edit_snap(bytes, 0u64, bytes.len(), at)
+}
+
+/// The current selection clamped to the draft (stale offsets after an outside change).
+fn draft_sel_clamped(s: AppState) -> DraftSel {
+    DraftSel { anchor: draft_snap(s, s.draft_sel.anchor), caret: draft_snap(s, s.draft_sel.caret) }
+}
+
+priv fn draft_push_undo(mut s: AppState) {
+    s.draft_undo.push(DraftSnap { text: s.draft.clone(), sel: s.draft_sel })
+    if s.draft_undo.len() > DRAFT_UNDO_MAX {
+        // The length check above guarantees an oldest entry to drop.
+        let _ = s.draft_undo.remove(0u64) catch { std.NotFound {} => return }
+    }
+    s.draft_redo = []
+}
+
+/// Replaces bytes `[start, end)` with `text`, leaving the caret after the inserted text.
+/// Consecutive typing (no whitespace, caret continuing where the last insert ended) merges into
+/// one undo step, like native macOS text views.
+fn draft_replace(mut s: AppState, start: u64, end: u64, text: str, now: u64) {
+    let lo0 = draft_snap(s, if start < end { start } else { end })
+    let hi0 = draft_snap(s, if start < end { end } else { start })
+    if lo0 == hi0 && text.is_empty() { return }
+    let is_typing = lo0 == hi0 && !text.is_empty() && !text.contains(" ") && !text.contains("\n")
+    let merges = is_typing && s.draft_coalesce && s.draft_sel.caret == lo0 && s.draft_sel.anchor == lo0
+    if !merges { draft_push_undo(mut s) }
+
+    let next = ""
+    next.push(s.draft[0u64..lo0])
+    next.push(text)
+    next.push(s.draft[hi0..s.draft.len()])
+    s.draft = move next
+    s.draft_sel = DraftSel.at(lo0 + text.len())
+    s.draft_preedit = ""
+    s.draft_coalesce = is_typing
+    s.draft_goal_x = -1.0
+    on_draft_changed(mut s, now)
+}
+
+/// Deletes the selection, or one grapheme/word next to the caret when nothing is selected.
+fn draft_delete(mut s: AppState, unit: ui.CaretUnit, right: bool, now: u64) {
+    let sel = draft_sel_clamped(s)
+    if sel.lo() != sel.hi() {
+        draft_replace(mut s, sel.lo(), sel.hi(), "", now)
+        return
+    }
+    let bytes = std.bytes.of_str(s.draft)
+    let to = ui.edit_step(bytes, 0u64, bytes.len(), sel.caret, right, unit)
+    if to == sel.caret { return }
+    draft_replace(mut s, sel.caret, to, "", now)
+}
+
+/// Moves (or extends) the caret one grapheme or word. Without `extend`, a selection collapses
+/// to its edge in the direction of travel instead of moving past it.
+priv fn draft_step(mut s: AppState, unit: ui.CaretUnit, right: bool, extend: bool) {
+    let sel = draft_sel_clamped(s)
+    s.draft_coalesce = false
+    s.draft_goal_x = -1.0
+    if !extend && sel.lo() != sel.hi() && unit is .Grapheme {
+        s.draft_sel = DraftSel.at(if right { sel.hi() } else { sel.lo() })
+        return
+    }
+    let bytes = std.bytes.of_str(s.draft)
+    let to = ui.edit_step(bytes, 0u64, bytes.len(), sel.caret, right, unit)
+    s.draft_sel = if extend { DraftSel { anchor: sel.anchor, caret: to } } else { DraftSel.at(to) }
+}
+
+fn draft_select(mut s: AppState, anchor: u64, caret: u64, goal_x: f32) {
+    s.draft_sel = DraftSel { anchor: draft_snap(s, anchor), caret: draft_snap(s, caret) }
+    s.draft_coalesce = false
+    s.draft_goal_x = goal_x
+    refresh_shortcode_autocomplete(mut s)
+}
+
+fn draft_undo(mut s: AppState, now: u64) {
+    let prev = s.draft_undo.pop() catch { std.NotFound {} => return }
+    s.draft_redo.push(DraftSnap { text: s.draft.clone(), sel: s.draft_sel })
+    s.draft = prev.text.clone()
+    s.draft_sel = prev.sel
+    s.draft_coalesce = false
+    on_draft_changed(mut s, now)
+}
+
+fn draft_redo(mut s: AppState, now: u64) {
+    let next = s.draft_redo.pop() catch { std.NotFound {} => return }
+    s.draft_undo.push(DraftSnap { text: s.draft.clone(), sel: s.draft_sel })
+    s.draft = next.text.clone()
+    s.draft_sel = next.sel
+    s.draft_coalesce = false
+    on_draft_changed(mut s, now)
+}
+
+/// Text of the current selection (empty when the selection is a caret).
+fn draft_selected_text(s: AppState) -> str {
+    let sel = draft_sel_clamped(s)
+    s.draft[sel.lo()..sel.hi()].clone()
+}
+
+/// Side effects of any draft text change: `:shortcode:` autocomplete and the throttled typing
+/// notification (started while text is present, stopped when the draft empties).
+fn on_draft_changed(mut s: AppState, now: u64) {
+    refresh_shortcode_autocomplete(mut s)
+    if s.demo_mode || !s.send_typing_indicators || s.active_room_id.is_empty() { return }
+    if !s.draft.trim().is_empty() {
+        let room_changed = s.typing_sent_room != s.active_room_id
+        let throttled_elapsed = s.last_typing_sent_ns == 0u64
+            || now >= s.last_typing_sent_ns + 5_000_000_000u64
+        if room_changed || throttled_elapsed {
+            s.typing_sent_room = s.active_room_id.clone()
+            s.last_typing_sent_ns = now
+            s.pending_worker_cmds.push(.SendTyping {
+                room_id: s.active_room_id.clone()
+                typing: true
+                timeout_ms: 10_000u64
+            })
+        }
+    } else if s.typing_sent_room == s.active_room_id {
+        s.typing_sent_room = ""
+        s.last_typing_sent_ns = 0u64
+        s.pending_worker_cmds.push(.SendTyping {
+            room_id: s.active_room_id.clone()
+            typing: false
+            timeout_ms: 0u64
+        })
+    }
+}
+
+/// Replaces the whole draft as one undoable edit and places the caret at `caret`
+/// (autocomplete completion, clipboard-driven rewrites).
+fn draft_set_all(mut s: AppState, move text: str, caret: u64, now: u64) {
+    if text == s.draft { return }
+    draft_push_undo(mut s)
+    s.draft = move text
+    s.draft_sel = DraftSel.at(draft_snap(s, caret))
+    s.draft_preedit = ""
+    s.draft_coalesce = false
+    s.draft_goal_x = -1.0
+    on_draft_changed(mut s, now)
+}

@@ -296,7 +296,7 @@ priv fn activate_room(mut s: AppState, room_id: str, now: u64) {
             stop_live_typing(mut s)
         }
     }
-    s.draft = s.room_drafts.lookup(room_id) ?? ""
+    reset_draft(mut s, s.room_drafts.lookup(room_id) ?? "")
     s.unread_divider_event_id = ""
     if s.store.rooms.lookup(room_id) is .Some(r) {
         if r.unread_count > 0u64 && !r.fully_read_event_id.is_empty() {
@@ -340,7 +340,9 @@ priv fn activate_room(mut s: AppState, room_id: str, now: u64) {
 }
 
 fn refresh_shortcode_autocomplete(mut s: AppState) {
-    let q_opt = matrix.format.extract_shortcode_query(s.draft, s.draft.len())
+    // Only a plain caret completes a shortcode; a selection means the user is not typing one.
+    let sel = draft_sel_clamped(s)
+    let q_opt = if sel.lo() == sel.hi() { matrix.format.extract_shortcode_query(s.draft, sel.caret) } else { Option<matrix.format.ShortcodeQuery>.None }
     match move q_opt {
         .Some(q) => {
             let matches = s.store.emotes.search(s.active_room_id, q.query, .Emoticon, 6u64)
@@ -674,7 +676,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.highlighted_event_id = ""
             s.highlight_until_ns = 0u64
             s.loading_history = false
-            s.draft = ""
+            reset_draft(mut s, "")
             s.room_drafts = Map.new()
             s.composer_mode = .Normal
             s.shortcode_query = .None
@@ -788,37 +790,54 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
 
         // --- Composer & Messaging ---
         .SetDraft(text) => {
-            s.draft = move text
-            refresh_shortcode_autocomplete(mut s)
-            if !s.demo_mode && s.send_typing_indicators && !s.active_room_id.is_empty() {
-                if !s.draft.trim().is_empty() {
-                    let room_changed = s.typing_sent_room != s.active_room_id
-                    let throttled_elapsed = s.last_typing_sent_ns == 0u64
-                        || now >= s.last_typing_sent_ns + 5_000_000_000u64
-                    if room_changed || throttled_elapsed {
-                        s.typing_sent_room = s.active_room_id.clone()
-                        s.last_typing_sent_ns = now
-                        s.pending_worker_cmds.push(.SendTyping {
-                            room_id: s.active_room_id.clone()
-                            typing: true
-                            timeout_ms: 10_000u64
-                        })
+            let caret = text.len()
+            draft_set_all(mut s, move text, caret, now)
+        }
+        .Composer { first_line, op } => {
+            s.composer_scroll_line = first_line
+            if !(op is .Scroll(_) | .Focus(_) | .Drag(_) | .Preedit(_)) { s.composer_follow_caret = true }
+            match op {
+                .Replace { start, end, text } => { draft_replace(mut s, start, end, text, now) }
+                .Select { anchor, caret, goal_x } => { draft_select(mut s, anchor, caret, goal_x) }
+                .Press { anchor, caret } => {
+                    draft_select(mut s, anchor, caret, -1.0)
+                    s.composer_dragging = true
+                }
+                .Step { unit, right, extend } => {
+                    draft_step(mut s, unit, right, extend)
+                    refresh_shortcode_autocomplete(mut s)
+                }
+                .Delete { unit, right } => { draft_delete(mut s, unit, right, now) }
+                .SelectAll => { draft_select(mut s, 0u64, s.draft.len(), -1.0) }
+                .Copy { cut } => {
+                    let picked = draft_selected_text(s)
+                    if !picked.is_empty() {
+                        s.pending_clipboard_write = .Some(move picked)
+                        if cut {
+                            let sel = draft_sel_clamped(s)
+                            draft_replace(mut s, sel.lo(), sel.hi(), "", now)
+                        }
                     }
-                } else if s.typing_sent_room == s.active_room_id {
-                    s.typing_sent_room = ""
-                    s.last_typing_sent_ns = 0u64
-                    s.pending_worker_cmds.push(.SendTyping {
-                        room_id: s.active_room_id.clone()
-                        typing: false
-                        timeout_ms: 0u64
-                    })
+                }
+                .Undo => { draft_undo(mut s, now) }
+                .Redo => { draft_redo(mut s, now) }
+                .Preedit(text) => { s.draft_preedit = move text }
+                .Focus(on) => {
+                    s.composer_focused = on
+                    if !on { s.draft_preedit = ""; s.composer_dragging = false }
+                }
+                .Drag(on) => { s.composer_dragging = on }
+                .Scroll(lines) => {
+                    s.composer_follow_caret = false
+                    let cur = s.composer_scroll_line.to_i64() + lines
+                    s.composer_scroll_line = if cur < 0i64 { 0u64 } else { cur.to_u64() }
                 }
             }
         }
         .SelectAutocomplete(shortcode) => {
             if s.shortcode_query is .Some(q) {
-                let (new_text, _) = matrix.format.apply_shortcode_completion(s.draft, q, shortcode)
-                s.draft = move new_text
+                let (new_text, new_caret) = matrix.format.apply_shortcode_completion(s.draft, q, shortcode)
+                draft_set_all(mut s, move new_text, new_caret, now)
                 s.store.emotes.record_recent(shortcode)
                 bump_store_rev(mut s)
                 s.shortcode_query = .None
@@ -843,7 +862,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .CancelComposerMode => {
             if std.mem.replace(mut s.composer_mode, .Normal) is .Edit { prior_draft, .. } {
-                s.draft = move prior_draft
+                reset_draft(mut s, move prior_draft)
                 refresh_shortcode_autocomplete(mut s)
             } else {
                 s.shortcode_query = .None
@@ -869,7 +888,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .StartReply { event_id, sender, preview } => {
             if std.mem.replace(mut s.composer_mode, .Normal) is .Edit { prior_draft, .. } {
-                s.draft = move prior_draft
+                reset_draft(mut s, move prior_draft)
                 refresh_shortcode_autocomplete(mut s)
             }
             s.composer_mode = .Reply { event_id, sender, preview }
@@ -880,7 +899,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 .Edit { prior_draft, .. } => move prior_draft
                 _ => s.draft.clone()
             }
-            s.draft = body.clone()
+            reset_draft(mut s, body.clone())
             s.composer_mode = .Edit { event_id, original_body: move body, prior_draft: move prior }
             s.pending_focus = .Composer
             refresh_shortcode_autocomplete(mut s)
@@ -929,7 +948,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     })
                 }
                 append_local_event(mut s, rid, move ev)
-                s.draft = move restored_draft
+                reset_draft(mut s, move restored_draft)
                 if s.draft.is_empty() {
                     let _ = s.room_drafts.remove(s.active_room_id)
                 } else {
@@ -1369,7 +1388,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.shortcode_index = 0u64
             } else if !(s.composer_mode is .Normal) {
                 if std.mem.replace(mut s.composer_mode, .Normal) is .Edit { prior_draft, .. } {
-                    s.draft = move prior_draft
+                    reset_draft(mut s, move prior_draft)
                     refresh_shortcode_autocomplete(mut s)
                 }
                 s.pending_focus = .Composer
@@ -1748,7 +1767,7 @@ fn apply_worker_event(
             s.active_space_id = .None
             s.sidebar_filter = .All
             s.active_room_id = ""
-            s.draft = ""
+            reset_draft(mut s, "")
             s.room_drafts = Map.new()
             s.composer_mode = .Normal
             s.shortcode_query = .None

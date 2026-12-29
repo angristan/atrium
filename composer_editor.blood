@@ -1,0 +1,396 @@
+namespace crimson.timeline
+
+// ============================================================================
+// Multi-line composer editor
+// ============================================================================
+//
+// pkg/ui only edits single-line fields on the desktop, so the composer draws its own text:
+// the draft is wrapped into visual lines, each painted as one text run with the selection
+// behind it and the caret on top. `View.on_input` turns keys, committed text, IME composition,
+// clicks, drags, and wheel scrolling into `Msg.Composer` operations; the reducer owns the text.
+//
+// Offsets are UTF-8 bytes. While an IME composition is active, the layout runs over the draft
+// with the composition spliced in at the caret (the "display text").
+
+/// Visual lines shown before the editor scrolls internally.
+pub const EDITOR_MAX_LINES: u64 = 8u64
+/// Horizontal inset of the text inside the editor box.
+const ED_PAD_X: f32 = 4.0
+/// Space a line may run past the measured width before it wraps (shaping vs per-grapheme sums).
+const ED_WRAP_SLACK: f32 = 2.0
+
+/// One wrapped visual line.
+struct EdLine {
+    start: u64
+    end: u64
+    /// Grapheme boundaries from `start` to `end` (inclusive) and their x offsets from the line start.
+    stops: Vec<u64>
+    xs: Vec<f32>
+    /// The line ends at a hard newline (or the end of the text), so a caret at `end` stays here.
+    /// A soft-wrapped line shares `end` with the next line's `start`; the caret goes to the next line.
+    hard: bool
+}
+
+/// Everything the input handler needs to map pointer positions and arrow keys to offsets.
+struct EdLayout {
+    lines: Vec<EdLine>
+    first: u64
+    shown: u64
+    caret_line: u64
+    line_h: f32
+    pad_y: f32
+    /// Byte length of the IME composition spliced into the display text (0 when none).
+    preedit_len: u64
+    /// Draft caret (where the composition is spliced in).
+    caret: u64
+}
+
+/// Height of one visual line for the composer font size.
+pub fn editor_line_h(input_pt: f32) -> f32 { std.f32.round(input_pt * 1.43) }
+
+/// Wraps `text` at `max_w` into visual lines: hard breaks at `\n`, soft breaks after spaces, and
+/// mid-word breaks only when a single word is wider than the line.
+priv fn wrap_lines(mut v: ui.View<crimson.Msg>, text: str, font: ui.Font, max_w: f32) -> Vec<EdLine> {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let out: Vec<EdLine> = []
+    let ls: u64 = 0u64
+    loop {
+        let le = bytes.view_of().find_byte(ls, n, 10u8)
+        let start = ls
+        let stops: Vec<u64> = [ls]
+        let xs: Vec<f32> = [0.0]
+        let x: f32 = 0.0
+        // Index into `stops` just after the latest space: the preferred soft break.
+        let brk_ix: u64 = 0u64
+        let p = ls
+        while p < le {
+            let q = ui.next_utf8_cluster(bytes, p, le)
+            let w = v.measure_bytes(bytes[p..q], font)
+            if x + w > max_w + ED_WRAP_SLACK && stops.len() > 1u64 {
+                let cut = if brk_ix > 0u64 { brk_ix } else { stops.len() - 1u64 }
+                let line_stops: Vec<u64> = []
+                let line_xs: Vec<f32> = []
+                for i in 0u64..cut + 1u64 {
+                    line_stops.push(stops[i])
+                    line_xs.push(xs[i])
+                }
+                out.push(EdLine { start, end: stops[cut], stops: move line_stops, xs: move line_xs, hard: false })
+                // Carry the graphemes after the break onto the next line.
+                let base_x = xs[cut]
+                let rest_stops: Vec<u64> = []
+                let rest_xs: Vec<f32> = []
+                for i in cut..stops.len() {
+                    rest_stops.push(stops[i])
+                    rest_xs.push(xs[i] - base_x)
+                }
+                start = stops[cut]
+                x = x - base_x
+                stops = move rest_stops
+                xs = move rest_xs
+                brk_ix = 0u64
+                continue
+            }
+            x += w
+            stops.push(q)
+            xs.push(x)
+            if bytes[p] == 32u8 { brk_ix = stops.len() - 1u64 }
+            p = q
+        }
+        out.push(EdLine { start, end: le, stops: move stops, xs: move xs, hard: true })
+        if le >= n { break }
+        ls = le + 1u64
+    }
+    out
+}
+
+/// Visual line holding display offset `at`.
+priv fn line_of(lines: [EdLine], at: u64) -> u64 {
+    for i in 0u64..lines.len() {
+        let l = lines[i]
+        if at < l.start { continue }
+        if at < l.end { return i }
+        if at == l.end && (l.hard || i + 1u64 == lines.len()) { return i }
+    }
+    if lines.is_empty() { 0u64 } else { lines.len() - 1u64 }
+}
+
+/// Nearest grapheme boundary on `line` to `x`. A soft-wrapped line never returns its shared end
+/// offset, which belongs to the next line.
+priv fn stop_at_x(l: EdLine, x: f32) -> u64 {
+    let last = if l.hard || l.stops.len() < 2u64 { l.stops.len() - 1u64 } else { l.stops.len() - 2u64 }
+    for i in 0u64..last {
+        if x < (l.xs[i] + l.xs[i + 1u64]) * 0.5 { return l.stops[i] }
+    }
+    l.stops[last]
+}
+
+priv fn x_of(l: EdLine, at: u64) -> f32 {
+    for i in 0u64..l.stops.len() {
+        if l.stops[i] >= at { return l.xs[i] }
+    }
+    l.xs[l.xs.len() - 1u64]
+}
+
+/// Display offset back to a draft offset (inside the composition maps to the caret).
+priv fn to_draft(lay: EdLayout, at: u64) -> u64 {
+    if lay.preedit_len == 0u64 || at <= lay.caret { return at }
+    if at >= lay.caret + lay.preedit_len { at - lay.preedit_len } else { lay.caret }
+}
+
+priv fn hit(lay: EdLayout, x: f32, y: f32) -> u64 {
+    if lay.lines.is_empty() { return 0u64 }
+    let row = if y <= lay.pad_y { 0i64 } else { ((y - lay.pad_y) / lay.line_h).to_i64() }
+    let ix_i = lay.first.to_i64() + row
+    let ix = if ix_i < 0i64 { 0u64 } else if ix_i.to_u64() >= lay.lines.len() { lay.lines.len() - 1u64 } else { ix_i.to_u64() }
+    to_draft(lay, stop_at_x(lay.lines[ix], x - ED_PAD_X))
+}
+
+priv fn op(lay: EdLayout, move o: crimson.ComposerOp) -> ui.Reply<crimson.Msg> {
+    .Send(crimson.Msg.Composer { first_line: lay.first, op: move o })
+}
+
+/// Start and end (excluding the newline) of the logical line around `at`.
+priv fn logical_line(text: str, at: u64) -> (u64, u64) {
+    let bytes = std.bytes.of_str(text)
+    let lo = at
+    while lo > 0u64 && bytes[lo - 1u64] != 10u8 { lo -= 1u64 }
+    let hi = bytes.view_of().find_byte(at, bytes.len(), 10u8)
+    (lo, hi)
+}
+
+priv fn editor_key(s: crimson.AppState, lay: EdLayout, key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<crimson.Msg> {
+    let sel = crimson.draft_sel_clamped(s)
+    let plain = !mods.cmd && !mods.ctrl
+    match key {
+        ui.KeyIn.Enter => {
+            // Plain Enter sends (bound with `on_key`); Shift/Option+Enter starts a new line.
+            if plain && (mods.shift || mods.opt) {
+                return op(lay, .Replace { start: sel.lo(), end: sel.hi(), text: "\n" })
+            }
+            return .Pass
+        }
+        ui.KeyIn.Space => {
+            if plain { return op(lay, .Replace { start: sel.lo(), end: sel.hi(), text: " " }) }
+            return .Pass
+        }
+        ui.KeyIn.Up | ui.KeyIn.Down => {
+            if mods.ctrl || mods.opt { return .Pass }
+            let down = key is .Down
+            let len = s.draft.len()
+            if mods.cmd {
+                let to = if down { len } else { 0u64 }
+                return op(lay, .Select { anchor: if mods.shift { sel.anchor } else { to }, caret: to, goal_x: -1.0 })
+            }
+            let cl = lay.caret_line
+            let cur = lay.lines[cl]
+            let goal = if s.draft_goal_x >= 0.0 { s.draft_goal_x } else { x_of(cur, sel.caret) }
+            let to = if !down && cl == 0u64 {
+                0u64
+            } else if down && cl + 1u64 >= lay.lines.len() {
+                len
+            } else {
+                stop_at_x(lay.lines[if down { cl + 1u64 } else { cl - 1u64 }], goal)
+            }
+            return op(lay, .Select { anchor: if mods.shift { sel.anchor } else { to }, caret: to, goal_x: goal })
+        }
+        _ => {}
+    }
+    match ui.edit_key(key, mods) {
+        ui.EditKey.Move { unit, right, extend } => {
+            if unit is .Line {
+                // Command+Left/Right go to the edges of the visual line, like NSTextView.
+                let l = lay.lines[lay.caret_line]
+                let to = if right {
+                    if l.hard || l.stops.len() < 2u64 { l.end } else { l.stops[l.stops.len() - 2u64] }
+                } else { l.start }
+                return op(lay, .Select { anchor: if extend { sel.anchor } else { to }, caret: to, goal_x: -1.0 })
+            }
+            op(lay, .Step { unit, right, extend })
+        }
+        ui.EditKey.Delete { unit, right } => {
+            if unit is .Line && sel.lo() == sel.hi() {
+                let l = lay.lines[lay.caret_line]
+                let (a, b) = if right { (sel.caret, l.end) } else { (l.start, sel.caret) }
+                if a == b { return .Take }
+                return op(lay, .Replace { start: a, end: b, text: "" })
+            }
+            op(lay, .Delete { unit: if unit is .Line { .Grapheme } else { unit }, right })
+        }
+        ui.EditKey.SelectAll => op(lay, .SelectAll)
+        ui.EditKey.Copy => op(lay, .Copy { cut: false })
+        ui.EditKey.Cut => op(lay, .Copy { cut: true })
+        ui.EditKey.Paste => .Send(crimson.Msg.PasteClipboardImage)
+        ui.EditKey.Undo => op(lay, .Undo)
+        ui.EditKey.Redo => op(lay, .Redo)
+        ui.EditKey.Pass => .Pass
+    }
+}
+
+priv fn editor_input(s: crimson.AppState, lay: EdLayout, e: ui.InputEvent) -> ui.Reply<crimson.Msg> {
+    let sel = crimson.draft_sel_clamped(s)
+    match e.kind {
+        .Focus => op(lay, .Focus(true))
+        .Blur => op(lay, .Focus(false))
+        .Text { text } => op(lay, .Replace { start: sel.lo(), end: sel.hi(), text: text.clone() })
+        .Composing { text, .. } => op(lay, .Preedit(text.clone()))
+        .Key { key, .. } => editor_key(s, lay, key, e.mods)
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            let at = hit(lay, e.x, e.y)
+            if clicks >= 3u32 {
+                let (a, b) = logical_line(s.draft, at)
+                return op(lay, .Press { anchor: a, caret: b })
+            }
+            if clicks == 2u32 {
+                let bytes = std.bytes.of_str(s.draft)
+                let (a, b) = ui.edit_run(bytes, 0u64, bytes.len(), at)
+                return op(lay, .Press { anchor: a, caret: b })
+            }
+            op(lay, .Press { anchor: if e.mods.shift { sel.anchor } else { at }, caret: at })
+        }
+        .Move => {
+            if !s.composer_dragging { return .Pass }
+            op(lay, .Select { anchor: sel.anchor, caret: hit(lay, e.x, e.y), goal_x: -1.0 })
+        }
+        .Up { .. } | .Cancel => if s.composer_dragging { op(lay, .Drag(false)) } else { .Pass }
+        .Wheel { dy, .. } => {
+            if lay.lines.len() <= lay.shown { return .Pass }
+            let steps = (dy / lay.line_h).to_i64()
+            let n = if steps != 0i64 { steps } else if dy >= 4.0 { 1i64 } else if dy <= -4.0 { -1i64 } else { 0i64 }
+            if n == 0i64 { return .Take }
+            op(lay, .Scroll(n))
+        }
+        _ => .Pass
+    }
+}
+
+/// Draws the editor. `max_w` is the text width available inside the input row.
+pub fn draw_composer_editor(
+    s: crimson.AppState,
+    pal: crimson.theme.Palette,
+    placeholder: str,
+    input_pt: f32,
+    ctrl_h: f32,
+    max_w: f32,
+    mut v: ui.View<crimson.Msg>,
+) {
+    let font = ui.Font.sized(input_pt, ui.FACE_REGULAR)
+    let text_st = crimson.theme.text_style(mut v, pal.ink_primary, input_pt, ui.FACE_REGULAR)
+    let ph_st = crimson.theme.text_style(mut v, pal.ink_faint, input_pt, ui.FACE_REGULAR)
+    let caret_st = v.style(ui.Style { bg: .Some(crimson.theme.accent_ink(pal.is_dark)), radius: 0.75 })
+    let sel_st = v.style(ui.Style {
+        bg: .Some(if s.composer_focused { pal.accent_soft } else { pal.bg_active })
+        radius: 2.0
+    })
+    let under_st = v.style(ui.Style { bg: .Some(pal.ink_muted) })
+    let line_h = editor_line_h(input_pt)
+    let pad_y = std.f32.max(0.0, (ctrl_h - line_h) * 0.5)
+    let caret_h = std.f32.round(input_pt * 1.2)
+
+    let sel = crimson.draft_sel_clamped(s)
+    let preedit = s.draft_preedit
+    let composing = !preedit.is_empty()
+    let display = if composing {
+        let t = ""
+        t.push(s.draft[0u64..sel.caret])
+        t.push(preedit)
+        t.push(s.draft[sel.caret..s.draft.len()])
+        t
+    } else { s.draft.clone() }
+    let disp_caret = if composing { sel.caret + preedit.len() } else { sel.caret }
+
+    let wrap_w = std.f32.max(40.0, max_w - ED_PAD_X * 2.0)
+    let lines = wrap_lines(mut v, display, font, wrap_w)
+    let total = lines.len()
+    let shown = if total < EDITOR_MAX_LINES { total } else { EDITOR_MAX_LINES }
+    let caret_line = line_of(lines.view_of(), disp_caret)
+    // Scroll as little as possible to keep the caret visible, starting from where the editor last
+    // was; wheel scrolling (follow off) may leave the caret out of view, as in native text views.
+    let max_first = total - shown
+    let first = if s.composer_scroll_line > max_first { max_first } else { s.composer_scroll_line }
+    if s.composer_follow_caret {
+        if caret_line < first { first = caret_line }
+        if caret_line >= first + shown { first = caret_line + 1u64 - shown }
+    }
+    let lay = EdLayout {
+        lines: move lines
+        first
+        shown
+        caret_line
+        line_h
+        pad_y
+        preedit_len: preedit.len()
+        caret: sel.caret
+    }
+    let bytes = std.bytes.of_str(display)
+    let show_caret = s.composer_focused && (sel.lo() == sel.hi() || composing)
+    let sel_lo = sel.lo()
+    let sel_hi = sel.hi()
+
+    v.col("msg-composer", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: shown.to_f32() * line_h + pad_y * 2.0 }
+        pad: ui.Insets { left: ED_PAD_X, right: ED_PAD_X, top: pad_y, bottom: pad_y }
+        gap: 0.0
+    }) { mut v =>
+        if display.is_empty() {
+            v.stack("ln-0", ui.Box { w: .Fill, h: .Fixed { pt: line_h } }) { mut v =>
+                v.row("ph", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    v.text("ph-t", placeholder, ph_st)
+                }
+                if show_caret {
+                    v.row("caret-row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                        v.rect("caret", ui.Box { style: caret_st, w: .Fixed { pt: 1.5 }, h: .Fixed { pt: caret_h } })
+                    }
+                }
+            }
+        } else {
+            for i in lay.first..lay.first + lay.shown {
+                let l = lay.lines[i]
+                let line_bytes = bytes[l.start..l.end]
+                v.stack("ln-${i}", ui.Box { w: .Fill, h: .Fixed { pt: line_h } }) { mut v =>
+                    // Selection (draft offsets; hidden while composing).
+                    if !composing && sel_lo != sel_hi && sel_lo <= l.end && sel_hi >= l.start {
+                        let a = if sel_lo > l.start { sel_lo } else { l.start }
+                        let b = if sel_hi < l.end { sel_hi } else { l.end }
+                        let xa = v.measure_bytes(bytes[l.start..a], font)
+                        let xb = v.measure_bytes(bytes[l.start..b], font)
+                        // A selected newline shows as a short tab past the line end.
+                        let nl = if sel_hi > l.end && l.hard && i + 1u64 < total { 5.0 } else { 0.0 }
+                        if xb + nl > xa {
+                            v.row("sel", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                                v.spacer("sel-x", .Fixed { pt: xa }, .Fixed { pt: 1.0 })
+                                v.rect("sel-r", ui.Box { style: sel_st, w: .Fixed { pt: xb - xa + nl }, h: .Fixed { pt: line_h - 2.0 } })
+                            }
+                        }
+                    }
+                    v.row("tx", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                        v.text("t", std.text.from_utf8_lossy(line_bytes), text_st)
+                    }
+                    // Composition underline.
+                    if composing && sel.caret < l.end && disp_caret > l.start {
+                        let a = if sel.caret > l.start { sel.caret } else { l.start }
+                        let b = if disp_caret < l.end { disp_caret } else { l.end }
+                        let xa = v.measure_bytes(bytes[l.start..a], font)
+                        let xb = v.measure_bytes(bytes[l.start..b], font)
+                        v.col("ime", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                            v.row("ime-r", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.spacer("ime-x", .Fixed { pt: xa }, .Fixed { pt: 1.0 })
+                                v.rect("ime-u", ui.Box { style: under_st, w: .Fixed { pt: std.f32.max(1.0, xb - xa) }, h: .Fixed { pt: 1.0 } })
+                            }
+                        }
+                    }
+                    if show_caret && i == lay.caret_line {
+                        let cx = v.measure_bytes(bytes[l.start..disp_caret], font)
+                        v.row("caret-row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                            v.spacer("caret-x", .Fixed { pt: std.f32.max(0.0, cx - 0.75) }, .Fixed { pt: 1.0 })
+                            v.rect("caret", ui.Box { style: caret_st, w: .Fixed { pt: 1.5 }, h: .Fixed { pt: caret_h } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input(|move e| editor_input(s, lay, e))
+}
