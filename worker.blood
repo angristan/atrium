@@ -2440,29 +2440,77 @@ priv fn handle_cmd_http(
         .LoadOlderMessages { room_id, from_token } => {
             let .Some(sess) = st.session.clone() else { return }
             let cfg = make_client_cfg(sess, 15_000u64)
-            match try matrix.get_messages(cfg, room_id, from_token, "b", 50u64) {
-                .Ok(page) => {
-                    if page.chunk.is_empty() || page.end == from_token {
-                        page.end = ""
-                    }
-                    let dec_page = if st.crypto is .Some {
-                        let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
-                            emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move page })
-                            return
+            // Fetch pages of 100 raw events (up to 4 pages / 400 events) until we have collected
+            // at least 40 visible main-timeline messages, so rooms heavy with reactions, edits,
+            // state events, and thread replies fill cleanly in a single history batch.
+            let combined_chunk: Vec<matrix.types.TimelineEvent> = []
+            let combined_state: Vec<matrix.types.TimelineEvent> = []
+            let cur_token = from_token.clone()
+            let final_end = ""
+            let visible_fetched: u64 = 0u64
+            let fetched_any = false
+            let first_err: Option<str> = .None
+
+            for _ in 0u64..4u64 {
+                if cur_token.is_empty() { break }
+                match try matrix.get_messages(cfg, room_id, cur_token, "b", 100u64) {
+                    .Ok(page) => {
+                        fetched_any = true
+                        let next_end = if page.chunk.is_empty() || page.end == cur_token {
+                            ""
+                        } else {
+                            page.end.clone()
                         }
-                        let evs = std.mem.replace(mut page.chunk, [])
-                        let out_evs: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(evs.len())
-                        for ev in move evs { out_evs.push(decrypt_timeline_event(mut crypto, room_id, move ev)) }
-                        page.chunk = move out_evs
-                        st.crypto = .Some(move crypto)
-                        move page
-                    } else { move page }
-                    st.store.prepend_history(room_id, dec_page.clone())
-                    save_store_wal(mut st, ev_sink, wake_tx)
-                    emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move dec_page })
+                        let dec_evs: Vec<matrix.types.TimelineEvent> = if st.crypto is .Some {
+                            if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
+                                let out_evs: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(page.chunk.len())
+                                for ev in move page.chunk {
+                                    out_evs.push(decrypt_timeline_event(mut crypto, room_id, move ev))
+                                }
+                                st.crypto = .Some(move crypto)
+                                move out_evs
+                            } else { move page.chunk }
+                        } else { move page.chunk }
+                        for ev in move dec_evs {
+                            if is_visible_main_timeline_event(ev) {
+                                visible_fetched += 1u64
+                            }
+                            combined_chunk.push(move ev)
+                        }
+                        for sev in move page.state {
+                            combined_state.push(move sev)
+                        }
+                        final_end = next_end.clone()
+                        cur_token = move next_end
+                        if cur_token.is_empty() || visible_fetched >= 40u64 {
+                            break
+                        }
+                    }
+                    .Err(err) => {
+                        if !fetched_any {
+                            first_err = .Some("${err}")
+                        }
+                        break
+                    }
                 }
-                .Err(err) => emit_event(ev_sink, wake_tx, .HistoryErr { room_id, message: "${err}" })
             }
+
+            if !fetched_any {
+                if first_err is .Some(emsg) {
+                    emit_event(ev_sink, wake_tx, .HistoryErr { room_id, message: move emsg })
+                }
+                return
+            }
+
+            let merged_page = matrix.types.MessagesPage {
+                start: from_token.clone()
+                end: move final_end
+                chunk: move combined_chunk
+                state: move combined_state
+            }
+            st.store.prepend_history(room_id, merged_page.clone())
+            save_store_wal(mut st, ev_sink, wake_tx)
+            emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move merged_page })
         }
 
         .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file } => {
@@ -2877,14 +2925,16 @@ priv fn run_sync_step_http(
     if !st.filter_attempted {
         st.filter_attempted = true
         let f_cfg = make_client_cfg(sess, 8_000u64)
-        let f_json = matrix.api.default_lazy_load_filter_json()
+        let f_json = r#"{"room":{"state":{"lazy_load_members":true},"timeline":{"lazy_load_members":true,"limit":25}}}"#
         if (try matrix.api.create_filter(f_cfg, sess.user_id, f_json)) is .Ok(fid) {
             st.filter_id = move fid
         }
     }
 
     let is_initial = !st.has_initial_sync
-    let sync_timeout_ms: u64 = if is_initial || st.force_sync_now { 0u64 } else { 2_500u64 }
+    // Keep incremental long-poll short (1s) so switching channels or loading history on the
+    // worker thread never stalls behind a multi-second /sync wait.
+    let sync_timeout_ms: u64 = if is_initial || st.force_sync_now { 0u64 } else { 1_000u64 }
     let cfg = make_client_cfg(sess, sync_timeout_ms + 10_000u64)
 
     match try matrix.sync(cfg, st.store.next_batch, sync_timeout_ms, st.filter_id) {
@@ -3002,6 +3052,16 @@ priv fn drain_priority_cmds(
         dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
         if st.should_stop { break }
     }
+}
+
+priv fn is_visible_main_timeline_event(ev: matrix.types.TimelineEvent) -> bool {
+    if ev.event_type != "m.room.message" && ev.event_type != "m.sticker" {
+        return false
+    }
+    if ev.msgtype == .Redacted {
+        return false
+    }
+    ev.relation.kind != .Thread && ev.relation.kind != .Replace && ev.relation.kind != .Annotation
 }
 
 priv fn find_my_reaction_on_server(
