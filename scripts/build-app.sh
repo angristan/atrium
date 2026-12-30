@@ -50,6 +50,10 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSUserActivityTypes</key>
+    <array>
+        <string>INSendMessageIntent</string>
+    </array>
 </dict>
 </plist>
 PLIST

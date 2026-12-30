@@ -371,7 +371,7 @@ test "EnterDemoMode from live session enqueues SignOut with old session_gen and 
     assert s.session_gen == 4u64
     assert s.pending_worker_cmds.len() == 1u64
     match s.pending_worker_cmds[0u64] {
-        .SignOut { session_gen } => assert session_gen == 3u64
+        .StopSession { session_gen } => assert session_gen == 3u64
         _ => assert false
     }
 
@@ -1431,7 +1431,7 @@ test "Live SyncOk in active room clears unread, sends main read receipt, and res
     }, 1000u64, mut retries)
 
     assert eff.notifications.len() == 1u64
-    let (_, notif_sender, _, _) = eff.notifications[0u64]
+    let notif_sender = eff.notifications[0u64].sender_name
     assert notif_sender == "Elena"
     let room = s.store.rooms.get("!r:srv")?
     assert room.unread_count == 0u64
@@ -1826,7 +1826,7 @@ test "SyncComplete strips self and ignored users from typing_users and suppresse
                     matrix.types.JoinedRoomSync {
                         room_id: "!bg:srv"
                         has_typing: true
-                        typing_users: ["@me:srv", "@alice:srv"]
+                        typing_users: ["@me:srv", "@alice:srv", "@bob:srv"]
                         timeline_events: [
                             matrix.types.TimelineEvent {
                                 event_id: "$$e1"
@@ -1858,11 +1858,12 @@ test "SyncComplete strips self and ignored users from typing_users and suppresse
     let .Some(act) = s.store.rooms.lookup("!active:srv") else { assert false; return }
     assert act.typing_users.is_empty()
     let .Some(bg) = s.store.rooms.lookup("!bg:srv") else { assert false; return }
+    // @alice:srv just sent a message so her typing indicator is cleared immediately; @bob:srv remains.
     assert bg.typing_users.len() == 1u64
-    assert bg.typing_users[0u64] == "@alice:srv"
+    assert bg.typing_users[0u64] == "@bob:srv"
     // Only @alice:srv's message triggers a desktop notification; @troll:srv is ignored.
     assert eff.notifications.len() == 1u64
-    let (_, _, notif_body, _) = eff.notifications[0u64]
+    let notif_body = eff.notifications[0u64].body
     assert notif_body == "hello"
 
     // Invariant checker catches any broken room containing me_user_id in typing_users.
@@ -2066,7 +2067,14 @@ test "Performance audit invariants: active-room typing scope, scoped picker GIF 
         membership: "join"
         typing_users: ["@noisy:srv"]
     })
-    // Background room typing must NOT wake idle loop at 60Hz.
+    // Visible sidebar room typing DOES animate so sidebar typing dots never freeze while mouse is idle.
+    assert has_active_typing(s)
+
+    // Unjoined / left room typing must NOT wake idle loop at 60Hz.
+    if s.store.rooms.remove("!bg:srv") is .Some(r) {
+        r.membership = "leave"
+        s.store.rooms.insert("!bg:srv", move r)
+    }
     assert !has_active_typing(s)
 
     // Active room typing DOES animate.
@@ -2097,6 +2105,190 @@ test "Performance audit invariants: active-room typing scope, scoped picker GIF 
     assert s.cache.picker_all_preview.len() == 1u64
     assert s.is_mxc_currently_visible("mxc://srv/party")
     assert !s.is_mxc_currently_visible("mxc://srv/offscreen_anim")
+}
+
+test "Jump to Date: parses YYYY-MM-DD, rejects invalid dates, and jumps locally or dispatches worker cmd" {
+    assert parse_ymd_to_utc_ms("2024-02-29", 0i64) is .Some(_)
+    assert parse_ymd_to_utc_ms("2025-02-29", 0i64) is .None
+    assert parse_ymd_to_utc_ms("2026-13-01", 0i64) is .None
+    assert parse_ymd_to_utc_ms("not-a-date", 0i64) is .None
+    let .Some(ms) = parse_ymd_to_utc_ms("2026-04-15", 7200i64) else { assert false; return }
+    assert format_ymd_local(ms, 7200i64) == "2026-04-15"
+
+    let s = init_demo_state()
+    let _ = handle_msg(mut s, .OpenJumpToDate, ui.Cmds.new<Msg>())
+    assert s.modal is .JumpToDate
+    let _ = handle_msg(mut s, .JumpDateInputChanged("bad"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SubmitJumpToDate, ui.Cmds.new<Msg>())
+    assert !s.jump_date_error.is_empty()
+    assert s.modal is .JumpToDate
+
+    let _ = handle_msg(mut s, .JumpToDatePresetDays(7u64), ui.Cmds.new<Msg>())
+    assert s.modal is .None
+    assert s.scroll_intent is .JumpToEvent { .. }
+}
+
+test "Hybrid Search: scope toggle dispatches server search, merges results, and jumps cross-room and to threads" {
+    let s = init_demo_state()
+    s.demo_mode = false
+    s.session_gen = 2u64
+    let r1 = s.active_room_id.clone()
+    let r2 = "!other:srv"
+    s.store.rooms.insert(r2.clone(), matrix.types.RoomSummary {
+        room_id: r2.clone()
+        name: "Ops"
+        membership: "join"
+    })
+    let _ = handle_msg(mut s, .SetSearchScope(.AllRooms), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SetRoomSearchQuery("deploy"), ui.Cmds.new<Msg>())
+    assert s.search_busy
+    assert s.search_request_id == 1u64
+    let saw_cmd = false
+    for c in s.pending_worker_cmds {
+        if c is .SearchServerEvents { query, room_id_filter, request_id, .. } {
+            assert query == "deploy"
+            assert room_id_filter is .None
+            assert request_id == 1u64
+            saw_cmd = true
+        }
+    }
+    assert saw_cmd
+
+    let retries: Map<str, u8> = Map.new()
+    let _ = apply_worker_event(
+        mut s,
+        .SearchServerResults {
+            query: "deploy"
+            room_id_filter: .None
+            request_id: 1u64
+            hits: [matrix.api.ServerSearchHit {
+                event: matrix.types.TimelineEvent {
+                    event_id: "$$srv1"
+                    room_id: r2.clone()
+                    sender: "@ops:srv"
+                    event_type: "m.room.message"
+                    msgtype: .Text
+                    body: "deploy done"
+                    origin_server_ts: 9_000i64
+                }
+                rank: 1.0
+            }]
+            count: 1u64
+            session_gen: 2u64
+        },
+        1_000u64,
+        mut retries,
+    )
+    assert !s.search_busy
+    assert s.search_server_hits.len() == 1u64
+
+    let _ = handle_msg(mut s, .JumpToSearchHit { room_id: r2.clone(), event_id: "$$srv1", thread_root_id: "$$root1" }, ui.Cmds.new<Msg>())
+    assert s.active_room_id == r2
+    assert s.active_room_id != r1
+    assert s.drawer_tab is .Thread
+    assert s.active_thread_root_id == "$$root1"
+}
+
+test "Context Menu, Pinning, Room Tags, All Threads, Video Playback, and Unfocused Avatar Notifications" {
+    let s = init_demo_state()
+    let rid = s.active_room_id.clone()
+    let msgs = s.store.aggregated_timeline(rid)
+    assert !msgs.is_empty()
+    let target_eid = msgs[0u64].event.event_id.clone()
+
+    // Pin / Unpin message toggles room pinned_event_ids cleanly.
+    let was_pinned = match s.store.rooms.get_view_str(rid) {
+        .Some(r0) => r0.pinned_event_ids.contains(target_eid)
+        .None => false
+    }
+    let _ = handle_msg(mut s, .TogglePinMessage { room_id: rid.clone(), event_id: target_eid.clone() }, ui.Cmds.new<Msg>())
+    let .Some(rm1) = s.store.rooms.get_view_str(rid) else { assert false; return }
+    assert rm1.pinned_event_ids.contains(target_eid) == !was_pinned
+    let _ = handle_msg(mut s, .TogglePinMessage { room_id: rid.clone(), event_id: target_eid.clone() }, ui.Cmds.new<Msg>())
+    let .Some(rm2) = s.store.rooms.get_view_str(rid) else { assert false; return }
+    assert rm2.pinned_event_ids.contains(target_eid) == was_pinned
+
+    // Favorite & Low Priority are mutually exclusive.
+    let was_fav = match s.store.rooms.get_view_str(rid) {
+        .Some(r0) => r0.is_favourite
+        .None => false
+    }
+    let _ = handle_msg(mut s, .ToggleRoomFavourite(rid.clone()), ui.Cmds.new<Msg>())
+    let .Some(rm3) = s.store.rooms.get_view_str(rid) else { assert false; return }
+    assert rm3.is_favourite == !was_fav
+    if !rm3.is_favourite {
+        let _ = handle_msg(mut s, .ToggleRoomFavourite(rid.clone()), ui.Cmds.new<Msg>())
+    }
+    let _ = handle_msg(mut s, .ToggleRoomLowPriority(rid.clone()), ui.Cmds.new<Msg>())
+    let .Some(rm4) = s.store.rooms.get_view_str(rid) else { assert false; return }
+    assert !rm4.is_favourite && rm4.is_low_priority
+
+    // All Threads drawer opens and Video playback dispatches DownloadVideoFile -> OpenVideoPlayer.
+    let _ = handle_msg(mut s, .OpenAllThreads, ui.Cmds.new<Msg>())
+    assert s.drawer_tab is .AllThreads
+
+    s.demo_mode = false
+    s.session_gen = 5u64
+    let _ = handle_msg(mut s, .PlayVideo { mxc_url: "mxc://srv/clip", filename: "clip.mp4", encrypted_file: .None }, ui.Cmds.new<Msg>())
+    let saw_vid_cmd = false
+    for c in s.pending_worker_cmds {
+        if c is .DownloadVideoFile { mxc_url, .. } && mxc_url == "mxc://srv/clip" { saw_vid_cmd = true }
+    }
+    assert saw_vid_cmd
+
+    let retries: Map<str, u8> = Map.new()
+    let _ = apply_worker_event(
+        mut s,
+        .VideoReadyToPlay { mxc_url: "mxc://srv/clip", path: "/tmp/clip.mp4", filename: "clip.mp4", session_gen: 5u64 },
+        2_000u64,
+        mut retries,
+    )
+    let saw_host_play = false
+    for ha in s.pending_host_actions {
+        if ha is .OpenVideoPlayer(p) && p == "/tmp/clip.mp4" { saw_host_play = true }
+    }
+    assert saw_host_play
+
+    // Unfocused window notifies even for active room, carrying sender avatar MXC.
+    let bob_map: Map<str, matrix.types.RoomMember> = Map.new()
+    bob_map.insert("@bob:srv", matrix.types.RoomMember {
+        user_id: "@bob:srv"
+        display_name: "Bob"
+        avatar_url: "mxc://srv/bob_pp"
+        membership: "join"
+    })
+    s.store.members.insert(rid.clone(), move bob_map)
+    s.window_focused = false
+    s.desktop_notifications = true
+    let eff = apply_worker_event(
+        mut s,
+        .SyncOk {
+            is_initial: false
+            megolm_session_count: 0u64
+            megolm_outbound_count: 0u64
+            session_gen: 5u64
+            sync: matrix.types.SyncResponse {
+                next_batch: "b9"
+                joined_rooms: [matrix.types.JoinedRoomSync {
+                    room_id: rid.clone()
+                    timeline_events: [matrix.types.TimelineEvent {
+                        event_id: "$$m_unfoc"
+                        room_id: rid.clone()
+                        sender: "@bob:srv"
+                        event_type: "m.room.message"
+                        msgtype: .Text
+                        body: "ping while unfocused"
+                        origin_server_ts: 10_000i64
+                    }]
+                }]
+            }
+        },
+        3_000u64,
+        mut retries,
+    )
+    assert eff.notifications.len() == 1u64
+    assert eff.notifications[0u64].sender_name == "Bob"
+    assert eff.notifications[0u64].avatar_mxc == "mxc://srv/bob_pp"
 }
 
 
