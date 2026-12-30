@@ -18,6 +18,7 @@ priv linear struct WakerLaunch {
 priv struct MediaDownloadJob {
     pub sess: matrix.types.Session
     pub allow_local_http: bool
+    pub authenticated_media: bool = true
     pub cache_dir: str
     pub mxc_url: str
     pub is_thumbnail: bool
@@ -50,6 +51,7 @@ priv struct SyncReq {
     pub timeout_ms: u64
     pub filter_id: str
     pub need_filter: bool
+    pub probe_auth_media: bool = false
     pub is_initial: bool
     pub was_manual: bool
 }
@@ -64,6 +66,7 @@ priv struct SyncDone {
     pub session_gen: u64
     pub is_initial: bool
     pub was_manual: bool
+    pub detected_auth_media: Option<bool> = .None
     pub outcome: SyncOutcome
 }
 
@@ -113,6 +116,8 @@ priv struct WorkerState {
     pub allow_local_http: bool = false
     pub filter_id: str = ""
     pub filter_attempted: bool = false
+    pub authenticated_media: bool = true
+    pub auth_media_probed: bool = false
     pub has_initial_sync: bool = false
     pub force_sync_now: bool = false
     pub last_sync_errored: bool = false
@@ -245,6 +250,7 @@ priv fn waker_thread_main(move launch: WakerLaunch) needs { std.sys.Net } {
 
 /// Spawns the dedicated OS-thread Matrix worker, wake-relay thread, and non-blocking wake pipe.
 pub fn MatrixWorker.start() -> MatrixWorker needs {
+    std.tasks.Tasks,
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock,
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } fails { std.sys.IoError } {
@@ -494,13 +500,17 @@ priv fn normalize_local_homeserver(homeserver: str) -> str {
     move base
 }
 
-priv fn make_client_cfg(sess: matrix.types.Session, timeout_ms: u64 = 15_000u64) -> matrix.api.ClientConfig {
+priv fn make_client_cfg(
+    sess: matrix.types.Session,
+    timeout_ms: u64 = 15_000u64,
+    authenticated_media: bool = true,
+) -> matrix.api.ClientConfig {
     matrix.api.ClientConfig {
         homeserver: sess.homeserver.clone()
         access_token: sess.access_token.clone()
         timeout_ms: timeout_ms
         sync_timeout_ms: timeout_ms
-        authenticated_media: true
+        authenticated_media: authenticated_media
     }
 }
 
@@ -1083,6 +1093,7 @@ pub fn reconcile_unread_counts(mut store: matrix.store.MatrixStore) -> bool {
                 room.unread_count = clamped_unread
                 room.highlight_count = clamped_hl
                 store.rooms.insert(rid.clone(), move room)
+                store.mark_room_dirty_for_save(rid)
                 changed = true
             }
         }
@@ -2104,6 +2115,8 @@ priv fn activate_session_http(
     st.allow_local_http = use_local
     st.filter_id = ""
     st.filter_attempted = false
+    st.authenticated_media = true
+    st.auth_media_probed = false
     st.has_initial_sync = false
     st.force_sync_now = true
     st.backoff.reset()
@@ -3171,6 +3184,8 @@ priv fn handle_cmd_http(
             st.db_path = ""
             st.filter_id = ""
             st.filter_attempted = false
+            st.authenticated_media = true
+            st.auth_media_probed = false
             st.has_initial_sync = false
             st.force_sync_now = false
             st.backoff.reset()
@@ -3186,15 +3201,16 @@ priv fn handle_cmd_http(
     }
 }
 
-/// Selects local loopback (`LiteralLookup`) vs DNS (`DnsLookup`); permits explicit `http://` and private IPs for self-hosted/VPN homeservers.
+/// Selects local loopback (`LiteralLookup`) vs the outer persistent keep-alive `http.Client.Reactor`.
 priv fn dispatch_cmd(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
     move cmd: crimson.WorkerCmd,
 ) needs {
+    http.Client,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+    std.sys.TlsRoots, std.sys.Fs,
 } {
     let use_local = match cmd {
         .Login { homeserver, allow_local_http, .. } => should_use_local_http(homeserver, allow_local_http)
@@ -3209,12 +3225,7 @@ priv fn dispatch_cmd(
             handle_cmd_http(mut st, ev_sink, wake_tx, move cmd, true)
         }
     } else {
-        provide {
-            http.DnsLookup,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        } {
-            handle_cmd_http(mut st, ev_sink, wake_tx, move cmd, false)
-        }
+        handle_cmd_http(mut st, ev_sink, wake_tx, move cmd, false)
     }
 }
 
@@ -3241,6 +3252,13 @@ priv fn is_empty_incremental_sync(resp: matrix.types.SyncResponse) -> bool {
 
 /// Executes a single stateless `/sync` HTTP long-poll on the dedicated `crimson-sync` thread.
 priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client } {
+    let detected_auth_media: Option<bool> = .None
+    if req.probe_auth_media {
+        if (try matrix.api.discover_homeserver(req.sess.homeserver)) is .Ok(disc) {
+            detected_auth_media = .Some(disc.supports_authenticated_media)
+        }
+    }
+
     let fid = req.filter_id.clone()
     if req.need_filter && fid.is_empty() {
         let f_cfg = make_client_cfg(req.sess, 8_000u64)
@@ -3265,13 +3283,16 @@ priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client } {
         session_gen: req.session_gen
         is_initial: req.is_initial
         was_manual: req.was_manual
+        detected_auth_media: detected_auth_media
         outcome: move outcome
     }
 }
 
 /// Dedicated `/sync` long-poll thread. Owns zero store/crypto state so blocking HTTP long-polls
 /// never head-of-line block interactive sends, reactions, pagination, threads, or verification.
+/// Keeps one persistent keep-alive `http.Client.Reactor` across all `/sync` cycles.
 priv fn sync_worker_main(move launch: SyncWorkerLaunch) needs {
+    std.tasks.Tasks,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns,
 } {
@@ -3280,25 +3301,31 @@ priv fn sync_worker_main(move launch: SyncWorkerLaunch) needs {
         req_ch.release()
         reply_sink.release()
     }
-    while (try req_ch.recv()) is .Ok(req) {
-        if req_ch.is_closed() { break }
-        let done = if req.allow_local_http {
-            provide {
-                http.LiteralLookup,
-                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-            } {
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: true
+            allow_private_ips: true
+            max_idle_per_host: 2u64
+            max_idle_total: 4u64
+            idle_pool_timeout_ms: 90_000u64
+        }),
+    } {
+        while (try req_ch.recv()) is .Ok(req) {
+            if req_ch.is_closed() { break }
+            let done = if req.allow_local_http {
+                provide {
+                    http.LiteralLookup,
+                    http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                } {
+                    exec_sync_req_http(req)
+                }
+            } else {
                 exec_sync_req_http(req)
             }
-        } else {
-            provide {
-                http.DnsLookup,
-                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-            } {
-                exec_sync_req_http(req)
+            if !reply_sink.send(.SyncDone(move done)).is_ok() {
+                break
             }
-        }
-        if !reply_sink.send(.SyncDone(move done)).is_ok() {
-            break
         }
     }
 }
@@ -3323,6 +3350,8 @@ priv fn maybe_launch_sync(
     let was_manual = st.force_sync_now
     let need_filter = !st.filter_attempted
     st.filter_attempted = true
+    let probe_auth = !st.auth_media_probed && !st.allow_local_http
+    st.auth_media_probed = true
     // Decoupled `/sync` uses a true 10s Matrix long-poll so incoming events arrive instantly
     // with 10x fewer idle HTTP requests, while `crimson-matrix` stays 100% responsive to commands.
     let sync_timeout_ms: u64 = if is_initial || was_manual { 0u64 } else { 10_000u64 }
@@ -3334,6 +3363,7 @@ priv fn maybe_launch_sync(
         timeout_ms: sync_timeout_ms
         filter_id: st.filter_id.clone()
         need_filter: need_filter
+        probe_auth_media: probe_auth
         is_initial: is_initial
         was_manual: was_manual
     }
@@ -3354,6 +3384,10 @@ priv fn apply_sync_done_http(
     // Discard stale `/sync` responses from a previous session after SignOut/account switch.
     if done.session_gen != st.active_session_gen { return }
     let .Some(sess) = st.session.clone() else { return }
+
+    if done.detected_auth_media is .Some(supported) {
+        st.authenticated_media = supported
+    }
 
     let is_initial = done.is_initial
     let was_manual = done.was_manual
@@ -3387,8 +3421,8 @@ priv fn apply_sync_done_http(
                     st.crypto = .Some(move crypto)
                 }
             }
-            let unread_clamped = reconcile_unread_counts(mut st.store)
-            if (redec_count > 0u64 || unread_clamped) && !st.db_path.is_empty() {
+            let _ = reconcile_unread_counts(mut st.store)
+            if redec_count > 0u64 && !st.db_path.is_empty() {
                 match try matrix.store.save_to_sqlite(st.store, st.db_path) {
                     .Ok(_) => {}
                     .Err(_) => {}
@@ -3436,8 +3470,9 @@ priv fn apply_sync_done(
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) needs {
+    http.Client,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+    std.sys.TlsRoots, std.sys.Fs,
 } {
     if st.allow_local_http {
         provide {
@@ -3447,12 +3482,7 @@ priv fn apply_sync_done(
             apply_sync_done_http(mut st, move done, ev_sink, wake_tx)
         }
     } else {
-        provide {
-            http.DnsLookup,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        } {
-            apply_sync_done_http(mut st, move done, ev_sink, wake_tx)
-        }
+        apply_sync_done_http(mut st, move done, ev_sink, wake_tx)
     }
 }
 
@@ -3463,6 +3493,7 @@ priv fn handle_single_input(
     wake_tx: std.sync.Sink<u8>,
     move item: WorkerInput,
 ) needs {
+    http.Client,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
@@ -3493,6 +3524,7 @@ priv fn drain_priority_inputs(
     wake_tx: std.sync.Sink<u8>,
     mut batch: Vec<WorkerInput>,
 ) needs {
+    http.Client,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
@@ -3655,7 +3687,7 @@ priv fn run_media_job_http(
     if job.cache_only {
         if cache_path.is_empty() { return }
         if ((try std.sys.Fs.exists(cache_path)).ok() ?? false) { return }
-        let cfg = make_client_cfg(job.sess, 10_000u64)
+        let cfg = make_client_cfg(job.sess, 10_000u64, job.authenticated_media)
         let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_enc || !job.is_thumbnail {
             try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
         } else {
@@ -3698,7 +3730,11 @@ priv fn run_media_job_http(
 
     // 2. Network fetch (raw media for E2EE attachments, animated emotes, and full-res Lightbox;
     // thumbnail with raw fallback for inline previews).
-    let cfg = make_client_cfg(job.sess, if is_enc || job.for_lightbox { 20_000u64 } else { 8_000u64 })
+    let cfg = make_client_cfg(
+        job.sess,
+        if is_enc || job.for_lightbox { 20_000u64 } else { 8_000u64 },
+        job.authenticated_media,
+    )
     let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_enc || !job.is_thumbnail {
         try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
     } else {
@@ -3793,6 +3829,7 @@ pub fn prune_media_cache_dir(
 }
 
 priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
+    std.tasks.Tasks,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
@@ -3802,26 +3839,34 @@ priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
         ev_sink.release()
         wake_tx.release()
     }
-    while (try job_ch.recv()) is .Ok(work) {
-        // Drop remaining buffered media downloads immediately when shutdown closes the pool.
-        if job_ch.is_closed() { break }
-        match move work {
-            .PruneCache(cache_dir) => {
-                let _ = prune_media_cache_dir(cache_dir)
-            }
-            .Download(job) => {
-                if job.allow_local_http {
-                    provide {
-                        http.LiteralLookup,
-                        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-                    } {
-                        run_media_job_http(job, ev_sink, wake_tx)
-                    }
-                } else {
-                    provide {
-                        http.DnsLookup,
-                        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-                    } {
+    // Keep one persistent HTTP/1.1 keep-alive connection pool & TLS root store per media worker
+    // instead of dialing a fresh TCP+TLS handshake and reloading macOS root certs on every emote.
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: true
+            allow_private_ips: true
+            max_idle_per_host: 2u64
+            max_idle_total: 4u64
+            idle_pool_timeout_ms: 60_000u64
+        }),
+    } {
+        while (try job_ch.recv()) is .Ok(work) {
+            // Drop remaining buffered media downloads immediately when shutdown closes the pool.
+            if job_ch.is_closed() { break }
+            match move work {
+                .PruneCache(cache_dir) => {
+                    let _ = prune_media_cache_dir(cache_dir)
+                }
+                .Download(job) => {
+                    if job.allow_local_http {
+                        provide {
+                            http.LiteralLookup,
+                            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                        } {
+                            run_media_job_http(job, ev_sink, wake_tx)
+                        }
+                    } else {
                         run_media_job_http(job, ev_sink, wake_tx)
                     }
                 }
@@ -3833,23 +3878,31 @@ priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
 priv fn dispatch_deferred_media_to_pool(
     mut st: WorkerState,
     media_sinks: [std.sync.Sink<MediaWork>],
+    bg_media_sinks: [std.sync.Sink<MediaWork>],
     mut media_rr: u64,
+    mut bg_media_rr: u64,
 ) {
     if media_sinks.is_empty() { return }
     if !st.pending_cache_prune_dir.is_empty() {
         let dir = std.mem.replace(mut st.pending_cache_prune_dir, "")
-        let _ = media_sinks[0].send(.PruneCache(move dir))
+        if !bg_media_sinks.is_empty() {
+            let _ = bg_media_sinks[0].send(.PruneCache(move dir))
+        } else {
+            let _ = media_sinks[0].send(.PruneCache(move dir))
+        }
     }
     let .Some(sess) = st.session.clone() else { return }
     let cache_dir = media_cache_dir_for_db(st.db_path)
     let jobs = std.mem.replace(mut st.deferred_media, [])
     st.deferred_media_head = 0u64
     let n = media_sinks.len()
+    let bg_n = bg_media_sinks.len()
     for cmd in move jobs {
         if move cmd is .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only } {
             let job = MediaDownloadJob {
                 sess: sess.clone()
                 allow_local_http: st.allow_local_http
+                authenticated_media: st.authenticated_media
                 cache_dir: cache_dir.clone()
                 mxc_url: move mxc_url
                 is_thumbnail: is_thumbnail
@@ -3859,14 +3912,60 @@ priv fn dispatch_deferred_media_to_pool(
                 for_lightbox: for_lightbox
                 cache_only: cache_only
             }
-            let slot = media_rr % n
-            media_rr += 1u64
-            let _ = media_sinks[slot].send(.Download(move job))
+            if cache_only && bg_n > 0u64 {
+                let slot = bg_media_rr % bg_n
+                bg_media_rr += 1u64
+                let _ = bg_media_sinks[slot].send(.Download(move job))
+            } else {
+                let slot = media_rr % n
+                media_rr += 1u64
+                let _ = media_sinks[slot].send(.Download(move job))
+            }
         }
     }
 }
 
+priv fn spawn_media_worker_pool(
+    count: u64,
+    name_prefix: str,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.sync.Sink<u8>,
+) -> (Vec<std.sync.Sink<MediaWork>>, Vec<std.sys.Thread<()>>) needs {
+    std.tasks.Tasks,
+    std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+} {
+    let sinks: Vec<std.sync.Sink<MediaWork>> = []
+    let threads: Vec<std.sys.Thread<()>> = []
+    for wi in 0u64..count {
+        let jch = std.sync.Channel.unbounded<MediaWork>()
+        let jsink = jch.sink()
+        let ml = MediaWorkerLaunch {
+            job_ch: move jch
+            ev_sink: ev_sink.share()
+            wake_tx: wake_tx.share()
+        }
+        let mopts = std.sys.Thread.Options { name: .Some("${name_prefix}-${wi}") }
+        match std.sys.Thread.spawn(move ml, mopts, { move arg => media_worker_main(move arg) }) {
+            .Ok(mt) => {
+                sinks.push(move jsink)
+                threads.push(move mt)
+            }
+            .Err(err) => {
+                let MediaWorkerLaunch { job_ch: c, ev_sink: e, wake_tx: w } = move err.arg
+                c.release()
+                e.release()
+                w.release()
+                jsink.close()
+                jsink.release()
+            }
+        }
+    }
+    (move sinks, move threads)
+}
+
 priv fn worker_thread_main(move launch: WorkerLaunch) needs {
+    std.tasks.Tasks,
     std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
@@ -3893,74 +3992,70 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
         }
     }
 
-    // Spawn 6 parallel media worker threads so custom emoji packs, avatars, and encrypted
-    // images load concurrently without waiting on `/sync` or interactive commands.
-    let media_sinks: Vec<std.sync.Sink<MediaWork>> = []
-    let media_threads: Vec<std.sys.Thread<()>> = []
-    for wi in 0u64..6u64 {
-        let jch = std.sync.Channel.unbounded<MediaWork>()
-        let jsink = jch.sink()
-        let ml = MediaWorkerLaunch {
-            job_ch: move jch
-            ev_sink: ev_sink.share()
-            wake_tx: wake_tx.share()
-        }
-        let mopts = std.sys.Thread.Options { name: .Some("crimson-media-${wi}") }
-        match std.sys.Thread.spawn(move ml, mopts, { move arg => media_worker_main(move arg) }) {
-            .Ok(mt) => {
-                media_sinks.push(move jsink)
-                media_threads.push(move mt)
-            }
-            .Err(err) => {
-                let MediaWorkerLaunch { job_ch: c, ev_sink: e, wake_tx: w } = move err.arg
-                c.release()
-                e.release()
-                w.release()
-                jsink.close()
-                jsink.release()
-            }
-        }
-    }
+    // Spawn 8 high-priority interactive media threads (visible picker emotes, avatars, inline images)
+    // and 2 isolated low-priority background threads (`cache_only` disk pre-warming + cache pruning)
+    // so background preloading can never head-of-line block visible picker artwork.
+    let (media_sinks, media_threads) = spawn_media_worker_pool(8u64, "crimson-media", ev_sink, wake_tx)
+    let (bg_media_sinks, bg_media_threads) = spawn_media_worker_pool(2u64, "crimson-bg-cache", ev_sink, wake_tx)
 
     let st = WorkerState {}
     let batch: Vec<WorkerInput> = []
     let media_rr: u64 = 0u64
+    let bg_media_rr: u64 = 0u64
 
-    while !st.should_stop {
-        // 1. Drain and run ALL interactive commands immediately, then apply completed `/sync` responses.
-        drain_priority_inputs(mut st, cmd_ch, ev_sink, wake_tx, mut batch)
-        if st.should_stop { break }
-        if cmd_ch.is_closed() {
-            st.should_stop = true
-            break
-        }
-
-        // 2. Hand off cache pruning and queued media downloads to the 6-thread parallel media pool.
-        if (!st.deferred_media.is_empty() || !st.pending_cache_prune_dir.is_empty()) && st.session is .Some {
-            dispatch_deferred_media_to_pool(mut st, media_sinks.view_of(), mut media_rr)
-        }
-
-        // 3. When logged in and no `/sync` is in flight for the current session, dispatch one on `crimson-sync`.
-        if st.session is .Some && !is_sync_in_flight_for_current(st) {
-            let now_ns = std.sys.Clock.now()
-            if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
-                let rem_ns = st.next_sync_allowed_ns - now_ns
-                let slice_ms = if rem_ns > 50_000_000u64 { 50u64 } else { (rem_ns / 1_000_000u64) + 1u64 }
-                std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
-                continue
+    // Reuse one persistent HTTP/1.1 keep-alive connection pool across all interactive Matrix API calls.
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: true
+            allow_private_ips: true
+            max_idle_per_host: 4u64
+            max_idle_total: 8u64
+            idle_pool_timeout_ms: 90_000u64
+        }),
+    } {
+        while !st.should_stop {
+            // 1. Drain and run ALL interactive commands immediately, then apply completed `/sync` responses.
+            drain_priority_inputs(mut st, cmd_ch, ev_sink, wake_tx, mut batch)
+            if st.should_stop { break }
+            if cmd_ch.is_closed() {
+                st.should_stop = true
+                break
             }
-            maybe_launch_sync(mut st, sync_req_sink)
-        }
 
-        // 4. Block at 0% CPU until either the UI sends an interactive command or `crimson-sync`
-        //    posts a completed `/sync` response.
-        match move (try cmd_ch.recv()) {
-            .Ok(item) => handle_single_input(mut st, ev_sink, wake_tx, move item)
-            .Err(_) => { st.should_stop = true }
+            // 2. Hand off interactive media to `crimson-media` and background disk warming/pruning to `crimson-bg-cache`.
+            if (!st.deferred_media.is_empty() || !st.pending_cache_prune_dir.is_empty()) && st.session is .Some {
+                dispatch_deferred_media_to_pool(
+                    mut st,
+                    media_sinks.view_of(),
+                    bg_media_sinks.view_of(),
+                    mut media_rr,
+                    mut bg_media_rr,
+                )
+            }
+
+            // 3. When logged in and no `/sync` is in flight for the current session, dispatch one on `crimson-sync`.
+            if st.session is .Some && !is_sync_in_flight_for_current(st) {
+                let now_ns = std.sys.Clock.now()
+                if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
+                    let rem_ns = st.next_sync_allowed_ns - now_ns
+                    let slice_ms = if rem_ns > 50_000_000u64 { 50u64 } else { (rem_ns / 1_000_000u64) + 1u64 }
+                    std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
+                    continue
+                }
+                maybe_launch_sync(mut st, sync_req_sink)
+            }
+
+            // 4. Block at 0% CPU until either the UI sends an interactive command or `crimson-sync`
+            //    posts a completed `/sync` response.
+            match move (try cmd_ch.recv()) {
+                .Ok(item) => handle_single_input(mut st, ev_sink, wake_tx, move item)
+                .Err(_) => { st.should_stop = true }
+            }
         }
     }
 
-    // Tear down `/sync` worker and parallel media pool cleanly before releasing wake_tx.
+    // Tear down `/sync` worker and parallel media pools cleanly before releasing wake_tx.
     sync_req_sink.close()
     sync_req_sink.release()
     if move sync_thread_opt is .Some(st_thr) {
@@ -3970,7 +4065,14 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
         s.close()
         s.release()
     }
+    for s in move bg_media_sinks {
+        s.close()
+        s.release()
+    }
     for t in move media_threads {
+        let _ = std.sys.Thread.join(move t)
+    }
+    for t in move bg_media_threads {
         let _ = std.sys.Thread.join(move t)
     }
     cmd_ch.release()

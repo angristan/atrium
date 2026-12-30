@@ -308,11 +308,24 @@ priv fn stop_live_typing(mut s: AppState) {
 
 priv fn emit_latest_read_receipt(mut s: AppState, room_id: str) {
     if s.demo_mode || !s.send_read_receipts || room_id.is_empty() { return }
-    let msgs = s.store.aggregated_timeline(room_id)
-    if msgs.is_empty() { return }
-    let latest_ev = msgs[msgs.len() - 1u64].event
-    let latest = latest_ev.event_id.clone()
-    if !latest.is_empty() && !latest_ev.is_local_echo {
+    let latest = ""
+    if s.store.timelines.get_view_str(room_id) is .Some(raw_evs) {
+        let k = raw_evs.len()
+        while k > 0u64 {
+            k -= 1u64
+            let ev = raw_evs[k]
+            if ev.event_id.is_empty() || ev.is_local_echo { continue }
+            if ev.event_type == "m.room.redaction" || ev.event_type == "m.reaction" || ev.relation.kind == .Annotation || ev.relation.kind == .Replace {
+                continue
+            }
+            if ev.relation.kind == .Thread && !ev.relation.event_id.is_empty() {
+                continue
+            }
+            latest = ev.event_id.clone()
+            break
+        }
+    }
+    if !latest.is_empty() {
         let rtype = if s.private_read_receipts { "m.read.private" } else { "m.read" }
         s.store.record_receipt(room_id, latest, s.store.me_user_id, rtype, "main", s.wall_time_ms)
         s.pending_worker_cmds.push(.SendReadReceipt {
@@ -578,6 +591,42 @@ priv fn room_is_encrypted(s: AppState, room_id: str) -> bool {
     }
 }
 
+/// Resolves only the `:shortcode:` tokens actually present in `raw` via zero-clone registry lookup,
+/// avoiding cloning all 13k+ emotes on every sent message.
+priv fn resolve_draft_shortcodes(s: AppState, raw: str) -> Vec<matrix.types.CustomEmote> {
+    let out: Vec<matrix.types.CustomEmote> = []
+    if !raw.contains(":") { return out }
+    let n = raw.len()
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == 58u8 {
+            let j = i + 1u64
+            while j < n {
+                let b = raw.byte(j)
+                if b == 58u8 { break }
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+                j += 1u64
+            }
+            if j < n && raw.byte(j) == 58u8 && j > i + 1u64 {
+                let token = raw[(i + 1u64)..j]
+                if !seen.contains(token) {
+                    let _ = seen.insert(token.clone())
+                    if s.store.emotes.find_by_shortcode(s.active_room_id, token) is .Some(em) {
+                        if em.usage == .Emoticon || em.usage == .Both {
+                            out.push(move em)
+                        }
+                    }
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn find_encrypted_file_for_mxc(s: AppState, mxc_url: str) -> Option<matrix.types.EncryptedFile> {
     if mxc_url.is_empty() { return .None }
     if !s.active_room_id.is_empty() {
@@ -620,27 +669,100 @@ priv fn request_mxc_if_unseen(
     })
 }
 
+/// Queues ONLY the custom emotes/stickers currently rendered by the open Emoji Picker (top-to-bottom),
+/// avoiding sidebar/member/timeline scans on every picker keystroke or tab switch.
+fn queue_picker_media_downloads(mut s: AppState) {
+    if s.demo_mode || s.session is .None || !s.picker_open || s.active_room_id.is_empty() { return }
+    s.refresh_picker_cache()
+    let eff_tab = effective_picker_tab(s)
+    let has_q = !s.picker_query.trim().is_empty()
+    if (eff_tab == .All || eff_tab == .Recent) && !has_q {
+        for u in export_top_emoji_usage(s, 14u64) {
+            if u.key.starts_with("mxc://") {
+                request_mxc_if_unseen(mut s, u.key, false, 128u32, 128u32)
+            }
+        }
+    }
+    match eff_tab {
+        .All | .Recent => {
+            let items = if has_q {
+                s.cache.picker_query_all_custom.clone()
+            } else {
+                s.cache.picker_all_preview.clone()
+            }
+            for e in items {
+                request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
+            }
+        }
+        .RoomPacks => {
+            let packs = if has_q {
+                s.cache.picker_query_packs.clone()
+            } else {
+                s.cache.picker_packs_preview.clone()
+            }
+            let queued: u64 = 0u64
+            for (_, items) in packs {
+                for e in items {
+                    if queued >= 120u64 { break }
+                    request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
+                    queued += 1u64
+                }
+                if queued >= 120u64 { break }
+            }
+        }
+        .MyPack => {
+            let packs = s.cache.picker_query_packs.clone()
+            let queued: u64 = 0u64
+            for (_, items) in packs {
+                for e in items {
+                    if queued >= 120u64 { break }
+                    request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
+                    queued += 1u64
+                }
+                if queued >= 120u64 { break }
+            }
+        }
+        .Stickers => {
+            let stks = s.cache.picker_query_stickers.clone()
+            for e in stks {
+                request_mxc_if_unseen(mut s, e.url, false, 256u32, 256u32)
+            }
+        }
+        .Unicode => {}
+    }
+}
+
 /// Queues background downloads for all visible room/space avatars, active room members,
 /// custom emotes, media messages, and custom reactions not yet cached on GPU.
 fn queue_unseen_media_downloads(mut s: AppState) {
     if s.demo_mode || s.session is .None { return }
+    s.refresh_derived_cache()
     request_mxc_if_unseen(mut s, s.my_avatar_url, true, 96u32, 96u32)
-    let secs = s.store.organize_sidebar(.None)
+    let secs = s.cache.all_sidebar.clone()
     for sp in secs.spaces { request_mxc_if_unseen(mut s, sp.avatar_url, true, 64u32, 64u32) }
     for r in secs.favourites { request_mxc_if_unseen(mut s, r.avatar_url, true, 64u32, 64u32) }
     for r in secs.directs { request_mxc_if_unseen(mut s, r.avatar_url, true, 64u32, 64u32) }
     for r in secs.rooms { request_mxc_if_unseen(mut s, r.avatar_url, true, 64u32, 64u32) }
     for r in secs.low_priority { request_mxc_if_unseen(mut s, r.avatar_url, true, 64u32, 64u32) }
     if s.active_room_id.is_empty() { return }
-    let active_members = s.store.room_members(s.active_room_id)
-    for m in active_members {
-        request_mxc_if_unseen(mut s, m.avatar_url, true, 64u32, 64u32)
+    let member_avatars: Vec<str> = []
+    let loaded_member_count: u64 = 0u64
+    if s.store.members.get_view_str(s.active_room_id) is .Some(rmap) {
+        loaded_member_count = rmap.len()
+        for m in rmap.values_view() {
+            if !m.avatar_url.is_empty() {
+                member_avatars.push(m.avatar_url.clone())
+            }
+        }
+    }
+    for av in member_avatars {
+        request_mxc_if_unseen(mut s, av, true, 64u32, 64u32)
     }
     // Backfill full room member profiles when `/sync` lazy_load_members only returned a subset.
     let need_members = false
     if !s.loaded_members_rooms.contains(s.active_room_id) {
         if s.store.rooms.get_view_str(s.active_room_id) is .Some(r) {
-            if r.member_count > active_members.len() {
+            if r.member_count > loaded_member_count {
                 need_members = true
             }
         }
@@ -651,47 +773,59 @@ fn queue_unseen_media_downloads(mut s: AppState) {
         }
     }
     if s.picker_open {
-        // When the picker is actively open, prioritize up to 64 visible/matching GPU emotes
-        // without queueing background cache-only jobs ahead of them.
-        let usage: matrix.types.EmoteUsage = if s.picker_tab == .Stickers { .Sticker } else { .Emoticon }
-        for e in s.store.emotes.search(s.active_room_id, s.picker_query, usage, 64u64) {
-            let dim = if e.usage == .Sticker { 256u32 } else { 128u32 }
-            request_mxc_if_unseen(mut s, e.url, false, dim, dim)
-        }
+        queue_picker_media_downloads(mut s)
     } else if s.drawer_tab is .Emotes {
-        for e in s.store.emotes.search(s.active_room_id, "", .Both, 64u64) {
-            let dim = if e.usage == .Sticker { 256u32 } else { 128u32 }
-            request_mxc_if_unseen(mut s, e.url, false, dim, dim)
+        let packs = s.cache.picker_packs_preview.clone()
+        let queued: u64 = 0u64
+        for (_, items) in packs {
+            for e in items {
+                if queued >= 64u64 { break }
+                request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
+                queued += 1u64
+            }
+            if queued >= 64u64 { break }
+        }
+        for e in collect_picker_stickers(s.store.emotes, s.active_room_id, "", 32u64) {
+            request_mxc_if_unseen(mut s, e.url, false, 256u32, 256u32)
         }
     } else {
         // Background preload while chatting:
-        // Tier 1: keep up to 32 top custom emotes (Most Used + My Pack + Room) decoded in GPU
-        //         memory so opening the picker shows custom artwork on frame 1.
-        // Tier 2: quietly warm remaining pack emotes onto local disk (`cache_only: true`, 0 VRAM)
-        //         so browsing or searching any pack hits SSD in <2ms.
-        let gpu_preloaded: u64 = 0u64
-        let top_used = export_top_emoji_usage(s, 24u64)
+        // Tier 1: keep Most Used + all 42 `All`-tab preview custom emotes decoded in GPU memory
+        //         so opening the picker renders custom artwork immediately on frame 1.
+        // Tier 2: quietly warm additional pack emotes onto local disk (`cache_only: true`, 0 VRAM)
+        //         via the dedicated low-priority background pool so browsing hits SSD in <2ms.
+        let top_used = export_top_emoji_usage(s, 16u64)
         for u in top_used {
-            if u.key.starts_with("mxc://") && gpu_preloaded < 16u64 {
+            if u.key.starts_with("mxc://") {
                 request_mxc_if_unseen(mut s, u.key, false, 128u32, 128u32)
-                gpu_preloaded += 1u64
             }
         }
-        let avail_packs = s.store.emotes.available_packs(s.active_room_id)
-        for pack in avail_packs {
-            for e in pack.emotes {
-                if e.usage == .Sticker || !e.url.starts_with("mxc://") { continue }
-                if gpu_preloaded < 32u64 {
-                    request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
-                    gpu_preloaded += 1u64
-                } else if !s.preloaded_emote_disk_mxc.contains(e.url)
-                    && !s.gpu_images.contains(e.url)
-                    && !s.requested_mxc.contains(e.url)
-                    && s.preloaded_emote_disk_mxc.len() < 300u64
-                {
-                    let _ = s.preloaded_emote_disk_mxc.insert(e.url.clone())
+        let preview_items = s.cache.picker_all_preview.clone()
+        for e in preview_items {
+            request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
+        }
+        if s.preloaded_emote_disk_mxc.len() < 240u64 {
+            let bg_urls: Vec<str> = []
+            let rem = 240u64 - s.preloaded_emote_disk_mxc.len()
+            s.store.emotes.for_each_priority_pack(s.active_room_id) { pack =>
+                for i in 0u64..pack.emotes.len() {
+                    let e = pack.emotes[i]
+                    if e.usage == .Sticker || e.usage == .None || !e.url.starts_with("mxc://") { continue }
+                    if !s.preloaded_emote_disk_mxc.contains(e.url)
+                        && !s.gpu_images.contains(e.url)
+                        && !s.requested_mxc.contains(e.url)
+                    {
+                        bg_urls.push(e.url.clone())
+                        if bg_urls.len() >= rem { return false }
+                    }
+                }
+                true
+            }
+            for url in move bg_urls {
+                if !s.preloaded_emote_disk_mxc.contains(url) {
+                    let _ = s.preloaded_emote_disk_mxc.insert(url.clone())
                     s.pending_worker_cmds.push(.DownloadMedia {
-                        mxc_url: e.url.clone()
+                        mxc_url: move url
                         is_thumbnail: false
                         width: 128u32
                         height: 128u32
@@ -703,7 +837,7 @@ fn queue_unseen_media_downloads(mut s: AppState) {
             }
         }
     }
-    let active_timeline = s.store.aggregated_timeline(s.active_room_id)
+    let active_timeline = s.cache.active_timeline.clone()
     for m in active_timeline {
         if !m.sender_avatar.is_empty() {
             request_mxc_if_unseen(mut s, m.sender_avatar, true, 64u32, 64u32)
@@ -1246,7 +1380,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .SendDraft => {
             let raw = s.draft.trim().clone()
             if !raw.is_empty() && !s.active_room_id.is_empty() {
-                let emotes = s.store.emotes.all_emotes_for_room(s.active_room_id, .Emoticon)
+                let emotes = resolve_draft_shortcodes(s, raw)
                 let composed = matrix.format.compose_message(raw, emotes.view_of())
                 for used in composed.used_emotes { s.store.emotes.record_recent(used) }
                 let txn_id = s.alloc_txn_id()
@@ -1545,7 +1679,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .SendThreadDraft => {
             let raw = s.thread_draft.trim().clone()
             if !raw.is_empty() && !s.active_room_id.is_empty() && !s.active_thread_root_id.is_empty() {
-                let emotes = s.store.emotes.all_emotes_for_room(s.active_room_id, .Emoticon)
+                let emotes = resolve_draft_shortcodes(s, raw)
                 let composed = matrix.format.compose_message(raw, emotes.view_of())
                 let html = if composed.has_html { composed.formatted_body.clone() } else { "" }
                 let txn_id = s.alloc_txn_id()
@@ -1671,7 +1805,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.picker_selected_ix = 0u64
             if s.picker_open {
                 s.pending_focus = .PickerSearch
-                queue_unseen_media_downloads(mut s)
+                queue_picker_media_downloads(mut s)
             } else {
                 s.pending_focus = .Composer
             }
@@ -1684,7 +1818,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.picker_query = ""
             s.picker_selected_ix = 0u64
             s.pending_focus = .PickerSearch
-            queue_unseen_media_downloads(mut s)
+            queue_picker_media_downloads(mut s)
             crimson.theme.trigger_picker(mut s, true, now)
         }
         .CloseEmojiPicker => {
@@ -1699,7 +1833,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .SetPickerTab(tab) => {
             s.picker_tab = tab
             s.picker_selected_ix = 0u64
-            if s.picker_open { queue_unseen_media_downloads(mut s) }
+            if s.picker_open { queue_picker_media_downloads(mut s) }
         }
         .SetPickerUnicodeCategory(cat) => {
             s.picker_unicode_cat = cat
@@ -1708,7 +1842,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .SetPickerQuery(q) => {
             s.picker_query = move q
             s.picker_selected_ix = 0u64
-            if s.picker_open { queue_unseen_media_downloads(mut s) }
+            if s.picker_open { queue_picker_media_downloads(mut s) }
         }
         .PickerMove(delta) => {
             if delta > 0 {

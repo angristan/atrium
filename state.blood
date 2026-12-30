@@ -1144,21 +1144,350 @@ pub struct AppState {
     pub pending_worker_cmds: Vec<WorkerCmd> = []
 }
 
+pub const PICKER_ALL_PREVIEW_CAP: u64 = 42u64
+pub const PICKER_QUERY_CAP: u64 = 96u64
+pub const PICKER_PACK_BROWSE_PER_PACK: u64 = 24u64
+pub const PICKER_PACK_BROWSE_TOTAL: u64 = 180u64
+pub const PICKER_PACK_SEARCH_PER_PACK: u64 = 64u64
+pub const PICKER_PACK_SEARCH_TOTAL: u64 = 180u64
+
+priv fn picker_emote_is_emoticon(usage: matrix.types.EmoteUsage) -> bool {
+    usage == .Emoticon || usage == .Both
+}
+
+priv fn picker_emote_is_sticker(usage: matrix.types.EmoteUsage) -> bool {
+    usage == .Sticker || usage == .Both
+}
+
+priv fn picker_hydrate_emote(
+    e: matrix.types.CustomEmote,
+    pack: matrix.types.EmotePack,
+) -> matrix.types.CustomEmote {
+    let out = e.clone()
+    if out.pack_id.is_empty() {
+        out.pack_id = pack.id.clone()
+    }
+    if out.pack_name.is_empty() {
+        out.pack_name = pack.display_name.clone()
+    }
+    if out.source_room_id.is_empty() {
+        out.source_room_id = pack.room_id.clone()
+    }
+    out
+}
+
+priv fn picker_matches_query_lower(e: matrix.types.CustomEmote, pack_name: str, q_lower: str) -> bool {
+    if q_lower.is_empty() { return true }
+    if std.text.ascii_lower_str(e.shortcode).contains(q_lower) { return true }
+    if !e.body.is_empty() && std.text.ascii_lower_str(e.body).contains(q_lower) { return true }
+    let pn = if !e.pack_name.is_empty() { e.pack_name } else { pack_name }
+    !pn.is_empty() && std.text.ascii_lower_str(pn).contains(q_lower)
+}
+
+/// Zero-clone traversal collecting up to `limit` deduplicated custom emoticons (My Pack first,
+/// then active-room and subscribed packs), stopping immediately once `limit` is reached.
+pub fn collect_picker_all_custom(
+    reg: matrix.store.EmoteRegistry,
+    active_room_id: str,
+    query: str,
+    limit: u64,
+) -> Vec<matrix.types.CustomEmote> {
+    let out: Vec<matrix.types.CustomEmote> = []
+    if limit == 0u64 { return out }
+    let q_lower = std.text.ascii_lower_str(query.trim())
+    let seen: Set<str> = Set.new()
+    if reg.user_pack is .Some(up) {
+        for i in 0u64..up.emotes.len() {
+            let e = up.emotes[i]
+            if !picker_emote_is_emoticon(e.usage) { continue }
+            if !picker_matches_query_lower(e, up.display_name, q_lower) { continue }
+            if !seen.contains(e.shortcode) {
+                let _ = seen.insert(e.shortcode.clone())
+                out.push(picker_hydrate_emote(e, up))
+                if out.len() >= limit { return out }
+            }
+        }
+    }
+    reg.for_each_priority_pack(active_room_id) { pack =>
+        if pack.is_user_pack { return true }
+        for i in 0u64..pack.emotes.len() {
+            let e = pack.emotes[i]
+            if !picker_emote_is_emoticon(e.usage) { continue }
+            if !picker_matches_query_lower(e, pack.display_name, q_lower) { continue }
+            if !seen.contains(e.shortcode) {
+                let _ = seen.insert(e.shortcode.clone())
+                out.push(picker_hydrate_emote(e, pack))
+                if out.len() >= limit { return false }
+            }
+        }
+        true
+    }
+    out
+}
+
+/// Zero-clone traversal collecting custom emoticon packs filtered by `query`, with bounded
+/// per-pack and total tile counts so accounts with tens of thousands of emotes render in <1ms.
+pub fn collect_picker_custom_packs(
+    reg: matrix.store.EmoteRegistry,
+    active_room_id: str,
+    query: str,
+    only_my_pack: bool = false,
+) -> Vec<(str, Vec<matrix.types.CustomEmote>)> {
+    let out: Vec<(str, Vec<matrix.types.CustomEmote>)> = []
+    let q_lower = std.text.ascii_lower_str(query.trim())
+    let per_pack_cap = if q_lower.is_empty() { PICKER_PACK_BROWSE_PER_PACK } else { PICKER_PACK_SEARCH_PER_PACK }
+    let total_cap = if q_lower.is_empty() { PICKER_PACK_BROWSE_TOTAL } else { PICKER_PACK_SEARCH_TOTAL }
+    let total_collected: u64 = 0u64
+
+    reg.for_each_priority_pack(active_room_id) { pack =>
+        if only_my_pack && !pack.is_user_pack { return true }
+        if total_collected >= total_cap { return false }
+        let items: Vec<matrix.types.CustomEmote> = []
+        let rem_total = total_cap - total_collected
+        let cap_here = if per_pack_cap < rem_total { per_pack_cap } else { rem_total }
+        for i in 0u64..pack.emotes.len() {
+            let e = pack.emotes[i]
+            if !picker_emote_is_emoticon(e.usage) { continue }
+            if !picker_matches_query_lower(e, pack.display_name, q_lower) { continue }
+            items.push(picker_hydrate_emote(e, pack))
+            if items.len() >= cap_here { break }
+        }
+        if !items.is_empty() {
+            total_collected += items.len()
+            let pname = if !pack.display_name.is_empty() {
+                pack.display_name.clone()
+            } else if pack.is_user_pack {
+                "My Emotes"
+            } else {
+                pack.id.clone()
+            }
+            out.push((move pname, move items))
+        }
+        total_collected < total_cap
+    }
+    out
+}
+
+/// Zero-clone traversal collecting up to `limit` deduplicated stickers matching `query`.
+pub fn collect_picker_stickers(
+    reg: matrix.store.EmoteRegistry,
+    active_room_id: str,
+    query: str,
+    limit: u64 = PICKER_QUERY_CAP,
+) -> Vec<matrix.types.CustomEmote> {
+    let out: Vec<matrix.types.CustomEmote> = []
+    if limit == 0u64 { return out }
+    let q_lower = std.text.ascii_lower_str(query.trim())
+    let seen: Set<str> = Set.new()
+    reg.for_each_priority_pack(active_room_id) { pack =>
+        for i in 0u64..pack.emotes.len() {
+            let e = pack.emotes[i]
+            if !picker_emote_is_sticker(e.usage) { continue }
+            if !picker_matches_query_lower(e, pack.display_name, q_lower) { continue }
+            if !seen.contains(e.shortcode) {
+                let _ = seen.insert(e.shortcode.clone())
+                out.push(picker_hydrate_emote(e, pack))
+                if out.len() >= limit { return false }
+            }
+        }
+        true
+    }
+    out
+}
+
 /// Revision-keyed derived view cache rebuilt only when `store_revision`, `active_room_id`,
-/// `active_space_id`, or `active_thread_root_id` changes.
+/// `active_space_id`, `active_thread_root_id`, or picker query/tab changes.
 pub struct DerivedCache {
     pub store_rev: u64 = 0u64
     pub timeline_room_id: str = ""
     pub active_timeline: Vec<matrix.types.AggregatedMessage> = []
     pub active_row_ids: Set<u64> = Set.new()
+    pub active_receipts_by_event: Map<str, Vec<str>> = Map.new()
     pub active_thread_key: str = ""
+    pub active_thread_timeline: Vec<matrix.types.AggregatedMessage> = []
+    pub active_thread_receipts_by_event: Map<str, Vec<str>> = Map.new()
+    pub active_members_valid: bool = false
+    pub active_members_rev: u64 = 0u64
+    pub active_members_room_id: str = ""
+    pub active_room_members: Vec<matrix.types.RoomMember> = []
     pub active_mxc: Set<str> = Set.new()
+    pub dm_presence: Map<str, str> = Map.new()
+    pub space_unreads: Map<str, (u64, u64)> = Map.new()
     pub quick_react_key: str = "❤️"
+    pub all_sidebar_valid: bool = false
     pub all_sidebar_rev: u64 = 0u64
     pub all_sidebar: matrix.store.SidebarSections = matrix.store.SidebarSections {}
     pub space_sidebar_rev: u64 = 0u64
     pub space_sidebar_key: Option<str> = .None
     pub space_sidebar: matrix.store.SidebarSections = matrix.store.SidebarSections {}
+
+    // Revision-keyed Room Search cache (eliminates 2x per-frame full-timeline lowercase scans)
+    pub search_valid: bool = false
+    pub search_rev: u64 = 0u64
+    pub search_room_id: str = ""
+    pub search_query: str = ""
+    pub search_total_searchable: u64 = 0u64
+    pub search_hits: Vec<matrix.types.AggregatedMessage> = []
+
+    // Revision-keyed Emoji Picker cache (eliminates per-frame 13k+ emote cloning)
+    pub picker_base_valid: bool = false
+    pub picker_base_rev: u64 = 0u64
+    pub picker_base_room_id: str = ""
+    pub picker_pack_count: u64 = 0u64
+    pub picker_total_custom_emotes: u64 = 0u64
+    pub picker_all_preview: Vec<matrix.types.CustomEmote> = []
+    pub picker_packs_preview: Vec<(str, Vec<matrix.types.CustomEmote>)> = []
+
+    pub picker_query_valid: bool = false
+    pub picker_query_rev: u64 = 0u64
+    pub picker_query_room_id: str = ""
+    pub picker_query_tab: PickerTab = .All
+    pub picker_query_text: str = ""
+    pub picker_query_all_custom: Vec<matrix.types.CustomEmote> = []
+    pub picker_query_packs: Vec<(str, Vec<matrix.types.CustomEmote>)> = []
+    pub picker_query_stickers: Vec<matrix.types.CustomEmote> = []
+    pub picker_visible_mxc: Set<str> = Set.new()
+}
+
+/// Maps each visible timeline event ID to the user IDs whose latest public read receipt lands on it.
+pub fn build_receipts_by_event(
+    s: AppState,
+    room_id: str,
+    visible_msgs: [matrix.types.AggregatedMessage],
+    thread_scope: str = "",
+) -> Map<str, Vec<str>> {
+    let by_event: Map<str, Vec<str>> = Map.new()
+    let .Some(rmap) = s.store.receipts.get_view_str(room_id) else { return by_event }
+
+    let visible_ids: Set<str> = Set.new()
+    for m in visible_msgs {
+        if !m.event.event_id.is_empty() {
+            let _ = visible_ids.insert(m.event.event_id.clone())
+        }
+    }
+
+    let nearest_visible: Map<str, str> = Map.new()
+    let event_pos: Map<str, u64> = Map.new()
+    if s.store.timelines.get_view_str(room_id) is .Some(raw_evs) {
+        let last_vis = ""
+        for i in 0u64..raw_evs.len() {
+            let eid = raw_evs[i].event_id
+            if eid.is_empty() { continue }
+            event_pos.insert(eid.clone(), i)
+            if visible_ids.contains(eid) {
+                last_vis = eid.clone()
+            }
+            if !last_vis.is_empty() {
+                nearest_visible.insert(eid.clone(), last_vis.clone())
+            }
+        }
+    }
+
+    let is_thread = !thread_scope.is_empty() && thread_scope != "main"
+    let best_per_user: Map<str, (u64, i64, str)> = Map.new()
+    for entry in rmap.values_view() {
+        if entry.event_id.is_empty() || entry.user_id.is_empty() { continue }
+        if entry.user_id == s.store.me_user_id { continue }
+        if entry.receipt_type == "m.read.private" { continue }
+
+        if is_thread {
+            let matches_thread = entry.thread_id == thread_scope
+                || (entry.thread_id.is_empty() && visible_ids.contains(entry.event_id))
+            if !matches_thread { continue }
+        } else {
+            if !entry.thread_id.is_empty() && entry.thread_id != "main" { continue }
+        }
+
+        let target_id = if visible_ids.contains(entry.event_id) {
+            entry.event_id.clone()
+        } else if nearest_visible.lookup(entry.event_id) is .Some(nv) {
+            nv.clone()
+        } else {
+            continue
+        }
+        let pos = event_pos.lookup(entry.event_id) ?? 0u64
+        let replace = match best_per_user.lookup(entry.user_id) {
+            .Some((prev_pos, prev_ts, _)) => pos > prev_pos || (pos == prev_pos && entry.ts >= prev_ts)
+            .None => true
+        }
+        if replace {
+            best_per_user.insert(entry.user_id.clone(), (pos, entry.ts, move target_id))
+        }
+    }
+
+    for uid in best_per_user.keys_view() {
+        let .Some((_, _, target_id)) = best_per_user.lookup(uid) else { continue }
+        if by_event.index_of_str_opt(target_id) is .Some(ix) {
+            by_event.with_value_mut(ix) { mut list =>
+                if !list.contains(uid) {
+                    list.push(uid.clone())
+                }
+            }
+        } else {
+            let list: Vec<str> = [uid.clone()]
+            by_event.insert(target_id.clone(), move list)
+        }
+    }
+    by_event
+}
+
+priv fn compute_space_unread_counts(s: AppState, space_id: str) -> (u64, u64) {
+    let visited: Set<str> = Set.new()
+    let stack: Vec<str> = [space_id.clone()]
+    let unread: u64 = 0u64
+    let highlights: u64 = 0u64
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? ""
+        if cur.is_empty() || visited.contains(cur) { continue }
+        visited.insert(cur.clone())
+        if s.store.rooms.get_view_str(cur) is .Some(r) {
+            if r.membership == "leave" || r.membership == "ban" || r.membership == "knock" {
+                continue
+            }
+            if r.kind == .Space {
+                for i in 0u64..r.child_rooms.len() {
+                    let cid = r.child_rooms[i]
+                    if !visited.contains(cid) {
+                        stack.push(cid.clone())
+                    }
+                }
+            } else {
+                unread += r.unread_count
+                highlights += r.highlight_count
+            }
+        }
+    }
+    (unread, highlights)
+}
+
+priv fn compute_dm_presence_map(s: AppState, directs: [matrix.types.RoomSummary]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for i in 0u64..directs.len() {
+        let rid = directs[i].room_id
+        let resolved = "offline"
+        if s.store.members.get_view_str(rid) is .Some(rmap) {
+            for m in rmap.values_view() {
+                if m.user_id != s.store.me_user_id {
+                    if !m.presence.is_empty() && m.presence != "offline" {
+                        resolved = m.presence.clone()
+                        break
+                    }
+                    if s.store.presence.get_view_str(m.user_id) is .Some(pe) {
+                        if !pe.presence.is_empty() {
+                            resolved = pe.presence.clone()
+                            break
+                        }
+                    }
+                    if !m.presence.is_empty() {
+                        resolved = m.presence.clone()
+                    }
+                    break
+                }
+            }
+        }
+        out.insert(rid.clone(), move resolved)
+    }
+    out
 }
 
 /// Scans `text` for any `mxc://...` URIs (e.g. inline custom emojis in `formatted_body`) and
@@ -1207,13 +1536,112 @@ priv fn collect_messages_mxc(msgs: [matrix.types.AggregatedMessage], mut out: Se
     }
 }
 
+/// Resolves the effective picker tab (reaction mode does not show stickers).
+pub fn effective_picker_tab(s: AppState) -> PickerTab {
+    let is_reaction = s.picker_target is .Reaction { .. }
+    if is_reaction && s.picker_tab == .Stickers { .All } else { s.picker_tab }
+}
+
+/// Refreshes the revision-keyed Emoji Picker slices in `s.cache` without per-frame pack cloning.
+pub fn AppState.refresh_picker_cache(mut s: AppState) {
+    let rev = s.store_revision
+    let rid = s.active_room_id
+    if !s.cache.picker_base_valid || s.cache.picker_base_rev != rev || s.cache.picker_base_room_id != rid {
+        s.cache.picker_pack_count = s.store.emotes.available_pack_count(rid)
+        s.cache.picker_total_custom_emotes = s.store.emotes.available_emote_count(rid, .Emoticon)
+        s.cache.picker_all_preview = collect_picker_all_custom(s.store.emotes, rid, "", PICKER_ALL_PREVIEW_CAP)
+        s.cache.picker_packs_preview = collect_picker_custom_packs(s.store.emotes, rid, "", false)
+        s.cache.picker_base_rev = rev
+        s.cache.picker_base_room_id = rid.clone()
+        s.cache.picker_base_valid = true
+        s.cache.picker_query_valid = false
+    }
+
+    if s.picker_open {
+        let eff_tab = effective_picker_tab(s)
+        let q = s.picker_query
+        if !s.cache.picker_query_valid
+            || s.cache.picker_query_rev != rev
+            || s.cache.picker_query_room_id != rid
+            || s.cache.picker_query_tab != eff_tab
+            || s.cache.picker_query_text != q
+        {
+            let has_q = !q.trim().is_empty()
+            s.cache.picker_query_all_custom = if eff_tab == .All && has_q {
+                collect_picker_all_custom(s.store.emotes, rid, q, PICKER_QUERY_CAP)
+            } else {
+                []
+            }
+            s.cache.picker_query_packs = if eff_tab == .RoomPacks && has_q {
+                collect_picker_custom_packs(s.store.emotes, rid, q, false)
+            } else if eff_tab == .MyPack {
+                collect_picker_custom_packs(s.store.emotes, rid, q, true)
+            } else {
+                []
+            }
+            s.cache.picker_query_stickers = if eff_tab == .Stickers {
+                collect_picker_stickers(s.store.emotes, rid, q, PICKER_QUERY_CAP)
+            } else {
+                []
+            }
+            s.cache.picker_query_rev = rev
+            s.cache.picker_query_room_id = rid.clone()
+            s.cache.picker_query_tab = eff_tab
+            s.cache.picker_query_text = q.clone()
+            s.cache.picker_query_valid = true
+
+            // Track exact visible MXCs in the open picker so off-screen GIFs never tick CPU/GPU.
+            let pvis: Set<str> = Set.new()
+            if (eff_tab == .All || eff_tab == .Recent) && !has_q {
+                s.emoji_usage.for_each { k, c =>
+                    if c > 0u64 && k.starts_with("mxc://") { let _ = pvis.insert(k.clone()) }
+                }
+            }
+            match eff_tab {
+                .All | .Recent => {
+                    let src = if has_q { s.cache.picker_query_all_custom.view_of() } else { s.cache.picker_all_preview.view_of() }
+                    for e in src { if !e.url.is_empty() { let _ = pvis.insert(e.url.clone()) } }
+                }
+                .RoomPacks => {
+                    let src = if has_q { s.cache.picker_query_packs.view_of() } else { s.cache.picker_packs_preview.view_of() }
+                    for (_, items) in src {
+                        for e in items { if !e.url.is_empty() { let _ = pvis.insert(e.url.clone()) } }
+                    }
+                }
+                .MyPack => {
+                    for (_, items) in s.cache.picker_query_packs.view_of() {
+                        for e in items { if !e.url.is_empty() { let _ = pvis.insert(e.url.clone()) } }
+                    }
+                }
+                .Stickers => {
+                    for e in s.cache.picker_query_stickers.view_of() {
+                        if !e.url.is_empty() { let _ = pvis.insert(e.url.clone()) }
+                    }
+                }
+                .Unicode => {}
+            }
+            s.cache.picker_visible_mxc = move pvis
+        }
+    }
+}
+
 /// Refreshes any stale slices of `s.cache` for the current `store_revision` and active selections.
 /// Calling this once before `draw()` eliminates redundant per-frame aggregation and 120Hz hover scans.
 pub fn AppState.refresh_derived_cache(mut s: AppState) {
     let rev = s.store_revision
-    if s.cache.all_sidebar_rev != rev {
-        s.cache.all_sidebar = s.store.organize_sidebar(.None)
+    if !s.cache.all_sidebar_valid || s.cache.all_sidebar_rev != rev {
+        let secs = s.store.organize_sidebar(.None)
+        let dm_p = compute_dm_presence_map(s, secs.directs.view_of())
+        let sp_u: Map<str, (u64, u64)> = Map.new()
+        for i in 0u64..secs.spaces.len() {
+            let sid = secs.spaces[i].room_id
+            sp_u.insert(sid.clone(), compute_space_unread_counts(s, sid))
+        }
+        s.cache.all_sidebar = move secs
+        s.cache.dm_presence = move dm_p
+        s.cache.space_unreads = move sp_u
         s.cache.all_sidebar_rev = rev
+        s.cache.all_sidebar_valid = true
     }
     if s.cache.space_sidebar_rev != rev || s.cache.space_sidebar_key != s.active_space_id {
         s.cache.space_sidebar = match s.active_space_id {
@@ -1239,7 +1667,8 @@ pub fn AppState.refresh_derived_cache(mut s: AppState) {
         let parent = ui.Id.root()
             .child("crimson-root")
             .child("workspace")
-            .child("timeline-pane")
+            .child("chat-pane")
+            .child("timeline-stage")
             .child("timeline-scroll")
         let row_ids: Set<u64> = Set.new()
         for i in 0u64..msgs.len() {
@@ -1247,20 +1676,35 @@ pub fn AppState.refresh_derived_cache(mut s: AppState) {
             let row_key = if !eid.is_empty() { "msg-${eid}" } else { "msg-ix-${i}" }
             let _ = row_ids.insert(parent.child(row_key).bits)
         }
-        // O(1) quick-react key lookup (stops cloning all 5,652 emotes on every draw frame).
+        let rcpts = if s.active_room_id.is_empty() {
+            Map.new()
+        } else {
+            build_receipts_by_event(s, s.active_room_id, msgs.view_of(), "")
+        }
+        // O(1) zero-clone first-emoticon lookup (never clones full pack registry).
         let qrk = "❤️"
         if !s.active_room_id.is_empty() {
-            let first = s.store.emotes.search(s.active_room_id, "", .Emoticon, 1u64)
-            if !first.is_empty() && !first[0u64].url.is_empty() {
-                qrk = first[0u64].url.clone()
+            s.store.emotes.for_each_priority_pack(s.active_room_id) { pack =>
+                for i in 0u64..pack.emotes.len() {
+                    let e = pack.emotes[i]
+                    if picker_emote_is_emoticon(e.usage) && !e.url.is_empty() {
+                        qrk = e.url.clone()
+                        return false
+                    }
+                }
+                true
             }
         }
         s.cache.active_timeline = move msgs
         s.cache.active_row_ids = move row_ids
+        s.cache.active_receipts_by_event = move rcpts
         s.cache.quick_react_key = move qrk
         s.cache.timeline_room_id = s.active_room_id.clone()
         s.cache.store_rev = rev
         s.cache.active_thread_key = ""
+        s.cache.active_thread_timeline = []
+        s.cache.active_thread_receipts_by_event = Map.new()
+        s.cache.search_valid = false
     }
 
     if tl_stale || s.cache.active_thread_key != want_thread_key {
@@ -1272,25 +1716,89 @@ pub fn AppState.refresh_derived_cache(mut s: AppState) {
         collect_messages_mxc(s.cache.active_timeline.view_of(), mut vis)
         if !want_thread_key.is_empty() {
             let tmsgs = s.store.thread_timeline(s.active_room_id, s.active_thread_root_id)
+            let trcpts = build_receipts_by_event(s, s.active_room_id, tmsgs.view_of(), s.active_thread_root_id)
             collect_messages_mxc(tmsgs.view_of(), mut vis)
+            s.cache.active_thread_timeline = move tmsgs
+            s.cache.active_thread_receipts_by_event = move trcpts
+        } else {
+            s.cache.active_thread_timeline = []
+            s.cache.active_thread_receipts_by_event = Map.new()
         }
         s.cache.active_mxc = move vis
         s.cache.active_thread_key = move want_thread_key
     }
+
+    if !s.active_room_id.is_empty() && (s.drawer_tab is .Members) {
+        if !s.cache.active_members_valid
+            || s.cache.active_members_rev != rev
+            || s.cache.active_members_room_id != s.active_room_id
+        {
+            s.cache.active_room_members = s.store.room_members(s.active_room_id)
+            s.cache.active_members_rev = rev
+            s.cache.active_members_room_id = s.active_room_id.clone()
+            s.cache.active_members_valid = true
+        }
+    }
+
+    if s.drawer_tab is .Search {
+        let sq = s.room_search_query
+        if !s.cache.search_valid
+            || s.cache.search_rev != rev
+            || s.cache.search_room_id != s.active_room_id
+            || s.cache.search_query != sq
+        {
+            let q_lower = std.text.ascii_lower_str(sq.trim())
+            let hits: Vec<matrix.types.AggregatedMessage> = []
+            let searchable: u64 = 0u64
+            let msgs = s.cache.active_timeline.view_of()
+            for i in 0u64..msgs.len() {
+                let m = msgs[i]
+                if m.redacted { continue }
+                searchable += 1u64
+                if !q_lower.is_empty() {
+                    if std.text.ascii_lower_str(m.event.body).contains(q_lower)
+                        || std.text.ascii_lower_str(m.sender_name).contains(q_lower)
+                        || std.text.ascii_lower_str(m.event.sender).contains(q_lower)
+                    {
+                        hits.push(m.clone())
+                    }
+                }
+            }
+            s.cache.search_total_searchable = searchable
+            s.cache.search_hits = move hits
+            s.cache.search_rev = rev
+            s.cache.search_room_id = s.active_room_id.clone()
+            s.cache.search_query = sq.clone()
+            s.cache.search_valid = true
+        }
+    }
+
+    s.refresh_picker_cache()
 }
 
-/// Returns true iff `mxc_url` may currently be visible on screen (active room/thread, lightbox,
-/// open emoji picker, Emoji Studio drawer, or own avatar) so off-screen GIFs never wake the CPU.
+/// Returns true iff `mxc_url` is actually visible on screen (active room/thread, lightbox,
+/// open emoji picker's active tab, Emoji Studio preview, autocomplete suggestions, or own avatar)
+/// so off-screen animated GIFs never wake the CPU.
 pub fn AppState.is_mxc_currently_visible(s: AppState, mxc_url: str) -> bool {
     if mxc_url.is_empty() || (s.screen is .Login) { return false }
-    if s.picker_open || (s.drawer_tab is .Emotes) || !s.shortcode_suggestions.is_empty() {
-        return true
-    }
     if s.modal is .Lightbox { mxc_url: lb_url, .. } && lb_url == mxc_url {
         return true
     }
     if s.my_avatar_url == mxc_url {
         return true
+    }
+    if !s.shortcode_suggestions.is_empty() {
+        for e in s.shortcode_suggestions {
+            if e.url == mxc_url { return true }
+        }
+    }
+    if s.picker_open && s.cache.picker_query_valid {
+        if s.cache.picker_visible_mxc.contains(mxc_url) { return true }
+    }
+    if (s.drawer_tab is .Emotes) && s.cache.picker_base_valid {
+        for (_, items) in s.cache.picker_packs_preview.view_of() {
+            for e in items { if e.url == mxc_url { return true } }
+        }
     }
     if s.cache.store_rev == s.store_revision && s.cache.timeline_room_id == s.active_room_id {
         return s.cache.active_mxc.contains(mxc_url)

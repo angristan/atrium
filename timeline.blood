@@ -1000,81 +1000,7 @@ pub fn build_receipts_by_event(
     visible_msgs: [matrix.types.AggregatedMessage],
     thread_scope: str = "",
 ) -> Map<str, Vec<str>> {
-    let by_event: Map<str, Vec<str>> = Map.new()
-    let .Some(rmap) = s.store.receipts.get_view_str(room_id) else { return by_event }
-
-    let visible_ids: Set<str> = Set.new()
-    for m in visible_msgs {
-        if !m.event.event_id.is_empty() {
-            let _ = visible_ids.insert(m.event.event_id.clone())
-        }
-    }
-
-    // Map each raw timeline event ID to the nearest visible message at or before it,
-    // so read receipts pointing at hidden events (reactions, edits, state) still display.
-    let nearest_visible: Map<str, str> = Map.new()
-    let event_pos: Map<str, u64> = Map.new()
-    if s.store.timelines.get_view_str(room_id) is .Some(raw_evs) {
-        let last_vis = ""
-        for i in 0u64..raw_evs.len() {
-            let eid = raw_evs[i].event_id
-            if eid.is_empty() { continue }
-            event_pos.insert(eid.clone(), i)
-            if visible_ids.contains(eid) {
-                last_vis = eid.clone()
-            }
-            if !last_vis.is_empty() {
-                nearest_visible.insert(eid.clone(), last_vis.clone())
-            }
-        }
-    }
-
-    let is_thread = !thread_scope.is_empty() && thread_scope != "main"
-    let best_per_user: Map<str, (u64, i64, str)> = Map.new()
-    for entry in rmap.values_view() {
-        if entry.event_id.is_empty() || entry.user_id.is_empty() { continue }
-        if entry.user_id == s.store.me_user_id { continue }
-        if entry.receipt_type == "m.read.private" { continue }
-
-        if is_thread {
-            let matches_thread = entry.thread_id == thread_scope
-                || (entry.thread_id.is_empty() && visible_ids.contains(entry.event_id))
-            if !matches_thread { continue }
-        } else {
-            if !entry.thread_id.is_empty() && entry.thread_id != "main" { continue }
-        }
-
-        let target_id = if visible_ids.contains(entry.event_id) {
-            entry.event_id.clone()
-        } else if nearest_visible.lookup(entry.event_id) is .Some(nv) {
-            nv.clone()
-        } else {
-            continue
-        }
-        let pos = event_pos.lookup(entry.event_id) ?? 0u64
-        let replace = match best_per_user.lookup(entry.user_id) {
-            .Some((prev_pos, prev_ts, _)) => pos > prev_pos || (pos == prev_pos && entry.ts >= prev_ts)
-            .None => true
-        }
-        if replace {
-            best_per_user.insert(entry.user_id.clone(), (pos, entry.ts, move target_id))
-        }
-    }
-
-    for uid in best_per_user.keys_view() {
-        let .Some((_, _, target_id)) = best_per_user.lookup(uid) else { continue }
-        if by_event.index_of_str_opt(target_id) is .Some(ix) {
-            by_event.with_value_mut(ix) { mut list =>
-                if !list.contains(uid) {
-                    list.push(uid.clone())
-                }
-            }
-        } else {
-            let list: Vec<str> = [uid.clone()]
-            by_event.insert(target_id.clone(), move list)
-        }
-    }
-    by_event
+    crimson.build_receipts_by_event(s, room_id, visible_msgs, thread_scope)
 }
 
 priv fn draw_message_scroll(
@@ -1092,13 +1018,15 @@ priv fn draw_message_scroll(
     mut v: ui.View<crimson.Msg>,
 ) {
     let scroll_st = v.style(ui.Style { bg: .Some(pal.bg_canvas), scroll_fade_top: 32u8 })
-    let msgs = if s.cache.store_rev == s.store_revision && s.cache.timeline_room_id == s.active_room_id {
-        s.cache.active_timeline.clone()
+    let cache_fresh = s.cache.store_rev == s.store_revision && s.cache.timeline_room_id == s.active_room_id
+    let fallback_msgs: Vec<matrix.types.AggregatedMessage> = if cache_fresh {
+        []
     } else {
         s.store.aggregated_timeline(s.active_room_id)
     }
-    let receipts_by_event: Map<str, Vec<str>> = if s.show_read_receipts {
-        build_receipts_by_event(s, s.active_room_id, msgs.view_of())
+    let msgs = if cache_fresh { s.cache.active_timeline.view_of() } else { fallback_msgs.view_of() }
+    let fallback_receipts: Map<str, Vec<str>> = if s.show_read_receipts && !cache_fresh {
+        build_receipts_by_event(s, s.active_room_id, msgs)
     } else {
         Map.new()
     }
@@ -1160,7 +1088,13 @@ priv fn draw_message_scroll(
                     last_shown_bucket = cur_bucket
                 }
 
-                let readers: Vec<str> = if receipts_by_event.get_view_str(msg.event.event_id) is .Some(rlist) {
+                let readers: Vec<str> = if !s.show_read_receipts {
+                    []
+                } else if cache_fresh {
+                    if s.cache.active_receipts_by_event.get_view_str(msg.event.event_id) is .Some(rlist) {
+                        rlist.to_owned()
+                    } else { [] }
+                } else if fallback_receipts.get_view_str(msg.event.event_id) is .Some(rlist) {
                     rlist.to_owned()
                 } else {
                     []
@@ -1329,6 +1263,49 @@ priv fn composer_target_state(s: crimson.AppState, event_id: str) -> u64 {
     }
 }
 
+priv fn mix_mxc_state(h: u64, s: crimson.AppState, mxc_url: str) -> u64 {
+    if mxc_url.is_empty() { return h }
+    let img = s.image_for(mxc_url)
+    let out = mix_u64(h, img.raw.to_u64())
+    out = mix_u64(out, if s.failed_mxc.contains(mxc_url) { 1u64 } else { 0u64 })
+    if s.gpu_image_dims.lookup(mxc_url) is .Some((w, dh)) {
+        out = mix_u64(out, (w.to_u64() << 16u64) | dh.to_u64())
+    }
+    out
+}
+
+priv fn mix_inline_mxc_states(h: u64, s: crimson.AppState, text: str) -> u64 {
+    if text.is_empty() || !text.contains("mxc://") { return h }
+    let out = h
+    let n = text.len()
+    let i: u64 = 0u64
+    while i + 6u64 <= n {
+        if text.byte(i) == 109u8
+            && text.byte(i + 1u64) == 120u8
+            && text.byte(i + 2u64) == 99u8
+            && text.byte(i + 3u64) == 58u8
+            && text.byte(i + 4u64) == 47u8
+            && text.byte(i + 5u64) == 47u8
+        {
+            let j = i + 6u64
+            while j < n {
+                let b = text.byte(j)
+                if b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 41u8 {
+                    break
+                }
+                j += 1u64
+            }
+            if j > i + 6u64 {
+                out = mix_mxc_state(out, s, text[i..j])
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
 priv fn compute_row_stamp(
     s: crimson.AppState,
     now: u64,
@@ -1336,7 +1313,7 @@ priv fn compute_row_stamp(
     grouped: bool,
     hovered: bool,
     target_state: u64,
-    reader_count: u64,
+    readers: [str],
 ) -> u64 {
     let h: u64 = 0xcbf29ce484222325u64
     h = mix_str(h, s.active_room_id)
@@ -1361,11 +1338,34 @@ priv fn compute_row_stamp(
     h = mix_u64(h, if hovered { 1u64 } else { 0u64 })
     h = mix_u64(h, target_state)
     h = mix_u64(h, s.revealed_spoilers.len())
-    h = mix_u64(h, s.gpu_images.len())
-    h = mix_u64(h, s.failed_mxc.len())
-    h = mix_u64(h, s.media_revision)
+    // Per-row media hashing: only invalidate this row when its own avatar, attachment,
+    // custom reactions, inline emotes, thread participant avatars, or reader avatars change.
+    h = mix_mxc_state(h, s, msg.sender_avatar)
+    h = mix_mxc_state(h, s, msg.event.media_url)
+    for r in msg.reactions {
+        if r.is_custom_mxc {
+            h = mix_mxc_state(h, s, r.key)
+        }
+    }
+    if !msg.event.formatted_body.is_empty() {
+        h = mix_inline_mxc_states(h, s, msg.event.formatted_body)
+    }
+    if msg.thread is .Some(th) {
+        let max_p = if th.participant_ids.len() > 3u64 { 3u64 } else { th.participant_ids.len() }
+        for pi in 0u64..max_p {
+            let (_, pav) = resolve_member_profile(s, msg.event.room_id, th.participant_ids[pi])
+            h = mix_mxc_state(h, s, pav)
+        }
+    }
     h = mix_u64(h, resolve_body_width(s, 0.0).to_u64())
-    h = mix_u64(h, reader_count)
+    h = mix_u64(h, readers.len())
+    if s.show_read_receipts && !readers.is_empty() {
+        let max_r = if readers.len() > 5u64 { 5u64 } else { readers.len() }
+        for ri in 0u64..max_r {
+            let (_, rav) = resolve_member_profile(s, msg.event.room_id, readers[ri])
+            h = mix_mxc_state(h, s, rav)
+        }
+    }
     h = mix_i64(h, s.local_tz_offset_secs)
 
     let rx_prefix = "${msg.event.event_id}|"
@@ -1525,7 +1525,7 @@ priv fn draw_message_row(
         let row_id = v.scope_id()
         let hovered = v.hover_within(row_id)
 
-        let row_stamp = compute_row_stamp(s, now, msg, grouped, hovered, target_state, readers.len())
+        let row_stamp = compute_row_stamp(s, now, msg, grouped, hovered, target_state, readers)
         let memo_key = "${row_key}-memo"
 
         // Memoized row content: scroll/idle frames skip HTML parsing & syntax lexing completely
@@ -3259,12 +3259,12 @@ priv fn top_quick_react_keys(s: crimson.AppState) -> Vec<str> {
     }
     let out: Vec<str> = []
     for (k, _) in scored {
-        if out.len() >= 3u64 { break }
+        if out.len() >= 2u64 { break }
         out.push(k.clone())
     }
-    let defaults: Vec<str> = ["👍", "🔥", "❤️"]
+    let defaults: Vec<str> = ["👍", "❤️"]
     for d in defaults {
-        if out.len() >= 3u64 { break }
+        if out.len() >= 2u64 { break }
         let dup = for existing in out { if crimson.reaction_keys_match(existing, d) { break true } } else { false }
         if !dup { out.push(d.clone()) }
     }
@@ -3286,21 +3286,21 @@ priv fn draw_hover_toolbar(
     let bar_st = v.style(ui.Style {
         bg: .Some(pal.bg_glass_strong)
         border: .Some(pal.border_strong)
-        border_w: if pal.is_dark { 0.75 } else { 1.0 }
-        radius: 10.0
+        border_w: if pal.is_dark { 0.5 } else { 1.0 }
+        radius: 8.0
         squircle: true
         overlay: true
         blocks_input: false
         frost: 0.90
         glass: .Surface
         glass_rim: .Some(crimson.theme.glass_rim(pal.is_dark))
-        shadow_blur: 16.0
-        shadow_dy: 4.0
-        shadow_alpha: if pal.is_dark { 0.38 } else { 0.16 }
+        shadow_blur: 12.0
+        shadow_dy: 3.0
+        shadow_alpha: if pal.is_dark { 0.32 } else { 0.14 }
     })
-    let btn_st = v.style(ui.Style { hover_bg: .Some(pal.bg_hover), pressed_bg: .Some(pal.bg_active), radius: 7.0, squircle: true })
-    let danger_st = v.style(ui.Style { hover_bg: .Some(pal.red_soft), pressed_bg: .Some(pal.red_soft), radius: 7.0, squircle: true })
-    let quick_emoji_st = crimson.theme.text_style(mut v, pal.ink_primary, 17.5, ui.FACE_REGULAR)
+    let btn_st = v.style(ui.Style { hover_bg: .Some(pal.bg_hover), pressed_bg: .Some(pal.bg_active), radius: 6.0, squircle: true })
+    let danger_st = v.style(ui.Style { hover_bg: .Some(pal.red_soft), pressed_bg: .Some(pal.red_soft), radius: 6.0, squircle: true })
+    let quick_emoji_st = crimson.theme.text_style(mut v, pal.ink_primary, 14.5, ui.FACE_REGULAR)
     let is_mine = msg.event.sender == s.store.me_user_id
     let reply_prev = crimson.theme.truncate_ellipsis(
         matrix.format.strip_markdown_preview(msg.event.body),
@@ -3308,11 +3308,11 @@ priv fn draw_hover_toolbar(
     )
     let quick_keys = top_quick_react_keys(s)
 
-    // Slack/Discord-sized floating action bar (38pt tall, 32x32pt hit targets, 16.5pt icons)
+    // Compact floating action bar (30pt tall, 26x26pt hit targets, 14.5pt icons)
     // anchored cleanly above the row's top-right edge without shifting row height.
     v.col("hover-bar-wrap", ui.Box {
         w: .Fill
-        h: .Fixed { pt: top_pad + 18.0 }
+        h: .Fixed { pt: top_pad + 14.0 }
         justify: .End
         align: .End
         pad: ui.Insets { left: 0.0, right: 16.0, top: top_pad, bottom: 0.0 }
@@ -3320,9 +3320,9 @@ priv fn draw_hover_toolbar(
         v.row("hover-bar", ui.Box {
             style: bar_st
             w: .Hug
-            h: .Fixed { pt: 38.0 }
-            pad: ui.Insets.xy(4.0, 3.0)
-            gap: 2.0
+            h: .Fixed { pt: 30.0 }
+            pad: ui.Insets.xy(3.0, 2.0)
+            gap: 1.0
             align: .Center
         }) { mut v =>
             for qi in 0u64..quick_keys.len() {
@@ -3330,8 +3330,8 @@ priv fn draw_hover_toolbar(
                 let is_mxc = qk.starts_with("mxc://")
                 v.row("hb-q-${qi}", ui.Box {
                     style: btn_st
-                    w: .Fixed { pt: 32.0 }
-                    h: .Fixed { pt: 32.0 }
+                    w: .Fixed { pt: 26.0 }
+                    h: .Fixed { pt: 26.0 }
                     align: .Center
                     justify: .Center
                 }) { mut v =>
@@ -3339,7 +3339,7 @@ priv fn draw_hover_toolbar(
                     if is_mxc {
                         let img = s.image_for(qk)
                         if !img.is_none() {
-                            v.image("qr-img", ui.Size { w: 20.0, h: 20.0 }, img)
+                            v.image("qr-img", ui.Size { w: 16.0, h: 16.0 }, img)
                         } else {
                             v.text("qr-t", "✨", quick_emoji_st)
                         }
@@ -3349,7 +3349,7 @@ priv fn draw_hover_toolbar(
                 }
                 v.describe_click_label("Quick react")
             }
-            v.row("hb-sep", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.row("hb-sep", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }) { mut v =>
                 crimson.theme.hairline_v(mut v, "hl", pal)
             }
             draw_toolbar_icon_btn(mut v, "hb-react", "face.smiling", btn_st, pal.ink_secondary, "Add reaction", crimson.Msg.OpenReactionPicker(msg.event.event_id.clone()))
@@ -3392,9 +3392,9 @@ priv fn draw_toolbar_icon_btn(
     a11y_label: str,
     move msg: crimson.Msg,
 ) {
-    v.row(key, ui.Box { style: st, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)
-        crimson.theme.sf_icon(mut v, "ico", symbol, 17.5, 16.0, tint, true)
+        crimson.theme.sf_icon(mut v, "ico", symbol, 14.5, 13.5, tint, true)
     }
     v.describe_click_label(a11y_label)
 }
