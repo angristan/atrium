@@ -128,10 +128,11 @@ priv struct WorkerState {
     pub next_sync_allowed_ns: u64 = 0u64
     pub store: matrix.store.MatrixStore = matrix.store.MatrixStore.new("")
     pub crypto: Option<matrix.crypto.CryptoMachine> = .None
-    pub repaired_server_keys: bool = false
+    pub identity_mismatch_warned: bool = false
     pub peer_keys: Map<str, Vec<PeerDevice>> = Map.new()
     pub shared_sessions: Map<str, Set<str>> = Map.new()
     pub unwedged_olm_peers: Set<str> = Set.new()
+    pub requested_room_keys: Set<str> = Set.new()
     pub deferred_media: Vec<crimson.WorkerCmd> = []
     pub deferred_media_head: u64 = 0u64
     /// Maps `"${room_id}|${target_event_id}|${norm_key}"` -> confirmed server reaction event ID
@@ -600,43 +601,62 @@ priv fn decode_seed_32(raw: str) -> Option<[u8; 32]> {
 }
 
 /// Loads persisted Ed25519 + Curve25519 identity seeds from `${db_path}.olmkey` when matching
-/// `(user_id, device_id)`, or generates and persists a fresh `OlmAccount`.
-priv fn load_or_create_olm_account(
+/// `(user_id, device_id)`.
+priv fn load_persisted_olm_account(
     user_id: str,
     device_id: str,
     db_path: str,
-) -> matrix.crypto.OlmAccount needs { std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+) -> Option<matrix.crypto.OlmAccount> needs { std.sys.Fs } {
     let key_path = if !db_path.is_empty() { "${db_path}.olmkey" } else { "" }
-    if !key_path.is_empty() {
-        let raw_opt: Option<str> = try std.sys.Fs.read_text(key_path)
-        if raw_opt is .Some(raw) {
-            if (try std.json.decode<PersistedOlmIdentity>(raw)) is .Ok(rec) {
-                if rec.user_id == user_id && rec.device_id == device_id {
-                    if decode_seed_32(rec.ed25519_seed) is .Some(ed_seed) {
-                        if decode_seed_32(rec.curve25519_seed) is .Some(cv_seed) {
-                            return matrix.crypto.OlmAccount.from_seeds(user_id, device_id, ed_seed, cv_seed)
-                        }
-                    }
-                }
-            }
-        }
-    }
+    if key_path.is_empty() { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(key_path)
+    let .Some(raw) = raw_opt else { return .None }
+    let .Ok(rec) = try std.json.decode<PersistedOlmIdentity>(raw) else { return .None }
+    if rec.user_id != user_id || rec.device_id != device_id { return .None }
+    let .Some(ed_seed) = decode_seed_32(rec.ed25519_seed) else { return .None }
+    let .Some(cv_seed) = decode_seed_32(rec.curve25519_seed) else { return .None }
+    .Some(matrix.crypto.OlmAccount.from_seeds(user_id, device_id, ed_seed, cv_seed))
+}
 
-    let acc = matrix.crypto.OlmAccount.create(user_id, device_id)?
-    if !key_path.is_empty() {
-        let rec = PersistedOlmIdentity {
-            user_id: user_id.clone()
-            device_id: device_id.clone()
-            ed25519_seed: std.enc.hex_32(acc.ed25519_seed)
-            curve25519_seed: std.enc.hex_32(acc.curve25519_secret)
-        }
-        let payload = std.bytes.of_str(std.json.encode(rec))
-        match try std.sys.Fs.write(key_path, payload) {
-            .Ok(_) => {}
-            .Err(_) => {}
-        }
+/// Persists Ed25519 + Curve25519 identity seeds to `${db_path}.olmkey`.
+priv fn persist_olm_identity(acc: matrix.crypto.OlmAccount, db_path: str) needs { std.sys.Fs } {
+    if db_path.is_empty() { return }
+    let key_path = "${db_path}.olmkey"
+    let rec = PersistedOlmIdentity {
+        user_id: acc.user_id.clone()
+        device_id: acc.device_id.clone()
+        ed25519_seed: std.enc.hex_32(acc.ed25519_seed)
+        curve25519_seed: std.enc.hex_32(acc.curve25519_secret)
     }
-    move acc
+    let payload = std.bytes.of_str(std.json.encode(rec))
+    match try std.sys.Fs.write(key_path, payload) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Queries `/_matrix/client/v3/keys/query` for `(sess.user_id, dev_id)` and returns the
+/// server's published `ed25519:${dev_id}` key, or `""` when no key is published yet.
+priv fn query_server_device_ed25519_http(
+    sess: matrix.types.Session,
+    dev_id: str,
+) -> str needs { http.Client } {
+    if sess.user_id.is_empty() || dev_id.is_empty() { return "" }
+    let qw = std.json.Writer.new()
+    qw.begin_object()
+    qw.key("device_keys")
+    qw.begin_object()
+    qw.key(sess.user_id)
+    qw.begin_array()
+    qw.end_array()
+    qw.end_object()
+    qw.end_object()
+    let (status, body) = match try matrix_post_json(sess, "/_matrix/client/v3/keys/query", qw.finish(), 8_000u64, 2u64 * 1024u64 * 1024u64) {
+        .Ok(v) => move v
+        .Err(_) => return ""
+    }
+    if status < 200u16 || status >= 300u16 { return "" }
+    crimson.recovery.extract_server_device_ed25519(body, sess.user_id, dev_id)
 }
 
 priv fn olm_state_path(db_path: str) -> str {
@@ -852,10 +872,11 @@ priv fn init_and_upload_crypto(
 ) -> (Option<matrix.crypto.CryptoMachine>, str, str, str) needs {
     http.Client, std.sys.Random, std.sys.Fs,
 } {
-    let dev_id = if sess.device_id.is_empty() { "CRIMSON_DEV" } else { sess.device_id.clone() }
+    let dev_id = if sess.device_id.is_empty() { "ATRIUM_DEV" } else { sess.device_id.clone() }
 
     // 1. Prefer full persisted Olm state (keeps published OTKs, fallback key, next_otk_id, and Olm sessions).
     let loaded_from_state = false
+    let created_fresh = false
     let crypto_opt: Option<matrix.crypto.CryptoMachine> = .None
     let state_path = olm_state_path(db_path)
     if !state_path.is_empty() {
@@ -871,13 +892,19 @@ priv fn init_and_upload_crypto(
     let crypto = match move crypto_opt {
         .Some(c) => move c
         .None => {
-            let acc = match try load_or_create_olm_account(sess.user_id, dev_id, db_path) {
-                .Ok(a) => move a
-                .Err(err) => {
-                    emit_event(ev_sink, wake_tx, .StatusToast {
-                        message: "E2EE identity init failed: ${err}", is_error: true,
-                    })
-                    return (.None, "", "", "")
+            let acc = match load_persisted_olm_account(sess.user_id, dev_id, db_path) {
+                .Some(a) => move a
+                .None => {
+                    created_fresh = true
+                    match try matrix.crypto.OlmAccount.create(sess.user_id, dev_id) {
+                        .Ok(a) => move a
+                        .Err(err) => {
+                            emit_event(ev_sink, wake_tx, .StatusToast {
+                                message: "E2EE identity init failed: ${err}", is_error: true,
+                            })
+                            return (.None, "", "", "")
+                        }
+                    }
                 }
             }
             // Start OTK IDs from a random high offset on fresh/migrated accounts so newly generated
@@ -890,33 +917,54 @@ priv fn init_and_upload_crypto(
         }
     }
 
-    // 2. Ensure enough local OTKs and a fallback key exist without replacing already-published keys.
-    if crypto.account.one_time_keys.len() < 20u64 {
-        let need = 32u64 - crypto.account.one_time_keys.len()
-        match try crypto.account.generate_one_time_keys(need) {
-            .Ok(_) => {}
-            .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
-                message: "E2EE one-time keygen failed: ${err}", is_error: true,
+    // Matrix E2EE invariant: never upload a newly generated identity keypair for a device_id
+    // that already has published device_keys on the homeserver. Overwriting an existing device's
+    // identity key poisons peer crypto stores and leaves orphaned OTKs on the server.
+    let ed_b64 = crypto.account.ed25519_key_b64()
+    let blocked_by_existing_server_key = false
+    if created_fresh {
+        let existing_server_ed = query_server_device_ed25519_http(sess, dev_id)
+        if !existing_server_ed.is_empty() && existing_server_ed != ed_b64 {
+            blocked_by_existing_server_key = true
+            emit_event(ev_sink, wake_tx, .StatusToast {
+                message: "Local E2EE key missing for device ${dev_id}. Sign out and sign in again for a clean device."
+                is_error: true
             })
-        }
-    }
-    if crypto.account.fallback_key_id.is_none() {
-        match try crypto.account.generate_fallback_key() {
-            .Ok(_) => {}
-            .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
-                message: "E2EE fallback keygen failed: ${err}", is_error: true,
-            })
+        } else {
+            persist_olm_identity(crypto.account, db_path)
         }
     }
 
-    let ed_b64 = crypto.account.ed25519_key_b64()
+    // 2. Ensure enough local OTKs and a fallback key exist without replacing already-published keys.
+    if !blocked_by_existing_server_key {
+        if crypto.account.one_time_keys.len() < 20u64 {
+            let need = 32u64 - crypto.account.one_time_keys.len()
+            match try crypto.account.generate_one_time_keys(need) {
+                .Ok(_) => {}
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
+                    message: "E2EE one-time keygen failed: ${err}", is_error: true,
+                })
+            }
+        }
+        if crypto.account.fallback_key_id.is_none() {
+            match try crypto.account.generate_fallback_key() {
+                .Ok(_) => {}
+                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
+                    message: "E2EE fallback keygen failed: ${err}", is_error: true,
+                })
+            }
+        }
+    }
+
     let fp = crimson.theme.format_fingerprint(ed_b64, 0u64)
     let curve_key = crypto.account.curve25519_key_b64()
     load_persisted_megolm_sessions(mut crypto, db_path)
 
-    let needs_upload = !loaded_from_state
+    let needs_upload = !blocked_by_existing_server_key && (
+        !loaded_from_state
         || crypto.account.unpublished_one_time_key_count() > 0u64
         || !crypto.account.fallback_key_published
+    )
     if needs_upload {
         if (try crypto.account.build_keys_upload_json()) is .Ok(payload_json) {
             let cfg = make_client_cfg(sess, 10_000u64)
@@ -925,7 +973,9 @@ priv fn init_and_upload_crypto(
             }
         }
     }
-    save_persisted_olm_state(crypto, db_path)
+    if !blocked_by_existing_server_key {
+        save_persisted_olm_state(crypto, db_path)
+    }
     (.Some(move crypto), move fp, move curve_key, move ed_b64)
 }
 
@@ -1301,42 +1351,15 @@ priv fn probe_device_verification_http(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client, std.sys.Fs } {
+) needs { http.Client } {
     let .Some(sess) = st.session.clone() else { return }
-    if query_own_cross_signing_probe_http(st, sess) is .Some(probe0) {
-        let probe = probe0
-        // If the server advertises an unverified device key that does not match our restored
-        // local identity (for instance after migrating key files), re-publish our local
-        // device keys, OTKs, and fallback key once and re-evaluate cross-signing trust.
-        if probe.server_key_mismatch && !st.repaired_server_keys {
-            st.repaired_server_keys = true
-            let uploaded = false
-            if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
-                let prev_pub = crypto.account.published_otk_ids.clone()
-                let prev_fb_pub = crypto.account.fallback_key_published
-                crypto.account.published_otk_ids.clear()
-                crypto.account.fallback_key_published = false
-                if (try crypto.account.build_keys_upload_json()) is .Ok(payload_json) {
-                    let cfg = make_client_cfg(sess, 10_000u64)
-                    if (try matrix.api.upload_keys(cfg, payload_json)).is_ok() {
-                        crypto.mark_keys_as_published()
-                        save_persisted_olm_state(crypto, st.db_path)
-                        uploaded = true
-                    } else {
-                        crypto.account.published_otk_ids = move prev_pub
-                        crypto.account.fallback_key_published = prev_fb_pub
-                    }
-                } else {
-                    crypto.account.published_otk_ids = move prev_pub
-                    crypto.account.fallback_key_published = prev_fb_pub
-                }
-                st.crypto = .Some(move crypto)
-            }
-            if uploaded {
-                if query_own_cross_signing_probe_http(st, sess) is .Some(reprobe) {
-                    probe = move reprobe
-                }
-            }
+    if query_own_cross_signing_probe_http(st, sess) is .Some(probe) {
+        if probe.server_key_mismatch && !st.identity_mismatch_warned {
+            st.identity_mismatch_warned = true
+            emit_event(ev_sink, wake_tx, .StatusToast {
+                message: "Device E2EE key mismatch with server. Sign out and sign in again for a clean device."
+                is_error: true
+            })
         }
         emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
             verified: probe.verified
@@ -1351,7 +1374,7 @@ priv fn probe_key_backup_http(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client, std.sys.Fs } {
+) needs { http.Client } {
     let .Some(sess) = st.session.clone() else { return }
     probe_device_verification_http(mut st, ev_sink, wake_tx)
     let ad = st.store.account_data.clone()
@@ -1684,13 +1707,46 @@ priv fn maybe_unwedge_olm_peer(
     st.crypto = .Some(move crypto)
 }
 
+/// Matrix spec §11.12.7: request missing Megolm room keys from our own other verified devices
+/// (`m.room_key_request`), deduplicated per `(room_id, session_id)` for the active session.
+priv fn maybe_request_missing_room_keys(
+    mut st: WorkerState,
+    sess: matrix.types.Session,
+    missing: Vec<(str, str, str)>,
+) needs { http.Client } {
+    if missing.is_empty() || sess.user_id.is_empty() || sess.device_id.is_empty() { return }
+    let cfg = make_client_cfg(sess, 8_000u64)
+    for (room_id, sender_key, session_id) in missing {
+        let dedup = "${room_id}|${session_id}"
+        if st.requested_room_keys.contains(dedup) { continue }
+        let _ = st.requested_room_keys.insert(dedup.clone())
+        let req_id = alloc_worker_txn(mut st, "rkreq")
+        let body = crimson.recovery.build_room_key_request_to_device_json(
+            crimson.recovery.RoomKeyRequestParams {
+                own_user_id: sess.user_id.clone()
+                own_device_id: sess.device_id.clone()
+                room_id: room_id.clone()
+                sender_key: sender_key.clone()
+                session_id: session_id.clone()
+                request_id: req_id.clone()
+            },
+        )
+        let txn_id = alloc_worker_txn(mut st, "rkreq_td")
+        match try matrix.api.send_to_device(cfg, "m.room_key_request", txn_id, body) {
+            .Ok(_) => {}
+            .Err(_) => { let _ = st.requested_room_keys.remove(dedup) }
+        }
+    }
+}
+
 priv fn process_sync_e2ee(
     mut st: WorkerState,
     sess: matrix.types.Session,
     move resp: matrix.types.SyncResponse,
+    is_initial: bool,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) -> (matrix.types.SyncResponse, u64, u64, bool) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+) -> (matrix.types.SyncResponse, u64, u64, bool) needs { http.Client, std.sys.Random, std.sys.Fs } {
     for u in resp.changed_device_lists { let _ = st.peer_keys.remove(u) }
     let left_users: Set<str> = Set.new()
     for u in resp.left_device_lists {
@@ -1756,12 +1812,28 @@ priv fn process_sync_e2ee(
         }
     }
     let got_new_keys = crypto.inbound_sessions.len() > prev_in
+    let missing_room_keys: Vec<(str, str, str)> = []
+    let missing_seen: Set<str> = Set.new()
     for i in 0u64..resp.joined_rooms.len() {
         let rid = resp.joined_rooms[i].room_id.clone()
         let evs = std.mem.replace(mut resp.joined_rooms[i].timeline_events, [])
         let dec_evs: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(evs.len())
         for ev in move evs {
-            dec_evs.push(decrypt_timeline_event(mut crypto, rid, move ev))
+            let dec_ev = decrypt_timeline_event(mut crypto, rid, move ev)
+            if !is_initial && dec_ev.is_encrypted && !dec_ev.decrypted_ok && missing_room_keys.len() < 5u64 {
+                if parse_megolm_envelope(dec_ev.raw_content) is .Some((sk, sid, _)) {
+                    if !sk.is_empty() && !sid.is_empty() {
+                        let tag = "${rid}|${sid}"
+                        if !missing_seen.contains(tag) && !st.requested_room_keys.contains(tag) {
+                            let _ = missing_seen.insert(move tag)
+                            // Register before sending so CVE-2022-39250 validation accepts the forwarded key.
+                            crypto.register_key_request(rid, sk, sid)
+                            missing_room_keys.push((rid.clone(), move sk, move sid))
+                        }
+                    }
+                }
+            }
+            dec_evs.push(move dec_ev)
         }
         resp.joined_rooms[i].timeline_events = move dec_evs
     }
@@ -1777,6 +1849,9 @@ priv fn process_sync_e2ee(
 
     for (sender_uid, sender_key) in failed_olm_peers {
         maybe_unwedge_olm_peer(mut st, sess, sender_uid, sender_key)
+    }
+    if !missing_room_keys.is_empty() {
+        maybe_request_missing_room_keys(mut st, sess, missing_room_keys)
     }
 
     if !resp.one_time_keys_count.is_empty() {
@@ -2389,6 +2464,8 @@ priv fn activate_session_http(
     st.peer_keys = Map.new()
     st.shared_sessions = Map.new()
     st.unwedged_olm_peers = Set.new()
+    st.requested_room_keys = Set.new()
+    st.identity_mismatch_warned = false
     st.sent_reaction_ids = Map.new()
     st.deferred_media.clear()
     st.deferred_media_head = 0u64
@@ -3754,9 +3831,11 @@ priv fn clear_worker_session_state(mut st: WorkerState) {
     st.next_sync_allowed_ns = 0u64
     st.store = matrix.store.MatrixStore.new("")
     st.crypto = .None
-    st.repaired_server_keys = false
+    st.identity_mismatch_warned = false
     st.peer_keys = Map.new()
     st.shared_sessions = Map.new()
+    st.unwedged_olm_peers = Set.new()
+    st.requested_room_keys = Set.new()
     st.loaded_member_rooms = Set.new()
     st.deferred_media.clear()
     st.deferred_media_head = 0u64
@@ -4059,7 +4138,7 @@ priv fn apply_sync_done_http(
                 return
             }
 
-            let (dec_resp, megolm_in, megolm_out, got_new_keys) = process_sync_e2ee(mut st, sess, move resp, ev_sink, wake_tx)
+            let (dec_resp, megolm_in, megolm_out, got_new_keys) = process_sync_e2ee(mut st, sess, move resp, is_initial, ev_sink, wake_tx)
             st.store.apply_sync(dec_resp)
             let redec_count: u64 = 0u64
             let redec_room_evs: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []
