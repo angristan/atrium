@@ -323,7 +323,43 @@ priv fn space_rail_scroll_id() -> ui.Id {
         .child("rail-spaces-scroll")
 }
 
-priv fn update_chat_pane_width(mut app: AppState, mut w: ui.Scene<Msg>) {
+/// Captures the screen-relative Y position of the best visible timeline message (preferring
+/// the currently opened thread root when visible) right before `chat_pane_width` changes so
+/// opening/closing the right drawer or resizing the window never scrolls the channel away.
+priv fn capture_timeline_resize_anchor(app: AppState, w: ui.Scene<Msg>) -> Option<(str, f32)> {
+    if !(app.screen is .Workspace) || app.active_room_id.is_empty() || app.timeline_stick_bottom {
+        return .None
+    }
+    let scroll_id = timeline_scroll_id()
+    let .Some(vp) = w.rect_of(scroll_id) else { return .None }
+
+    if !app.active_thread_root_id.is_empty() {
+        let th_row = scroll_id.child("msg-${app.active_thread_root_id}")
+        if w.rect_of(th_row) is .Some(r) {
+            if r.y + r.h >= vp.y && r.y <= vp.y + vp.h {
+                return .Some((app.active_thread_root_id.clone(), r.y - vp.y))
+            }
+        }
+    }
+
+    let msgs = if app.cache.store_rev == app.store_revision && app.cache.timeline_room_id == app.active_room_id {
+        app.cache.active_timeline
+    } else {
+        app.store.aggregated_timeline(app.active_room_id)
+    }
+    for i in 0u64..msgs.len() {
+        let eid = msgs[i].event.event_id
+        if eid.is_empty() { continue }
+        if w.rect_of(scroll_id.child("msg-${eid}")) is .Some(r) {
+            if r.y + r.h >= vp.y + 6.0 && r.y <= vp.y + vp.h {
+                return .Some((eid.clone(), r.y - vp.y))
+            }
+        }
+    }
+    .None
+}
+
+priv fn update_chat_pane_width(mut app: AppState, mut w: ui.Scene<Msg>) -> Option<(str, f32)> {
     let live_w = if app.active_resize is .Drawer { .. } {
         std.f32.clamp(app.drawer_target_w, 0.0, 620.0)
     } else {
@@ -332,7 +368,9 @@ priv fn update_chat_pane_width(mut app: AppState, mut w: ui.Scene<Msg>) {
     let sb_w = std.f32.clamp(app.sidebar_w, 200.0, 420.0)
     let avail = w.vp().w - 68.0 - sb_w - live_w
     let next_w = if avail > 240.0 { avail } else { 240.0 }
+    let anchor: Option<(str, f32)> = .None
     if std.f32.abs(app.chat_pane_width - next_w) > 0.5 {
+        anchor = capture_timeline_resize_anchor(app, w)
         app.chat_pane_width = next_w
         w.invalidate()
     }
@@ -342,6 +380,7 @@ priv fn update_chat_pane_width(mut app: AppState, mut w: ui.Scene<Msg>) {
         w.invalidate()
     }
     sync_picker_anchor(mut app, mut w)
+    move anchor
 }
 
 /// Anchors a newly opened `.Reaction` emoji picker near the clicked message / trigger pointer.
@@ -535,6 +574,7 @@ priv fn sync_timeline_scroll(
     mut last_scrolled_room: str,
     force_snap: bool,
     cur_kind: ui.engine.FrameKind,
+    resize_anchor: Option<(str, f32)> = .None,
 ) -> ui.engine.FrameKind needs { ui.WindowHost } {
     let scroll_id = timeline_scroll_id()
     let .Some(rng) = scroll_range_for(w, scroll_id.bits) else { return cur_kind }
@@ -617,17 +657,33 @@ priv fn sync_timeline_scroll(
         .None => {}
     }
 
-    // Keep the reader pinned to the bottom when content or dock height changes while already at the bottom.
+    // Keep the reader visually anchored when content or pane width changes (e.g. opening/closing
+    // the thread drawer or resizing the window).
     if !room_changed && std.f32.abs(max_scroll - prev_max) > 0.5 {
-        let was_at_bottom = prev_max <= 2.0 || (prev_max - cur_y) <= 4.0
+        let was_at_bottom = app.timeline_stick_bottom || prev_max <= 2.0 || (prev_max - cur_y) <= 36.0
         app.prev_timeline_max_scroll = max_scroll
         if was_at_bottom {
-            let delta = max_scroll - cur_y
+            let cur_pose = w.eph.scroll_at(scroll_id, w.now_ns)
+            let delta = max_scroll - cur_pose.x
             if std.f32.abs(delta) > 0.5 {
                 let _ = w.eph.scroll_by(scroll_id, delta, max_scroll, w.now_ns)
                 app.timeline_stick_bottom = true
                 w.invalidate()
                 return w.step_host_with(app, mut sh, draw)
+            }
+        } else if resize_anchor is .Some((anchor_eid, anchor_rel_y)) {
+            if w.rect_of(scroll_id) is .Some(vp_rect) {
+                if w.rect_of(scroll_id.child("msg-${anchor_eid}")) is .Some(row_rect) {
+                    let cur_pose = w.eph.scroll_at(scroll_id, w.now_ns)
+                    let drift = (row_rect.y - vp_rect.y) - anchor_rel_y
+                    let desired = std.f32.clamp(cur_pose.x + drift, 0.0, max_scroll)
+                    let delta = desired - cur_pose.x
+                    if std.f32.abs(delta) > 0.5 {
+                        let _ = w.eph.scroll_by(scroll_id, delta, max_scroll, w.now_ns)
+                        w.invalidate()
+                        return w.step_host_with(app, mut sh, draw)
+                    }
+                }
             }
         }
     } else {
@@ -1097,11 +1153,11 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             if (app.motion_pref is .Full) && !(app.screen is .Login) {
                 let _ = crimson.media.tick_animated_images(mut app, mut sh, tick_ns)
             }
-            update_chat_pane_width(mut app, mut w)
+            let shot_anchor = update_chat_pane_width(mut app, mut w)
             w.input_with(mut app, .Tick { now_ns: tick_ns }, draw, handle_msg)
             app.refresh_derived_cache()
             let kind = w.step_host_with(app, mut sh, draw)
-            kind = sync_timeline_scroll(mut app, mut w, mut sh, mut shot_room, true, kind)
+            kind = sync_timeline_scroll(mut app, mut w, mut sh, mut shot_room, true, kind, shot_anchor)
             if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, w.wants_frame()) }
             f += 1u64
         }
@@ -1307,7 +1363,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             }
 
             flush_worker_cmds(mut app, worker)
-            update_chat_pane_width(mut app, mut w)
+            let resize_anchor = update_chat_pane_width(mut app, mut w)
             let motion_active = crimson.theme.any_motion_active(app, post_ns)
             let typing_active = has_active_typing(app)
             let highlight_active = app.highlight_until_ns > post_ns
@@ -1337,7 +1393,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             }
             app.refresh_derived_cache()
             let kind = w.step_host_with(app, mut sh, draw)
-            kind = sync_timeline_scroll(mut app, mut w, mut sh, mut last_scrolled_room, !presented_first, kind)
+            kind = sync_timeline_scroll(mut app, mut w, mut sh, mut last_scrolled_room, !presented_first, kind, resize_anchor)
             flush_worker_cmds(mut app, worker)
             kind = apply_pending_focus(mut app, mut w, mut sh, kind)
 

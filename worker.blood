@@ -25,6 +25,7 @@ priv struct MediaDownloadJob {
     pub height: u32
     pub encrypted_file: Option<matrix.types.EncryptedFile> = .None
     pub for_lightbox: bool = false
+    pub cache_only: bool = false
 }
 
 /// Work item executed by the parallel `crimson-media` and `crimson-lightbox` worker threads.
@@ -2760,7 +2761,8 @@ priv fn handle_cmd_http(
             emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move merged_page })
         }
 
-        .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } => {
+        .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only } => {
+            if cache_only { return }
             let .Some(sess) = st.session.clone() else { return }
             let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
                 emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
@@ -3467,8 +3469,8 @@ priv fn handle_single_input(
     match move item {
         .Cmd(cmd) => {
             match move cmd {
-                .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } => {
-                    st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox })
+                .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only } => {
+                    st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only })
                 }
                 other => {
                     dispatch_cmd(mut st, ev_sink, wake_tx, move other)
@@ -3504,8 +3506,8 @@ priv fn drain_priority_inputs(
         match move item {
             .Cmd(cmd) => {
                 match move cmd {
-                    .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } => {
-                        st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox })
+                    .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only } => {
+                        st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only })
                     }
                     other => urgent.push(move other)
                 }
@@ -3648,6 +3650,32 @@ priv fn run_media_job_http(
         crimson.media.MAX_GPU_IMAGE_DIM
     }
     let cache_path = media_cache_file_path(job.cache_dir, mxc_url, is_enc, job.is_thumbnail, w, h)
+
+    // 0. Background cache-warming fast path: skip completely if already on disk; never decode/upload to GPU.
+    if job.cache_only {
+        if cache_path.is_empty() { return }
+        if ((try std.sys.Fs.exists(cache_path)).ok() ?? false) { return }
+        let cfg = make_client_cfg(job.sess, 10_000u64)
+        let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_enc || !job.is_thumbnail {
+            try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
+        } else {
+            let t = try matrix.api.download_thumbnail(cfg, mxc.server, mxc.media_id, w, h, "scale")
+            if t is .Ok(bytes) { .Ok(move bytes) } else { try matrix.api.download_media(cfg, mxc.server, mxc.media_id) }
+        }
+        if move dl_res is .Ok(raw) {
+            if !raw.is_empty() {
+                match try std.sys.Fs.make_dir_all(job.cache_dir) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+                match try std.sys.Fs.write_atomic(cache_path, raw.view_of()) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+        }
+        return
+    }
 
     // 1. Fast path: local disk cache hit (raw media for public files, ciphertext-only for E2EE).
     if !cache_path.is_empty() {
@@ -3818,7 +3846,7 @@ priv fn dispatch_deferred_media_to_pool(
     st.deferred_media_head = 0u64
     let n = media_sinks.len()
     for cmd in move jobs {
-        if move cmd is .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } {
+        if move cmd is .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only } {
             let job = MediaDownloadJob {
                 sess: sess.clone()
                 allow_local_http: st.allow_local_http
@@ -3829,6 +3857,7 @@ priv fn dispatch_deferred_media_to_pool(
                 height: height
                 encrypted_file: move encrypted_file
                 for_lightbox: for_lightbox
+                cache_only: cache_only
             }
             let slot = media_rr % n
             media_rr += 1u64

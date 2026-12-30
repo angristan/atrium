@@ -54,7 +54,38 @@ fn user_prefs_from_state(s: AppState) -> UserPrefs {
         sidebar_width: s.sidebar_w
         drawer_width: s.drawer_target_w
         unlock_banner_dismissed: s.unlock_banner_dismissed
+        emoji_usage: export_top_emoji_usage(s, 64u64)
     }
+}
+
+priv fn export_top_emoji_usage(s: AppState, limit: u64) -> Vec<EmojiFreqEntry> {
+    let entries: Vec<EmojiFreqEntry> = []
+    s.emoji_usage.for_each { k, c =>
+        if !k.is_empty() && c > 0u64 {
+            entries.push(EmojiFreqEntry { key: k.clone(), count: c })
+        }
+    }
+    entries.sort_by { a, b =>
+        if a.count > b.count { .Less }
+        else if a.count < b.count { .Greater }
+        else { std.text.cmp(a.key, b.key) }
+    }
+    if entries.len() > limit {
+        let trimmed: Vec<EmojiFreqEntry> = []
+        for i in 0u64..limit { trimmed.push(entries[i].clone()) }
+        return trimmed
+    }
+    entries
+}
+
+/// Records one usage of a Unicode glyph or custom emote `mxc://` URL for the Most Used picker
+/// section and quick-react hover strip.
+fn record_emoji_usage(mut s: AppState, key: str) {
+    let trimmed = key.trim()
+    if trimmed.is_empty() { return }
+    let prev = s.emoji_usage.lookup(trimmed) ?? 0u64
+    s.emoji_usage.insert(trimmed.clone(), prev + 1u64)
+    s.prefs_dirty = true
 }
 
 /// Applies loaded `UserPrefs` onto `AppState`.
@@ -83,6 +114,12 @@ fn apply_user_prefs(mut s: AppState, prefs: UserPrefs) {
         s.drawer_target_w = prefs.drawer_width
     }
     s.unlock_banner_dismissed = prefs.unlock_banner_dismissed
+    s.emoji_usage = Map.new()
+    for e in prefs.emoji_usage {
+        if !e.key.is_empty() && e.count > 0u64 {
+            s.emoji_usage.insert(e.key.clone(), e.count)
+        }
+    }
 }
 
 priv fn own_display_name(s: AppState) -> str {
@@ -614,6 +651,8 @@ fn queue_unseen_media_downloads(mut s: AppState) {
         }
     }
     if s.picker_open {
+        // When the picker is actively open, prioritize up to 64 visible/matching GPU emotes
+        // without queueing background cache-only jobs ahead of them.
         let usage: matrix.types.EmoteUsage = if s.picker_tab == .Stickers { .Sticker } else { .Emoticon }
         for e in s.store.emotes.search(s.active_room_id, s.picker_query, usage, 64u64) {
             let dim = if e.usage == .Sticker { 256u32 } else { 128u32 }
@@ -623,6 +662,45 @@ fn queue_unseen_media_downloads(mut s: AppState) {
         for e in s.store.emotes.search(s.active_room_id, "", .Both, 64u64) {
             let dim = if e.usage == .Sticker { 256u32 } else { 128u32 }
             request_mxc_if_unseen(mut s, e.url, false, dim, dim)
+        }
+    } else {
+        // Background preload while chatting:
+        // Tier 1: keep up to 32 top custom emotes (Most Used + My Pack + Room) decoded in GPU
+        //         memory so opening the picker shows custom artwork on frame 1.
+        // Tier 2: quietly warm remaining pack emotes onto local disk (`cache_only: true`, 0 VRAM)
+        //         so browsing or searching any pack hits SSD in <2ms.
+        let gpu_preloaded: u64 = 0u64
+        let top_used = export_top_emoji_usage(s, 24u64)
+        for u in top_used {
+            if u.key.starts_with("mxc://") && gpu_preloaded < 16u64 {
+                request_mxc_if_unseen(mut s, u.key, false, 128u32, 128u32)
+                gpu_preloaded += 1u64
+            }
+        }
+        let avail_packs = s.store.emotes.available_packs(s.active_room_id)
+        for pack in avail_packs {
+            for e in pack.emotes {
+                if e.usage == .Sticker || !e.url.starts_with("mxc://") { continue }
+                if gpu_preloaded < 32u64 {
+                    request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
+                    gpu_preloaded += 1u64
+                } else if !s.preloaded_emote_disk_mxc.contains(e.url)
+                    && !s.gpu_images.contains(e.url)
+                    && !s.requested_mxc.contains(e.url)
+                    && s.preloaded_emote_disk_mxc.len() < 300u64
+                {
+                    let _ = s.preloaded_emote_disk_mxc.insert(e.url.clone())
+                    s.pending_worker_cmds.push(.DownloadMedia {
+                        mxc_url: e.url.clone()
+                        is_thumbnail: false
+                        width: 128u32
+                        height: 128u32
+                        encrypted_file: .None
+                        for_lightbox: false
+                        cache_only: true
+                    })
+                }
+            }
         }
     }
     let active_timeline = s.store.aggregated_timeline(s.active_room_id)
@@ -1272,6 +1350,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     }
                     append_local_event(mut s, rid, move red)
                 } else {
+                    record_emoji_usage(mut s, key)
                     let react_ev = matrix.types.TimelineEvent {
                         event_id: "$$react_${txn_id}"
                         room_id: rid.clone()
@@ -1575,6 +1654,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .InsertComposerEmote(emote) => {
             s.store.emotes.record_recent(emote.shortcode)
+            if !emote.url.is_empty() { record_emoji_usage(mut s, emote.url) }
             bump_store_rev(mut s)
             if !s.draft.is_empty() && !s.draft.ends_with(" ") { s.draft.push(" ") }
             s.draft.push(":${emote.shortcode}: ")
@@ -1621,6 +1701,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.picker_selected_ix = 0u64
             if s.picker_open { queue_unseen_media_downloads(mut s) }
         }
+        .SetPickerUnicodeCategory(cat) => {
+            s.picker_unicode_cat = cat
+            s.picker_selected_ix = 0u64
+        }
         .SetPickerQuery(q) => {
             s.picker_query = move q
             s.picker_selected_ix = 0u64
@@ -1656,10 +1740,12 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             crimson.theme.trigger_picker(mut s, false, now)
             match move target {
                 .Composer => {
+                    record_emoji_usage(mut s, emoji)
                     s.draft.push(emoji)
                     refresh_shortcode_autocomplete(mut s)
                 }
                 .ThreadComposer => {
+                    record_emoji_usage(mut s, emoji)
                     s.thread_draft.push(emoji)
                     save_active_thread_draft(mut s)
                     s.pending_focus = .ThreadComposer
@@ -1680,11 +1766,13 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             crimson.theme.trigger_picker(mut s, false, now)
             match move target {
                 .Composer => {
+                    if !emote.url.is_empty() { record_emoji_usage(mut s, emote.url) }
                     if !s.draft.is_empty() && !s.draft.ends_with(" ") { s.draft.push(" ") }
                     s.draft.push(":${emote.shortcode}: ")
                     refresh_shortcode_autocomplete(mut s)
                 }
                 .ThreadComposer => {
+                    if !emote.url.is_empty() { record_emoji_usage(mut s, emote.url) }
                     if !s.thread_draft.is_empty() && !s.thread_draft.ends_with(" ") { s.thread_draft.push(" ") }
                     s.thread_draft.push(":${emote.shortcode}: ")
                     save_active_thread_draft(mut s)
