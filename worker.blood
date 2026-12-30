@@ -128,6 +128,7 @@ priv struct WorkerState {
     pub next_sync_allowed_ns: u64 = 0u64
     pub store: matrix.store.MatrixStore = matrix.store.MatrixStore.new("")
     pub crypto: Option<matrix.crypto.CryptoMachine> = .None
+    pub repaired_server_keys: bool = false
     pub peer_keys: Map<str, Vec<PeerDevice>> = Map.new()
     pub shared_sessions: Map<str, Set<str>> = Map.new()
     pub unwedged_olm_peers: Set<str> = Set.new()
@@ -1297,12 +1298,46 @@ priv fn query_own_cross_signing_probe_http(
 }
 
 priv fn probe_device_verification_http(
-    st: WorkerState,
+    mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client } {
+) needs { http.Client, std.sys.Fs } {
     let .Some(sess) = st.session.clone() else { return }
-    if query_own_cross_signing_probe_http(st, sess) is .Some(probe) {
+    if query_own_cross_signing_probe_http(st, sess) is .Some(probe0) {
+        let probe = probe0
+        // If the server advertises an unverified device key that does not match our restored
+        // local identity (for instance after migrating key files), re-publish our local
+        // device keys, OTKs, and fallback key once and re-evaluate cross-signing trust.
+        if probe.server_key_mismatch && !st.repaired_server_keys {
+            st.repaired_server_keys = true
+            let uploaded = false
+            if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
+                let prev_pub = crypto.account.published_otk_ids.clone()
+                let prev_fb_pub = crypto.account.fallback_key_published
+                crypto.account.published_otk_ids.clear()
+                crypto.account.fallback_key_published = false
+                if (try crypto.account.build_keys_upload_json()) is .Ok(payload_json) {
+                    let cfg = make_client_cfg(sess, 10_000u64)
+                    if (try matrix.api.upload_keys(cfg, payload_json)).is_ok() {
+                        crypto.mark_keys_as_published()
+                        save_persisted_olm_state(crypto, st.db_path)
+                        uploaded = true
+                    } else {
+                        crypto.account.published_otk_ids = move prev_pub
+                        crypto.account.fallback_key_published = prev_fb_pub
+                    }
+                } else {
+                    crypto.account.published_otk_ids = move prev_pub
+                    crypto.account.fallback_key_published = prev_fb_pub
+                }
+                st.crypto = .Some(move crypto)
+            }
+            if uploaded {
+                if query_own_cross_signing_probe_http(st, sess) is .Some(reprobe) {
+                    probe = move reprobe
+                }
+            }
+        }
         emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
             verified: probe.verified
             has_cross_signing: probe.has_cross_signing
@@ -1313,12 +1348,12 @@ priv fn probe_device_verification_http(
 
 /// Probes `GET /_matrix/client/v3/room_keys/version` and device cross-signing status.
 priv fn probe_key_backup_http(
-    st: WorkerState,
+    mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client } {
+) needs { http.Client, std.sys.Fs } {
     let .Some(sess) = st.session.clone() else { return }
-    probe_device_verification_http(st, ev_sink, wake_tx)
+    probe_device_verification_http(mut st, ev_sink, wake_tx)
     let ad = st.store.account_data.clone()
     ensure_ssss_account_data(sess, mut ad)
     let has_ssss = ad.lookup("m.megolm_backup.v1").is_some()
@@ -3192,7 +3227,7 @@ priv fn handle_cmd_http(
 
         .ProbeKeyBackup { session_gen } => {
             if session_gen != st.active_session_gen { return }
-            probe_key_backup_http(st, ev_sink, wake_tx)
+            probe_key_backup_http(mut st, ev_sink, wake_tx)
         }
 
         .LoadRoomMembers { room_id, session_gen } => {
@@ -3719,6 +3754,7 @@ priv fn clear_worker_session_state(mut st: WorkerState) {
     st.next_sync_allowed_ns = 0u64
     st.store = matrix.store.MatrixStore.new("")
     st.crypto = .None
+    st.repaired_server_keys = false
     st.peer_keys = Map.new()
     st.shared_sessions = Map.new()
     st.loaded_member_rooms = Set.new()
@@ -4062,7 +4098,7 @@ priv fn apply_sync_done_http(
                 })
             }
             if is_initial {
-                probe_key_backup_http(st, ev_sink, wake_tx)
+                probe_key_backup_http(mut st, ev_sink, wake_tx)
             }
         }
         .Err { message, retry_after_ms } => {
