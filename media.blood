@@ -14,9 +14,12 @@ pub const MAX_GIF_IMAGE_DIM: u32 = 256u32
 pub const MAX_LIGHTBOX_GIF_DIM: u32 = 512u32
 
 /// Maximum number of live inline GPU textures retained before LRU eviction frees the oldest
-/// off-screen textures. Kept at 240 (16 below Blood's 256-slot Metal image table) so the
-/// full-resolution Lightbox texture and in-flight replacements always have a guaranteed free slot.
-pub const MAX_GPU_TEXTURES: u64 = 240u64
+/// off-screen textures. Kept at 236 (20 below Blood's 256-slot Metal image table) so the
+/// 6-entry full-resolution Lightbox GPU cache and in-flight replacements always have free slots.
+pub const MAX_GPU_TEXTURES: u64 = 236u64
+
+/// Maximum number of decoded full-resolution Lightbox GPU textures kept in the L1 LRU cache.
+pub const MAX_LIGHTBOX_CACHE: u64 = 6u64
 
 /// Maximum number of multi-frame animated GIFs kept in CPU frame memory simultaneously.
 pub const MAX_ANIMATED_IMAGES: u64 = 32u64
@@ -347,8 +350,9 @@ priv fn touch_lru(mut s: crimson.AppState, mxc_url: str) {
     }
 }
 
-/// Hard ceiling below Blood's 256-slot Metal image table so an upload can never fail from slot exhaustion.
-const METAL_SAFE_TEXTURE_CAP: u64 = 250u64
+/// Hard ceiling below Blood's 256-slot Metal image table (244 + 6 Lightbox slots = 250 < 256)
+/// so an upload can never fail from slot exhaustion.
+const METAL_SAFE_TEXTURE_CAP: u64 = 244u64
 
 /// Evicts oldest GPU textures down to `target_cap` (off-screen first, then oldest non-self fallback
 /// if every cached texture is currently visible) so `sh.upload_image` always has a free Metal slot.
@@ -469,7 +473,7 @@ pub fn flush_pending_uploads(mut s: crimson.AppState, mut sh: ui.Window) needs {
         }
 
         if for_lightbox {
-            // Only upload into the single-slot full-res Lightbox texture if this image is still open.
+            // Only upload into the full-res Lightbox LRU cache if this image is still open.
             let still_open = match s.modal {
                 .Lightbox { mxc_url: lb_url, .. } => lb_url == mxc_url
                 _ => false
@@ -477,13 +481,33 @@ pub fn flush_pending_uploads(mut s: crimson.AppState, mut sh: ui.Window) needs {
             if !still_open {
                 continue
             }
-            // Free any previous Lightbox texture and guarantee a free slot in Metal's 256-slot table
-            // BEFORE uploading so full-res Lightbox textures never fail when the LRU cache is full.
-            if std.mem.replace(mut s.lightbox_image, .None) is .Some(old_lb) {
-                if !old_lb.image_id.is_none() {
-                    sh.release_image(old_lb.image_id)
+            // Drop any stale entry for the same URL and enforce the 6-slot Lightbox LRU cap BEFORE
+            // uploading so Metal's 256-slot table always has a guaranteed free slot.
+            let old_cache = std.mem.take(mut s.lightbox_cache)
+            let filtered: Vec<crimson.LightboxImage> = Vec.with_capacity(MAX_LIGHTBOX_CACHE)
+            for entry in move old_cache {
+                if entry.mxc_url == mxc_url {
+                    if !entry.image_id.is_none() { sh.release_image(entry.image_id) }
+                } else {
+                    filtered.push(move entry)
                 }
             }
+            let drop_n = if filtered.len() >= MAX_LIGHTBOX_CACHE {
+                filtered.len() - (MAX_LIGHTBOX_CACHE - 1u64)
+            } else {
+                0u64
+            }
+            let next_cache: Vec<crimson.LightboxImage> = Vec.with_capacity(MAX_LIGHTBOX_CACHE)
+            let fi: u64 = 0u64
+            for entry in move filtered {
+                if fi < drop_n {
+                    if !entry.image_id.is_none() { sh.release_image(entry.image_id) }
+                } else {
+                    next_cache.push(move entry)
+                }
+                fi += 1u64
+            }
+            s.lightbox_cache = move next_cache
             if s.gpu_images.len() >= METAL_SAFE_TEXTURE_CAP {
                 evict_gpu_textures_to(mut s, mut sh, METAL_SAFE_TEXTURE_CAP - 1u64, true)
             }
@@ -498,7 +522,7 @@ pub fn flush_pending_uploads(mut s: crimson.AppState, mut sh: ui.Window) needs {
             if s.lightbox_full_requested == mxc_url {
                 s.lightbox_full_requested = ""
             }
-            s.lightbox_image = .Some(crimson.LightboxImage {
+            s.lightbox_cache.push(crimson.LightboxImage {
                 mxc_url: move mxc_url
                 image_id: img_id
                 width: width
@@ -625,28 +649,10 @@ pub fn tick_animated_images(
     swapped
 }
 
-/// Releases the dedicated full-resolution Lightbox GPU texture as soon as the Lightbox closes
-/// or switches to a different image, keeping idle VRAM flat.
-pub fn release_lightbox_image_if_closed(mut s: crimson.AppState, mut sh: ui.Window) needs { ui.WindowHost } {
-    let keep = match s.lightbox_image {
-        .Some(lb) => match s.modal {
-            .Lightbox { mxc_url, .. } => mxc_url == lb.mxc_url
-            _ => false
-        }
-        .None => true
-    }
-    if !keep {
-        if std.mem.replace(mut s.lightbox_image, .None) is .Some(old_lb) {
-            if !old_lb.image_id.is_none() {
-                sh.release_image(old_lb.image_id)
-            }
-        }
-    }
-}
-
-/// Releases every GPU texture currently tracked in `s.gpu_images` and clears all media caches.
+/// Releases every GPU texture currently tracked in `s.gpu_images` and `s.lightbox_cache`,
+/// and clears all media caches.
 pub fn release_all_images(mut s: crimson.AppState, mut sh: ui.Window) needs { ui.WindowHost } {
-    if std.mem.replace(mut s.lightbox_image, .None) is .Some(old_lb) {
+    for old_lb in std.mem.take(mut s.lightbox_cache) {
         if !old_lb.image_id.is_none() {
             sh.release_image(old_lb.image_id)
         }

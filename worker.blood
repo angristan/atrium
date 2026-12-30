@@ -3275,13 +3275,21 @@ priv fn media_cache_dir_for_db(db_path: str) -> str {
 priv fn media_cache_file_path(
     cache_dir: str,
     mxc_url: str,
+    is_enc: bool,
     is_thumbnail: bool,
     w: u32,
     h: u32,
 ) -> str {
     if cache_dir.is_empty() { return "" }
-    let tag = if is_thumbnail { "t" } else { "f" }
-    let key_str = "${mxc_url}|${tag}|${w}x${h}"
+    // Encrypted attachments cache only raw ciphertext (`e`), never plaintext.
+    // Unthumbnailed raw downloads share one resolution-independent key (`f`) across inline & Lightbox.
+    let key_str = if is_enc {
+        "${mxc_url}|e"
+    } else if !is_thumbnail {
+        "${mxc_url}|f"
+    } else {
+        "${mxc_url}|t|${w}x${h}"
+    }
     let kb = std.bytes.of_str(key_str)
     let digest = std.crypto.sha256(kb.view_of())
     let hex = std.enc.hex_32(digest)
@@ -3311,20 +3319,22 @@ priv fn run_media_job_http(
     } else {
         crimson.media.MAX_GPU_IMAGE_DIM
     }
-    let cache_path = if !is_enc {
-        media_cache_file_path(job.cache_dir, mxc_url, job.is_thumbnail, w, h)
-    } else {
-        ""
-    }
+    let cache_path = media_cache_file_path(job.cache_dir, mxc_url, is_enc, job.is_thumbnail, w, h)
 
-    // 1. Fast path: local disk cache hit for unencrypted avatars/emotes/public media.
+    // 1. Fast path: local disk cache hit (raw media for public files, ciphertext-only for E2EE).
     if !cache_path.is_empty() {
         if (try std.sys.Fs.read(cache_path)) is .Ok(cached_bytes) {
             if !cached_bytes.is_empty() {
-                if crimson.media.decode_media_bytes_bounded(mxc_url, cached_bytes.view_of(), decode_cap) is .Some(asset) {
-                    asset.for_lightbox = job.for_lightbox
-                    emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
-                    return
+                let plain_res: Result<Vec<u8>, matrix.types.MatrixError> = match job.encrypted_file {
+                    .Some(ef) => try matrix.crypto.decrypt_attachment(cached_bytes.view_of(), ef)
+                    .None => .Ok(move cached_bytes)
+                }
+                if move plain_res is .Ok(plain) {
+                    if crimson.media.decode_media_bytes_bounded(mxc_url, plain.view_of(), decode_cap) is .Some(asset) {
+                        asset.for_lightbox = job.for_lightbox
+                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
+                        return
+                    }
                 }
             }
         }
@@ -3343,16 +3353,18 @@ priv fn run_media_job_http(
         .Ok(raw) => {
             let plain_res: Result<Vec<u8>, matrix.types.MatrixError> = match job.encrypted_file {
                 .Some(ef) => try matrix.crypto.decrypt_attachment(raw.view_of(), ef)
-                .None => .Ok(move raw)
+                .None => .Ok(raw.clone())
             }
             match move plain_res {
                 .Ok(plain) => {
-                    if !cache_path.is_empty() && !plain.is_empty() {
+                    // Persist `raw` (ciphertext for E2EE, original bytes for public media) after
+                    // decrypt/integrity check succeeds so repeat opens skip network completely.
+                    if !cache_path.is_empty() && !raw.is_empty() {
                         match try std.sys.Fs.make_dir_all(job.cache_dir) {
                             .Ok(_) => {}
                             .Err(_) => {}
                         }
-                        match try std.sys.Fs.write_atomic(cache_path, plain.view_of()) {
+                        match try std.sys.Fs.write_atomic(cache_path, raw.view_of()) {
                             .Ok(_) => {}
                             .Err(_) => {}
                         }
