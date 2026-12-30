@@ -13,8 +13,10 @@ pub const MAX_GIF_IMAGE_DIM: u32 = 256u32
 /// Maximum dimension kept for an animated GIF opened in the Lightbox.
 pub const MAX_LIGHTBOX_GIF_DIM: u32 = 512u32
 
-/// Maximum number of live GPU textures retained before LRU eviction frees the oldest off-screen textures.
-pub const MAX_GPU_TEXTURES: u64 = 256u64
+/// Maximum number of live inline GPU textures retained before LRU eviction frees the oldest
+/// off-screen textures. Kept at 240 (16 below Blood's 256-slot Metal image table) so the
+/// full-resolution Lightbox texture and in-flight replacements always have a guaranteed free slot.
+pub const MAX_GPU_TEXTURES: u64 = 240u64
 
 /// Maximum number of multi-frame animated GIFs kept in CPU frame memory simultaneously.
 pub const MAX_ANIMATED_IMAGES: u64 = 32u64
@@ -345,6 +347,69 @@ priv fn touch_lru(mut s: crimson.AppState, mxc_url: str) {
     }
 }
 
+/// Hard ceiling below Blood's 256-slot Metal image table so an upload can never fail from slot exhaustion.
+const METAL_SAFE_TEXTURE_CAP: u64 = 250u64
+
+/// Evicts oldest GPU textures down to `target_cap` (off-screen first, then oldest non-self fallback
+/// if every cached texture is currently visible) so `sh.upload_image` always has a free Metal slot.
+priv fn evict_gpu_textures_to(
+    mut s: crimson.AppState,
+    mut sh: ui.Window,
+    target_cap: u64,
+    allow_visible_fallback: bool,
+) needs { ui.WindowHost } {
+    if s.gpu_images.len() <= target_cap { return }
+    let to_evict = s.gpu_images.len() - target_cap
+    let evicted: u64 = 0u64
+    let old_lru = std.mem.take(mut s.gpu_image_lru)
+    let next_lru: Vec<str> = Vec.with_capacity(old_lru.len())
+    for u in move old_lru {
+        if evicted < to_evict && u != s.my_avatar_url && !s.is_mxc_currently_visible(u) {
+            if s.gpu_images.lookup(u) is .Some(old_id) {
+                if !old_id.is_none() {
+                    sh.release_image(old_id)
+                }
+            }
+            let _ = s.gpu_images.remove(u)
+            let _ = s.gpu_image_dims.remove(u)
+            let _ = s.requested_mxc.remove(u)
+            remove_animated_by_url(mut s, u)
+            evicted += 1u64
+        } else {
+            next_lru.push(move u)
+        }
+    }
+    if allow_visible_fallback && s.gpu_images.len() > target_cap {
+        let extra = s.gpu_images.len() - target_cap
+        let dropped: u64 = 0u64
+        let prev = move next_lru
+        let kept: Vec<str> = Vec.with_capacity(prev.len())
+        let active_lb_url = match s.modal {
+            .Lightbox { mxc_url, .. } => mxc_url
+            _ => ""
+        }
+        for u in move prev {
+            if dropped < extra && u != s.my_avatar_url && u != active_lb_url {
+                if s.gpu_images.lookup(u) is .Some(old_id) {
+                    if !old_id.is_none() {
+                        sh.release_image(old_id)
+                    }
+                }
+                let _ = s.gpu_images.remove(u)
+                let _ = s.gpu_image_dims.remove(u)
+                let _ = s.requested_mxc.remove(u)
+                remove_animated_by_url(mut s, u)
+                dropped += 1u64
+            } else {
+                kept.push(move u)
+            }
+        }
+        s.gpu_image_lru = move kept
+    } else {
+        s.gpu_image_lru = move next_lru
+    }
+}
+
 /// Evicts oldest off-screen GPU textures and animated frame buffers once caps are exceeded.
 priv fn enforce_texture_budgets(mut s: crimson.AppState, mut sh: ui.Window) needs { ui.WindowHost } {
     if s.animated_images.len() > MAX_ANIMATED_IMAGES {
@@ -373,28 +438,10 @@ priv fn enforce_texture_budgets(mut s: crimson.AppState, mut sh: ui.Window) need
         }
     }
 
-    if s.gpu_images.len() <= MAX_GPU_TEXTURES { return }
-    let to_evict = s.gpu_images.len() - MAX_GPU_TEXTURES
-    let evicted: u64 = 0u64
-    let old_lru = std.mem.take(mut s.gpu_image_lru)
-    let next_lru: Vec<str> = Vec.with_capacity(old_lru.len())
-    for u in move old_lru {
-        if evicted < to_evict && u != s.my_avatar_url && !s.is_mxc_currently_visible(u) {
-            if s.gpu_images.lookup(u) is .Some(old_id) {
-                if !old_id.is_none() {
-                    sh.release_image(old_id)
-                }
-            }
-            let _ = s.gpu_images.remove(u)
-            let _ = s.gpu_image_dims.remove(u)
-            let _ = s.requested_mxc.remove(u)
-            remove_animated_by_url(mut s, u)
-            evicted += 1u64
-        } else {
-            next_lru.push(move u)
-        }
+    evict_gpu_textures_to(mut s, mut sh, MAX_GPU_TEXTURES, false)
+    if s.gpu_images.len() > METAL_SAFE_TEXTURE_CAP {
+        evict_gpu_textures_to(mut s, mut sh, METAL_SAFE_TEXTURE_CAP, true)
     }
-    s.gpu_image_lru = move next_lru
 }
 
 /// Uploads all decoded assets queued in `s.pending_uploads` to GPU textures via `sh.upload_image`,
@@ -430,6 +477,16 @@ pub fn flush_pending_uploads(mut s: crimson.AppState, mut sh: ui.Window) needs {
             if !still_open {
                 continue
             }
+            // Free any previous Lightbox texture and guarantee a free slot in Metal's 256-slot table
+            // BEFORE uploading so full-res Lightbox textures never fail when the LRU cache is full.
+            if std.mem.replace(mut s.lightbox_image, .None) is .Some(old_lb) {
+                if !old_lb.image_id.is_none() {
+                    sh.release_image(old_lb.image_id)
+                }
+            }
+            if s.gpu_images.len() >= METAL_SAFE_TEXTURE_CAP {
+                evict_gpu_textures_to(mut s, mut sh, METAL_SAFE_TEXTURE_CAP - 1u64, true)
+            }
             let img_id = sh.upload_image(
                 frames[0u64].view_of(),
                 width.to_u64(),
@@ -437,11 +494,6 @@ pub fn flush_pending_uploads(mut s: crimson.AppState, mut sh: ui.Window) needs {
             )
             if img_id.is_none() {
                 continue
-            }
-            if std.mem.replace(mut s.lightbox_image, .None) is .Some(old_lb) {
-                if !old_lb.image_id.is_none() {
-                    sh.release_image(old_lb.image_id)
-                }
             }
             if s.lightbox_full_requested == mxc_url {
                 s.lightbox_full_requested = ""
@@ -456,6 +508,10 @@ pub fn flush_pending_uploads(mut s: crimson.AppState, mut sh: ui.Window) needs {
             continue
         }
 
+        // Evict before uploading if Metal's 256-slot table is approaching capacity.
+        if s.gpu_images.len() >= METAL_SAFE_TEXTURE_CAP && (s.gpu_images.lookup(mxc_url) is .None) {
+            evict_gpu_textures_to(mut s, mut sh, METAL_SAFE_TEXTURE_CAP - 1u64, true)
+        }
         let img_id = sh.upload_image(
             frames[0u64].view_of(),
             width.to_u64(),

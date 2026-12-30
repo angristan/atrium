@@ -48,10 +48,12 @@ priv linear struct WorkerLaunch {
 /// in <1ms over a non-blocking Unix socketpair so the UI sleeps at 0% CPU when idle.
 pub linear struct MatrixWorker {
     priv cmd_sink: std.sync.Sink<crimson.WorkerCmd>
+    priv urgent_media_sink: std.sync.Sink<MediaDownloadJob>
     priv ev_ch: std.sync.Channel<crimson.WorkerEvent>
     priv done_ch: std.sync.Channel<u8>
     priv wake_rx: std.os.Fd
     priv thread: std.sys.Thread<()>
+    priv urgent_media_thread: std.sys.Thread<()>
     priv waker_thread: std.sys.Thread<()>
 }
 
@@ -243,6 +245,39 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         }
     }
 
+    let urgent_ch = std.sync.Channel.unbounded<MediaDownloadJob>()
+    let urgent_sink = urgent_ch.sink()
+    let urgent_launch = MediaWorkerLaunch {
+        job_ch: move urgent_ch
+        ev_sink: ev_sink.share()
+        wake_tx: wake_sink.share()
+    }
+    let urgent_opts = std.sys.Thread.Options { name: .Some("crimson-lightbox") }
+    let urgent_media_thread = match std.sys.Thread.spawn(move urgent_launch, urgent_opts, { move arg =>
+        media_worker_main(move arg)
+    }) {
+        .Ok(t) => move t
+        .Err(err) => {
+            let MediaWorkerLaunch { job_ch: uc, ev_sink: ue, wake_tx: uw } = move err.arg
+            uc.release()
+            ue.release()
+            uw.release()
+            urgent_sink.close()
+            urgent_sink.release()
+            done_sink.release()
+            done_ch.release()
+            cmd_sink.release()
+            cmd_ch.release()
+            ev_sink.release()
+            ev_ch.release()
+            wake_sink.close()
+            wake_sink.release()
+            let _ = std.sys.Thread.join(move waker_thread)
+            close_fd_quietly(move wake_rx)
+            fail err.error
+        }
+    }
+
     let launch = WorkerLaunch {
         cmd_ch: move cmd_ch
         ev_sink: move ev_sink
@@ -256,6 +291,9 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         .Ok(t) => move t
         .Err(err) => {
             let WorkerLaunch { cmd_ch: c, ev_sink: e, wake_tx: ws, done_sink: ds } = move err.arg
+            urgent_sink.close()
+            urgent_sink.release()
+            let _ = std.sys.Thread.join(move urgent_media_thread)
             ds.release()
             done_ch.release()
             c.release()
@@ -272,12 +310,40 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
 
     MatrixWorker {
         cmd_sink: move cmd_sink
+        urgent_media_sink: move urgent_sink
         ev_ch: move ev_ch
         done_ch: move done_ch
         wake_rx: move wake_rx
         thread: move thread
+        urgent_media_thread: move urgent_media_thread
         waker_thread: move waker_thread
     }
+}
+
+/// Dispatches an interactive full-resolution Lightbox media download immediately to the dedicated
+/// `crimson-lightbox` thread, bypassing both `/sync` long-polling and queued avatar/emote jobs.
+pub fn MatrixWorker.fetch_lightbox_media(
+    w: MatrixWorker,
+    sess: matrix.types.Session,
+    allow_local_http: bool,
+    db_path: str,
+    move mxc_url: str,
+    width: u32,
+    height: u32,
+    move encrypted_file: Option<matrix.types.EncryptedFile>,
+) -> bool {
+    let job = MediaDownloadJob {
+        sess: sess.clone()
+        allow_local_http: allow_local_http
+        cache_dir: media_cache_dir_for_db(db_path)
+        mxc_url: move mxc_url
+        is_thumbnail: false
+        width: width
+        height: height
+        encrypted_file: move encrypted_file
+        for_lightbox: true
+    }
+    w.urgent_media_sink.send(move job).is_ok()
 }
 
 /// Enqueues a `WorkerCmd` for immediate execution on the background Matrix thread.
@@ -317,10 +383,12 @@ pub fn MatrixWorker.shutdown(
     move w: MatrixWorker,
     max_wait_ms: Option<u64> = .None,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
-    let MatrixWorker { cmd_sink, ev_ch, done_ch, wake_rx, thread, waker_thread } = move w
+    let MatrixWorker { cmd_sink, urgent_media_sink, ev_ch, done_ch, wake_rx, thread, urgent_media_thread, waker_thread } = move w
     let _ = cmd_sink.send(.Shutdown)
     cmd_sink.close()
     cmd_sink.release()
+    urgent_media_sink.close()
+    urgent_media_sink.release()
     close_fd_quietly(move wake_rx)
     ev_ch.release()
 
@@ -342,6 +410,7 @@ pub fn MatrixWorker.shutdown(
     }
 
     let _ = std.sys.Thread.join(move thread)
+    let _ = std.sys.Thread.join(move urgent_media_thread)
     let _ = std.sys.Thread.join(move waker_thread)
     done_ch.release()
 }

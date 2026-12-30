@@ -852,6 +852,32 @@ priv fn flush_worker_cmds(mut app: AppState, worker: crimson.worker.MatrixWorker
                     session_gen: session_gen
                 })
             }
+            .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } => {
+                if for_lightbox {
+                    if app.session is .Some(sess) {
+                        let db_path = crimson.overlays.default_db_path_for_user(sess.user_id)
+                        let allow_local = crimson.overlays.is_local_homeserver(sess.homeserver)
+                        let _ = worker.fetch_lightbox_media(
+                            sess,
+                            allow_local,
+                            db_path,
+                            move mxc_url,
+                            width,
+                            height,
+                            move encrypted_file,
+                        )
+                        continue
+                    }
+                }
+                let _ = worker.send(.DownloadMedia {
+                    mxc_url: move mxc_url
+                    is_thumbnail: is_thumbnail
+                    width: width
+                    height: height
+                    encrypted_file: move encrypted_file
+                    for_lightbox: for_lightbox
+                })
+            }
             other => { let _ = worker.send(move other) }
         }
     }
@@ -875,15 +901,21 @@ pub struct ScrollHoverGuard {
     pub pointer_down: bool = false
 }
 
-const SCROLL_HOVER_SETTLE_NS: u64 = 150_000_000u64
+const SCROLL_HOVER_SETTLE_NS: u64 = 200_000_000u64
 
 pub fn ScrollHoverGuard.is_suppressed(g: ScrollHoverGuard) -> bool {
     g.phase is .Suppressed { .. }
 }
 
 /// Processes a host pointer move `(x, y)` at `time_ns`. Returns `true` when the move should be
-/// forwarded to the scene (re-enabling hover), or `false` when suppressed as scroll jitter.
-pub fn ScrollHoverGuard.on_move(mut g: ScrollHoverGuard, x: f32, y: f32, time_ns: u64) -> bool {
+/// forwarded to the scene (re-enabling hover), or `false` while scrolling is still active.
+pub fn ScrollHoverGuard.on_move(
+    mut g: ScrollHoverGuard,
+    x: f32,
+    y: f32,
+    time_ns: u64,
+    scene_scrolling: bool = false,
+) -> bool {
     g.pointer_x = x
     g.pointer_y = y
     if x < 0.0 || y < 0.0 {
@@ -891,11 +923,18 @@ pub fn ScrollHoverGuard.on_move(mut g: ScrollHoverGuard, x: f32, y: f32, time_ns
         return true
     }
     if g.phase is .Suppressed { anchor_x, anchor_y, last_scroll_ns } {
+        // Never re-enable hover mid-scroll (even if a mouse/trackpad drifts several pixels
+        // during scrolling). Only re-enable after scrolling has actually settled.
+        if scene_scrolling {
+            return false
+        }
+        let settled = time_ns == 0u64 || last_scroll_ns == 0u64 || time_ns >= last_scroll_ns + SCROLL_HOVER_SETTLE_NS
+        if !settled {
+            return false
+        }
         let dx = std.f32.abs(x - anchor_x)
         let dy = std.f32.abs(y - anchor_y)
-        let moved_far = dx >= 4.0 || dy >= 4.0
-        let settled = time_ns == 0u64 || last_scroll_ns == 0u64 || time_ns >= last_scroll_ns + SCROLL_HOVER_SETTLE_NS
-        if moved_far || (settled && (dx >= 1.5 || dy >= 1.5)) {
+        if dx >= 1.5 || dy >= 1.5 {
             g.phase = .Active
             return true
         }
@@ -946,26 +985,23 @@ priv fn poll_inputs_scroll_aware(
 ) -> bool needs { ui.WindowHost } {
     if w.quit { return false }
     let n = sh.poll_window(wait_ms, mut ev, mut w, text)
-    let need_park = false
+    let poll_ns = ui.WindowHost.now_ns()
     for i in 0u64..n {
         let e = ev[i]
         if e.kind == ui.engine.EV_MOVE {
             let x = e.a.to_f32() / 16.0
             let y = e.b.to_f32() / 16.0
-            let t = if e.t_ns != 0u64 { e.t_ns } else { w.now_ns }
-            if !guard.on_move(x, y, t) { continue }
-            need_park = false
+            let t = if e.t_ns != 0u64 { e.t_ns } else { poll_ns }
+            if !guard.on_move(x, y, t, w.slab.shown.scrolling) { continue }
             if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
         } else if e.kind == ui.engine.EV_DOWN {
             guard.on_down(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
-            need_park = false
             if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
         } else if e.kind == ui.engine.EV_UP {
             guard.on_up(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
             if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
         } else if e.kind == ui.engine.EV_BLUR {
             guard.on_blur()
-            need_park = false
             if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
         } else if e.kind == ui.engine.EV_SCROLL {
             if guard.pointer_x >= 0.0 && guard.pointer_y >= 0.0 {
@@ -974,15 +1010,19 @@ priv fn poll_inputs_scroll_aware(
                 }
             } else {
                 if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
+                if w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0 {
+                    guard.pointer_x = w.eph.pointer_x
+                    guard.pointer_y = w.eph.pointer_y
+                }
             }
-            let t = if e.t_ns != 0u64 { e.t_ns } else { w.now_ns }
-            if guard.on_scroll(t) { need_park = true }
+            let t = if e.t_ns != 0u64 { e.t_ns } else { poll_ns }
+            let _ = guard.on_scroll(t)
             if w.quit { return false }
         } else {
             if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
         }
     }
-    if need_park && guard.is_suppressed() {
+    if guard.is_suppressed() && (!w.hovered().is_none() || w.eph.pointer_x >= 0.0 || w.eph.pointer_y >= 0.0) {
         w.input_with(mut app, .Move { x: -1.0, y: -1.0 }, draw, handle_msg)
     }
     !w.quit
