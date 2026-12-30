@@ -657,3 +657,307 @@ pub fn import_keys_into_crypto(
     }
     imported
 }
+
+// ============================================================================
+// Matrix Cross-Signing Verification (MSC1756 / Self-Signing Key via SSSS)
+// ============================================================================
+
+/// Result of inspecting `/_matrix/client/v3/keys/query` for our own device's cross-signing trust.
+@derive(Eq, Show)
+pub struct CrossSigningProbe {
+    pub verified: bool = false
+    pub has_cross_signing: bool = false
+    pub ssk_public_b64: str = ""
+    pub device_keys_json: str = ""
+}
+
+/// Evaluates whether `device_id` of `user_id` is validly cross-signed by the account's published
+/// Self-Signing Key (`self_signing_keys[user_id]`) inside a `/_matrix/client/v3/keys/query` payload.
+pub fn evaluate_device_cross_signing(
+    keys_query_json: str,
+    user_id: str,
+    device_id: str,
+    expected_ed25519_b64: str,
+) -> CrossSigningProbe {
+    let out = CrossSigningProbe {}
+    if keys_query_json.is_empty() || user_id.is_empty() || device_id.is_empty() {
+        return out
+    }
+    let bytes = std.bytes.of_str(keys_query_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    // 1. Extract the account's Self-Signing Key (Ed25519) public key from `self_signing_keys`.
+    let ssk_pub_b64 = ""
+    if ((try root.opt_field("self_signing_keys")).ok() ?? .None) is .Some(ssks) {
+        if ((try ssks.opt_field(user_id)).ok() ?? .None) is .Some(u_ssk) {
+            if ((try u_ssk.opt_field("keys")).ok() ?? .None) is .Some(keys_cur) {
+                let it = keys_cur
+                while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+                    let kname = (try f.key_str()).ok() ?? ""
+                    if kname.starts_with("ed25519:") {
+                        let kval = (try f.value.as_str()).ok() ?? ""
+                        if !kval.is_empty() {
+                            ssk_pub_b64 = move kval
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.ssk_public_b64 = ssk_pub_b64.clone()
+    out.has_cross_signing = !ssk_pub_b64.is_empty()
+
+    // 2. Locate our own device keys object inside `device_keys[user_id][device_id]`.
+    let dk_opt: Option<std.json.Cursor> = if ((try root.opt_field("device_keys")).ok() ?? .None) is .Some(dks) {
+        if ((try dks.opt_field(user_id)).ok() ?? .None) is .Some(u_dks) {
+            (try u_dks.opt_field(device_id)).ok() ?? .None
+        } else { .None }
+    } else { .None }
+    let .Some(dk_cur) = dk_opt else { return out }
+
+    let raw_bytes = (try dk_cur.raw()).ok() ?? []
+    let dk_json = (try std.text.from_utf8_slice(raw_bytes)).ok() ?? ""
+    if dk_json.is_empty() { return out }
+
+    // Ensure the published device key matches our local Ed25519 identity when known.
+    if !expected_ed25519_b64.is_empty() {
+        let server_ed = if ((try dk_cur.opt_field("keys")).ok() ?? .None) is .Some(kc) {
+            (try kc.str_or("ed25519:${device_id}", "")).ok() ?? ""
+        } else { "" }
+        if server_ed != expected_ed25519_b64 {
+            return out
+        }
+    }
+    out.device_keys_json = dk_json.clone()
+
+    if ssk_pub_b64.is_empty() { return out }
+
+    // 3. Verify the Ed25519 cross-signing signature `signatures[user_id]["ed25519:${ssk_pub_b64}"]`.
+    let sig_b64 = if ((try dk_cur.opt_field("signatures")).ok() ?? .None) is .Some(sigs) {
+        if ((try sigs.opt_field(user_id)).ok() ?? .None) is .Some(u_sigs) {
+            (try u_sigs.str_or("ed25519:${ssk_pub_b64}", "")).ok() ?? ""
+        } else { "" }
+    } else { "" }
+    if sig_b64.is_empty() { return out }
+
+    let .Ok(ssk_vec) = (try decode_b64_loose(ssk_pub_b64)) else { return out }
+    let .Ok(ssk_pub) = (try slice_to_32(ssk_vec.view_of())) else { return out }
+    out.verified = (try matrix.crypto.verify_json_signature(dk_json, ssk_pub, sig_b64)).ok() ?? false
+    out
+}
+
+priv fn try_ssss_ed25519_candidate(
+    cand: [u8; 32],
+    secret_name: str,
+    k_iv: str,
+    k_mac: str,
+    iv_b64: str,
+    ct_b64: str,
+    mac_b64: str,
+    expected_pub: [u8; 32],
+) -> [u8; 32] fails { RecoveryError } {
+    if !k_iv.is_empty() && !k_mac.is_empty() {
+        if !((try verify_ssss_key(cand, k_iv, k_mac)).ok() ?? false) {
+            fail .WrongKey { message: "" }
+        }
+    }
+    let plain_bytes = decrypt_ssss_secret(cand, secret_name, iv_b64, ct_b64, mac_b64)?
+    let plain_str = std.text.from_utf8_lossy(plain_bytes.view_of())
+    let seed_vec = decode_b64_loose(plain_str)?
+    let seed = slice_to_32(seed_vec.view_of())?
+    let got_pub = std.crypto.ed25519_public(seed)
+    if std.crypto.ct_eq(got_pub, expected_pub) {
+        return seed
+    }
+    fail .WrongKey {
+        message: "Secret Storage decrypted, but its self-signing key does not match the server's published cross-signing key"
+    }
+}
+
+/// Resolves the 32-byte Ed25519 Self-Signing Key seed from SSSS (`m.cross_signing.self_signing`)
+/// using the user's Matrix Recovery Key or Security Passphrase, verifying it matches `expected_ssk_pub_b64`.
+pub fn resolve_self_signing_seed(
+    user_input: str,
+    expected_ssk_pub_b64: str,
+    account_data: Map<str, str>,
+) -> [u8; 32] fails { RecoveryError } {
+    let expected_pub = slice_to_32(decode_b64_loose(expected_ssk_pub_b64)?.view_of())?
+    let direct_key: Option<[u8; 32]> = (try decode_recovery_key(user_input)).ok()
+
+    let .Some(ssk_ad_json) = account_data.lookup("m.cross_signing.self_signing") else {
+        fail .Malformed {
+            message: "No encrypted cross-signing self-signing key (`m.cross_signing.self_signing`) found in Secret Storage"
+        }
+    }
+    let ad_bytes = std.bytes.of_str(ssk_ad_json)
+    let ad_root = std.json.Cursor.new(ad_bytes.view_of())
+    let enc_cur_opt = (try ad_root.opt_field("encrypted")).ok() ?? .None
+    let .Some(enc_map) = enc_cur_opt else {
+        fail .Malformed { message: "Account data `m.cross_signing.self_signing` has no `encrypted` object" }
+    }
+
+    let key_ids: Vec<str> = []
+    if account_data.lookup("m.secret_storage.default_key") is .Some(def_json) {
+        let db = std.bytes.of_str(def_json)
+        let dcur = std.json.Cursor.new(db.view_of())
+        let def_id = (try dcur.str_or("key", "")).ok() ?? ""
+        if !def_id.is_empty() { key_ids.push(move def_id) }
+    }
+    let scan_map = enc_map
+    while ((try scan_map.next_field()).ok() ?? .None) is .Some(f) {
+        let kid = (try f.key_str()).ok() ?? ""
+        if !kid.is_empty() {
+            let dup = for existing in key_ids { if existing == kid { break true } } else { false }
+            if !dup { key_ids.push(move kid) }
+        }
+    }
+
+    let last_err = "Recovery key or passphrase did not unlock Secret Storage"
+    for kid in key_ids {
+        let entry_opt = (try enc_map.opt_field(kid)).ok() ?? .None
+        let .Some(entry) = entry_opt else { continue }
+        let iv_b64 = (try entry.str_or("iv", "")).ok() ?? ""
+        let ct_b64 = (try entry.str_or("ciphertext", "")).ok() ?? ""
+        let mac_b64 = (try entry.str_or("mac", "")).ok() ?? ""
+        if iv_b64.is_empty() || ct_b64.is_empty() || mac_b64.is_empty() { continue }
+
+        let k_iv = ""
+        let k_mac = ""
+        let pbkdf2_salt = ""
+        let pbkdf2_iters: u64 = 0u64
+        let pbkdf2_bits: u64 = 256u64
+        if account_data.lookup("m.secret_storage.key.${kid}") is .Some(kmeta_json) {
+            let kb = std.bytes.of_str(kmeta_json)
+            let kcur = std.json.Cursor.new(kb.view_of())
+            k_iv = (try kcur.str_or("iv", "")).ok() ?? ""
+            k_mac = (try kcur.str_or("mac", "")).ok() ?? ""
+            if ((try kcur.opt_field("passphrase")).ok() ?? .None) is .Some(pcur) {
+                let palgo = (try pcur.str_or("algorithm", "")).ok() ?? ""
+                if palgo == "m.pbkdf2" {
+                    pbkdf2_salt = (try pcur.str_or("salt", "")).ok() ?? ""
+                    pbkdf2_iters = (try pcur.u64_or("iterations", 0u64)).ok() ?? 0u64
+                    pbkdf2_bits = (try pcur.u64_or("bits", 256u64)).ok() ?? 256u64
+                }
+            }
+        }
+
+        if direct_key is .Some(dk) {
+            match try try_ssss_ed25519_candidate(dk, "m.cross_signing.self_signing", k_iv, k_mac, iv_b64, ct_b64, mac_b64, expected_pub) {
+                .Ok(seed) => return seed
+                .Err(e) => {
+                    match e {
+                        .WrongKey { message } => { if !message.is_empty() { last_err = message.clone() } }
+                        .Malformed { message } => { if !message.is_empty() { last_err = message.clone() } }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if !pbkdf2_salt.is_empty() && pbkdf2_iters > 0u64 {
+            if (try derive_ssss_key_from_passphrase(user_input, pbkdf2_salt, pbkdf2_iters.to_u32(), pbkdf2_bits.to_u32())) is .Ok(pk) {
+                match try try_ssss_ed25519_candidate(pk, "m.cross_signing.self_signing", k_iv, k_mac, iv_b64, ct_b64, mac_b64, expected_pub) {
+                    .Ok(seed) => return seed
+                    .Err(e) => {
+                        match e {
+                            .WrongKey { message } => { if !message.is_empty() { last_err = message.clone() } }
+                            .Malformed { message } => { if !message.is_empty() { last_err = message.clone() } }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fail .WrongKey { message: last_err }
+}
+
+/// Signs our published `device_keys_json` with the account's Ed25519 Self-Signing Key (`ssk_seed`)
+/// and returns the exact JSON payload for `POST /_matrix/client/v3/keys/signatures/upload`.
+pub fn build_device_cross_signature_upload_json(
+    user_id: str,
+    device_id: str,
+    device_keys_json: str,
+    ssk_seed: [u8; 32],
+    ssk_pub_b64: str,
+) -> str fails { RecoveryError } {
+    let ssk_sig = matrix.crypto.sign_json_object(device_keys_json, ssk_seed) catch {
+        err => fail .Malformed { message: "Failed to sign device keys: ${err}" }
+    }
+
+    // Parse existing device key fields cleanly so the uploaded object preserves exact server fields.
+    let bytes = std.bytes.of_str(device_keys_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    let algos: Vec<str> = []
+    if ((try cur.opt_field("algorithms")).ok() ?? .None) is .Some(ac) {
+        let it = ac
+        while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+            let a = (try el.as_str()).ok() ?? ""
+            if !a.is_empty() { algos.push(move a) }
+        }
+    }
+    if algos.is_empty() {
+        algos.push("m.olm.v1.curve25519-aes-sha2")
+        algos.push("m.megolm.v1.aes-sha2")
+    }
+
+    let key_entries: Vec<(str, str)> = []
+    if ((try cur.opt_field("keys")).ok() ?? .None) is .Some(kc) {
+        let it = kc
+        while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+            let k = (try f.key_str()).ok() ?? ""
+            let val = (try f.value.as_str()).ok() ?? ""
+            if !k.is_empty() && !val.is_empty() { key_entries.push((move k, move val)) }
+        }
+    }
+    if key_entries.is_empty() {
+        fail .Malformed { message: "Device keys object is missing `keys`" }
+    }
+
+    let ssk_key_id = "ed25519:${ssk_pub_b64}"
+    let existing_sigs: Vec<(str, str)> = []
+    if ((try cur.opt_field("signatures")).ok() ?? .None) is .Some(sc) {
+        if ((try sc.opt_field(user_id)).ok() ?? .None) is .Some(usc) {
+            let it = usc
+            while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+                let k = (try f.key_str()).ok() ?? ""
+                let val = (try f.value.as_str()).ok() ?? ""
+                if !k.is_empty() && !val.is_empty() && k != ssk_key_id {
+                    existing_sigs.push((move k, move val))
+                }
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key(user_id)
+    w.begin_object()
+    w.key(device_id)
+    w.begin_object()
+    w.key("algorithms")
+    w.begin_array()
+    for a in algos { w.str(a) }
+    w.end_array()
+    w.field_str("device_id", device_id)
+    w.key("keys")
+    w.begin_object()
+    for (k, val) in key_entries { w.field_str(k, val) }
+    w.end_object()
+    w.key("signatures")
+    w.begin_object()
+    w.key(user_id)
+    w.begin_object()
+    for (k, val) in existing_sigs { w.field_str(k, val) }
+    w.field_str(ssk_key_id, ssk_sig)
+    w.end_object()
+    w.end_object()
+    w.field_str("user_id", user_id)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

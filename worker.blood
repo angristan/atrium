@@ -27,16 +27,61 @@ priv struct MediaDownloadJob {
     pub for_lightbox: bool = false
 }
 
+/// Work item executed by the parallel `crimson-media` and `crimson-lightbox` worker threads.
+priv enum MediaWork {
+    Download(MediaDownloadJob)
+    PruneCache(str)
+}
+
 /// Linear launch bundle moved into each parallel media worker thread.
 priv linear struct MediaWorkerLaunch {
-    job_ch: std.sync.Channel<MediaDownloadJob>
+    job_ch: std.sync.Channel<MediaWork>
     ev_sink: std.sync.Sink<crimson.WorkerEvent>
     wake_tx: std.sync.Sink<u8>
 }
 
+/// Stateless `/sync` HTTP request executed on the dedicated `crimson-sync` OS thread.
+priv struct SyncReq {
+    pub session_gen: u64
+    pub sess: matrix.types.Session
+    pub allow_local_http: bool
+    pub since: str
+    pub timeout_ms: u64
+    pub filter_id: str
+    pub need_filter: bool
+    pub is_initial: bool
+    pub was_manual: bool
+}
+
+priv enum SyncOutcome {
+    Ok { resp: matrix.types.SyncResponse, filter_id: str }
+    Err { message: str, retry_after_ms: u64 }
+}
+
+/// Completed `/sync` result posted back to the single-owner `crimson-matrix` actor.
+priv struct SyncDone {
+    pub session_gen: u64
+    pub is_initial: bool
+    pub was_manual: bool
+    pub outcome: SyncOutcome
+}
+
+/// Unified input message for the single-owner `crimson-matrix` actor loop.
+priv enum WorkerInput {
+    Cmd(crimson.WorkerCmd)
+    SyncDone(SyncDone)
+}
+
+/// Linear launch bundle moved into the dedicated `/sync` long-poll thread.
+priv linear struct SyncWorkerLaunch {
+    req_ch: std.sync.Channel<SyncReq>
+    reply_sink: std.sync.Sink<WorkerInput>
+}
+
 /// Linear launch bundle moved into the dedicated Matrix OS worker thread.
 priv linear struct WorkerLaunch {
-    cmd_ch: std.sync.Channel<crimson.WorkerCmd>
+    cmd_ch: std.sync.Channel<WorkerInput>
+    cmd_self_sink: std.sync.Sink<WorkerInput>
     ev_sink: std.sync.Sink<crimson.WorkerEvent>
     wake_tx: std.sync.Sink<u8>
     done_sink: std.sync.Sink<u8>
@@ -46,9 +91,11 @@ priv linear struct WorkerLaunch {
 ///
 /// Communicates with the UI thread via MPMC channels and wakes `ui.Window.watch_fd`
 /// in <1ms over a non-blocking Unix socketpair so the UI sleeps at 0% CPU when idle.
+/// Blocking `/sync` long-polling runs on its own dedicated `crimson-sync` thread so
+/// interactive sends, reactions, pagination, threads, and verification never stall.
 pub linear struct MatrixWorker {
-    priv cmd_sink: std.sync.Sink<crimson.WorkerCmd>
-    priv urgent_media_sink: std.sync.Sink<MediaDownloadJob>
+    priv cmd_sink: std.sync.Sink<WorkerInput>
+    priv urgent_media_sink: std.sync.Sink<MediaWork>
     priv ev_ch: std.sync.Channel<crimson.WorkerEvent>
     priv done_ch: std.sync.Channel<u8>
     priv wake_rx: std.os.Fd
@@ -68,6 +115,8 @@ priv struct WorkerState {
     pub has_initial_sync: bool = false
     pub force_sync_now: bool = false
     pub last_sync_errored: bool = false
+    pub sync_in_flight_gen: Option<u64> = .None
+    pub pending_cache_prune_dir: str = ""
     pub backoff: matrix.api.SyncBackoff = matrix.api.SyncBackoff {}
     pub next_sync_allowed_ns: u64 = 0u64
     pub store: matrix.store.MatrixStore = matrix.store.MatrixStore.new("")
@@ -198,7 +247,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock,
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } fails { std.sys.IoError } {
-    let cmd_ch = std.sync.Channel.unbounded<crimson.WorkerCmd>()
+    let cmd_ch = std.sync.Channel.unbounded<WorkerInput>()
     let cmd_sink = cmd_ch.sink()
     let ev_ch = std.sync.Channel.unbounded<crimson.WorkerEvent>()
     let ev_sink = ev_ch.sink()
@@ -245,7 +294,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         }
     }
 
-    let urgent_ch = std.sync.Channel.unbounded<MediaDownloadJob>()
+    let urgent_ch = std.sync.Channel.unbounded<MediaWork>()
     let urgent_sink = urgent_ch.sink()
     let urgent_launch = MediaWorkerLaunch {
         job_ch: move urgent_ch
@@ -280,6 +329,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
 
     let launch = WorkerLaunch {
         cmd_ch: move cmd_ch
+        cmd_self_sink: cmd_sink.share()
         ev_sink: move ev_sink
         wake_tx: move wake_sink
         done_sink: move done_sink
@@ -290,12 +340,13 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     }) {
         .Ok(t) => move t
         .Err(err) => {
-            let WorkerLaunch { cmd_ch: c, ev_sink: e, wake_tx: ws, done_sink: ds } = move err.arg
+            let WorkerLaunch { cmd_ch: c, cmd_self_sink: cs, ev_sink: e, wake_tx: ws, done_sink: ds } = move err.arg
             urgent_sink.close()
             urgent_sink.release()
             let _ = std.sys.Thread.join(move urgent_media_thread)
             ds.release()
             done_ch.release()
+            cs.release()
             c.release()
             e.release()
             ws.close()
@@ -343,12 +394,12 @@ pub fn MatrixWorker.fetch_lightbox_media(
         encrypted_file: move encrypted_file
         for_lightbox: true
     }
-    w.urgent_media_sink.send(move job).is_ok()
+    w.urgent_media_sink.send(.Download(move job)).is_ok()
 }
 
 /// Enqueues a `WorkerCmd` for immediate execution on the background Matrix thread.
 pub fn MatrixWorker.send(w: MatrixWorker, move cmd: crimson.WorkerCmd) -> bool {
-    w.cmd_sink.send(move cmd).is_ok()
+    w.cmd_sink.send(.Cmd(move cmd)).is_ok()
 }
 
 /// Drains all currently queued `WorkerEvent`s produced by the background thread (oldest first).
@@ -384,7 +435,7 @@ pub fn MatrixWorker.shutdown(
     max_wait_ms: Option<u64> = .None,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
     let MatrixWorker { cmd_sink, urgent_media_sink, ev_ch, done_ch, wake_rx, thread, urgent_media_thread, waker_thread } = move w
-    let _ = cmd_sink.send(.Shutdown)
+    let _ = cmd_sink.send(.Cmd(.Shutdown))
     cmd_sink.close()
     cmd_sink.release()
     urgent_media_sink.close()
@@ -1071,6 +1122,41 @@ priv fn matrix_get_json(
     (resp.status, move txt)
 }
 
+/// Issues an authenticated Matrix CS-API POST JSON request and returns `(status, body_text)`.
+priv fn matrix_post_json(
+    sess: matrix.types.Session,
+    path_and_query: str,
+    body_json: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> (u16, str) needs { http.Client } fails { matrix.types.MatrixError } {
+    let url = "${sess.homeserver}${path_and_query}"
+    let connect_ms = std.num.min(10_000u64, timeout_ms)
+    let req = http.ClientRequest.new(.Post, url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: connect_ms
+            headers_ms: timeout_ms
+            total_ms: timeout_ms + 10_000u64
+            idle_ms: timeout_ms
+        })
+        .with_max_response_bytes(max_bytes)
+        .with_json_body(body_json)
+        .with_bearer(sess.access_token) catch {
+            _ => fail .Transport { message: "Invalid access token" }
+        }
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Response { status, body, .. } => {
+            let txt = std.text.from_utf8_lossy(body)
+            return (status, move txt)
+        }
+        err => fail .Transport { message: err.describe() }
+    }
+    let txt = std.text.from_utf8_slice(resp.bytes()) catch {
+        _ => fail .Parse { message: "Response body is not valid UTF-8" }
+    }
+    (resp.status, move txt)
+}
+
 priv fn percent_encode_segment(s: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0u64..s.len() {
@@ -1090,14 +1176,18 @@ priv fn percent_encode_segment(s: str) -> str {
     out.to_str() catch { std.Malformed {} => s }
 }
 
-/// Ensures SSSS and `m.megolm_backup.v1` account-data entries are present in `ad`, fetching
-/// any missing ones directly from `/_matrix/client/v3/user/{userId}/account_data/{type}`.
+/// Ensures SSSS, `m.megolm_backup.v1`, and `m.cross_signing.self_signing` account-data entries
+/// are present in `ad`, fetching any missing ones directly from `/_matrix/client/v3/user/{userId}/account_data/{type}`.
 priv fn ensure_ssss_account_data(
     sess: matrix.types.Session,
     mut ad: Map<str, str>,
 ) needs { http.Client } {
     let uid_enc = percent_encode_segment(sess.user_id)
-    let base_types: Vec<str> = ["m.secret_storage.default_key", "m.megolm_backup.v1"]
+    let base_types: Vec<str> = [
+        "m.secret_storage.default_key",
+        "m.megolm_backup.v1",
+        "m.cross_signing.self_signing",
+    ]
     for et in base_types {
         if ad.lookup(et) is .None {
             if (try matrix_get_json(sess, "/_matrix/client/v3/user/${uid_enc}/account_data/${et}", 8_000u64, 256u64 * 1024u64)) is .Ok((st, body)) {
@@ -1107,7 +1197,7 @@ priv fn ensure_ssss_account_data(
             }
         }
     }
-    // Fetch `m.secret_storage.key.<id>` for default key + any key listed in `m.megolm_backup.v1`.
+    // Fetch `m.secret_storage.key.<id>` for default key + any key listed in backup or cross-signing secrets.
     let key_ids: Vec<str> = []
     if ad.lookup("m.secret_storage.default_key") is .Some(def_j) {
         let b = std.bytes.of_str(def_j)
@@ -1115,14 +1205,17 @@ priv fn ensure_ssss_account_data(
         let kid = (try c.str_or("key", "")).ok() ?? ""
         if !kid.is_empty() { key_ids.push(move kid) }
     }
-    if ad.lookup("m.megolm_backup.v1") is .Some(bk_j) {
-        let b = std.bytes.of_str(bk_j)
-        let c = std.json.Cursor.new(b.view_of())
-        if ((try c.opt_field("encrypted")).ok() ?? .None) is .Some(ec) {
-            let iter = ec
-            while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
-                let kid = (try f.key_str()).ok() ?? ""
-                if !kid.is_empty() { key_ids.push(move kid) }
+    let secret_types: Vec<str> = ["m.megolm_backup.v1", "m.cross_signing.self_signing"]
+    for stype in secret_types {
+        if ad.lookup(stype) is .Some(sec_j) {
+            let b = std.bytes.of_str(sec_j)
+            let c = std.json.Cursor.new(b.view_of())
+            if ((try c.opt_field("encrypted")).ok() ?? .None) is .Some(ec) {
+                let iter = ec
+                while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+                    let kid = (try f.key_str()).ok() ?? ""
+                    if !kid.is_empty() { key_ids.push(move kid) }
+                }
             }
         }
     }
@@ -1139,13 +1232,57 @@ priv fn ensure_ssss_account_data(
     }
 }
 
-/// Probes `GET /_matrix/client/v3/room_keys/version` and emits `WorkerEvent.BackupStatus`.
+/// Queries `/_matrix/client/v3/keys/query` for our own user and evaluates whether this device
+/// carries a valid Ed25519 signature from the account's published Self-Signing Key.
+priv fn query_own_cross_signing_probe_http(
+    st: WorkerState,
+    sess: matrix.types.Session,
+) -> Option<crimson.recovery.CrossSigningProbe> needs { http.Client } {
+    if sess.user_id.is_empty() || sess.device_id.is_empty() { return .None }
+    let expected_ed = match st.crypto {
+        .Some(c) => c.account.ed25519_key_b64()
+        .None => ""
+    }
+    let qw = std.json.Writer.new()
+    qw.begin_object()
+    qw.key("device_keys")
+    qw.begin_object()
+    qw.key(sess.user_id)
+    qw.begin_array()
+    qw.end_array()
+    qw.end_object()
+    qw.end_object()
+    let (status, body) = match try matrix_post_json(sess, "/_matrix/client/v3/keys/query", qw.finish(), 10_000u64, 2u64 * 1024u64 * 1024u64) {
+        .Ok(v) => move v
+        .Err(_) => return .None
+    }
+    if status < 200u16 || status >= 300u16 { return .None }
+    .Some(crimson.recovery.evaluate_device_cross_signing(body, sess.user_id, sess.device_id, expected_ed))
+}
+
+priv fn probe_device_verification_http(
+    st: WorkerState,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.sync.Sink<u8>,
+) needs { http.Client } {
+    let .Some(sess) = st.session.clone() else { return }
+    if query_own_cross_signing_probe_http(st, sess) is .Some(probe) {
+        emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
+            verified: probe.verified
+            has_cross_signing: probe.has_cross_signing
+            session_gen: st.active_session_gen
+        })
+    }
+}
+
+/// Probes `GET /_matrix/client/v3/room_keys/version` and device cross-signing status.
 priv fn probe_key_backup_http(
     st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client } {
     let .Some(sess) = st.session.clone() else { return }
+    probe_device_verification_http(st, ev_sink, wake_tx)
     let ad = st.store.account_data.clone()
     ensure_ssss_account_data(sess, mut ad)
     let has_ssss = ad.lookup("m.megolm_backup.v1").is_some()
@@ -1976,6 +2113,7 @@ priv fn activate_session_http(
     st.sent_reaction_ids = Map.new()
     st.deferred_media.clear()
     st.deferred_media_head = 0u64
+    st.pending_cache_prune_dir = media_cache_dir_for_db(db_path)
 
     let prof_cfg = make_client_cfg(norm_sess, 8_000u64)
     let (display_name, avatar_url) = match try matrix.api.get_profile(prof_cfg, norm_sess.user_id) {
@@ -2822,90 +2960,145 @@ priv fn handle_cmd_http(
                 emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Not signed in", session_gen })
                 return
             }
-            let (ver_status, ver_body) = match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/version", 12_000u64, 512u64 * 1024u64) {
-                .Ok(v) => move v
-                .Err(err) => {
-                    emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Could not reach server key backup: ${err}", session_gen })
-                    return
-                }
-            }
-            if ver_status < 200u16 || ver_status >= 300u16 {
-                emit_event(ev_sink, wake_tx, .RecoveryErr {
-                    message: "No server key backup exists on this account (HTTP ${ver_status}). Export keys from another client and use Key File instead."
-                    session_gen
-                })
-                return
-            }
-            let vb = std.bytes.of_str(ver_body)
-            let vcur = std.json.Cursor.new(vb.view_of())
-            let version = (try vcur.str_or("version", "")).ok() ?? ""
-            let algo = (try vcur.str_or("algorithm", "")).ok() ?? ""
-            let pub_b64 = ""
-            if ((try vcur.opt_field("auth_data")).ok() ?? .None) is .Some(ad_cur) {
-                pub_b64 = (try ad_cur.str_or("public_key", "")).ok() ?? ""
-            }
-            if version.is_empty() || pub_b64.is_empty() {
-                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Server returned an invalid key backup descriptor", session_gen })
-                return
-            }
-            if algo != "m.megolm_backup.v1.curve25519-aes-sha2" {
-                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Unsupported server backup algorithm: ${algo}", session_gen })
-                return
-            }
 
             let ad = st.store.account_data.clone()
             ensure_ssss_account_data(sess, mut ad)
-            let backup_priv = match try crimson.recovery.resolve_backup_private_key(key_or_passphrase, pub_b64, ad) {
-                .Ok(k) => k
-                .Err(e) => {
-                    emit_event(ev_sink, wake_tx, .RecoveryErr { message: recovery_err_text(e), session_gen })
-                    return
+
+            // Step A: Cross-sign this device via SSSS (`m.cross_signing.self_signing`) if unverified.
+            let did_verify_device = false
+            let verify_err = ""
+            if query_own_cross_signing_probe_http(st, sess) is .Some(probe) {
+                if probe.verified {
+                    emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
+                        verified: true, has_cross_signing: true, session_gen,
+                    })
+                } else if probe.has_cross_signing && !probe.device_keys_json.is_empty() {
+                    match try crimson.recovery.resolve_self_signing_seed(key_or_passphrase, probe.ssk_public_b64, ad) {
+                        .Ok(ssk_seed) => {
+                            match try crimson.recovery.build_device_cross_signature_upload_json(
+                                sess.user_id,
+                                sess.device_id,
+                                probe.device_keys_json,
+                                ssk_seed,
+                                probe.ssk_public_b64,
+                            ) {
+                                .Ok(sig_payload) => {
+                                    match try matrix_post_json(sess, "/_matrix/client/v3/keys/signatures/upload", sig_payload, 12_000u64, 512u64 * 1024u64) {
+                                        .Ok((sig_st, sig_body)) => {
+                                            if sig_st >= 200u16 && sig_st < 300u16 {
+                                                // Verify that the server reported no failure for our device.
+                                                let sb = std.bytes.of_str(sig_body)
+                                                let sc = std.json.Cursor.new(sb.view_of())
+                                                let dev_failed = if ((try sc.opt_field("failures")).ok() ?? .None) is .Some(fc) {
+                                                    if ((try fc.opt_field(sess.user_id)).ok() ?? .None) is .Some(ufc) {
+                                                        ((try ufc.opt_field(sess.device_id)).ok() ?? .None).is_some()
+                                                    } else { false }
+                                                } else { false }
+                                                if !dev_failed {
+                                                    did_verify_device = true
+                                                    emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
+                                                        verified: true, has_cross_signing: true, session_gen,
+                                                    })
+                                                } else {
+                                                    verify_err = "Homeserver rejected the device cross-signature"
+                                                }
+                                            } else {
+                                                verify_err = "Could not upload device signature (HTTP ${sig_st})"
+                                            }
+                                        }
+                                        .Err(err) => { verify_err = "Could not upload device signature: ${err}" }
+                                    }
+                                }
+                                .Err(e) => { verify_err = recovery_err_text(e) }
+                            }
+                        }
+                        .Err(e) => { verify_err = recovery_err_text(e) }
+                    }
                 }
             }
 
-            let ver_enc = percent_encode_segment(version)
-            let (k_status, k_body) = match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/keys?version=${ver_enc}", 30_000u64, 32u64 * 1024u64 * 1024u64) {
-                .Ok(v) => move v
+            // Step B: Restore Megolm room keys from server key backup when available.
+            let imported: u64 = 0u64
+            let decrypted: u64 = 0u64
+            let backup_err = ""
+            match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/version", 12_000u64, 512u64 * 1024u64) {
+                .Ok((ver_status, ver_body)) => {
+                    if ver_status >= 200u16 && ver_status < 300u16 {
+                        let vb = std.bytes.of_str(ver_body)
+                        let vcur = std.json.Cursor.new(vb.view_of())
+                        let version = (try vcur.str_or("version", "")).ok() ?? ""
+                        let algo = (try vcur.str_or("algorithm", "")).ok() ?? ""
+                        let pub_b64 = ""
+                        if ((try vcur.opt_field("auth_data")).ok() ?? .None) is .Some(ad_cur) {
+                            pub_b64 = (try ad_cur.str_or("public_key", "")).ok() ?? ""
+                        }
+                        if version.is_empty() || pub_b64.is_empty() {
+                            backup_err = "Server returned an invalid key backup descriptor"
+                        } else if algo != "m.megolm_backup.v1.curve25519-aes-sha2" {
+                            backup_err = "Unsupported server backup algorithm: ${algo}"
+                        } else {
+                            match try crimson.recovery.resolve_backup_private_key(key_or_passphrase, pub_b64, ad) {
+                                .Ok(backup_priv) => {
+                                    let ver_enc = percent_encode_segment(version)
+                                    match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/keys?version=${ver_enc}", 30_000u64, 32u64 * 1024u64 * 1024u64) {
+                                        .Ok((k_status, k_body)) => {
+                                            if k_status >= 200u16 && k_status < 300u16 {
+                                                let (keys, failed, first_err) = crimson.recovery.decrypt_backup_keys_response(backup_priv, k_body)
+                                                if !keys.is_empty() {
+                                                    if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
+                                                        imported = crimson.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
+                                                        if imported > 0u64 {
+                                                            decrypted = redecrypt_store_events(mut crypto, mut st.store)
+                                                            let _ = reconcile_unread_counts(mut st.store)
+                                                            save_persisted_megolm_sessions(crypto, st.db_path)
+                                                        } else {
+                                                            backup_err = "Decrypted ${keys.len()} backup sessions, but none could be imported"
+                                                        }
+                                                        st.crypto = .Some(move crypto)
+                                                    } else {
+                                                        backup_err = "E2EE engine is not initialized yet"
+                                                    }
+                                                } else if failed > 0u64 {
+                                                    backup_err = "Could not decrypt backed-up room keys (${failed} failed: ${first_err})"
+                                                }
+                                            } else {
+                                                backup_err = "Server refused key backup download (HTTP ${k_status})"
+                                            }
+                                        }
+                                        .Err(err) => { backup_err = "Failed to download backed-up keys: ${err}" }
+                                    }
+                                }
+                                .Err(e) => { backup_err = recovery_err_text(e) }
+                            }
+                        }
+                    } else if !did_verify_device {
+                        backup_err = "No server key backup exists on this account (HTTP ${ver_status}). Export keys from another client and use Key File instead."
+                    }
+                }
                 .Err(err) => {
-                    emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Failed to download backed-up keys: ${err}", session_gen })
-                    return
+                    if !did_verify_device {
+                        backup_err = "Could not reach server key backup: ${err}"
+                    }
                 }
             }
-            if k_status < 200u16 || k_status >= 300u16 {
-                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "Server refused key backup download (HTTP ${k_status})", session_gen })
+
+            if !did_verify_device && imported == 0u64 {
+                let err_msg = if !verify_err.is_empty() {
+                    move verify_err
+                } else if !backup_err.is_empty() {
+                    move backup_err
+                } else {
+                    "Could not verify device or restore room keys with the provided key"
+                }
+                emit_event(ev_sink, wake_tx, .RecoveryErr { message: move err_msg, session_gen })
                 return
             }
 
-            let (keys, failed, first_err) = crimson.recovery.decrypt_backup_keys_response(backup_priv, k_body)
-            if keys.is_empty() {
-                let msg = if failed > 0u64 {
-                    "Could not decrypt backed-up room keys (${failed} failed: ${first_err})"
-                } else {
-                    "Server key backup returned no room keys (${first_err})"
-                }
-                emit_event(ev_sink, wake_tx, .RecoveryErr { message: move msg, session_gen })
-                return
+            let (in_count, out_count) = match st.crypto {
+                .Some(c) => (c.inbound_sessions.len(), c.outbound_sessions.len())
+                .None => (0u64, 0u64)
             }
-            let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
-                emit_event(ev_sink, wake_tx, .RecoveryErr { message: "E2EE engine is not initialized yet", session_gen })
-                return
-            }
-            let imported = crimson.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
-            if imported == 0u64 {
-                st.crypto = .Some(move crypto)
-                emit_event(ev_sink, wake_tx, .RecoveryErr {
-                    message: "Decrypted ${keys.len()} backup sessions, but none could be imported"
-                    session_gen
-                })
-                return
-            }
-            let decrypted = redecrypt_store_events(mut crypto, mut st.store)
-            let _ = reconcile_unread_counts(mut st.store)
-            save_persisted_megolm_sessions(crypto, st.db_path)
-            let in_count = crypto.inbound_sessions.len()
-            let out_count = crypto.outbound_sessions.len()
-            st.crypto = .Some(move crypto)
-            if !st.db_path.is_empty() {
+            if imported > 0u64 && !st.db_path.is_empty() {
                 match try matrix.store.save_to_sqlite(st.store, st.db_path) {
                     .Ok(_) => {}
                     .Err(_) => {}
@@ -2917,6 +3110,7 @@ priv fn handle_cmd_http(
                 decrypted_events: decrypted
                 megolm_session_count: in_count
                 megolm_outbound_count: out_count
+                device_verified: did_verify_device
                 session_gen
             })
         }
@@ -3043,32 +3237,131 @@ priv fn is_empty_incremental_sync(resp: matrix.types.SyncResponse) -> bool {
         && resp.left_device_lists.is_empty()
 }
 
-priv fn run_sync_step_http(
-    mut st: WorkerState,
-    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
-    wake_tx: std.sync.Sink<u8>,
-) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let .Some(sess) = st.session.clone() else { return }
-
-    if !st.filter_attempted {
-        st.filter_attempted = true
-        let f_cfg = make_client_cfg(sess, 8_000u64)
+/// Executes a single stateless `/sync` HTTP long-poll on the dedicated `crimson-sync` thread.
+priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client } {
+    let fid = req.filter_id.clone()
+    if req.need_filter && fid.is_empty() {
+        let f_cfg = make_client_cfg(req.sess, 8_000u64)
         let f_json = r#"{"room":{"state":{"lazy_load_members":true},"timeline":{"lazy_load_members":true,"limit":25}}}"#
-        if (try matrix.api.create_filter(f_cfg, sess.user_id, f_json)) is .Ok(fid) {
-            st.filter_id = move fid
+        if (try matrix.api.create_filter(f_cfg, req.sess.user_id, f_json)) is .Ok(created) {
+            fid = move created
         }
     }
 
+    let cfg = make_client_cfg(req.sess, req.timeout_ms + 15_000u64)
+    let outcome: SyncOutcome = match try matrix.sync(cfg, req.since, req.timeout_ms, fid) {
+        .Ok(resp) => .Ok { resp: move resp, filter_id: move fid }
+        .Err(err) => {
+            let retry_after_ms = match err {
+                .Http { retry_after_ms, .. } => retry_after_ms
+                _ => 0u64
+            }
+            .Err { message: "${err}", retry_after_ms: retry_after_ms }
+        }
+    }
+    SyncDone {
+        session_gen: req.session_gen
+        is_initial: req.is_initial
+        was_manual: req.was_manual
+        outcome: move outcome
+    }
+}
+
+/// Dedicated `/sync` long-poll thread. Owns zero store/crypto state so blocking HTTP long-polls
+/// never head-of-line block interactive sends, reactions, pagination, threads, or verification.
+priv fn sync_worker_main(move launch: SyncWorkerLaunch) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns,
+} {
+    let SyncWorkerLaunch { req_ch, reply_sink } = move launch
+    defer {
+        req_ch.release()
+        reply_sink.release()
+    }
+    while (try req_ch.recv()) is .Ok(req) {
+        if req_ch.is_closed() { break }
+        let done = if req.allow_local_http {
+            provide {
+                http.LiteralLookup,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            } {
+                exec_sync_req_http(req)
+            }
+        } else {
+            provide {
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            } {
+                exec_sync_req_http(req)
+            }
+        }
+        if !reply_sink.send(.SyncDone(move done)).is_ok() {
+            break
+        }
+    }
+}
+
+priv fn is_sync_in_flight_for_current(st: WorkerState) -> bool {
+    match st.sync_in_flight_gen {
+        .Some(g) => g == st.active_session_gen
+        .None => false
+    }
+}
+
+priv fn maybe_launch_sync(
+    mut st: WorkerState,
+    sync_req_sink: std.sync.Sink<SyncReq>,
+) needs { std.sys.Clock } {
+    let .Some(sess) = st.session.clone() else { return }
+    if is_sync_in_flight_for_current(st) { return }
+    let now_ns = std.sys.Clock.now()
+    if !st.force_sync_now && st.next_sync_allowed_ns > now_ns { return }
+
     let is_initial = !st.has_initial_sync
     let was_manual = st.force_sync_now
-    let was_errored = st.last_sync_errored
-    // Keep incremental long-poll short (1.5s) so switching channels or loading history on the
-    // worker thread stays responsive while skipping empty-sync work keeps idle CPU near 0%.
-    let sync_timeout_ms: u64 = if is_initial || was_manual { 0u64 } else { 1_500u64 }
-    let cfg = make_client_cfg(sess, sync_timeout_ms + 10_000u64)
+    let need_filter = !st.filter_attempted
+    st.filter_attempted = true
+    // Decoupled `/sync` uses a true 10s Matrix long-poll so incoming events arrive instantly
+    // with 10x fewer idle HTTP requests, while `crimson-matrix` stays 100% responsive to commands.
+    let sync_timeout_ms: u64 = if is_initial || was_manual { 0u64 } else { 10_000u64 }
+    let req = SyncReq {
+        session_gen: st.active_session_gen
+        sess: move sess
+        allow_local_http: st.allow_local_http
+        since: st.store.next_batch.clone()
+        timeout_ms: sync_timeout_ms
+        filter_id: st.filter_id.clone()
+        need_filter: need_filter
+        is_initial: is_initial
+        was_manual: was_manual
+    }
+    if sync_req_sink.send(move req).is_ok() {
+        st.sync_in_flight_gen = .Some(st.active_session_gen)
+    }
+}
 
-    match try matrix.sync(cfg, st.store.next_batch, sync_timeout_ms, st.filter_id) {
-        .Ok(resp) => {
+priv fn apply_sync_done_http(
+    mut st: WorkerState,
+    move done: SyncDone,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if st.sync_in_flight_gen is .Some(g) && g == done.session_gen {
+        st.sync_in_flight_gen = .None
+    }
+    // Discard stale `/sync` responses from a previous session after SignOut/account switch.
+    if done.session_gen != st.active_session_gen { return }
+    let .Some(sess) = st.session.clone() else { return }
+
+    let is_initial = done.is_initial
+    let was_manual = done.was_manual
+    let was_errored = st.last_sync_errored
+
+    match move done.outcome {
+        .Ok { resp, filter_id } => {
+            if !filter_id.is_empty() {
+                st.filter_id = move filter_id
+            }
             st.backoff.reset()
             st.force_sync_now = false
             st.last_sync_errored = false
@@ -3123,23 +3416,21 @@ priv fn run_sync_step_http(
                 probe_key_backup_http(st, ev_sink, wake_tx)
             }
         }
-        .Err(err) => {
+        .Err { message, retry_after_ms } => {
             st.force_sync_now = false
             st.last_sync_errored = true
-            let retry_ms = match err {
-                .Http { retry_after_ms, .. } => if retry_after_ms > 0u64 { retry_after_ms } else { st.backoff.next_delay_ms() }
-                _ => st.backoff.next_delay_ms()
-            }
+            let retry_ms = if retry_after_ms > 0u64 { retry_after_ms } else { st.backoff.next_delay_ms() }
             st.next_sync_allowed_ns = std.sys.Clock.now() + (retry_ms * 1_000_000u64)
             emit_event(ev_sink, wake_tx, .SyncErr {
-                message: "${err}", retry_after_ms: retry_ms, session_gen: st.active_session_gen,
+                message: move message, retry_after_ms: retry_ms, session_gen: st.active_session_gen,
             })
         }
     }
 }
 
-priv fn run_sync_step(
+priv fn apply_sync_done(
     mut st: WorkerState,
+    move done: SyncDone,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) needs {
@@ -3151,27 +3442,54 @@ priv fn run_sync_step(
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         } {
-            run_sync_step_http(mut st, ev_sink, wake_tx)
+            apply_sync_done_http(mut st, move done, ev_sink, wake_tx)
         }
     } else {
         provide {
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         } {
-            run_sync_step_http(mut st, ev_sink, wake_tx)
+            apply_sync_done_http(mut st, move done, ev_sink, wake_tx)
         }
     }
 }
 
-/// Drains `cmd_ch`, running all interactive/control commands immediately while deferring
-/// low-priority `.DownloadMedia` downloads into `st.deferred_media` so avatars and emotes never
-/// head-of-line block key recovery, message sends, pagination, or shutdown.
-priv fn drain_priority_cmds(
+/// Processes a single `WorkerInput` item (prioritizing interactive commands, deferring media).
+priv fn handle_single_input(
     mut st: WorkerState,
-    cmd_ch: std.sync.Channel<crimson.WorkerCmd>,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-    mut batch: Vec<crimson.WorkerCmd>,
+    move item: WorkerInput,
+) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+} {
+    match move item {
+        .Cmd(cmd) => {
+            match move cmd {
+                .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } => {
+                    st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox })
+                }
+                other => {
+                    dispatch_cmd(mut st, ev_sink, wake_tx, move other)
+                }
+            }
+        }
+        .SyncDone(done) => {
+            apply_sync_done(mut st, move done, ev_sink, wake_tx)
+        }
+    }
+}
+
+/// Drains `cmd_ch`, running all interactive/control commands immediately before applying
+/// completed `/sync` responses and deferring low-priority `.DownloadMedia` downloads into
+/// `st.deferred_media` so avatars and emotes never head-of-line block sends, history, or shutdown.
+priv fn drain_priority_inputs(
+    mut st: WorkerState,
+    cmd_ch: std.sync.Channel<WorkerInput>,
+    ev_sink: std.sync.Sink<crimson.WorkerEvent>,
+    wake_tx: std.sync.Sink<u8>,
+    mut batch: Vec<WorkerInput>,
 ) needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
@@ -3181,17 +3499,27 @@ priv fn drain_priority_cmds(
     if batch.is_empty() { return }
     let drained = std.mem.replace(mut batch, [])
     let urgent: Vec<crimson.WorkerCmd> = []
-    for cmd in move drained {
-        match move cmd {
-            .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } => {
-                st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox })
+    let syncs: Vec<SyncDone> = []
+    for item in move drained {
+        match move item {
+            .Cmd(cmd) => {
+                match move cmd {
+                    .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } => {
+                        st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox })
+                    }
+                    other => urgent.push(move other)
+                }
             }
-            other => urgent.push(move other)
+            .SyncDone(done) => syncs.push(move done)
         }
     }
     for cmd in move urgent {
         dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
-        if st.should_stop { break }
+        if st.should_stop { return }
+    }
+    for done in move syncs {
+        apply_sync_done(mut st, move done, ev_sink, wake_tx)
+        if st.should_stop { return }
     }
 }
 
@@ -3383,6 +3711,59 @@ priv fn run_media_job_http(
     }
 }
 
+pub const MEDIA_CACHE_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64 // 512 MiB disk ceiling
+pub const MEDIA_CACHE_TARGET_BYTES: u64 = 384u64 * 1024u64 * 1024u64 // prune down to 384 MiB
+pub const MEDIA_CACHE_MAX_FILES: u64 = 8_000u64
+pub const MEDIA_CACHE_TARGET_FILES: u64 = 6_000u64
+
+priv struct CacheFileEntry {
+    pub path: str
+    pub size: u64
+    pub mtime_ns: i64
+}
+
+/// Evicts the oldest `.bin` files (by mtime) from `cache_dir` whenever total disk usage exceeds
+/// `max_bytes` or file count exceeds `max_files`, pruning down to `target_bytes`/`target_files`.
+pub fn prune_media_cache_dir(
+    cache_dir: str,
+    max_bytes: u64 = MEDIA_CACHE_MAX_BYTES,
+    target_bytes: u64 = MEDIA_CACHE_TARGET_BYTES,
+    max_files: u64 = MEDIA_CACHE_MAX_FILES,
+    target_files: u64 = MEDIA_CACHE_TARGET_FILES,
+) -> u64 needs { std.sys.Fs } {
+    if cache_dir.is_empty() { return 0u64 }
+    let .Ok(entries) = (try std.sys.Fs.list(cache_dir)) else { return 0u64 }
+    let files: Vec<CacheFileEntry> = []
+    let total_bytes: u64 = 0u64
+    for e in entries {
+        if !e.name.ends_with(".bin") { continue }
+        let full = "${cache_dir}/${e.name}"
+        let .Ok(st) = (try std.sys.Fs.stat(full)) else { continue }
+        total_bytes += st.len
+        files.push(CacheFileEntry { path: move full, size: st.len, mtime_ns: st.modified.ns })
+    }
+    if total_bytes <= max_bytes && files.len() <= max_files {
+        return 0u64
+    }
+    files.sort_by { a, b =>
+        if a.mtime_ns < b.mtime_ns { .Less }
+        else if a.mtime_ns > b.mtime_ns { .Greater }
+        else { .Equal }
+    }
+    let removed: u64 = 0u64
+    let cur_bytes = total_bytes
+    let cur_files = files.len()
+    for f in files {
+        if cur_bytes <= target_bytes && cur_files <= target_files { break }
+        if (try std.sys.Fs.remove(f.path)) is .Ok(_) {
+            removed += 1u64
+            if cur_bytes >= f.size { cur_bytes -= f.size } else { cur_bytes = 0u64 }
+            if cur_files > 0u64 { cur_files -= 1u64 }
+        }
+    }
+    removed
+}
+
 priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
@@ -3393,22 +3774,29 @@ priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
         ev_sink.release()
         wake_tx.release()
     }
-    while (try job_ch.recv()) is .Ok(job) {
+    while (try job_ch.recv()) is .Ok(work) {
         // Drop remaining buffered media downloads immediately when shutdown closes the pool.
         if job_ch.is_closed() { break }
-        if job.allow_local_http {
-            provide {
-                http.LiteralLookup,
-                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-            } {
-                run_media_job_http(job, ev_sink, wake_tx)
+        match move work {
+            .PruneCache(cache_dir) => {
+                let _ = prune_media_cache_dir(cache_dir)
             }
-        } else {
-            provide {
-                http.DnsLookup,
-                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-            } {
-                run_media_job_http(job, ev_sink, wake_tx)
+            .Download(job) => {
+                if job.allow_local_http {
+                    provide {
+                        http.LiteralLookup,
+                        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                    } {
+                        run_media_job_http(job, ev_sink, wake_tx)
+                    }
+                } else {
+                    provide {
+                        http.DnsLookup,
+                        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                    } {
+                        run_media_job_http(job, ev_sink, wake_tx)
+                    }
+                }
             }
         }
     }
@@ -3416,10 +3804,14 @@ priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
 
 priv fn dispatch_deferred_media_to_pool(
     mut st: WorkerState,
-    media_sinks: [std.sync.Sink<MediaDownloadJob>],
+    media_sinks: [std.sync.Sink<MediaWork>],
     mut media_rr: u64,
 ) {
     if media_sinks.is_empty() { return }
+    if !st.pending_cache_prune_dir.is_empty() {
+        let dir = std.mem.replace(mut st.pending_cache_prune_dir, "")
+        let _ = media_sinks[0].send(.PruneCache(move dir))
+    }
     let .Some(sess) = st.session.clone() else { return }
     let cache_dir = media_cache_dir_for_db(st.db_path)
     let jobs = std.mem.replace(mut st.deferred_media, [])
@@ -3440,7 +3832,7 @@ priv fn dispatch_deferred_media_to_pool(
             }
             let slot = media_rr % n
             media_rr += 1u64
-            let _ = media_sinks[slot].send(move job)
+            let _ = media_sinks[slot].send(.Download(move job))
         }
     }
 }
@@ -3449,14 +3841,35 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
-    let WorkerLaunch { cmd_ch, ev_sink, wake_tx, done_sink } = move launch
+    let WorkerLaunch { cmd_ch, cmd_self_sink, ev_sink, wake_tx, done_sink } = move launch
+
+    // Spawn dedicated `/sync` long-poll thread so blocking `/sync` calls never stall
+    // interactive commands (send, react, history, thread load, verification, sign out).
+    let sync_req_ch = std.sync.Channel.unbounded<SyncReq>()
+    let sync_req_sink = sync_req_ch.sink()
+    let sync_launch = SyncWorkerLaunch {
+        req_ch: move sync_req_ch
+        reply_sink: move cmd_self_sink
+    }
+    let sync_opts = std.sys.Thread.Options { name: .Some("crimson-sync") }
+    let sync_thread_opt: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move sync_launch, sync_opts, { move arg =>
+        sync_worker_main(move arg)
+    }) {
+        .Ok(t) => .Some(move t)
+        .Err(err) => {
+            let SyncWorkerLaunch { req_ch: rc, reply_sink: rs } = move err.arg
+            rc.release()
+            rs.release()
+            .None
+        }
+    }
 
     // Spawn 6 parallel media worker threads so custom emoji packs, avatars, and encrypted
-    // images load concurrently without ever waiting on the 2.5s /sync long-poll.
-    let media_sinks: Vec<std.sync.Sink<MediaDownloadJob>> = []
+    // images load concurrently without waiting on `/sync` or interactive commands.
+    let media_sinks: Vec<std.sync.Sink<MediaWork>> = []
     let media_threads: Vec<std.sys.Thread<()>> = []
     for wi in 0u64..6u64 {
-        let jch = std.sync.Channel.unbounded<MediaDownloadJob>()
+        let jch = std.sync.Channel.unbounded<MediaWork>()
         let jsink = jch.sink()
         let ml = MediaWorkerLaunch {
             job_ch: move jch
@@ -3481,46 +3894,49 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     }
 
     let st = WorkerState {}
-    let batch: Vec<crimson.WorkerCmd> = []
+    let batch: Vec<WorkerInput> = []
     let media_rr: u64 = 0u64
 
     while !st.should_stop {
-        // 1. Drain and run ALL interactive commands immediately before media or /sync.
-        drain_priority_cmds(mut st, cmd_ch, ev_sink, wake_tx, mut batch)
+        // 1. Drain and run ALL interactive commands immediately, then apply completed `/sync` responses.
+        drain_priority_inputs(mut st, cmd_ch, ev_sink, wake_tx, mut batch)
         if st.should_stop { break }
         if cmd_ch.is_closed() {
             st.should_stop = true
             break
         }
 
-        // 2. Hand off all queued media downloads immediately to the 6-thread parallel media pool.
-        if !st.deferred_media.is_empty() && st.session is .Some {
+        // 2. Hand off cache pruning and queued media downloads to the 6-thread parallel media pool.
+        if (!st.deferred_media.is_empty() || !st.pending_cache_prune_dir.is_empty()) && st.session is .Some {
             dispatch_deferred_media_to_pool(mut st, media_sinks.view_of(), mut media_rr)
         }
 
-        // 3. When logged out, sleep at 0% CPU until a command arrives.
-        if st.session is .None {
-            match move (try cmd_ch.recv()) {
-                .Ok(cmd) => dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
-                .Err(_) => { st.should_stop = true }
+        // 3. When logged in and no `/sync` is in flight for the current session, dispatch one on `crimson-sync`.
+        if st.session is .Some && !is_sync_in_flight_for_current(st) {
+            let now_ns = std.sys.Clock.now()
+            if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
+                let rem_ns = st.next_sync_allowed_ns - now_ns
+                let slice_ms = if rem_ns > 50_000_000u64 { 50u64 } else { (rem_ns / 1_000_000u64) + 1u64 }
+                std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
+                continue
             }
-            continue
+            maybe_launch_sync(mut st, sync_req_sink)
         }
 
-        // 4. During retry/429 backoff, sleep in short 50ms slices so new commands/Shutdown execute promptly.
-        let now_ns = std.sys.Clock.now()
-        if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
-            let rem_ns = st.next_sync_allowed_ns - now_ns
-            let slice_ms = if rem_ns > 50_000_000u64 { 50u64 } else { (rem_ns / 1_000_000u64) + 1u64 }
-            std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
-            continue
+        // 4. Block at 0% CPU until either the UI sends an interactive command or `crimson-sync`
+        //    posts a completed `/sync` response.
+        match move (try cmd_ch.recv()) {
+            .Ok(item) => handle_single_input(mut st, ev_sink, wake_tx, move item)
+            .Err(_) => { st.should_stop = true }
         }
-
-        // 5. Perform one short-timeout /sync step.
-        run_sync_step(mut st, ev_sink, wake_tx)
     }
 
-    // Tear down parallel media pool cleanly before releasing wake_tx (so waker exits last).
+    // Tear down `/sync` worker and parallel media pool cleanly before releasing wake_tx.
+    sync_req_sink.close()
+    sync_req_sink.release()
+    if move sync_thread_opt is .Some(st_thr) {
+        let _ = std.sys.Thread.join(move st_thr)
+    }
     for s in move media_sinks {
         s.close()
         s.release()

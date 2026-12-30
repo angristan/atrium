@@ -513,6 +513,186 @@ test "MSC3771 thread read receipts filter by thread_id, skip private receipts, a
     assert !crimson.timeline.thread_summary_has_unread(s, "!r:srv", th)
 }
 
+test "device cross-signing evaluation and self-signing upload roundtrip verifies Ed25519 signature" {
+    let user_id = "@alex:matrix.example.org"
+    let device_id = "CRIMSONDEV1"
+
+    let dev_ed_seed = test_key_32(11u8)
+    let dev_ed_pub = std.crypto.ed25519_public(dev_ed_seed)
+    let dev_ed_b64 = b64(dev_ed_pub)
+    let dev_cv_b64 = b64(std.crypto.x25519_public(test_key_32(12u8)))
+
+    let ssk_seed = test_key_32(21u8)
+    let ssk_pub = std.crypto.ed25519_public(ssk_seed)
+    let ssk_pub_b64 = b64(ssk_pub)
+
+    // Unsigned-by-SSK device keys JSON (only self-signed by the device's own Ed25519 key).
+    let raw_dk_unsigned = "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\",\"m.megolm.v1.aes-sha2\"],\"device_id\":\"${device_id}\",\"keys\":{\"curve25519:${device_id}\":\"${dev_cv_b64}\",\"ed25519:${device_id}\":\"${dev_ed_b64}\"},\"user_id\":\"${user_id}\"}"
+    let .Ok(dev_self_sig) = try matrix.crypto.sign_json_object(raw_dk_unsigned, dev_ed_seed) else { assert false; return }
+    let dk_self_signed = "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\",\"m.megolm.v1.aes-sha2\"],\"device_id\":\"${device_id}\",\"keys\":{\"curve25519:${device_id}\":\"${dev_cv_b64}\",\"ed25519:${device_id}\":\"${dev_ed_b64}\"},\"signatures\":{\"${user_id}\":{\"ed25519:${device_id}\":\"${dev_self_sig}\"}},\"user_id\":\"${user_id}\"}"
+
+    let kq_unverified = "{\"device_keys\":{\"${user_id}\":{\"${device_id}\":${dk_self_signed}}},\"self_signing_keys\":{\"${user_id}\":{\"keys\":{\"ed25519:${ssk_pub_b64}\":\"${ssk_pub_b64}\"},\"usage\":[\"self_signing\"],\"user_id\":\"${user_id}\"}}}"
+    let probe1 = evaluate_device_cross_signing(kq_unverified, user_id, device_id, dev_ed_b64)
+    assert probe1.has_cross_signing
+    assert !probe1.verified
+    assert probe1.ssk_public_b64 == ssk_pub_b64
+    assert !probe1.device_keys_json.is_empty()
+
+    // Cross-sign the device with SSK and feed the uploaded signed device object back into /keys/query.
+    let .Ok(upload_json) = try build_device_cross_signature_upload_json(
+        user_id, device_id, probe1.device_keys_json, ssk_seed, ssk_pub_b64,
+    ) else { assert false; return }
+
+    let ub = std.bytes.of_str(upload_json)
+    let uc = std.json.Cursor.new(ub.view_of())
+    let .Some(u_user) = ((try uc.opt_field(user_id)).ok() ?? .None) else { assert false; return }
+    let .Some(u_dev) = ((try u_user.opt_field(device_id)).ok() ?? .None) else { assert false; return }
+    let signed_dk_raw = std.text.from_utf8_lossy((try u_dev.raw()).ok() ?? [])
+
+    let kq_verified = "{\"device_keys\":{\"${user_id}\":{\"${device_id}\":${signed_dk_raw}}},\"self_signing_keys\":{\"${user_id}\":{\"keys\":{\"ed25519:${ssk_pub_b64}\":\"${ssk_pub_b64}\"},\"usage\":[\"self_signing\"],\"user_id\":\"${user_id}\"}}}"
+    let probe2 = evaluate_device_cross_signing(kq_verified, user_id, device_id, dev_ed_b64)
+    assert probe2.has_cross_signing
+    assert probe2.verified
+
+    // Wrong local Ed25519 identity must NEVER be accepted as verified.
+    let probe_bad_ed = evaluate_device_cross_signing(kq_verified, user_id, device_id, b64(test_key_32(99u8)))
+    assert !probe_bad_ed.verified
+}
+
+test "resolve_self_signing_seed decrypts m.cross_signing.self_signing from SSSS and rejects wrong key" {
+    let ssss_key = test_key_32(33u8)
+    let recovery_str = encode_recovery_key(ssss_key)
+    let ssk_seed = test_key_32(44u8)
+    let ssk_pub_b64 = b64(std.crypto.ed25519_public(ssk_seed))
+    let ssk_seed_b64 = b64(ssk_seed)
+
+    // Encrypt `ssk_seed_b64` under SSSS `m.cross_signing.self_signing`.
+    let zsalt: [u8; 32] = [0u8; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zsalt, ssss_key)
+    let info = std.bytes.of_str("m.cross_signing.self_signing")
+    let .Ok(okm) = try std.crypto.hkdf_sha256_expand(prk, info.view_of(), 64u64) else { assert false; return }
+    let aes_k: [u8; 32] = [0u8; 32]
+    let mac_k: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { aes_k[i] = okm[i]; mac_k[i] = okm[32u64 + i] }
+    let iv: [u8; 16] = [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let plain_b = std.bytes.of_str(ssk_seed_b64)
+    let ct = matrix.crypto.aes256_ctr_xor(aes_k, iv, plain_b.view_of())
+    let mac = hmac256(mac_k, ct.view_of())
+
+    let ad: Map<str, str> = Map.new()
+    ad.insert("m.secret_storage.default_key", "{\"key\":\"k1\"}")
+    ad.insert(
+        "m.cross_signing.self_signing",
+        "{\"encrypted\":{\"k1\":{\"iv\":\"${b64(iv)}\",\"ciphertext\":\"${b64(ct.view_of())}\",\"mac\":\"${b64(mac)}\"}}}",
+    )
+
+    let .Ok(got_seed) = try resolve_self_signing_seed(recovery_str, ssk_pub_b64, ad) else {
+        assert false
+        return
+    }
+    assert std.crypto.ct_eq(got_seed, ssk_seed)
+
+    let wrong_recovery = encode_recovery_key(test_key_32(77u8))
+    let wrong_res = try resolve_self_signing_seed(wrong_recovery, ssk_pub_b64, ad)
+    assert wrong_res.is_err()
+}
+
+test "LoginOk emits no noisy toast and fresh login opens device verification onboarding" {
+    let s = crimson.AppState {
+        screen: .Login
+        demo_mode: false
+        login_homeserver: "https://matrix.example.org"
+        login_user: "stan"
+        login_password: "secret"
+    }
+    let _ = crimson.handle_msg(mut s, .SubmitLogin, ui.Cmds.new<crimson.Msg>())
+    assert s.fresh_login_pending_verify
+    let gen = s.session_gen
+
+    let media_retries: Map<str, u8> = Map.new()
+    let _ = crimson.apply_worker_event(
+        mut s,
+        .LoginOk {
+            session: matrix.types.Session {
+                homeserver: "https://matrix.example.org"
+                user_id: "@alex:matrix.example.org"
+                device_id: "DEV1"
+                access_token: "tok"
+            }
+            cached_store: .None
+            device_fingerprint: "FP"
+            device_curve25519: "CV"
+            device_ed25519_b64: "ED"
+            db_path: ""
+            display_name: "Stan"
+            avatar_url: ""
+            session_gen: gen
+        },
+        1_000_000_000u64,
+        mut media_retries,
+    )
+    // No useless "Signed in to Matrix" toast!
+    assert s.toasts.is_empty()
+
+    // Receiving Unverified after fresh login opens the Verify Device onboarding modal.
+    let _ = crimson.apply_worker_event(
+        mut s,
+        .DeviceVerificationStatus { verified: false, has_cross_signing: true, session_gen: gen },
+        2_000_000_000u64,
+        mut media_retries,
+    )
+    assert s.device_verification.is_unverified()
+    assert s.modal is .UnlockKeys
+    assert s.unlock_tab == .RecoveryKey
+    assert !s.fresh_login_pending_verify
+
+    // Completing verification flips state to Verified and dismisses the modal.
+    let _ = crimson.apply_worker_event(
+        mut s,
+        .KeysRecovered {
+            store: s.store.clone()
+            imported_keys: 0u64
+            decrypted_events: 0u64
+            device_verified: true
+            session_gen: gen
+        },
+        3_000_000_000u64,
+        mut media_retries,
+    )
+    assert s.device_verification.is_verified()
+    assert s.modal is .None
+}
+
+test "prune_media_cache_dir evicts oldest .bin files to enforce byte and file bounds" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/crimson-test-prune-cache"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+
+        let payload: Vec<u8> = []
+        for _ in 0u64..40u64 { payload.push(65u8) }
+        for idx in 0u64..5u64 {
+            let p = "${dir}/item_${idx}.bin"
+            let _ = try std.sys.Fs.write(p, payload)
+            let ts = std.time.Timestamp { ns: (1_000_000_000i64 * (idx.to_i64() + 1i64)) }
+            let _ = try std.sys.Fs.set_times(p, .At(ts), .At(ts))
+        }
+
+        // 5 files * 40 bytes = 200 bytes > max_bytes(100); prune down to target_bytes(80) & target_files(2).
+        let removed = crimson.worker.prune_media_cache_dir(dir, 100u64, 80u64, 3u64, 2u64)
+        assert removed == 3u64
+        // Oldest 3 (item_0..item_2) removed, newest 2 (item_3, item_4) preserved.
+        assert !((try std.sys.Fs.exists("${dir}/item_0.bin")).ok() ?? true)
+        assert !((try std.sys.Fs.exists("${dir}/item_1.bin")).ok() ?? true)
+        assert !((try std.sys.Fs.exists("${dir}/item_2.bin")).ok() ?? true)
+        assert (try std.sys.Fs.exists("${dir}/item_3.bin")).ok() ?? false
+        assert (try std.sys.Fs.exists("${dir}/item_4.bin")).ok() ?? false
+    }
+}
+
 
 
 
