@@ -857,6 +857,137 @@ priv fn flush_worker_cmds(mut app: AppState, worker: crimson.worker.MatrixWorker
     }
 }
 
+/// Deterministic scroll-hover suppression phase: scrolling parks the scene pointer away so
+/// rows, message toolbars, hover backgrounds, and cursor shapes never flicker while scrolling.
+@derive(Copy, Eq, Show)
+pub enum ScrollHoverPhase {
+    Active
+    Suppressed { anchor_x: f32, anchor_y: f32, last_scroll_ns: u64 }
+}
+
+/// Event-loop guard that suppresses pointer hover during wheel/trackpad scrolling while preserving
+/// exact scroll hit-testing coordinates and immediate first-tap clicks.
+@derive(Copy, Eq, Show)
+pub struct ScrollHoverGuard {
+    pub phase: ScrollHoverPhase = .Active
+    pub pointer_x: f32 = -1.0
+    pub pointer_y: f32 = -1.0
+    pub pointer_down: bool = false
+}
+
+const SCROLL_HOVER_SETTLE_NS: u64 = 150_000_000u64
+
+pub fn ScrollHoverGuard.is_suppressed(g: ScrollHoverGuard) -> bool {
+    g.phase is .Suppressed { .. }
+}
+
+/// Processes a host pointer move `(x, y)` at `time_ns`. Returns `true` when the move should be
+/// forwarded to the scene (re-enabling hover), or `false` when suppressed as scroll jitter.
+pub fn ScrollHoverGuard.on_move(mut g: ScrollHoverGuard, x: f32, y: f32, time_ns: u64) -> bool {
+    g.pointer_x = x
+    g.pointer_y = y
+    if x < 0.0 || y < 0.0 {
+        g.phase = .Active
+        return true
+    }
+    if g.phase is .Suppressed { anchor_x, anchor_y, last_scroll_ns } {
+        let dx = std.f32.abs(x - anchor_x)
+        let dy = std.f32.abs(y - anchor_y)
+        let moved_far = dx >= 4.0 || dy >= 4.0
+        let settled = time_ns == 0u64 || last_scroll_ns == 0u64 || time_ns >= last_scroll_ns + SCROLL_HOVER_SETTLE_NS
+        if moved_far || (settled && (dx >= 1.5 || dy >= 1.5)) {
+            g.phase = .Active
+            return true
+        }
+        return false
+    }
+    true
+}
+
+pub fn ScrollHoverGuard.on_down(mut g: ScrollHoverGuard, x: f32, y: f32) {
+    g.pointer_x = x
+    g.pointer_y = y
+    g.pointer_down = true
+    g.phase = .Active
+}
+
+pub fn ScrollHoverGuard.on_up(mut g: ScrollHoverGuard, x: f32, y: f32) {
+    g.pointer_x = x
+    g.pointer_y = y
+    g.pointer_down = false
+}
+
+pub fn ScrollHoverGuard.on_blur(mut g: ScrollHoverGuard) {
+    g.pointer_down = false
+    g.phase = .Active
+}
+
+/// Marks hover suppressed during a wheel/trackpad scroll unless the user is actively pointer-dragging.
+/// Returns `true` when the caller should park the scene pointer away (`(-1, -1)`).
+pub fn ScrollHoverGuard.on_scroll(mut g: ScrollHoverGuard, time_ns: u64) -> bool {
+    if g.pointer_down { return false }
+    g.phase = .Suppressed {
+        anchor_x: g.pointer_x
+        anchor_y: g.pointer_y
+        last_scroll_ns: time_ns
+    }
+    true
+}
+
+/// Polls host window events and routes them with scroll-aware pointer hover suppression.
+priv fn poll_inputs_scroll_aware(
+    mut sh: ui.Window,
+    wait_ms: u64,
+    mut ev: [ui.engine.HostEvent],
+    mut w: ui.Scene<Msg>,
+    mut app: AppState,
+    text: ui.OutlineText,
+    mut guard: ScrollHoverGuard,
+) -> bool needs { ui.WindowHost } {
+    if w.quit { return false }
+    let n = sh.poll_window(wait_ms, mut ev, mut w, text)
+    let need_park = false
+    for i in 0u64..n {
+        let e = ev[i]
+        if e.kind == ui.engine.EV_MOVE {
+            let x = e.a.to_f32() / 16.0
+            let y = e.b.to_f32() / 16.0
+            let t = if e.t_ns != 0u64 { e.t_ns } else { w.now_ns }
+            if !guard.on_move(x, y, t) { continue }
+            need_park = false
+            if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
+        } else if e.kind == ui.engine.EV_DOWN {
+            guard.on_down(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
+            need_park = false
+            if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
+        } else if e.kind == ui.engine.EV_UP {
+            guard.on_up(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
+            if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
+        } else if e.kind == ui.engine.EV_BLUR {
+            guard.on_blur()
+            need_park = false
+            if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
+        } else if e.kind == ui.engine.EV_SCROLL {
+            if guard.pointer_x >= 0.0 && guard.pointer_y >= 0.0 {
+                if e.input(guard.pointer_x, guard.pointer_y) is .Some(wheel_in) {
+                    w.input_with(mut app, wheel_in, draw, handle_msg)
+                }
+            } else {
+                if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
+            }
+            let t = if e.t_ns != 0u64 { e.t_ns } else { w.now_ns }
+            if guard.on_scroll(t) { need_park = true }
+            if w.quit { return false }
+        } else {
+            if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
+        }
+    }
+    if need_park && guard.is_suppressed() {
+        w.input_with(mut app, .Move { x: -1.0, y: -1.0 }, draw, handle_msg)
+    }
+    !w.quit
+}
+
 /// Runs the native Crimson desktop application.
 fn run_app(opts: LaunchOptions) -> u8 needs {
     ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost,
@@ -953,6 +1084,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     let last_scrolled_room = ""
     let presented_first = false
     let last_composer_ime = ui.ImeCursor.inactive()
+    let scroll_hover = ScrollHoverGuard {}
     let media_retries: Map<str, u8> = Map.new()
     let open = true
 
@@ -1001,7 +1133,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         let wait_ms = if !presented_first { 0u64 } else { compute_idle_wait_ms(app, w, now_ns) }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
-            sh.poll_inputs_with(wait_ms, mut into, mut w, mut app, text, draw, handle_msg)
+            poll_inputs_scroll_aware(mut sh, wait_ms, mut into, mut w, mut app, text, mut scroll_hover)
         }
 
         if open {
@@ -1119,6 +1251,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 crimson.media.flush_pending_uploads(mut app, mut sh)
                 w.invalidate()
             }
+            crimson.media.release_lightbox_image_if_closed(mut app, mut sh)
 
             flush_worker_cmds(mut app, worker)
             update_chat_pane_width(mut app, mut w)

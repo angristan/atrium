@@ -1,10 +1,17 @@
 namespace crimson.media
 
-/// Maximum GPU texture dimension (width or height) kept for decoded media assets.
+/// Maximum GPU texture dimension (width or height) kept for inline timeline media assets.
 pub const MAX_GPU_IMAGE_DIM: u32 = 512u32
+
+/// Maximum GPU texture dimension kept for the single active full-resolution Lightbox image.
+/// 2560px provides crisp 1:1 Retina rendering on 5K displays while keeping the single-slot texture bounded.
+pub const MAX_LIGHTBOX_IMAGE_DIM: u32 = 2560u32
 
 /// Maximum dimension kept for animated GIF frames (256x256x24x4 = 6 MB worst-case vs 25 MB at 512px).
 pub const MAX_GIF_IMAGE_DIM: u32 = 256u32
+
+/// Maximum dimension kept for an animated GIF opened in the Lightbox.
+pub const MAX_LIGHTBOX_GIF_DIM: u32 = 512u32
 
 /// Maximum number of live GPU textures retained before LRU eviction frees the oldest off-screen textures.
 pub const MAX_GPU_TEXTURES: u64 = 256u64
@@ -180,7 +187,8 @@ priv fn normalize_delay_ms(delay_ms: u32) -> u32 {
 
 /// Decodes an animated or static GIF using `image.gif_open` / `image.gif_next`.
 priv fn decode_gif_asset(mxc_url: str, bytes: [u8], caps: image.Caps, max_dim: u32) -> Option<crimson.DecodedAsset> {
-    let gif_cap = if max_dim > 0u32 && max_dim < MAX_GIF_IMAGE_DIM { max_dim } else { MAX_GIF_IMAGE_DIM }
+    let gif_limit = if max_dim > MAX_GPU_IMAGE_DIM { MAX_LIGHTBOX_GIF_DIM } else { MAX_GIF_IMAGE_DIM }
+    let gif_cap = if max_dim > 0u32 && max_dim < gif_limit { max_dim } else { gif_limit }
     let reader = match try image.gif_open(bytes, caps) {
         .Ok(r) => move r
         .Err(_) => return .None
@@ -243,7 +251,13 @@ pub fn decode_media_bytes_bounded(mxc_url: str, bytes: [u8], max_dim: u32) -> Op
     if bytes.is_empty() {
         return .None
     }
-    let cap = if max_dim == 0u32 || max_dim > MAX_GPU_IMAGE_DIM { MAX_GPU_IMAGE_DIM } else { max_dim }
+    let cap = if max_dim == 0u32 {
+        MAX_GPU_IMAGE_DIM
+    } else if max_dim > MAX_LIGHTBOX_IMAGE_DIM {
+        MAX_LIGHTBOX_IMAGE_DIM
+    } else {
+        max_dim
+    }
     let caps = image.Caps.default()
 
     if is_gif_header(bytes) {
@@ -398,11 +412,47 @@ pub fn flush_pending_uploads(mut s: crimson.AppState, mut sh: ui.Window) needs {
         let height = asset.height
         let frames = asset.frames
         let delays_ms = asset.delays_ms
+        let for_lightbox = asset.for_lightbox
         if mxc_url.is_empty() || width == 0u32 || height == 0u32 || frames.is_empty() {
             continue
         }
         let expected = width.to_u64() * height.to_u64() * 4u64
         if frames[0u64].len() != expected {
+            continue
+        }
+
+        if for_lightbox {
+            // Only upload into the single-slot full-res Lightbox texture if this image is still open.
+            let still_open = match s.modal {
+                .Lightbox { mxc_url: lb_url, .. } => lb_url == mxc_url
+                _ => false
+            }
+            if !still_open {
+                continue
+            }
+            let img_id = sh.upload_image(
+                frames[0u64].view_of(),
+                width.to_u64(),
+                height.to_u64(),
+            )
+            if img_id.is_none() {
+                continue
+            }
+            if std.mem.replace(mut s.lightbox_image, .None) is .Some(old_lb) {
+                if !old_lb.image_id.is_none() {
+                    sh.release_image(old_lb.image_id)
+                }
+            }
+            if s.lightbox_full_requested == mxc_url {
+                s.lightbox_full_requested = ""
+            }
+            s.lightbox_image = .Some(crimson.LightboxImage {
+                mxc_url: move mxc_url
+                image_id: img_id
+                width: width
+                height: height
+            })
+            s.media_revision += 1u64
             continue
         }
 
@@ -519,8 +569,33 @@ pub fn tick_animated_images(
     swapped
 }
 
+/// Releases the dedicated full-resolution Lightbox GPU texture as soon as the Lightbox closes
+/// or switches to a different image, keeping idle VRAM flat.
+pub fn release_lightbox_image_if_closed(mut s: crimson.AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let keep = match s.lightbox_image {
+        .Some(lb) => match s.modal {
+            .Lightbox { mxc_url, .. } => mxc_url == lb.mxc_url
+            _ => false
+        }
+        .None => true
+    }
+    if !keep {
+        if std.mem.replace(mut s.lightbox_image, .None) is .Some(old_lb) {
+            if !old_lb.image_id.is_none() {
+                sh.release_image(old_lb.image_id)
+            }
+        }
+    }
+}
+
 /// Releases every GPU texture currently tracked in `s.gpu_images` and clears all media caches.
 pub fn release_all_images(mut s: crimson.AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    if std.mem.replace(mut s.lightbox_image, .None) is .Some(old_lb) {
+        if !old_lb.image_id.is_none() {
+            sh.release_image(old_lb.image_id)
+        }
+    }
+    s.lightbox_full_requested = ""
     let keys = s.gpu_images.keys_view()
     let ids: Vec<ui.ImageId> = []
     for i in 0u64..keys.len() {

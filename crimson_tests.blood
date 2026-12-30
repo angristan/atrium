@@ -1873,6 +1873,155 @@ test "SyncComplete strips self and ignored users from typing_users and suppresse
     assert check_state_invariants(s) is .Some(_)
 }
 
+test "OpenLightbox requests full-resolution image, uploads into dedicated slot, and frees on close" {
+    let s = AppState.empty()
+    s.screen = .Workspace
+    s.demo_mode = false
+    s.session = .Some(matrix.types.Session {
+        homeserver: "https://matrix.example"
+        user_id: "@me:srv"
+        access_token: "tok"
+        device_id: "D1"
+    })
+    s.active_room_id = "!r:srv"
+    s.store = matrix.store.MatrixStore.new("@me:srv")
+    s.store.rooms.insert("!r:srv", matrix.types.RoomSummary { room_id: "!r:srv", membership: "join" })
+    // Simulate an already-loaded 512px inline preview for a 2400x1600 photo.
+    s.gpu_image_dims.insert("mxc://srv/photo1", (512u32, 341u32))
+
+    let _ = handle_msg(
+        mut s,
+        .OpenLightbox { title: "photo.png", mxc_url: "mxc://srv/photo1", w: 2400u32, h: 1600u32, is_sticker: false },
+        ui.Cmds.new<Msg>(),
+    )
+    assert s.lightbox_full_requested == "mxc://srv/photo1"
+    let found_full = false
+    for c in s.pending_worker_cmds {
+        if c is .DownloadMedia { mxc_url, is_thumbnail, width, height, for_lightbox, .. } {
+            if mxc_url == "mxc://srv/photo1"
+                && !is_thumbnail
+                && for_lightbox
+                && width == crimson.media.MAX_LIGHTBOX_IMAGE_DIM
+                && height == crimson.media.MAX_LIGHTBOX_IMAGE_DIM
+            {
+                found_full = true
+            }
+        }
+    }
+    assert found_full
+
+    // Simulate full-res decode arriving while Lightbox is still open -> uploaded into dedicated slot.
+    let retries: Map<str, u8> = Map.new()
+    let px: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 255u8]
+    let _ = apply_worker_event(
+        mut s,
+        .MediaDecoded {
+            asset: DecodedAsset {
+                mxc_url: "mxc://srv/photo1"
+                width: 2u32
+                height: 2u32
+                frames: [move px]
+                delays_ms: [0u32]
+                for_lightbox: true
+            }
+        },
+        1_000_000u64,
+        mut retries,
+    )
+    assert s.lightbox_full_requested.is_empty()
+    assert s.pending_uploads.len() == 1u64
+    assert s.pending_uploads[0u64].for_lightbox
+
+    // Close the Lightbox: a late full-res decode must be dropped instead of staging a leaked upload.
+    s.pending_uploads = []
+    let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    assert s.modal is .None
+    let px2: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+    let _ = apply_worker_event(
+        mut s,
+        .MediaDecoded {
+            asset: DecodedAsset {
+                mxc_url: "mxc://srv/photo1"
+                width: 1u32
+                height: 1u32
+                frames: [move px2]
+                delays_ms: [0u32]
+                for_lightbox: true
+            }
+        },
+        2_000_000u64,
+        mut retries,
+    )
+    assert s.pending_uploads.is_empty()
+
+    // A small image already decoded at native resolution must NOT trigger a redundant full-res fetch.
+    s.pending_worker_cmds = []
+    s.gpu_image_dims.insert("mxc://srv/tiny", (120u32, 120u32))
+    let _ = handle_msg(
+        mut s,
+        .OpenLightbox { title: "tiny.png", mxc_url: "mxc://srv/tiny", w: 120u32, h: 120u32, is_sticker: false },
+        ui.Cmds.new<Msg>(),
+    )
+    assert s.pending_worker_cmds.is_empty()
+}
+
+test "ScrollHoverGuard suppresses hover on scroll, ignores jitter, and re-enables on real move or click" {
+    let g = ScrollHoverGuard {}
+    assert !g.is_suppressed()
+    assert g.on_move(500.0, 300.0, 1_000_000_000u64)
+
+    // Scrolling while pointer is up suppresses hover and requests pointer parking.
+    assert g.on_scroll(1_050_000_000u64)
+    assert g.is_suppressed()
+
+    // Tiny micro-jitter right after scroll stays suppressed.
+    assert !g.on_move(501.0, 300.5, 1_090_000_000u64)
+    assert g.is_suppressed()
+
+    // Real pointer move (>= 4pt) re-enables hover immediately.
+    assert g.on_move(510.0, 300.0, 1_100_000_000u64)
+    assert !g.is_suppressed()
+
+    // Re-suppress on scroll, then verify click (on_down) re-enables and pointer-drag scroll does not park.
+    assert g.on_scroll(2_000_000_000u64)
+    assert g.is_suppressed()
+    g.on_down(510.0, 300.0)
+    assert !g.is_suppressed()
+    assert !g.on_scroll(2_010_000_000u64)
+    assert !g.is_suppressed()
+    g.on_up(510.0, 300.0)
+
+    // Verify on a live headless Scene that hovering a row, then wheel-scrolling + parking clears hover.
+    let s = init_demo_state()
+    crimson.theme.settle_all_motion(mut s)
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(256u64, WIN_W, WIN_H)
+    w.prefer(.Instant)
+    let text = ui.OutlineText { advance: 7.5 }
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, draw)
+
+    let sc_id = timeline_scroll_id()
+    let .Some(sc_rect) = w.rect_of(sc_id) else { assert false; return }
+    let hx = sc_rect.x + sc_rect.w * 0.5
+    let hy = sc_rect.y + sc_rect.h * 0.5
+    w.input_with(mut s, .Move { x: hx, y: hy }, draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert !w.hovered().is_none()
+
+    // Wheel scroll at (hx, hy) followed by parking pointer away keeps scroll working with zero hover.
+    w.input_with(mut s, .Wheel { x: hx, y: hy, dy: 40.0 }, draw, handle_msg)
+    w.input_with(mut s, .Move { x: -1.0, y: -1.0 }, draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert w.hovered().is_none()
+
+    // Subsequent real move restores hover cleanly.
+    w.input_with(mut s, .Move { x: hx + 6.0, y: hy }, draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert !w.hovered().is_none()
+}
+
 
 
 

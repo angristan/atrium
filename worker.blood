@@ -24,6 +24,7 @@ priv struct MediaDownloadJob {
     pub width: u32
     pub height: u32
     pub encrypted_file: Option<matrix.types.EncryptedFile> = .None
+    pub for_lightbox: bool = false
 }
 
 /// Linear launch bundle moved into each parallel media worker thread.
@@ -2552,16 +2553,17 @@ priv fn handle_cmd_http(
             emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move merged_page })
         }
 
-        .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file } => {
+        .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } => {
             let .Some(sess) = st.session.clone() else { return }
             let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
                 emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
                 return
             }
             let is_enc = encrypted_file is .Some(_)
-            let cfg = make_client_cfg(sess, if is_enc { 20_000u64 } else { 6_000u64 })
+            let cfg = make_client_cfg(sess, if is_enc || for_lightbox { 20_000u64 } else { 6_000u64 })
             let w = if width > 0u32 { width } else { 128u32 }
             let h = if height > 0u32 { height } else { 128u32 }
+            let decode_cap = if for_lightbox { crimson.media.MAX_LIGHTBOX_IMAGE_DIM } else { crimson.media.MAX_GPU_IMAGE_DIM }
             let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_enc || !is_thumbnail {
                 try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
             } else {
@@ -2576,7 +2578,8 @@ priv fn handle_cmd_http(
                     }
                     match move plain_res {
                         .Ok(plain) => {
-                            if crimson.media.decode_media_bytes(mxc_url, plain.view_of()) is .Some(asset) {
+                            if crimson.media.decode_media_bytes_bounded(mxc_url, plain.view_of(), decode_cap) is .Some(asset) {
+                                asset.for_lightbox = for_lightbox
                                 emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
                             } else {
                                 emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
@@ -3111,8 +3114,8 @@ priv fn drain_priority_cmds(
     let urgent: Vec<crimson.WorkerCmd> = []
     for cmd in move drained {
         match move cmd {
-            .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file } => {
-                st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file })
+            .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } => {
+                st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox })
             }
             other => urgent.push(move other)
         }
@@ -3230,9 +3233,15 @@ priv fn run_media_job_http(
     let w = if job.width > 0u32 { job.width } else { 128u32 }
     let h = if job.height > 0u32 { job.height } else { 128u32 }
     let req_max = if w > h { w } else { h }
-    // Keep avatars and custom emotes compact (128px max, crisp at 2x Retina) while preserving
-    // full 512px resolution for timeline photos and stickers.
-    let decode_cap = if req_max <= 128u32 { 128u32 } else { crimson.media.MAX_GPU_IMAGE_DIM }
+    // Keep avatars and custom emotes compact (128px max), inline timeline photos at 512px,
+    // and full-resolution Lightbox opens up to 2560px.
+    let decode_cap = if job.for_lightbox {
+        crimson.media.MAX_LIGHTBOX_IMAGE_DIM
+    } else if req_max <= 128u32 {
+        128u32
+    } else {
+        crimson.media.MAX_GPU_IMAGE_DIM
+    }
     let cache_path = if !is_enc {
         media_cache_file_path(job.cache_dir, mxc_url, job.is_thumbnail, w, h)
     } else {
@@ -3244,6 +3253,7 @@ priv fn run_media_job_http(
         if (try std.sys.Fs.read(cache_path)) is .Ok(cached_bytes) {
             if !cached_bytes.is_empty() {
                 if crimson.media.decode_media_bytes_bounded(mxc_url, cached_bytes.view_of(), decode_cap) is .Some(asset) {
+                    asset.for_lightbox = job.for_lightbox
                     emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
                     return
                 }
@@ -3251,8 +3261,9 @@ priv fn run_media_job_http(
         }
     }
 
-    // 2. Network fetch (raw media for E2EE attachments & animated emotes; thumbnail with raw fallback otherwise).
-    let cfg = make_client_cfg(job.sess, if is_enc { 20_000u64 } else { 8_000u64 })
+    // 2. Network fetch (raw media for E2EE attachments, animated emotes, and full-res Lightbox;
+    // thumbnail with raw fallback for inline previews).
+    let cfg = make_client_cfg(job.sess, if is_enc || job.for_lightbox { 20_000u64 } else { 8_000u64 })
     let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_enc || !job.is_thumbnail {
         try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
     } else {
@@ -3278,6 +3289,7 @@ priv fn run_media_job_http(
                         }
                     }
                     if crimson.media.decode_media_bytes_bounded(mxc_url, plain.view_of(), decode_cap) is .Some(asset) {
+                        asset.for_lightbox = job.for_lightbox
                         emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
                     } else {
                         emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url })
@@ -3333,7 +3345,7 @@ priv fn dispatch_deferred_media_to_pool(
     st.deferred_media_head = 0u64
     let n = media_sinks.len()
     for cmd in move jobs {
-        if move cmd is .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file } {
+        if move cmd is .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox } {
             let job = MediaDownloadJob {
                 sess: sess.clone()
                 allow_local_http: st.allow_local_http
@@ -3343,6 +3355,7 @@ priv fn dispatch_deferred_media_to_pool(
                 width: width
                 height: height
                 encrypted_file: move encrypted_file
+                for_lightbox: for_lightbox
             }
             let slot = media_rr % n
             media_rr += 1u64
