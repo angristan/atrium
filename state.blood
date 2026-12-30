@@ -26,6 +26,21 @@ pub enum DrawerTab {
     Emotes
 }
 
+/// Active primary center-pane view (room timeline vs full-width Slack-style All Threads catch-up).
+@derive(Copy, Eq, Show)
+pub enum MainPaneMode {
+    Room
+    AllThreads
+}
+
+/// Filter tabs for the full-width All Threads view.
+@derive(Copy, Eq, Show)
+pub enum AllThreadsFilter {
+    All
+    Unread
+    Participating
+}
+
 /// Scope for hybrid room/global message search.
 @derive(Copy, Eq, Show)
 pub enum SearchScope {
@@ -703,7 +718,11 @@ pub enum Msg {
 
     // All Threads Catch-Up View & Video Playback
     OpenAllThreads
+    CloseAllThreads
+    SetAllThreadsFilter(AllThreadsFilter)
     JumpToThread { room_id: str, root_event_id: str }
+    SelectPickerPack(str)
+    ThreadComposer { first_line: u64, op: ComposerOp }
     PlayVideo { mxc_url: str, filename: str, encrypted_file: Option<matrix.types.EncryptedFile> }
 }
 
@@ -1230,13 +1249,19 @@ pub struct AppState {
     pub shortcode_index: u64 = 0u64
     pub revealed_spoilers: Set<str> = Set.new()
 
-    // Right drawer
+    // Right drawer & main pane mode
+    pub main_pane: MainPaneMode = .Room
+    pub all_threads_filter: AllThreadsFilter = .All
     pub drawer_tab: DrawerTab = .None
     pub last_drawer_tab: DrawerTab = .None
     /// Sticker selected in Emoji Studio, waiting for an explicit Send.
     pub studio_sticker: Option<matrix.types.CustomEmote> = .None
     pub active_thread_root_id: str = ""
     pub thread_draft: str = ""
+    pub thread_draft_sel: DraftSel = DraftSel {}
+    pub thread_composer_focused: bool = false
+    pub thread_composer_dragging: bool = false
+    pub thread_composer_scroll_line: u64 = 0u64
     pub thread_drafts: Map<str, str> = Map.new()
     pub room_search_query: str = ""
     pub search_scope: SearchScope = .ThisRoom
@@ -1257,6 +1282,7 @@ pub struct AppState {
     // Emoji & sticker picker
     pub picker_open: bool = false
     pub picker_tab: PickerTab = .All
+    pub picker_selected_pack_id: str = ""
     pub picker_unicode_cat: UnicodeCategory = .All
     pub picker_query: str = ""
     pub picker_target: PickerTarget = .Composer
@@ -1354,6 +1380,129 @@ priv fn picker_matches_query_lower(e: matrix.types.CustomEmote, pack_name: str, 
     if !e.body.is_empty() && std.text.ascii_lower_str(e.body).contains(q_lower) { return true }
     let pn = if !e.pack_name.is_empty() { e.pack_name } else { pack_name }
     !pn.is_empty() && std.text.ascii_lower_str(pn).contains(q_lower)
+}
+
+/// Lightweight metadata row for every non-empty custom emoji pack (for the Discord/Slack pack rail).
+@derive(Eq, Show)
+pub struct PickerPackMeta {
+    pub key: str
+    pub display_name: str
+    pub preview_mxc: str = ""
+    pub emoticon_count: u64 = 0u64
+    pub is_user_pack: bool = false
+}
+
+priv fn pack_unique_key(pack: matrix.types.EmotePack) -> str {
+    if pack.is_user_pack {
+        "user::${pack.id}"
+    } else {
+        "${pack.room_id}::${pack.id}"
+    }
+}
+
+/// Lists all non-empty custom emoticon packs (My Pack first, then room & subscribed packs)
+/// without truncating any pack so the user can browse all 5,000+ custom emotes like Slack/Discord.
+pub fn collect_picker_pack_catalog(
+    reg: matrix.store.EmoteRegistry,
+    active_room_id: str,
+) -> Vec<PickerPackMeta> {
+    let out: Vec<PickerPackMeta> = []
+    let seen_keys: Set<str> = Set.new()
+    if reg.user_pack is .Some(up) {
+        let cnt: u64 = 0u64
+        let preview = ""
+        for e in up.emotes {
+            if !picker_emote_is_emoticon(e.usage) { continue }
+            if preview.is_empty() && !e.url.is_empty() { preview = e.url.clone() }
+            cnt += 1u64
+        }
+        if cnt > 0u64 {
+            let k = pack_unique_key(up)
+            let _ = seen_keys.insert(k.clone())
+            out.push(PickerPackMeta {
+                key: move k
+                display_name: if !up.display_name.is_empty() { up.display_name.clone() } else { "My Pack" }
+                preview_mxc: if !up.avatar_url.is_empty() { up.avatar_url.clone() } else { move preview }
+                emoticon_count: cnt
+                is_user_pack: true
+            })
+        }
+    }
+    reg.for_each_priority_pack(active_room_id) { pack =>
+        let k = pack_unique_key(pack)
+        if seen_keys.contains(k) { return true }
+        let cnt: u64 = 0u64
+        let preview = ""
+        for e in pack.emotes {
+            if !picker_emote_is_emoticon(e.usage) { continue }
+            if preview.is_empty() && !e.url.is_empty() { preview = e.url.clone() }
+            cnt += 1u64
+        }
+        if cnt > 0u64 {
+            let _ = seen_keys.insert(k.clone())
+            out.push(PickerPackMeta {
+                key: move k
+                display_name: if !pack.display_name.is_empty() { pack.display_name.clone() } else { "Custom Pack" }
+                preview_mxc: if !pack.avatar_url.is_empty() { pack.avatar_url.clone() } else { move preview }
+                emoticon_count: cnt
+                is_user_pack: pack.is_user_pack
+            })
+        }
+        true
+    }
+    out
+}
+
+/// Collects ALL emoticons from the single selected pack `pack_key` (no per-pack or 180-item cap).
+/// If `pack_key` is empty or missing, falls back to the first non-empty pack.
+pub fn collect_picker_single_pack(
+    reg: matrix.store.EmoteRegistry,
+    active_room_id: str,
+    pack_key: str,
+) -> (str, str, Vec<matrix.types.CustomEmote>) {
+    let want_first = pack_key.is_empty()
+    let found_key = ""
+    let found_name = ""
+    let found_items: Vec<matrix.types.CustomEmote> = []
+
+    if reg.user_pack is .Some(up) {
+        let k = pack_unique_key(up)
+        if want_first || k == pack_key {
+            let items: Vec<matrix.types.CustomEmote> = []
+            for e in up.emotes {
+                if !picker_emote_is_emoticon(e.usage) { continue }
+                items.push(picker_hydrate_emote(e, up))
+            }
+            if !items.is_empty() {
+                return (
+                    move k,
+                    if !up.display_name.is_empty() { up.display_name.clone() } else { "My Pack" },
+                    move items,
+                )
+            }
+        }
+    }
+    reg.for_each_priority_pack(active_room_id) { pack =>
+        if !found_items.is_empty() { return false }
+        let k = pack_unique_key(pack)
+        if !want_first && k != pack_key { return true }
+        let items: Vec<matrix.types.CustomEmote> = []
+        for e in pack.emotes {
+            if !picker_emote_is_emoticon(e.usage) { continue }
+            items.push(picker_hydrate_emote(e, pack))
+        }
+        if !items.is_empty() {
+            found_key = move k
+            found_name = if !pack.display_name.is_empty() { pack.display_name.clone() } else { "Custom Pack" }
+            found_items = move items
+            return false
+        }
+        true
+    }
+    if found_items.is_empty() && !want_first {
+        return collect_picker_single_pack(reg, active_room_id, "")
+    }
+    (move found_key, move found_name, move found_items)
 }
 
 /// Zero-clone traversal collecting up to `limit` deduplicated custom emoticons (My Pack first,

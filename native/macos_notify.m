@@ -86,7 +86,7 @@ int32_t crimson_macos_notify_with_avatar(
         NSString *avatarPath = crimson_nsstring_from_bytes(avatar_path_ptr, avatar_path_len);
 
         if (title.length == 0) {
-            title = @"Crimson";
+            title = @"Atrium";
         }
         if (senderName.length == 0) {
             senderName = subtitle.length > 0 ? subtitle : title;
@@ -146,7 +146,7 @@ int32_t crimson_macos_notify_with_avatar(
                                        content:body
                             speakableGroupName:groupName
                         conversationIdentifier:convId
-                                   serviceName:@"Crimson"
+                                   serviceName:@"Atrium"
                                         sender:person
                                    attachments:nil];
 
@@ -159,7 +159,7 @@ int32_t crimson_macos_notify_with_avatar(
             }
 
             if (!usedIntent) {
-                NSString *tmpName = [NSString stringWithFormat:@"crimson-notif-%@.png", [[NSUUID UUID] UUIDString]];
+                NSString *tmpName = [NSString stringWithFormat:@"atrium-notif-%@.png", [[NSUUID UUID] UUIDString]];
                 NSURL *tmpUrl = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:tmpName]];
                 if ([avatarPng writeToURL:tmpUrl atomically:YES]) {
                     NSError *attErr = nil;

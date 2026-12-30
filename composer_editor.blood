@@ -401,3 +401,208 @@ pub fn draw_composer_editor(
     }
     v.on_input(|move e| editor_input(s, lay, e))
 }
+
+priv const THREAD_EDITOR_MAX_LINES: u64 = 5u64
+
+priv fn th_op(lay: EdLayout, move o: crimson.ComposerOp) -> ui.Reply<crimson.Msg> {
+    .Send(crimson.Msg.ThreadComposer { first_line: lay.first, op: move o })
+}
+
+priv fn thread_editor_key(s: crimson.AppState, lay: EdLayout, key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<crimson.Msg> {
+    let sel = crimson.thread_draft_sel_clamped(s)
+    let plain = !mods.cmd && !mods.ctrl
+    match key {
+        ui.KeyIn.Enter => {
+            if plain && (mods.shift || mods.opt) {
+                return th_op(lay, .Replace { start: sel.lo(), end: sel.hi(), text: "\n" })
+            }
+            if plain && !mods.shift && !mods.opt {
+                return .Send(crimson.Msg.SendThreadDraft)
+            }
+            return .Pass
+        }
+        ui.KeyIn.Space => {
+            if plain { return th_op(lay, .Replace { start: sel.lo(), end: sel.hi(), text: " " }) }
+            return .Pass
+        }
+        ui.KeyIn.Up | ui.KeyIn.Down => {
+            if mods.ctrl || mods.opt { return .Pass }
+            let down = key is .Down
+            let len = s.thread_draft.len()
+            if mods.cmd {
+                let to = if down { len } else { 0u64 }
+                return th_op(lay, .Select { anchor: if mods.shift { sel.anchor } else { to }, caret: to, goal_x: -1.0 })
+            }
+            let cl = lay.caret_line
+            let cur = lay.lines[cl]
+            let goal = x_of(cur, sel.caret)
+            let to = if !down && cl == 0u64 {
+                0u64
+            } else if down && cl + 1u64 >= lay.lines.len() {
+                len
+            } else {
+                stop_at_x(lay.lines[if down { cl + 1u64 } else { cl - 1u64 }], goal)
+            }
+            return th_op(lay, .Select { anchor: if mods.shift { sel.anchor } else { to }, caret: to, goal_x: goal })
+        }
+        _ => {}
+    }
+    match ui.edit_key(key, mods) {
+        ui.EditKey.Move { unit, right, extend } => {
+            if unit is .Line {
+                let l = lay.lines[lay.caret_line]
+                let to = if right { l.end } else { l.start }
+                return th_op(lay, .Select { anchor: if extend { sel.anchor } else { to }, caret: to, goal_x: -1.0 })
+            }
+            th_op(lay, .Step { unit, right, extend })
+        }
+        ui.EditKey.Delete { unit, right } => {
+            if unit is .Line && sel.lo() == sel.hi() {
+                let l = lay.lines[lay.caret_line]
+                let (a, b) = if right { (sel.caret, l.end) } else { (l.start, sel.caret) }
+                if a == b { return .Take }
+                return th_op(lay, .Replace { start: a, end: b, text: "" })
+            }
+            th_op(lay, .Delete { unit: if unit is .Line { .Grapheme } else { unit }, right })
+        }
+        ui.EditKey.SelectAll => th_op(lay, .SelectAll)
+        ui.EditKey.Copy => th_op(lay, .Copy { cut: false })
+        ui.EditKey.Cut => th_op(lay, .Copy { cut: true })
+        ui.EditKey.Paste => .Send(crimson.Msg.PasteClipboardImage)
+        _ => .Pass
+    }
+}
+
+priv fn thread_editor_input(s: crimson.AppState, lay: EdLayout, e: ui.InputEvent) -> ui.Reply<crimson.Msg> {
+    let sel = crimson.thread_draft_sel_clamped(s)
+    match e.kind {
+        .Focus => th_op(lay, .Focus(true))
+        .Blur => th_op(lay, .Focus(false))
+        .Text { text } => th_op(lay, .CommitText { text: text.clone(), time_ns: e.time_ns })
+        .Key { key, .. } => thread_editor_key(s, lay, key, e.mods)
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            let at = hit(lay, e.x, e.y)
+            if clicks >= 3u32 {
+                let (a, b) = logical_line(s.thread_draft, at)
+                return th_op(lay, .Press { anchor: a, caret: b })
+            }
+            if clicks == 2u32 {
+                let bytes = std.bytes.of_str(s.thread_draft)
+                let (a, b) = ui.edit_run(bytes, 0u64, bytes.len(), at)
+                return th_op(lay, .Press { anchor: a, caret: b })
+            }
+            th_op(lay, .Press { anchor: if e.mods.shift { sel.anchor } else { at }, caret: at })
+        }
+        .Move => {
+            if !s.thread_composer_dragging { return .Pass }
+            th_op(lay, .Select { anchor: sel.anchor, caret: hit(lay, e.x, e.y), goal_x: -1.0 })
+        }
+        .Up { .. } | .Cancel => if s.thread_composer_dragging { th_op(lay, .Drag(false)) } else { .Pass }
+        .Wheel { dy, .. } => {
+            if lay.lines.len() <= lay.shown { return .Pass }
+            let steps = (dy / lay.line_h).to_i64()
+            let n = if steps != 0i64 { steps } else if dy >= 4.0 { 1i64 } else if dy <= -4.0 { -1i64 } else { 0i64 }
+            if n == 0i64 { return .Take }
+            th_op(lay, .Scroll(n))
+        }
+        _ => .Pass
+    }
+}
+
+/// Multi-line, word-wrapping auto-growing editor for the Thread reply composer.
+pub fn draw_thread_composer_editor(
+    s: crimson.AppState,
+    pal: crimson.theme.Palette,
+    placeholder: str,
+    input_pt: f32,
+    ctrl_h: f32,
+    max_w: f32,
+    mut v: ui.View<crimson.Msg>,
+) {
+    let font = ui.Font.sized(input_pt, ui.FACE_REGULAR)
+    let text_st = crimson.theme.text_style(mut v, pal.ink_primary, input_pt, ui.FACE_REGULAR)
+    let ph_st = crimson.theme.text_style(mut v, pal.ink_muted, input_pt, ui.FACE_REGULAR)
+    let caret_st = v.style(ui.Style { bg: .Some(crimson.theme.accent_ink(pal.is_dark)), radius: 0.75 })
+    let sel_st = v.style(ui.Style {
+        bg: .Some(if s.thread_composer_focused { pal.accent_soft } else { pal.bg_active })
+        radius: 2.0
+    })
+    let line_h = editor_line_h(input_pt)
+    let pad_y = std.f32.max(0.0, (ctrl_h - line_h) * 0.5)
+    let caret_h = std.f32.round(input_pt * 1.2)
+    let sel = crimson.thread_draft_sel_clamped(s)
+    let wrap_w = std.f32.max(40.0, max_w - ED_PAD_X * 2.0)
+    let lines = wrap_lines(mut v, s.thread_draft, font, wrap_w)
+    let total = lines.len()
+    let shown = if total < THREAD_EDITOR_MAX_LINES { total } else { THREAD_EDITOR_MAX_LINES }
+    let caret_line = line_of(lines.view_of(), sel.caret)
+    let max_first = total - shown
+    let first = if s.thread_composer_scroll_line > max_first { max_first } else { s.thread_composer_scroll_line }
+    if caret_line < first { first = caret_line }
+    if caret_line >= first + shown { first = caret_line + 1u64 - shown }
+    let lay = EdLayout {
+        lines: move lines
+        first
+        shown
+        caret_line
+        line_h
+        pad_y
+        preedit_len: 0u64
+        caret: sel.caret
+    }
+    let bytes = std.bytes.of_str(s.thread_draft)
+    let show_caret = s.thread_composer_focused && sel.lo() == sel.hi()
+    let sel_lo = sel.lo()
+    let sel_hi = sel.hi()
+
+    v.col("thread-reply-field", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: shown.to_f32() * line_h + pad_y * 2.0 }
+        pad: ui.Insets { left: ED_PAD_X, right: ED_PAD_X, top: pad_y, bottom: pad_y }
+        gap: 0.0
+    }) { mut v =>
+        if s.thread_draft.is_empty() {
+            v.stack("ln-0", ui.Box { w: .Fill, h: .Fixed { pt: line_h } }) { mut v =>
+                v.row("ph", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    v.text("ph-t", placeholder, ph_st)
+                }
+                if show_caret {
+                    v.row("caret-row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                        v.rect("caret", ui.Box { style: caret_st, w: .Fixed { pt: 1.5 }, h: .Fixed { pt: caret_h } })
+                    }
+                }
+            }
+        } else {
+            for i in lay.first..lay.first + lay.shown {
+                let l = lay.lines[i]
+                let line_bytes = bytes[l.start..l.end]
+                v.stack("ln-${i}", ui.Box { w: .Fill, h: .Fixed { pt: line_h } }) { mut v =>
+                    if sel_lo != sel_hi && sel_lo <= l.end && sel_hi >= l.start {
+                        let a = if sel_lo > l.start { sel_lo } else { l.start }
+                        let b = if sel_hi < l.end { sel_hi } else { l.end }
+                        let xa = v.measure_bytes(bytes[l.start..a], font)
+                        let xb = v.measure_bytes(bytes[l.start..b], font)
+                        if xb > xa {
+                            v.row("sel", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                                v.spacer("sel-x", .Fixed { pt: xa }, .Fixed { pt: 1.0 })
+                                v.rect("sel-r", ui.Box { style: sel_st, w: .Fixed { pt: xb - xa }, h: .Fixed { pt: line_h - 2.0 } })
+                            }
+                        }
+                    }
+                    v.row("tx", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                        v.text("t", std.text.from_utf8_lossy(line_bytes), text_st)
+                    }
+                    if show_caret && i == lay.caret_line {
+                        let cx = v.measure_bytes(bytes[l.start..sel.caret], font)
+                        v.row("caret-row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                            v.spacer("caret-x", .Fixed { pt: std.f32.max(0.0, cx - 0.75) }, .Fixed { pt: 1.0 })
+                            v.rect("caret", ui.Box { style: caret_st, w: .Fixed { pt: 1.5 }, h: .Fixed { pt: caret_h } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input(|move e| thread_editor_input(s, lay, e))
+}

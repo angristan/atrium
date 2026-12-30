@@ -2,22 +2,22 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_DIR="${ROOT_DIR}/Crimson.app"
-BIN_PATH="${APP_DIR}/Contents/MacOS/crimson"
+APP_DIR="${ROOT_DIR}/Atrium.app"
+BIN_PATH="${APP_DIR}/Contents/MacOS/atrium"
 RES_DIR="${APP_DIR}/Contents/Resources"
 
 export PATH="$HOME/.blood/bin:$PATH"
 cd "$ROOT_DIR"
 
-echo "Building Crimson native Metal binary (release)..."
-blood build --release -o "${ROOT_DIR}/crimson"
+echo "Building Atrium native Metal binary (release)..."
+blood build --release -o "${ROOT_DIR}/atrium"
 
 echo "Assembling ${APP_DIR}..."
 rm -rf "$APP_DIR"
 mkdir -p "${APP_DIR}/Contents/MacOS" "$RES_DIR"
-cp "${ROOT_DIR}/crimson" "$BIN_PATH"
+cp "${ROOT_DIR}/atrium" "$BIN_PATH"
 chmod +x "$BIN_PATH"
-cp "${ROOT_DIR}/assets/Crimson.icns" "${RES_DIR}/Crimson.icns"
+cp "${ROOT_DIR}/assets/Atrium.icns" "${RES_DIR}/Atrium.icns"
 
 cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -27,17 +27,17 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>Crimson</string>
+    <string>Atrium</string>
     <key>CFBundleExecutable</key>
-    <string>crimson</string>
+    <string>atrium</string>
     <key>CFBundleIconFile</key>
-    <string>Crimson</string>
+    <string>Atrium</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.crimson.matrix</string>
+    <string>dev.atrium.matrix</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Crimson</string>
+    <string>Atrium</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -62,7 +62,7 @@ touch "$APP_DIR"
 
 # Sign with a stable local code-signing identity when available so macOS
 # Keychain ACLs match across rebuilds instead of pinning to a per-build cdhash.
-SIGN_IDENTITY="${CRIMSON_SIGN_IDENTITY:-}"
+SIGN_IDENTITY="${ATRIUM_SIGN_IDENTITY:-${CRIMSON_SIGN_IDENTITY:-}}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
     SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
         | awk '/Apple Development:/ { print $2; exit }')"

@@ -396,6 +396,234 @@ priv fn dispatch_server_search_if_needed(mut s: AppState) {
     })
 }
 
+/// Clamped selection for the multi-line thread reply composer.
+pub fn thread_draft_sel_clamped(s: AppState) -> DraftSel {
+    let n = s.thread_draft.len()
+    DraftSel {
+        anchor: if s.thread_draft_sel.anchor > n { n } else { s.thread_draft_sel.anchor }
+        caret: if s.thread_draft_sel.caret > n { n } else { s.thread_draft_sel.caret }
+    }
+}
+
+priv fn thread_draft_replace(mut s: AppState, start: u64, end: u64, insert_txt: str) {
+    let n = s.thread_draft.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else { end }
+    let lo = if a < b { a } else { b }
+    let hi = if a > b { a } else { b }
+    let next = ""
+    next.push(s.thread_draft[0u64..lo])
+    next.push(insert_txt)
+    next.push(s.thread_draft[hi..n])
+    let caret = lo + insert_txt.len()
+    s.thread_draft = move next
+    s.thread_draft_sel = DraftSel.at(caret)
+    save_active_thread_draft(mut s)
+}
+
+priv fn handle_thread_composer_op(mut s: AppState, first_line: u64, move op: ComposerOp) {
+    s.thread_composer_scroll_line = first_line
+    let sel = thread_draft_sel_clamped(s)
+    match move op {
+        .Focus(on) => {
+            s.thread_composer_focused = on
+            if !on { s.thread_composer_dragging = false }
+        }
+        .Press { anchor, caret } => {
+            s.thread_composer_focused = true
+            s.thread_composer_dragging = true
+            s.thread_draft_sel = DraftSel { anchor, caret }
+        }
+        .Drag(on) => {
+            s.thread_composer_dragging = on
+        }
+        .Select { anchor, caret, .. } => {
+            s.thread_draft_sel = DraftSel { anchor, caret }
+        }
+        .SelectAll => {
+            s.thread_draft_sel = DraftSel { anchor: 0u64, caret: s.thread_draft.len() }
+        }
+        .CommitText { text, .. } => {
+            thread_draft_replace(mut s, sel.lo(), sel.hi(), text)
+        }
+        .Replace { start, end, text } => {
+            thread_draft_replace(mut s, start, end, text)
+        }
+        .Step { unit, right, extend } => {
+            let bytes = std.bytes.of_str(s.thread_draft)
+            let target = if !extend && sel.lo() != sel.hi() {
+                if right { sel.hi() } else { sel.lo() }
+            } else {
+                ui.edit_step(bytes, 0u64, bytes.len(), sel.caret, right, unit)
+            }
+            s.thread_draft_sel = DraftSel {
+                anchor: if extend { sel.anchor } else { target }
+                caret: target
+            }
+        }
+        .Delete { unit, right } => {
+            if sel.lo() != sel.hi() {
+                thread_draft_replace(mut s, sel.lo(), sel.hi(), "")
+            } else {
+                let bytes = std.bytes.of_str(s.thread_draft)
+                let other = ui.edit_step(bytes, 0u64, bytes.len(), sel.caret, right, unit)
+                let lo = if other < sel.caret { other } else { sel.caret }
+                let hi = if other > sel.caret { other } else { sel.caret }
+                if lo < hi {
+                    thread_draft_replace(mut s, lo, hi, "")
+                }
+            }
+        }
+        .Copy { cut } => {
+            if sel.lo() != sel.hi() {
+                let slice = s.thread_draft[sel.lo()..sel.hi()].clone()
+                s.push_host_action(.WriteClipboard(move slice))
+                if cut {
+                    thread_draft_replace(mut s, sel.lo(), sel.hi(), "")
+                }
+            }
+        }
+        .Scroll(delta) => {
+            let next_i = s.thread_composer_scroll_line.to_i64() + delta
+            s.thread_composer_scroll_line = if next_i < 0i64 { 0u64 } else { next_i.to_u64() }
+        }
+        _ => {}
+    }
+}
+
+/// Parsed native Matrix permalink target (`https://matrix.to/#/...` or `matrix:...`).
+@derive(Eq, Show)
+pub enum MatrixPermalink {
+    RoomEvent { room: str, event_id: str }
+    Room { room: str }
+    User { user_id: str }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { .Some(b - 48u8) }
+    else if b >= 65u8 && b <= 70u8 { .Some(b - 55u8) }
+    else if b >= 97u8 && b <= 102u8 { .Some(b - 87u8) }
+    else { .None }
+}
+
+priv fn percent_decode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2u64 < n { // '%'
+            if hex_val(raw.byte(i + 1u64)) is .Some(hi) && hex_val(raw.byte(i + 2u64)) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed {} => raw.clone() }
+}
+
+/// Parses `https://matrix.to/#/...` and `matrix:` URIs into structured in-app navigation targets.
+pub fn parse_matrix_permalink(raw_url: str) -> Option<MatrixPermalink> {
+    let u = raw_url.trim()
+    let lower = std.text.ascii_lower_str(u)
+    let frag = ""
+    if lower.starts_with("https://matrix.to/#/") {
+        frag = u[20u64..u.len()].clone()
+    } else if lower.starts_with("http://matrix.to/#/") {
+        frag = u[19u64..u.len()].clone()
+    } else if lower.starts_with("matrix:") {
+        let rest = u[7u64..u.len()].clone()
+        // Strip leading slashes on `matrix://...` if present.
+        while rest.starts_with("/") { rest = rest[1u64..rest.len()].clone() }
+        // Drop query/fragment.
+        let clean = match try rest.find("?") {
+            .Ok(qix) => rest[0u64..qix].clone()
+            .Err(_) => move rest
+        }
+        if clean.starts_with("roomid/") {
+            let tail = clean[7u64..clean.len()].clone()
+            match try tail.find("/e/") {
+                .Ok(eix) => {
+                    let rid = percent_decode(tail[0u64..eix].clone())
+                    let eid = percent_decode(tail[eix + 3u64..tail.len()].clone())
+                    if !rid.is_empty() && !eid.is_empty() {
+                        return .Some(.RoomEvent { room: "!${rid}", event_id: "$$${eid}" })
+                    }
+                }
+                .Err(_) => {
+                    let rid = percent_decode(tail)
+                    if !rid.is_empty() { return .Some(.Room { room: "!${rid}" }) }
+                }
+            }
+        } else if clean.starts_with("r/") {
+            let tail = clean[2u64..clean.len()].clone()
+            match try tail.find("/e/") {
+                .Ok(eix) => {
+                    let al = percent_decode(tail[0u64..eix].clone())
+                    let eid = percent_decode(tail[eix + 3u64..tail.len()].clone())
+                    if !al.is_empty() && !eid.is_empty() {
+                        return .Some(.RoomEvent { room: "#${al}", event_id: "$$${eid}" })
+                    }
+                }
+                .Err(_) => {
+                    let al = percent_decode(tail)
+                    if !al.is_empty() { return .Some(.Room { room: "#${al}" }) }
+                }
+            }
+        } else if clean.starts_with("u/") {
+            let uid = percent_decode(clean[2u64..clean.len()].clone())
+            if !uid.is_empty() { return .Some(.User { user_id: "@${uid}" }) }
+        }
+        return .None
+    } else {
+        return .None
+    }
+
+    // Strip `?via=...` query string from matrix.to fragment.
+    let path_part = match try frag.find("?") {
+        .Ok(qix) => frag[0u64..qix].clone()
+        .Err(_) => move frag
+    }
+    while path_part.ends_with("/") {
+        path_part = path_part[0u64..path_part.len() - 1u64].clone()
+    }
+    if path_part.is_empty() { return .None }
+
+    let (first_raw, second_raw) = match try path_part.find("/") {
+        .Ok(six) => (path_part[0u64..six].clone(), path_part[six + 1u64..path_part.len()].clone())
+        .Err(_) => (move path_part, "")
+    }
+    let first = percent_decode(first_raw)
+    let second = percent_decode(second_raw)
+    if first.starts_with("@") {
+        return .Some(.User { user_id: move first })
+    }
+    if first.starts_with("!") || first.starts_with("#") {
+        if second.starts_with("$") {
+            return .Some(.RoomEvent { room: move first, event_id: move second })
+        }
+        return .Some(.Room { room: move first })
+    }
+    .None
+}
+
+/// Resolves a room ID or canonical alias (`#foo:srv`) to a joined `room_id` in `s.store`.
+pub fn resolve_known_room_id(s: AppState, room_ref: str) -> Option<str> {
+    if room_ref.is_empty() { return .None }
+    if s.store.rooms.get_view_str(room_ref) is .Some(r) {
+        return .Some(r.room_id.clone())
+    }
+    for r in s.store.rooms.values_view() {
+        if !r.canonical_alias.is_empty() && r.canonical_alias == room_ref {
+            return .Some(r.room_id.clone())
+        }
+    }
+    .None
+}
+
 priv fn thread_draft_key(room_id: str, root_id: str) -> str {
     "${room_id}::${root_id}"
 }
@@ -482,6 +710,7 @@ priv fn emit_latest_thread_read_receipt(mut s: AppState, room_id: str, root_even
 /// Switches to `room_id`, saving drafts cleanly and resetting transient room-scoped overlays.
 priv fn activate_room(mut s: AppState, room_id: str, now: u64) {
     if room_id.is_empty() { return }
+    s.main_pane = .Room
     let old_room = s.active_room_id.clone()
     if old_room == room_id {
         clear_room_unread(mut s, room_id)
@@ -788,8 +1017,19 @@ priv fn request_mxc_if_unseen(
     })
 }
 
-/// Queues ONLY the custom emotes/stickers currently rendered by the open Emoji Picker (top-to-bottom),
-/// avoiding sidebar/member/timeline scans on every picker keystroke or tab switch.
+priv fn request_custom_emote_mxc(mut s: AppState, e: matrix.types.CustomEmote) {
+    // Use fast 96x96 server thumbnails for static custom emotes, keeping full media for animated GIFs.
+    let is_gif = std.text.ascii_lower_str(e.info.mimetype).contains("gif")
+        || std.text.ascii_lower_str(e.url).ends_with(".gif")
+    if is_gif {
+        request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
+    } else {
+        request_mxc_if_unseen(mut s, e.url, true, 96u32, 96u32)
+    }
+}
+
+/// Queues ALL custom emotes/stickers currently rendered by the open Emoji Picker (top-to-bottom),
+/// avoiding arbitrary 120-item cutoffs that left lower tiles stuck on placeholders.
 fn queue_picker_media_downloads(mut s: AppState) {
     if s.demo_mode || s.session is .None || !s.picker_open || s.active_room_id.is_empty() { return }
     s.refresh_picker_cache()
@@ -798,7 +1038,7 @@ fn queue_picker_media_downloads(mut s: AppState) {
     if (eff_tab == .All || eff_tab == .Recent) && !has_q {
         for u in export_top_emoji_usage(s, 14u64) {
             if u.key.starts_with("mxc://") {
-                request_mxc_if_unseen(mut s, u.key, false, 128u32, 128u32)
+                request_mxc_if_unseen(mut s, u.key, true, 96u32, 96u32)
             }
         }
     }
@@ -810,35 +1050,39 @@ fn queue_picker_media_downloads(mut s: AppState) {
                 s.cache.picker_all_preview.clone()
             }
             for e in items {
-                request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
+                request_custom_emote_mxc(mut s, e)
             }
         }
         .RoomPacks => {
-            let packs = if has_q {
-                s.cache.picker_query_packs.clone()
-            } else {
-                s.cache.picker_packs_preview.clone()
-            }
-            let queued: u64 = 0u64
-            for (_, items) in packs {
-                for e in items {
-                    if queued >= 120u64 { break }
-                    request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
-                    queued += 1u64
+            if has_q {
+                let packs = s.cache.picker_query_packs.clone()
+                for (_, items) in packs {
+                    for e in items {
+                        request_custom_emote_mxc(mut s, e)
+                    }
                 }
-                if queued >= 120u64 { break }
+            } else {
+                // Queue the entire active pack AND pack-rail preview thumbnails with no 120-tile cutoff.
+                let (_, _, active_items) = collect_picker_single_pack(
+                    s.store.emotes, s.active_room_id, s.picker_selected_pack_id,
+                )
+                for e in active_items {
+                    request_custom_emote_mxc(mut s, e)
+                }
+                let catalog = collect_picker_pack_catalog(s.store.emotes, s.active_room_id)
+                for pm in catalog {
+                    if !pm.preview_mxc.is_empty() {
+                        request_mxc_if_unseen(mut s, pm.preview_mxc, true, 64u32, 64u32)
+                    }
+                }
             }
         }
         .MyPack => {
             let packs = s.cache.picker_query_packs.clone()
-            let queued: u64 = 0u64
             for (_, items) in packs {
                 for e in items {
-                    if queued >= 120u64 { break }
-                    request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
-                    queued += 1u64
+                    request_custom_emote_mxc(mut s, e)
                 }
-                if queued >= 120u64 { break }
             }
         }
         .Stickers => {
@@ -1660,8 +1904,24 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                         relation: matrix.types.EventRelation { kind: .Annotation, event_id: event_id.clone(), key: key.clone() }
                         is_local_echo: !s.demo_mode
                     }
-                    append_local_event(mut s, rid, move react_ev)
+                    append_local_event(mut s, rid.clone(), move react_ev)
                     crimson.theme.trigger_reaction_pop(mut s, "${event_id}|${key}", now)
+                    // Keep the reacted message's new reaction bar visible when reacting at the bottom
+                    // of a thread or main timeline instead of letting it clip below the composer.
+                    if (s.drawer_tab is .Thread) && !s.active_thread_root_id.is_empty() {
+                        let th_msgs = s.store.thread_timeline(rid, s.active_thread_root_id)
+                        let n_th = th_msgs.len()
+                        if n_th > 0u64 {
+                            let is_near_bottom = th_msgs[n_th - 1u64].event.event_id == event_id
+                                || (n_th >= 2u64 && th_msgs[n_th - 2u64].event.event_id == event_id)
+                            if is_near_bottom {
+                                s.pending_thread_scroll_bottom = true
+                            }
+                        }
+                    }
+                    if s.timeline_stick_bottom {
+                        s.scroll_intent = .SnapToBottom
+                    }
                 }
             }
         }
@@ -1739,6 +1999,46 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.push_toast("Copied message", false, now)
         }
         .OpenExternalUrl(url) => {
+            if parse_matrix_permalink(url) is .Some(link) {
+                match link {
+                    .RoomEvent { room, event_id } => {
+                        if resolve_known_room_id(s, room) is .Some(rid) {
+                            // Check if this event belongs to a thread in `rid`.
+                            let th_root = ""
+                            if s.store.timelines.get_view_str(rid) is .Some(evs) {
+                                for ev in evs {
+                                    if ev.event_id == event_id && ev.relation.kind == .Thread {
+                                        th_root = ev.relation.event_id.clone()
+                                        break
+                                    }
+                                }
+                            }
+                            return handle_msg(mut s, .JumpToSearchHit {
+                                room_id: move rid
+                                event_id: move event_id
+                                thread_root_id: move th_root
+                            }, move cmds)
+                        }
+                        s.push_toast("Room ${room} is not joined yet", false, now)
+                        return move cmds
+                    }
+                    .Room { room } => {
+                        if resolve_known_room_id(s, room) is .Some(rid) {
+                            activate_room(mut s, rid, now)
+                            return move cmds
+                        }
+                        // Pre-fill Join Room modal with the Matrix room alias/ID.
+                        s.modal = .CreateJoinRoom
+                        s.create_join_tab = .Join
+                        s.join_room_alias = move room
+                        crimson.theme.trigger_modal_pop(mut s, now)
+                        return move cmds
+                    }
+                    .User { user_id } => {
+                        return handle_msg(mut s, .StartDmWith(move user_id), move cmds)
+                    }
+                }
+            }
             s.push_host_action(.OpenUrl(url.clone()))
         }
         .ToggleSpoiler(key) => {
@@ -1807,6 +2107,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             } else {
                 ""
             }
+            s.thread_draft_sel = DraftSel.at(s.thread_draft.len())
+            s.thread_composer_scroll_line = 0u64
             s.drawer_tab = .Thread
             s.last_drawer_tab = .Thread
             crimson.theme.trigger_drawer(mut s, true, now)
@@ -1830,6 +2132,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .SetThreadDraft(text) => {
             s.thread_draft = move text
+            s.thread_draft_sel = DraftSel.at(s.thread_draft.len())
             save_active_thread_draft(mut s)
         }
         .StartThreadReplyTo { event_id, sender, preview } => {
@@ -2905,14 +3208,32 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
 
         // ---- All Threads Catch-Up View & Video Playback ----
+        .SelectPickerPack(pack_key) => {
+            s.picker_selected_pack_id = move pack_key
+            s.picker_selected_ix = 0u64
+            if s.picker_open {
+                queue_picker_media_downloads(mut s)
+            }
+        }
+        .ThreadComposer { first_line, op } => {
+            handle_thread_composer_op(mut s, first_line, move op)
+        }
         .OpenAllThreads => {
             s.context_menu = .None
-            s.drawer_tab = .AllThreads
-            s.last_drawer_tab = .AllThreads
-            crimson.theme.trigger_drawer(mut s, true, now)
+            s.main_pane = .AllThreads
+            s.drawer_tab = .None
+            crimson.theme.trigger_drawer(mut s, false, now)
+        }
+        .CloseAllThreads => {
+            s.main_pane = .Room
+            s.pending_focus = .Composer
+        }
+        .SetAllThreadsFilter(f) => {
+            s.all_threads_filter = f
         }
         .JumpToThread { room_id, root_event_id } => {
             s.context_menu = .None
+            s.main_pane = .Room
             if !room_id.is_empty() && room_id != s.active_room_id {
                 activate_room(mut s, room_id.clone(), now)
             }
