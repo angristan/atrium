@@ -64,6 +64,7 @@ priv struct WorkerState {
     pub filter_attempted: bool = false
     pub has_initial_sync: bool = false
     pub force_sync_now: bool = false
+    pub last_sync_errored: bool = false
     pub backoff: matrix.api.SyncBackoff = matrix.api.SyncBackoff {}
     pub next_sync_allowed_ns: u64 = 0u64
     pub store: matrix.store.MatrixStore = matrix.store.MatrixStore.new("")
@@ -2953,6 +2954,23 @@ priv fn dispatch_cmd(
 // Continuous /sync Pump & Worker Entry Point
 // ---------------------------------------------------------------------------
 
+priv fn is_empty_incremental_sync(resp: matrix.types.SyncResponse) -> bool {
+    let low_otk = match resp.one_time_keys_count.lookup("signed_curve25519") {
+        .Some(c) => c < 25u64
+        .None => false
+    }
+    !low_otk
+        && resp.joined_rooms.is_empty()
+        && resp.invited_rooms.is_empty()
+        && resp.knocked_room_ids.is_empty()
+        && resp.left_room_ids.is_empty()
+        && resp.account_data.is_empty()
+        && resp.to_device_events.is_empty()
+        && resp.presence_events.is_empty()
+        && resp.changed_device_lists.is_empty()
+        && resp.left_device_lists.is_empty()
+}
+
 priv fn run_sync_step_http(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<crimson.WorkerEvent>,
@@ -2970,16 +2988,28 @@ priv fn run_sync_step_http(
     }
 
     let is_initial = !st.has_initial_sync
-    // Keep incremental long-poll short (1s) so switching channels or loading history on the
-    // worker thread never stalls behind a multi-second /sync wait.
-    let sync_timeout_ms: u64 = if is_initial || st.force_sync_now { 0u64 } else { 1_000u64 }
+    let was_manual = st.force_sync_now
+    let was_errored = st.last_sync_errored
+    // Keep incremental long-poll short (1.5s) so switching channels or loading history on the
+    // worker thread stays responsive while skipping empty-sync work keeps idle CPU near 0%.
+    let sync_timeout_ms: u64 = if is_initial || was_manual { 0u64 } else { 1_500u64 }
     let cfg = make_client_cfg(sess, sync_timeout_ms + 10_000u64)
 
     match try matrix.sync(cfg, st.store.next_batch, sync_timeout_ms, st.filter_id) {
         .Ok(resp) => {
             st.backoff.reset()
             st.force_sync_now = false
+            st.last_sync_errored = false
             st.next_sync_allowed_ns = 0u64
+
+            // Fast path: an empty incremental `/sync` carries no state, timeline, receipt, or E2EE
+            // changes. Skip SQLite WAL writes and UI wakeups so idle CPU and DerivedCache stay warm.
+            if !is_initial && !was_manual && !was_errored && is_empty_incremental_sync(resp) {
+                if !resp.next_batch.is_empty() {
+                    st.store.next_batch = move resp.next_batch
+                }
+                return
+            }
 
             let (dec_resp, megolm_in, megolm_out, got_new_keys) = process_sync_e2ee(mut st, sess, move resp, ev_sink, wake_tx)
             st.store.apply_sync(dec_resp)
@@ -3023,6 +3053,7 @@ priv fn run_sync_step_http(
         }
         .Err(err) => {
             st.force_sync_now = false
+            st.last_sync_errored = true
             let retry_ms = match err {
                 .Http { retry_after_ms, .. } => if retry_after_ms > 0u64 { retry_after_ms } else { st.backoff.next_delay_ms() }
                 _ => st.backoff.next_delay_ms()
