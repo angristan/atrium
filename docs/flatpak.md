@@ -1,5 +1,7 @@
 # Atrium Flatpak for x86-64 Linux
 
+Voice is disabled in this bundle. The [optional Nix voice package](development.md#optional-linux-voice-calls) uses GStreamer WebRTC and libnice. Keep Flatpak on the default build until its runtime, plugins and audio permissions are independently verified.
+
 Build from the repository root with Nix and the pinned inputs already in
 the store, including Flatpak, OSTree and the frozen Blood dependencies:
 

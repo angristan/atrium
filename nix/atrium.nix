@@ -7,6 +7,9 @@
   fontconfig,
   freetype,
   glib,
+  gst_all_1,
+  libnice,
+  enableVoice ? false,
   harfbuzz,
   libportal,
   libsecret,
@@ -23,6 +26,27 @@
   xdg-utils,
 }:
 let
+  inherit (gst_all_1)
+    gstreamer
+    gst-plugins-base
+    gst-plugins-good
+    gst-plugins-bad
+    ;
+  media = [
+    gstreamer
+    gst-plugins-base
+    gst-plugins-bad
+  ];
+  plugins = lib.makeSearchPath "lib/gstreamer-1.0" (
+    map lib.getLib (
+      media
+      ++ [
+        gst-plugins-good
+        libnice
+      ]
+    )
+  );
+  scanner = "${lib.getLib gstreamer}/libexec/gstreamer-1.0/gst-plugin-scanner";
   # Blood 0.0.28 accepts native headers for external packages only under
   # compiler-owned roots. Drop the copies once stock Clang with buildInputs
   # passes the graphical smoke test: https://github.com/anomalyco/blood/issues/1775
@@ -43,7 +67,8 @@ let
       "${lib.getLib glib}/lib/glib-2.0/include"
       "${lib.getDev libsecret}/include/libsecret-1"
       "${lib.getDev libportal}/include"
-    ];
+    ]
+    ++ lib.optionals enableVoice (map (pkg: "${lib.getDev pkg}/include/gstreamer-1.0") media);
   cc = runCommand "atrium-clang" { } ''
     mkdir -p "$out"/{bin,include,lib,lib64}
     ln -s ${blood.cc}/lib/clang "$out/lib/clang"
@@ -97,12 +122,19 @@ blood.buildBloodPackage {
     glib
     libportal
     libsecret
-  ];
+  ]
+  ++ lib.optionals enableVoice media;
   env = {
     BLOOD_CC = "${cc}/bin/clang";
     BLOOD_CPU = "generic";
     BLOOD_DIRECT_LD = "0";
     BLOOD_CALLS = "off";
+  }
+  // lib.optionalAttrs enableVoice {
+    GST_PLUGIN_SYSTEM_PATH_1_0 = plugins;
+    GST_PLUGIN_SCANNER = scanner;
+    ATRIUM_VOICE_LOOPBACK = "1";
+    BLOOD_NO_VERDICT_CACHE = "1";
   };
 
   desktopItems = [
@@ -127,6 +159,7 @@ blood.buildBloodPackage {
     mkdir -p "$out/libexec"
     mv "$out/bin/atrium" "$out/libexec/atrium"
     makeWrapper "$out/libexec/atrium" "$out/bin/atrium" \
+      ${lib.optionalString enableVoice "--set GST_PLUGIN_SYSTEM_PATH_1_0 ${plugins} --set GST_PLUGIN_SCANNER ${scanner}"} \
       --set-default ATRIUM_EMOJI_FONT ${unifont}/share/fonts/opentype/unifont/unifont_upper.otf \
       --set-default ATRIUM_EMOJI_BMP_FONT ${unifont}/share/fonts/opentype/unifont/unifont.otf \
       --suffix PATH : ${

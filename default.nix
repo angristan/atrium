@@ -30,17 +30,21 @@ let
       else
         package;
   };
+  desktop =
+    enableVoice:
+    pkgs.callPackage ./nix/atrium.nix {
+      inherit blood enableVoice;
+      inherit (bloodNix) blood-ui;
+    };
 in
 assert blood.version == "0.0.28";
-(pkgs.callPackage ./nix/atrium.nix {
-  inherit blood;
-  inherit (bloodNix) blood-ui;
-}).overrideAttrs
-  (
-    final: prev: {
-      passthru = prev.passthru // {
-        flatpak = pkgs.callPackage ./nix/flatpak.nix { atrium = final.finalPackage; };
-        tests.graphics = pkgs.callPackage ./nix/graphics.nix { atrium = final.finalPackage; };
-      };
-    }
-  )
+(desktop false).overrideAttrs (
+  final: prev: {
+    passthru = prev.passthru // {
+      voice = desktop true;
+      # Flatpak uses the default build until its media runtime is verified.
+      flatpak = pkgs.callPackage ./nix/flatpak.nix { atrium = final.finalPackage; };
+      tests.graphics = pkgs.callPackage ./nix/graphics.nix { atrium = final.finalPackage; };
+    };
+  }
+)

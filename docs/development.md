@@ -65,6 +65,28 @@ The [launcher](../scripts/test-synapse.py) refuses other interfaces, runs Synaps
 
 Tested with Synapse 1.165.0 and Blood 0.0.28. All client connections use local HTTP. The peer exercises a specific set of Matrix operations; testing other desktop clients is a separate step.
 
+## Optional Linux voice calls
+
+On x86-64 Linux, build the voice package from the repository root:
+
+```sh
+nix build --offline -f . voice
+./result/bin/atrium
+```
+
+Offline builds require the pinned inputs in the Nix store. Run the wrapper in `bin` so GStreamer finds the packaged plugins and scanner. The default Nix package and Flatpak omit voice. A generic Blood build without GStreamer headers still links and explains the missing support when you choose **Voice**.
+
+In an invite-only room with two joined members, choose **Voice** and check the full Matrix ID and encryption status. **Listen for calls** watches only that room while it stays open. **Call** or **Accept** permits a peer connection and microphone use. A connection can expose your IP address. In a plaintext room, homeservers can read call details. Encrypted rooms do not establish that the other device is trusted.
+
+The voice package uses GStreamer 1.28.9, the base, good and bad plugin sets, and libnice. Its check phase enables the [two-peer Opus test](../app/voice_tests.blood). To repeat just that test in a media-enabled build environment with an isolated loopback interface:
+
+```sh
+ATRIUM_VOICE_LOOPBACK=1 BLOOD_NO_VERDICT_CACHE=1 \
+  ./scripts/test.sh app/voice_tests.blood -k 'voice loopback'
+```
+
+The test exchanges audio in both directions using synthetic sources and fake sinks. It needs no account, homeserver or audio device. [Worker tests](../app/call_worker_tests.blood) exercise Matrix signalling separately. Real devices, TURN traversal and calls with another client still need independent testing.
+
 ## macOS builds
 
 [Build the app](../README.md#build-and-run) on an Apple Silicon Mac with the Xcode Command Line Tools. The [build script](../scripts/build-app.sh) signs and verifies both bundles. For release builds it also checks arm64 and the macOS 15 deployment target.
