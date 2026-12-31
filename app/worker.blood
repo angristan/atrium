@@ -447,6 +447,8 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
 
 /// Enqueues a `WorkerCmd` for immediate execution on the background Matrix thread.
 pub fn MatrixWorker.send(w: MatrixWorker, move cmd: atrium.WorkerCmd) -> bool {
+    // Publish cancellation even if the actor is blocked in HTTP.
+    record_call_release(w.login_gate, cmd)
     w.cmd_sink.send(.Cmd(move cmd)).is_ok()
 }
 
@@ -2352,13 +2354,23 @@ priv fn handle_cmd_http(
             let data = download_note(st, room, source) ?? []
             emit_event(ev_sink, wake_tx, .NoteLoaded { session_gen, ticket, data: move data })
         }
-        .Call { session_gen, action, ticket } => {
+        .Call { session_gen, action, ticket, deadline_ms } => {
             if session_gen != st.active_session_gen { return }
             let .Some(sess) = st.session.clone() else { return }
+            let terminal = action is .Release | .StopWatching | .Hangup { .. } | .Reject { .. }
+            if !terminal && !call_allowed(login_gate, session_gen, ticket, deadline_ms, call_now()) {
+                // Keep an established call for the matching Release.
+                return
+            }
             if call_setup(mut st, sess, ticket, action, ev_sink, wake_tx) { return }
-            drive_call(mut st, sess, .Some(move action), matrix.types.SyncResponse { next_batch: "" }, .None, ev_sink, wake_tx)
+            drive_call(mut st, sess, .Some(move action), matrix.types.SyncResponse { next_batch: "" }, .None, ev_sink, wake_tx) {
+                now => terminal || call_allowed(login_gate, session_gen, ticket, deadline_ms, now)
+            }
         }
-        .Shutdown => { st.should_stop = true }
+        .Shutdown => {
+            end_session_call(mut st)
+            st.should_stop = true
+        }
 
         .Register { homeserver, registration, invite, session_gen } => {
             if session_gen <= st.active_session_gen { return }
@@ -3757,6 +3769,7 @@ priv fn handle_cmd_http(
 
         .SignOut { session_gen } => {
             if session_gen < st.active_session_gen { return }
+            end_session_call(mut st)
             stop_comparison(mut st)
             cache.reset()
             st.active_session_gen = session_gen
@@ -4125,7 +4138,7 @@ priv fn apply_sync_done_http(
             if st.call.is_some() && bearer_blocked(st, atrium.overlays.wall_time_ms()) {
                 interrupt_call(mut st, ev_sink, wake_tx)
             } else if st.call.is_some() {
-                drive_call(mut st, sess, .None, dec_resp, .Some(done.received_ms), ev_sink, wake_tx)
+                drive_call(mut st, sess, .None, dec_resp, .Some(done.received_ms), ev_sink, wake_tx) { _ => true }
             }
             call_strip(mut dec_resp)
             for left in dec_resp.left_room_ids {
@@ -4233,38 +4246,6 @@ priv fn retry_profile(mut st: WorkerState, session_gen: u64, retry_at_ns: u64) {
     }
 }
 
-/// Processes a single `WorkerInput` item (prioritizing interactive commands, deferring media).
-priv fn handle_single_input(
-    login_gate: LoginGate,
-    mut st: WorkerState,
-    mut cache: matrix.store.ProtectedWriter,
-    ev_sink: std.sync.Sink<atrium.WorkerEvent>,
-    wake_tx: std.sync.Sink<u8>,
-    move item: WorkerInput,
-) needs {
-    tls.Tls,
-    http.Client,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
-} {
-    match move item {
-        .Cmd(cmd) => {
-            if cmd is .DownloadMedia { .. } {
-                st.deferred_media.push(move cmd)
-            } else {
-                dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
-            }
-        }
-        .RetryLightbox { session_gen, refresh_serial, cmd } => {
-            retry_lightbox(mut st, session_gen, refresh_serial, move cmd)
-        }
-        .RetryProfile { session_gen, retry_at_ns } => retry_profile(mut st, session_gen, retry_at_ns)
-        .SyncDone(done) => {
-            apply_sync_done(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
-        }
-    }
-}
-
 /// Drains `cmd_ch`, running all interactive/control commands immediately before applying
 /// completed `/sync` responses and deferring low-priority `.DownloadMedia` downloads into
 /// `st.deferred_media` so avatars and emotes never head-of-line block sends, history, or shutdown.
@@ -4293,7 +4274,10 @@ priv fn drain_priority_inputs(
         match move item {
             .Cmd(cmd) => {
                 if cmd is .DownloadMedia { .. } { st.deferred_media.push(move cmd) }
-                else if cmd is .Call { .. } { calls.push(move cmd) }
+                else if cmd is .Call { .. } {
+                    record_call_release(login_gate, cmd)
+                    calls.push(move cmd)
+                }
                 else { urgent.push(move cmd) }
             }
             .RetryLightbox { session_gen, refresh_serial, cmd } => {
@@ -4310,6 +4294,12 @@ priv fn drain_priority_inputs(
                 syncs.push(move done)
             }
         }
+    }
+    // RefreshSaved may unblock the bearer in this very drain. Consent
+    // queued against the old token must never cross that boundary.
+    if bearer_blocked(st, atrium.overlays.wall_time_ms()) {
+        interrupt_call(mut st, ev_sink, wake_tx)
+        calls.clear()
     }
     for cmd in move urgent {
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
@@ -4913,7 +4903,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                     continue
                 }
                 if st.session.clone() is .Some(sess) {
-                    drive_call(mut st, sess, .None, matrix.types.SyncResponse { next_batch: "" }, .None, ev_sink, wake_tx)
+                    drive_call(mut st, sess, .None, matrix.types.SyncResponse { next_batch: "" }, .None, ev_sink, wake_tx) { _ => true }
                 } else { st.call = .None }
                 continue
             }
@@ -4945,12 +4935,12 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             //    posts a completed `/sync` response.
             if call_wait_ns(st) is .Some(wait_ns) {
                 if wait_ns > 0 && cmd_ch.recv_timeout(wait_ns) is .Ok(item) {
-                    handle_single_input(login_gate, mut st, mut cache, ev_sink, wake_tx, move item)
+                    batch.push(move item)
                 }
                 continue
             }
             match move (try cmd_ch.recv()) {
-                .Ok(item) => handle_single_input(login_gate, mut st, mut cache, ev_sink, wake_tx, move item)
+                .Ok(item) => batch.push(move item)
                 .Err(_) => { st.should_stop = true }
             }
         }

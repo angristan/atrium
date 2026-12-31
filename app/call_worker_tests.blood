@@ -153,7 +153,9 @@ test "worker delivers a Megolm call via authenticated room and to-device transpo
         assert call_dispatch(mut st, .Watch { room_id: "!r:hs", peer_user_id: "@a:hs", encrypted: true })?.phase == .Idle
         let sent = call_dispatch(mut st, .Dial { room_id: "!r:hs", peer_user_id: "@a:hs", local_offer_sdp: "private SDP" })?
         assert sent.phase == .Offering
+        assert dispatch_stubbed(mut st, .Shutdown).is_empty()
         let delivered = false
+        let ended = false
         for req in http.ClientStubCtrl.requests() {
             if req.method != .Put { continue }
             assert req.headers.get("Authorization") == .Some("Bearer test")
@@ -169,11 +171,16 @@ test "worker delivers a Megolm call via authenticated room and to-device transpo
             } else {
                 let (kind, content) = remote.decrypt_room_event("!r:hs", root.field("sender_key")?.as_str()?,
                     root.field("session_id")?.as_str()?, root.field("ciphertext")?.as_str()?)?
-                assert kind == "m.call.invite" && content.contains("private SDP")
-                delivered = true
+                if delivered {
+                    assert !ended && kind == "m.call.hangup" && content.contains(sent.target.call_id)
+                    ended = true
+                } else {
+                    assert kind == "m.call.invite" && content.contains("private SDP")
+                    delivered = true
+                }
             }
         }
-        assert delivered
+        assert delivered && ended
     }
 }
 
@@ -284,5 +291,127 @@ test "refresh drops delayed call consent without replay or bearer requests" {
         assert call_dispatch(mut st, .Dial { room_id: "!r:hs", peer_user_id: "@a:hs", local_offer_sdp: "private" })?.phase == .Invalid
         assert st.after_refresh.is_empty() && st.call.is_none()
         assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+priv fn drain_calls(mut st: WorkerState, move commands: Vec<atrium.WorkerCmd>)
+    needs { http.Client, std.sys.TlsRoots, std.sys.Dns, std.sys.Poll, std.sys.Net } {
+    provide { tls.Unaudited, std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        let gate = new_login_gate()
+        let cache = matrix.store.ProtectedWriter.new()
+        let input = std.sync.Channel.unbounded<WorkerInput>()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let commands_tx = input.sink()
+        defer {
+            commands_tx.release()
+            input.release()
+            cache.close()
+            tx.release()
+            pulse.release()
+            events.release()
+            wake.release()
+            release_login_gate(move gate)
+        }
+        let batch: Vec<WorkerInput> = []
+        for cmd in move commands { assert commands_tx.send(.Cmd(move cmd)).is_ok() }
+        drain_priority_inputs(gate, mut st, mut cache, input, tx, pulse, mut batch)
+    }
+}
+
+priv fn queued_dial(deadline: u64 = 0) -> atrium.WorkerCmd {
+    .Call { session_gen: 7, deadline_ms: deadline, action: .Dial {
+        room_id: "!r:hs", peer_user_id: "@a:hs", local_offer_sdp: "fixture"
+    } }
+}
+
+test "release cancels queued offers, answers and ICE in the same worker drain" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        stub_call_room("")
+        for answering in [false, true] {
+            let st = call_fixture_worker()
+            let update = call_dispatch(mut st, watch())?
+            let start = queued_dial()
+            if answering {
+                let invite = fixture("x", "caller", .Invite { invitee: .None, lifetime: 90000, sdp: "private" })?
+                let events = call_batch(mut st, matrix.types.SyncResponse { next_batch: "next", joined_rooms: [
+                    matrix.types.JoinedRoomSync { room_id: "!r:hs", timeline_events: [invite] }
+                ] })
+                let .CallUpdate { update: ringing, .. } = events[0] else { fail NotFound {} }
+                update = call_dispatch(mut st, .Accept { target: ringing.target.clone() })?
+                assert update.phase == .PreparingAnswer
+                start = .Call { session_gen: 7, action: .Answer { target: update.target.clone(), local_answer_sdp: "fixture" } }
+            }
+            drain_calls(mut st, [move start, .Call { session_gen: 7, action: .LocalIce {
+                target: update.target.clone(), candidates: [], gathering_complete: true
+            } }, .Call { session_gen: 7, action: .Release }])
+            assert st.call.is_none()
+        }
+        for r in http.ClientStubCtrl.requests() {
+            assert r.method == .Get || r.url.contains("/m.call.reject/")
+        }
+    }
+}
+
+test "expired and pre-refresh offers never start a call" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        stub_call_room("")
+        let st = call_fixture_worker()
+        assert call_dispatch(mut st, watch())?.phase == .Idle
+        drain_calls(mut st, [queued_dial(1)])
+        assert st.call is .Some(c) && c.state == .Idle
+        st.pending_refresh = st.session.clone()
+        drain_calls(mut st, [queued_dial(), .RefreshSaved { session_gen: 7, serial: st.refresh_serial }])
+        assert st.pending_refresh.is_none() && st.after_refresh.is_empty() && st.call.is_none()
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "active release reaches the peer once before logout or shutdown, dropping queued ICE" {
+    for logout in [true, false] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            stub_call_room("")
+            http.ClientStubCtrl.on(.Put, .Target { target: "/_matrix/client/v3/rooms/%21r%3Ahs/send/m.call.invite/call_1" },
+                200u16, r#"{"event_id":"$call"}"#)
+            let st = call_fixture_worker()
+            assert call_dispatch(mut st, watch())?.phase == .Idle
+            let sent = dispatch_stubbed(mut st, queued_dial())
+            let .CallUpdate { update, .. } = sent[0] else { fail NotFound {} }
+            assert update.phase == .Offering
+            let stop: atrium.WorkerCmd = if logout { .SignOut { session_gen: 8 } } else { .Shutdown }
+            let count = http.ClientStubCtrl.request_count()
+            drain_calls(mut st, [.Call { session_gen: 7, action: .LocalIce {
+                target: update.target.clone(), candidates: [], gathering_complete: true
+            } }, .Call { session_gen: 7, action: .Release }, move stop])
+            assert st.call.is_none() && st.should_stop == !logout
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == count + (if logout { 3u64 } else { 2u64 })
+            assert reqs[count + 1].url.ends_with("/m.call.hangup/call_2")
+            if logout { assert reqs[count + 2].url.ends_with("/logout") && st.session.is_none() }
+        }
+    }
+}
+
+test "release published during authorization prevents the offer PUT without blocking later tickets" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
+        stub_call_room("")
+        let st = call_fixture_worker()
+        let .Some(sess) = st.session.clone() else { fail NotFound {} }
+        let gate = new_login_gate()
+        defer release_login_gate(move gate)
+        let c = pair("@alice:srv", "@a:hs")?
+        let .Some(event) = send(c, "id", "party", .Invite {
+            lifetime: 90000, invitee: .Some("@a:hs"), sdp: "private"
+        }) else { fail NotFound {} }
+        assert call_allowed(gate, 7, 4, 100, 0)
+        let sent = call_send(mut st, sess, c, event) { now =>
+            record_call_release(gate, .Call { session_gen: 7, ticket: 4, action: .Release })
+            call_allowed(gate, 7, 4, 100, now)
+        }
+        assert !sent && http.ClientStubCtrl.request_count() == 1
+        assert call_allowed(gate, 7, 5, 100, 0) && call_allowed(gate, 8, 4, 100, 0)
     }
 }

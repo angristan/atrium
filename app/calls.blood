@@ -353,9 +353,20 @@ priv fn call_command(mut c: CallController, action: CallAction, now: u64) -> Opt
     }
 }
 
+// Do not queue teardown behind a refresh or negotiate new keys on exit.
+// The desktop's existing bounded join still applies if HTTP stalls.
+priv fn end_session_call(mut st: WorkerState) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    let .Some(c) = st.call.take() else { return }
+    if bearer_blocked(st, atrium.overlays.wall_time_ms()) { return }
+    let .Some(sess) = st.session.clone() else { return }
+    let .Some(event) = c.hangup(c.id.clone()) else { return }
+    let _ = call_send(mut st, sess, c, event) { _ => true }
+}
+
 priv fn drive_call(mut st: WorkerState, sess: matrix.types.Session, action: Option<CallAction>,
     sync: matrix.types.SyncResponse, received_ms: Option<u64>,
     sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+    allowed: (u64) -> bool,
 ) needs { std.sys.Clock, http.Client, std.sys.Random, std.sys.Fs } {
     let .Some(c) = std.mem.replace(mut st.call, .None) else { return }
     let batch_valid = call_batch_valid(c, sync)
@@ -375,9 +386,13 @@ priv fn drive_call(mut st: WorkerState, sess: matrix.types.Session, action: Opti
     if action.is_none() && received_ms.is_none() && c.state != .Offering {
         let _ = c.tick(call_now())
     } else if action is .Some(.StopWatching) || !batch_valid ||
-        !call_authorized(st, sess, c) {
+        (!(action is .Some(.Release)) && !call_authorized(st, sess, c)) {
         c.invalidate()
     } else {
+        if !allowed(call_now()) {
+            st.call = .Some(move c)
+            return
+        }
         let now = call_now()
         if received_ms is .Some(received) {
             let elapsed = now - std.num.min(now, received)
@@ -396,7 +411,11 @@ priv fn drive_call(mut st: WorkerState, sess: matrix.types.Session, action: Opti
         }
         for outgoing in sends {
             if outgoing.payload.event_type == "m.call.select_answer" && c.state != .Selected && c.reason != "rejected" { continue }
-            if !call_send(mut st, sess, c, outgoing) {
+            if !call_send(mut st, sess, c, outgoing, allowed) {
+                if action is .Some(.LocalIce { .. }) && !allowed(call_now()) {
+                    st.call = .Some(move c)
+                    return
+                }
                 finish(mut c, "send_failed")
                 break
             }

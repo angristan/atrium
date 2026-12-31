@@ -42,12 +42,30 @@ priv fn call_now() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1000000u64
 }
 
-priv fn discover_call(st: WorkerState, sess: matrix.types.Session, room: str) -> Option<CallController> needs { http.Client } {
+priv fn record_call_release(g: LoginGate, cmd: atrium.WorkerCmd) {
+    let .Call { session_gen, ticket, action: .Release, .. } = cmd else { return }
+    g.state.with_mutex { mut s =>
+        if session_gen > s.released_generation ||
+            (session_gen == s.released_generation && ticket >= (s.released_ticket ?? 0)) {
+            s.released_generation = session_gen
+            s.released_ticket = .Some(ticket)
+        }
+    }
+}
+
+priv fn call_allowed(g: LoginGate, generation: u64, ticket: u64, deadline: u64, now: u64) -> bool {
+    if deadline != 0 && now >= deadline { return false }
+    g.state.with_mutex { mut s =>
+        !s.closing && !(generation == s.released_generation && s.released_ticket is .Some(last) && ticket <= last)
+    }
+}
+
+priv fn discover_call(st: WorkerState, sess: matrix.types.Session, room: str, timeout_ms: u64 = 5000) -> Option<CallController> needs { http.Client } {
     if !st.has_initial_sync || st.storage_blocked || st.keys_dirty { return .None }
     let .Some(summary) = st.store.rooms.get_view_str(room) else { return .None }
     if summary.membership != "join" || summary.kind == .Space || summary.upgraded() || st.pending_upgrades.contains_str(room) { return .None }
     // Lazy sync membership and DM hints do not establish the participant set.
-    let .Ok(state) = (try matrix.api.get_room_state(make_client_cfg(sess, 5000), room)) else { return .None }
+    let .Ok(state) = (try matrix.api.get_room_state(make_client_cfg(sess, timeout_ms), room)) else { return .None }
     let peer = ""
     let joined = false
     let encrypted = false
@@ -83,8 +101,8 @@ priv fn discover_call(st: WorkerState, sess: matrix.types.Session, room: str) ->
     new_call(room, sess.user_id, peer, encrypted)
 }
 
-priv fn call_authorized(st: WorkerState, sess: matrix.types.Session, c: CallController) -> bool needs { http.Client } {
-    let .Some(current) = discover_call(st, sess, c.room) else { return false }
+priv fn call_authorized(st: WorkerState, sess: matrix.types.Session, c: CallController, timeout_ms: u64 = 5000) -> bool needs { http.Client } {
+    let .Some(current) = discover_call(st, sess, c.room, timeout_ms) else { return false }
     current.user == c.user && current.peer == c.peer && current.encrypted == c.encrypted
 }
 
@@ -148,11 +166,16 @@ priv fn call_shared(st: WorkerState, c: CallController) -> bool {
     delivered
 }
 
-priv fn call_send(mut st: WorkerState, sess: matrix.types.Session, c: CallController, event: CallSend) -> bool
+priv fn call_send(mut st: WorkerState, sess: matrix.types.Session, c: CallController, event: CallSend,
+    allowed: (u64) -> bool) -> bool
     needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } {
-    if event.room_id != c.room || event.encrypted != c.encrypted || !call_authorized(st, sess, c) { return false }
+    // Legacy rejections also use hangup but have no local party yet.
+    let hangup = event.payload.event_type == "m.call.hangup" && !c.local.is_empty()
+    let timeout = if hangup { 1000u64 } else { 5000u64 }
+    if event.room_id != c.room || event.encrypted != c.encrypted || !call_authorized(st, sess, c, timeout) { return false }
+    if !allowed(call_now()) { return false }
     if event.valid_until_ms > 0 && call_now() >= event.valid_until_ms { return false }
-    let cfg = make_client_cfg(sess, 5000)
+    let cfg = make_client_cfg(sess, timeout)
     let txn = alloc_worker_txn(mut st, "call")
     let p = event.payload
     if !c.encrypted {
@@ -165,14 +188,18 @@ priv fn call_send(mut st: WorkerState, sess: matrix.types.Session, c: CallContro
         let _ = machine.discard_outbound_session(c.room)
         st.crypto = .Some(move machine)
     }
-    let users: Vec<str> = [c.user.clone(), c.peer.clone()]
-    if (try share_room_keys_with(mut st, sess, c.room, users)).is_err() { return false }
-    if !call_shared(st, c) || !call_authorized(st, sess, c) { return false }
+    if !hangup {
+        let users: Vec<str> = [c.user.clone(), c.peer.clone()]
+        if (try share_room_keys_with(mut st, sess, c.room, users)).is_err() { return false }
+        if !call_authorized(st, sess, c) { return false }
+    }
+    if !call_shared(st, c) || (st.crypto is .Some(keys) && keys.needs_outbound_rotation(c.room)) { return false }
     if event.valid_until_ms > 0 && call_now() >= event.valid_until_ms { return false }
     let .Some(machine) = std.mem.replace(mut st.crypto, .None) else { return false }
     let result = try machine.encrypt_room_event(c.room, p.event_type, p.content_json)
     st.crypto = .Some(move machine)
     let .Ok(ciphertext) = move result else { return false }
+    if !allowed(call_now()) { return false }
     (try matrix.api.send_event(cfg, c.room, "m.room.encrypted", txn, ciphertext)).is_ok()
 }
 
