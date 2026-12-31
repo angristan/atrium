@@ -4,6 +4,7 @@
 Requires Blood with frozen dependencies, Python 3 and matrix-synapse.
 No arguments: encrypted Atrium devices. --interop: threaded Atrium and a
 standalone Python Matrix client, including offline restore and sign-out.
+--vodozemac: encrypted interop with python-vodozemac 0.10.0.
 """
 
 from contextlib import closing, contextmanager
@@ -12,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import runpy
 import secrets
 import signal
 import socket
@@ -83,7 +85,7 @@ def run(directory, interop):
             "listeners": [{"port": port, "bind_addresses": [HOST], "tls": False,
                            "type": "http", "resources": [{"names": ["client"]}]}],
         }
-        if interop:
+        if interop == "--interop":
             # Seed a full page of history without waiting on the default send limit.
             config["rc_message"] = {"per_second": 10, "burst_count": 50}
         (directory / "homeserver.yaml").write_text(json.dumps(config))
@@ -93,8 +95,12 @@ def run(directory, interop):
 
     if interop:
         sys.dont_write_bytecode = True
-        from synapse_peer import exchange
-        exchange(directory, client, port, lambda: homeserver(command, directory, port), register)
+        scripts = ROOT / "scripts"
+        exchange = runpy.run_path(str(scripts / "synapse_peer.py"))["exchange"]
+        device = None
+        if interop == "--vodozemac":
+            device = runpy.run_path(str(scripts / "synapse_vodozemac.py"))["Device"]
+        exchange(directory, client, port, lambda: homeserver(command, directory, port), register, device)
         return
 
     with homeserver(command, directory, port):
@@ -139,17 +145,19 @@ def interrupted(signum, frame):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--interop"]) or [name for _, name in socket.if_nameindex()] != ["lo"]:
-        sys.exit("Requires an isolated loopback-only network and optionally --interop.")
+    if sys.argv[1:] not in ([], ["--interop"], ["--vodozemac"]) or [name for _, name in socket.if_nameindex()] != ["lo"]:
+        sys.exit("Requires an isolated loopback-only network and optionally --interop or --vodozemac.")
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGHUP, interrupted)
     try:
         with tempfile.TemporaryDirectory(prefix="atrium-synapse-") as scratch:
-            run(Path(scratch), "--interop" in sys.argv)
+            run(Path(scratch), sys.argv[1] if len(sys.argv) > 1 else None)
     except subprocess.TimeoutExpired:
         sys.exit("Synapse scenario timed out.")
+    except ImportError:
+        sys.exit("Encrypted interop requires python-vodozemac.")
     except (OSError, subprocess.CalledProcessError, http.client.HTTPException,
             ValueError, KeyError, TypeError):
         sys.exit("Local build, Synapse setup or teardown failed.")

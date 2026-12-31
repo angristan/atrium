@@ -3,7 +3,6 @@
 from contextlib import closing
 import http.client
 import json
-import os
 import secrets
 import subprocess
 import sys
@@ -21,7 +20,7 @@ def require(condition, stage):
 
 
 class Peer:
-    def __init__(self, port, password):
+    def __init__(self, port, password, device):
         self.port = port
         self.token = None
         self.since = None
@@ -33,8 +32,10 @@ class Peer:
         })
         require(login["user_id"] == BOB, "peer identity")
         self.token = login["access_token"]
+        self.crypto = device(self.request, login, ALICE) if device else None
         self.room = self.request("POST", "/createRoom", {
             "preset": "private_chat", "name": "Interop", "invite": [ALICE],
+            "initial_state": self.crypto.room_state() if self.crypto else [],
         })["room_id"]
 
     def request(self, method, path, body=None):
@@ -59,9 +60,17 @@ class Peer:
             return  # The seeded history precedes the worker login.
         timeline = data.get("rooms", {}).get("join", {}).get(self.room, {}).get("timeline", {})
         require(not timeline.get("limited"), "peer timeline gap")
-        self.events.extend(e for e in timeline.get("events", []) if e["sender"] == ALICE)
+        if self.crypto:
+            for event in data.get("to_device", {}).get("events", []):
+                if event["type"] == "m.room.encrypted":
+                    self.crypto.receive_key(self.room, event)
+        for event in timeline.get("events", []):
+            if event["sender"] == ALICE:
+                self.events.append(self.crypto.decode(self.room, event) if self.crypto else event)
 
     def send(self, txn, content, kind=MESSAGE):
+        if self.crypto and kind == MESSAGE:
+            kind, content = self.crypto.encrypt(self.room, content)
         path = f"/rooms/{quote(self.room, safe='')}/send/{kind}/{txn}"
         return self.request("PUT", path, content)["event_id"]
 
@@ -123,27 +132,31 @@ def fail_client(output):
     sys.exit(f"Interop worker failed during {stage}.")
 
 
-def exchange(directory, binary, port, homeserver, register):
+def exchange(directory, binary, port, homeserver, register, device):
     client = None
     try:
         with homeserver():
             alice, bob = secrets.token_hex(24), secrets.token_hex(24)
             register(port, "alice", alice)
             register(port, "bob", bob)
-            peer = Peer(port, bob)
+            peer = Peer(port, bob, device)
             # Exceed the worker filter (25) before Alice joins.
-            for i in range(26):
-                peer.send(f"history{i}", text(f"history {i}"))
+            if not device:
+                for i in range(26):
+                    peer.send(f"history{i}", text(f"history {i}"))
             peer.sync()
+            root = directory / "interop-worker"
+            root.mkdir(mode=0o700)
             client = subprocess.Popen(
-                [binary], cwd=directory, env={**os.environ, "PWD": str(directory)},
+                [binary], cwd=root,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
             with client.stdin:
-                client.stdin.write(f"{port}\n{alice}\n{peer.room}".encode())
+                mode = "encrypted" if device else "plain"
+                client.stdin.write(f"{port}\n{alice}\n{peer.room}\n{mode}".encode())
             deadline = time.monotonic() + 100
             hello = None
-            while not (directory / "closed").exists():
+            while not (root / "closed").exists():
                 running(client, deadline)
                 peer.sync()
                 if not hello:
@@ -157,13 +170,15 @@ def exchange(directory, binary, port, homeserver, register):
 
         # The server process has exited. Do not start another until a new
         # MatrixWorker has returned the cached timeline and sync position.
-        (directory / "offline").touch()
-        while not (directory / "restored").exists():
+        (root / "offline").touch(exist_ok=False)
+        while not (root / "restored").exists():
             running(client, deadline)
             time.sleep(0.05)
         with homeserver():
-            peer.send("resume", text("after restart"))
-            (directory / "online").touch()
+            event_id = peer.send("resume", text("after restart"))
+            with (root / "event").open("x") as event:
+                event.write(event_id)
+            (root / "online").touch(exist_ok=False)
             client.wait(timeout=90)
             output = client.stdout.read()
             if client.returncode or not output.endswith(b"passed\n"):

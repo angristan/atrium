@@ -8,17 +8,23 @@ pub fn run_interop() -> u8 needs {
     let .Ok(input) = try std.sys.Stdio.read_all_bytes(512u64) else { return 1 }
     let .Ok(text) = try input.to_str() else { return 1 }
     let fields = text.split("\n")
-    if fields.len() != 3u64 { return 1 }
+    if fields.len() != 4u64 || (fields[3] != "plain" && fields[3] != "encrypted") { return 1 }
     let parsed: Option<u64> = try std.num.parse_u64(fields[0])
     let .Some(port) = parsed else { return 1 }
     if port < 1024u64 || port > 65535u64 { return 1 }
+    let root: Option<str> = try scratch_root()
+    let .Some(dir) = root else { return 1 }
     let .Ok(first) = try atrium.worker.MatrixWorker.start() else { return 1 }
-    let result: Option<ExchangeHistory> = try exchange_live(first, "http://127.0.0.1:${port}", fields[1], fields[2])
+    let login = WorkerCmd.Login {
+        homeserver: "http://127.0.0.1:${port}", tab: .Password, user: "alice", password: fields[1].clone(), token: ""
+        db_path: std.path.join(dir, "alias.sqlite"), allow_local_http: true, session_gen: 1u64
+    }
+    let result: Option<ExchangeHistory> = try exchange_live(first, move login, fields[2], fields[3] == "encrypted")
     if first.shutdown() != 0u8 { return 1 }
     let .Some(history) = result else { return 1 }
-    if (try std.sys.write_text("closed", "")).is_err() || !peer_signal("offline") { return 1 }
+    if (try marker(std.path.join(dir, "closed"))).is_err() || !peer_signal(std.path.join(dir, "offline")) { return 1 }
     let .Ok(second) = try atrium.worker.MatrixWorker.start() else { return 1 }
-    let resumed: Option<()> = try exchange_resume(second, history)
+    let resumed: Option<()> = try exchange_resume(second, dir, history)
     if second.shutdown() != 0u8 || resumed.is_none() { return 1 }
     if ui.desktop.MemoryCredentialCtrl.count() != 0u64 { return 1 }
     if std.sys.Fs.exists(history.database) ?? true { return 1 }
@@ -26,8 +32,18 @@ pub fn run_interop() -> u8 needs {
     0
 }
 
-priv fn interop_database() -> str needs { std.sys.Env } {
-    std.path.join(std.sys.Env.var("PWD") ?? ".", "alias.sqlite")
+priv fn scratch_root() -> str needs { std.sys.Fs } fails { std.sys.IoError, InteropFailure } {
+    let path = std.sys.Fs.resolve(".")?
+    let stat = std.sys.Fs.lstat(path)?
+    let entries = std.sys.Fs.list_lossless(path)?
+    if !path.ends_with("/interop-worker") || !(stat.kind is .Dir) || (stat.mode & 0o777) != 0o700
+        || !entries.entries.is_empty() || !entries.invalid.is_empty() { fail InteropFailure {} }
+    path
+}
+
+priv fn marker(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    std.sys.Fs.close(move fd)?
 }
 
 priv fn peer_signal(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
@@ -38,27 +54,37 @@ priv fn peer_signal(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     false
 }
 
+@derive(Copy)
 priv struct InteropFailure {}
 
 priv struct ExchangeHistory {
     room: str
+    encrypted: bool
     database: str
     root: str
     reply: str
     hello: str
+    prior: Set<str> = Set.new()
 }
 
 priv fn exchange_history(store: matrix.store.MatrixStore, h: ExchangeHistory) -> bool {
     if store.next_batch.is_empty() { return false }
     let previous = 0u64
+    let peer_messages = 0u64
     let .Some(events) = store.timelines.get_view_str(h.room) else { return false }
     for ev in events {
-        if ev.sender == "@bob:atrium.test" && ev.body.starts_with("history ") {
+        if ev.sender != "@bob:atrium.test" { continue }
+        if ev.event_type == "m.room.message" {
+            if ev.is_encrypted != h.encrypted || !ev.decrypted_ok { return false }
+            peer_messages += 1u64
+        }
+        if ev.body.starts_with("history ") {
             if ev.body != "history ${previous}" { return false }
             previous += 1u64
         }
     }
-    if previous != 26u64 { return false }
+    let expected = if h.encrypted { 0u64 } else { 26u64 }
+    if previous != expected || peer_messages != expected + 3u64 { return false }
     let thread = store.thread_timeline(h.room, h.root)
     if thread.len() != 3u64 { return false }
     let root = thread[0]
@@ -77,16 +103,13 @@ priv fn exchange_history(store: matrix.store.MatrixStore, h: ExchangeHistory) ->
     false
 }
 
-priv fn exchange_live(worker: atrium.worker.MatrixWorker, base: str, password: str, room: str) -> ExchangeHistory
+priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd, room: str, encrypted: bool) -> ExchangeHistory
     needs { ui.desktop.CredentialHost, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, InteropFailure } {
     let app = AppState { demo_mode: false, session_gen: 1u64 }
     let retries: Map<str, u8> = Map.new()
     std.sys.Stdio.write_out("login\n")?
-    if !worker.send(.Login {
-        homeserver: base.clone(), tab: .Password, user: "alice", password: password.clone(), token: ""
-        db_path: interop_database(), allow_local_http: true, session_gen: 1u64
-    }) { fail InteropFailure {} }
+    if !worker.send(move login) { fail InteropFailure {} }
     let joined = false
     let synced = false
     let paged = false
@@ -97,6 +120,7 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, base: str, password: s
     let requested = false
     let loaded = false
     let confirmed: Set<str> = Set.new()
+    let prior: Set<str> = Set.new()
     for _ in 0u64..3000u64 {
         worker.drain_wake()
         for event in move worker.drain_events() {
@@ -118,6 +142,7 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, base: str, password: s
                         if jr.room_id != room { continue }
                         synced = true
                         for ev in jr.timeline_events {
+                            let _ = prior.insert(ev.event_id.clone())
                             if ev.sender != "@bob:atrium.test" { continue }
                             if ev.body == "peer original" { root = ev.event_id.clone() }
                             if ev.body == "peer reply" && ev.relation.kind == .Thread && ev.relation.event_id == root {
@@ -129,6 +154,7 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, base: str, password: s
                 .HistoryPage { room_id, page, .. } => {
                     if room_id != room || page.start.is_empty() { fail InteropFailure {} }
                     for ev in page.chunk {
+                        let _ = prior.insert(ev.event_id.clone())
                         if ev.sender == "@bob:atrium.test" && ev.body == "history 0" { paged = true }
                     }
                     if !paged { fail InteropFailure {} }
@@ -137,6 +163,7 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, base: str, password: s
                 .RoomJoined { room_id, .. } => { joined = room_id == room }
                 .SendConfirmed { room_id, txn_id, event_id, .. } => {
                     if room_id != room || event_id.is_empty() || !confirmed.insert(txn_id.clone()) { fail InteropFailure {} }
+                    let _ = prior.insert(event_id.clone())
                     if confirmed.len() == 1u64 { hello = event_id.clone() }
                 }
                 .ThreadRepliesLoaded { request_id, events, error, .. } => {
@@ -154,7 +181,9 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, base: str, password: s
         if joined && synced && !sent {
             if app.active_room_id != room { fail InteropFailure {} }
             std.sys.Stdio.write_out("exchange\n")?
-            if !request_history(mut app) { fail InteropFailure {} }
+            let .Some(summary) = app.store.rooms.get_view_str(room) else { fail InteropFailure {} }
+            if summary.is_encrypted != encrypted { fail InteropFailure {} }
+            if !encrypted && !request_history(mut app) { fail InteropFailure {} }
             app.draft = "worker original"
             let _ = handle_msg(mut app, .SendDraft, ui.Cmds.new<Msg>())
             sent = true
@@ -166,29 +195,32 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, base: str, password: s
             if !worker.send(.LoadThreadReplies {
                 room_id: room.clone(), root_event_id: root.clone(), need_root: false, session_gen: 1u64, request_id: 42u64
             }) || !worker.send(.SendComposed {
-                room_id: room.clone(), txn_id: "edit", encrypted: false
+                room_id: room.clone(), txn_id: "edit", encrypted
                 composed: matrix.format.ComposedMessage { body: "worker revised", formatted_body: "" }
                 mode: .Edit { event_id: hello.clone(), original_body: "worker original" }
             }) || !worker.send(.ToggleReaction {
                 room_id: room.clone(), txn_id: "react", event_id: root.clone(), key: "👍", remove_event_id: ""
             }) || !worker.send(.SendThreadReply {
                 room_id: room.clone(), txn_id: "thread", root_event_id: root.clone()
-                body: "worker reply", formatted_body: "", encrypted: false
+                body: "worker reply", formatted_body: "", encrypted
             }) { fail InteropFailure {} }
         }
-        if paged && loaded && confirmed.len() == 4u64 && app.outgoing.is_empty() {
+        if (encrypted || paged) && loaded && confirmed.len() == 4u64 && app.outgoing.is_empty() {
             let history = ExchangeHistory {
-                room: room.clone(), database: app.db_path.clone()
+                room: room.clone(), encrypted, database: app.db_path.clone()
                 root: root.clone(), reply: reply.clone(), hello: hello.clone()
             }
-            if exchange_history(app.store, history) && worker.flush_storage() { return move history }
+            if exchange_history(app.store, history) && worker.flush_storage() {
+                history.prior = move prior
+                return move history
+            }
         }
         std.sys.Clock.sleep(std.time.millis(20i64))
     }
     fail InteropFailure {}
 }
 
-priv fn exchange_resume(worker: atrium.worker.MatrixWorker, h: ExchangeHistory)
+priv fn exchange_resume(worker: atrium.worker.MatrixWorker, dir: str, h: ExchangeHistory)
     needs { ui.desktop.CredentialHost, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, InteropFailure, ui.desktop.CredentialError } {
     std.sys.Stdio.write_out("restore\n")?
@@ -196,9 +228,10 @@ priv fn exchange_resume(worker: atrium.worker.MatrixWorker, h: ExchangeHistory)
     let app = AppState { demo_mode: false, session_gen: 2u64 }
     let retries: Map<str, u8> = Map.new()
     if !worker.send(.StartSession {
-        session: move session, db_path: interop_database(), allow_local_http: true, session_gen: 2u64
+        session: move session, db_path: std.path.join(dir, "alias.sqlite"), allow_local_http: true, session_gen: 2u64
     }) { fail InteropFailure {} }
     let resumed = false
+    let expected = ""
     for _ in 0u64..3000u64 {
         worker.drain_wake()
         for event in move worker.drain_events() {
@@ -206,16 +239,21 @@ priv fn exchange_resume(worker: atrium.worker.MatrixWorker, h: ExchangeHistory)
                 .LoginOk { cached_store, db_path, .. } => {
                     let .Some(store) = cached_store else { fail InteropFailure {} }
                     if db_path != h.database || !exchange_history(store, h) { fail InteropFailure {} }
-                    std.sys.write_text("restored", "")?
-                    if !peer_signal("online") || !commit_login(mut app, event, worker) { fail InteropFailure {} }
+                    marker(std.path.join(dir, "restored"))?
+                    if !peer_signal(std.path.join(dir, "online")) { fail InteropFailure {} }
+                    expected = std.sys.Fs.read_text(std.path.join(dir, "event")) catch { _ => fail InteropFailure {} }
+                    if expected.is_empty() || !commit_login(mut app, event, worker) { fail InteropFailure {} }
                 }
                 .SyncOk { sync, .. } => {
                     for jr in sync.joined_rooms {
                         if jr.room_id != h.room { continue }
                         for ev in jr.timeline_events {
                             // A resumed incremental sync must not replay the old timeline.
-                            if ev.event_id == h.hello || ev.event_id == h.root { fail InteropFailure {} }
-                            if ev.sender == "@bob:atrium.test" && ev.body == "after restart" { resumed = true }
+                            if h.prior.contains(ev.event_id) { fail InteropFailure {} }
+                            if ev.sender == "@bob:atrium.test" && ev.body == "after restart" {
+                                if ev.event_id != expected || ev.is_encrypted != h.encrypted || !ev.decrypted_ok { fail InteropFailure {} }
+                                resumed = true
+                            }
                         }
                     }
                 }
@@ -223,7 +261,7 @@ priv fn exchange_resume(worker: atrium.worker.MatrixWorker, h: ExchangeHistory)
                     if !confirmed || session_gen != app.session_gen || !worker.flush_storage() { fail InteropFailure {} }
                     return
                 }
-                .LoginErr { .. } | .SyncErr { .. } => fail InteropFailure {}
+                .LoginErr { .. } | .SyncErr { .. } | .StorageStatus { blocked: true, .. } => fail InteropFailure {}
                 _ => {}
             }
             let _ = apply_worker_event(mut app, move event, 1u64, mut retries)
