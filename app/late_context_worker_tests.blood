@@ -1,0 +1,101 @@
+namespace atrium.worker
+
+test "late context: switching rooms before search or date completion still unlocks live events once" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        for date in [false, true] {
+            http.ClientStubCtrl.clear_routes()
+            let st = signed_in_worker()
+            let sender = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+                "@bob:srv", "B", [3u8; 32], [4u8; 32]
+            ))
+            let receiver = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+                "@alice:srv", "A", [1u8; 32], [2u8; 32]
+            ))
+            let payload = sender.encrypt_room_event("room", "m.room.message",
+                r#"{"msgtype":"m.text","body":"Now readable","m.mentions":{"user_ids":["@alice:srv"]}}"#)?
+            let .Some(outbound) = sender.outbound_sessions.get_view_str("room") else { assert false; return }
+            let inbound = matrix.crypto.InboundGroupSession.import_session_key("room", outbound.session_key_from_start())?
+            receiver.import_inbound_session("room", sender.account.curve25519_key_b64(), move inbound)?
+            st.crypto = .Some(move receiver)
+            let app = atrium.AppState {
+                store: st.store.clone(), demo_mode: false, active_room_id: "room", session_gen: 7u64, window_focused: false,
+            }
+            app.store.rooms.insert("other", matrix.types.RoomSummary { room_id: "other", membership: "join" })
+            let sync = matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "room", timeline_events: [matrix.types.TimelineEvent {
+                    event_id: "locked", room_id: "room", sender: "@bob:srv", event_type: "m.room.encrypted",
+                    is_encrypted: true, decrypted_ok: false, msgtype: .Encrypted, raw_content: payload.clone(),
+                }],
+            }] }
+            st.store.apply_sync(sync)
+            let retries: Map<str, u8> = Map.new()
+            let initial = atrium.apply_worker_event(mut app, .SyncOk {
+                session_gen: 7u64, is_initial: false, sync,
+            }, 1u64, mut retries)
+            assert initial.notifications.is_empty() && app.pending_notifications.len() == 1u64
+            if date {
+                let _ = atrium.handle_msg(mut app, .OpenJumpToDate, ui.Cmds.new<atrium.Msg>())
+                let _ = atrium.handle_msg(mut app, .JumpToDatePresetDays(7u64), ui.Cmds.new<atrium.Msg>())
+                assert app.jump_date_busy
+            } else {
+                let _ = atrium.handle_msg(mut app, .JumpToSearchHit {
+                    room_id: "room", event_id: "hit", thread_root_id: "",
+                }, ui.Cmds.new<atrium.Msg>())
+                assert app.pending_context_event == "hit"
+            }
+            let request = app.pending_worker_cmds.pop()?
+            let _ = atrium.handle_msg(mut app, .SelectRoom("other"), ui.Cmds.new<atrium.Msg>())
+            assert app.active_room_id == "other" && app.pending_context_event.is_empty() && !app.jump_date_busy
+            if date {
+                let _ = atrium.handle_msg(mut app, .OpenJumpToDate, ui.Cmds.new<atrium.Msg>())
+                let _ = atrium.handle_msg(mut app, .JumpToDatePresetDays(1u64), ui.Cmds.new<atrium.Msg>())
+                let .JumpToTimestamp { ts_ms, .. } = request else { assert false; return }
+                http.ClientStubCtrl.on(.Get, .Target {
+                    target: "/_matrix/client/v1/rooms/room/timestamp_to_event?ts=${ts_ms}&dir=f",
+                }, 200u16, r#"{"event_id":"hit","origin_server_ts":123}"#)
+            } else {
+                let _ = atrium.handle_msg(mut app, .JumpToSearchHit {
+                    room_id: "other", event_id: "new", thread_root_id: "",
+                }, ui.Cmds.new<atrium.Msg>())
+            }
+            let scroll = app.scroll_intent.clone()
+            let queued = app.pending_worker_cmds.len()
+            let revision = app.store_revision
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/room/context/hit?limit=20" }, 200u16,
+                "{\"event\":{\"event_id\":\"hit\",\"sender\":\"@bob:srv\",\"type\":\"m.room.message\",\"content\":{\"body\":\"Historical\"}},\"events_after\":[{\"event_id\":\"locked\",\"sender\":\"@bob:srv\",\"type\":\"m.room.encrypted\",\"content\":${payload}}]}")
+            let response = dispatch_stubbed(mut st, move request)
+            assert response.len() == 1u64
+            let result = atrium.apply_worker_event(mut app, response[0].clone(), 10u64, mut retries)
+            assert result.notifications.len() == 1u64 && app.pending_notifications.is_empty()
+            let note = result.notifications[0]
+            assert note.room_id == "room" && note.event_id == "locked" && note.body == "Now readable" && note.highlight
+            assert app.store_revision > revision && !result.queue_media
+            assert app.store.timelines.get("room")? == st.store.timelines.get("room")?
+            assert app.store.rooms.get("room")?.last_message_body == "Now readable"
+            assert app.active_room_id == "other" && app.scroll_intent == scroll && app.highlighted_event_id.is_empty()
+            assert app.pending_worker_cmds.len() == queued
+            if date { assert app.jump_date_busy && app.modal is .JumpToDate }
+            else { assert app.pending_context_event == "new" }
+            let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { assert false; return }
+            let (count, _) = redecrypt_store_events(mut crypto, mut st.store)
+            assert count == 0u64
+            assert atrium.apply_worker_event(mut app, response.pop()?, 11u64, mut retries).notifications.is_empty()
+        }
+    }
+}
+
+test "late context: departed rooms reject queued search and date requests before HTTP" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.store.remove_room("room")
+        let search = dispatch_stubbed(mut st, .LoadEventContext {
+            room_id: "room", event_id: "hit", session_gen: 7u64, request_id: 1u64,
+        })
+        let date = dispatch_stubbed(mut st, .JumpToTimestamp {
+            room_id: "room", ts_ms: 10i64, session_gen: 7u64, request_id: 2u64,
+        })
+        assert search[0] is .EventContextLoaded { error, .. } && !error.is_empty()
+        assert date[0] is .JumpToTimestampErr { .. } && http.ClientStubCtrl.request_count() == 0u64
+        assert !st.store.timelines.contains("room")
+    }
+}
