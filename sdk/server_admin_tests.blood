@@ -1,0 +1,204 @@
+namespace matrix.api
+
+priv const ADMIN_ME: str = r#"{"user_id":"@admin:example.org","device_id":"TEST"}"#
+priv const ADMIN_TARGET: str = "@test/user:example.org"
+priv const ADMIN_ID_URL: str = "https://hs.example.org/proxy/_matrix/client/v3/account/whoami"
+priv const ADMIN_CAP_URL: str = "https://hs.example.org/proxy/_matrix/client/v3/capabilities"
+priv const ADMIN_LOCK_URL: str = "https://hs.example.org/proxy/_matrix/client/v1/admin/lock/%40test%2Fuser%3Aexample.org"
+priv const ADMIN_SUSPEND_URL: str = "https://hs.example.org/proxy/_matrix/client/v1/admin/suspend/%40test%2Fuser%3Aexample.org"
+priv const ADMIN_WHOIS_URL: str = "https://hs.example.org/proxy/_matrix/client/v3/admin/whois/%40test%2Fuser%3Aexample.org"
+priv const ADMIN_CAPS: str = r#"{"capabilities":{"m.account_moderation":{"lock":true,"suspend":true}}}"#
+
+priv fn admin_fixture() -> matrix.types.Session {
+    matrix.types.Session {
+        homeserver: "https://hs.example.org/proxy/", user_id: "@admin:example.org"
+        device_id: "TEST", access_token: "fixture-token"
+    }
+}
+
+priv fn admin_routes() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 200, ADMIN_ME)
+    http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_CAP_URL }, 200, ADMIN_CAPS)
+}
+
+test "server administration reads individual required status booleans without change capabilities" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 200, ADMIN_ME)
+        http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_LOCK_URL }, 200, r#"{"locked":false}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_SUSPEND_URL }, 200, r#"{"suspended":true}"#)
+        assert !admin_account_status(admin_fixture(), ADMIN_TARGET, .Lock)?
+        assert admin_account_status(admin_fixture(), ADMIN_TARGET, .Suspension)?
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+    for body in ["{}", "[]", r#"{"locked":"true"}"#, r#"{"locked":null}"#, r#"{"locked":false,"locked":true}"#,
+        r#"{"locked":true,"user_id":"@other:example.org"}"#, r#"{"locked":true,"errcode":"M_FORBIDDEN"}"#] {
+        provide { http.Client.Stub(.empty()) } {
+            admin_routes()
+            http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_LOCK_URL }, 200, body)
+            assert (try admin_account_status(admin_fixture(), ADMIN_TARGET, .Lock)) is .Err(.InvalidResponse)
+        }
+    }
+}
+
+test "one exact PUT after fresh identity and action capability with bounded authenticated requests" {
+    let changes: Vec<AccountChange> = [.Lock, .Unlock, .Suspend, .Unsuspend]
+    for change in changes {
+        provide { http.Client.Stub(.empty()) } {
+            admin_routes()
+            let url = if change == .Lock || change == .Unlock { ADMIN_LOCK_URL } else { ADMIN_SUSPEND_URL }
+            let body = match change {
+                .Lock => r#"{"locked":true}"#
+                .Unlock => r#"{"locked":false}"#
+                .Suspend => r#"{"suspended":true}"#
+                .Unsuspend => r#"{"suspended":false}"#
+            }
+            http.ClientStubCtrl.on(.Put, .Url { url: url.clone() }, 200, body)
+            admin_change_account(admin_fixture(), ADMIN_TARGET, change)?
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 3 && sent[0].url == ADMIN_ID_URL && sent[1].url == ADMIN_CAP_URL
+            assert sent[2].url == url && body_str(sent[2]) == body
+            for req in sent {
+                assert req.headers.get("Authorization") == .Some("Bearer fixture-token")
+                assert req.max_response_bytes == 65_536 && req.timeout.total_ms <= 30_000
+            }
+        }
+    }
+}
+
+test "server administration rejects foreign targets self changes and unbound sessions" {
+    provide { http.Client.Stub(.empty()) } {
+        for target in ["", "not-an-id", "@x:example.org:443", "@x:other.org", "@x:example.org/path", "@a b:example.org"] {
+            assert (try admin_whois(admin_fixture(), target)) is .Err(.InvalidTarget)
+        }
+        for target in ["@admin:example.org", "@ADMIN:example.org"] {
+            assert (try admin_change_account(admin_fixture(), target, .Unlock)) is .Err(.InvalidTarget)
+        }
+        let account = admin_fixture()
+        account.access_token = ""
+        assert (try admin_account_status(account, ADMIN_TARGET, .Lock)) is .Err(.InvalidSession)
+        account = admin_fixture()
+        account.homeserver = "https://hs.example.org@evil.example"
+        assert (try admin_whois(account, ADMIN_TARGET)) is .Err(.InvalidSession)
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+    for who in ["{}", ADMIN_ME.replace("TEST", "OTHER"), ADMIN_ME.replace("@admin", "@other"),
+        ADMIN_ME.replace("}", ",\"is_guest\":true}"), ADMIN_ME.replace("}", ",\"device_id\":\"TEST\"}")] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 200, who)
+            assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Lock)).is_err()
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "server administration denies absent ambiguous or wrong capability before PUT" {
+    for caps in ["{}", r#"{"capabilities":{}}"#, ADMIN_CAPS.replace("true", "false"), ADMIN_CAPS.replace("true", "1"),
+        ADMIN_CAPS.replace("lock", "other"), ADMIN_CAPS.replace("lock", "lock\":false,\"lock"),
+        ADMIN_CAPS.replace("m.account_moderation", "m.account_moderation\":{},\"m.account_moderation"),
+        ADMIN_CAPS.replace("capabilities", "error\":\"private\",\"capabilities"), "${ADMIN_CAPS}{}"] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 200, ADMIN_ME)
+            http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_CAP_URL }, 200, caps)
+            assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Unlock)).is_err()
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 200, ADMIN_ME)
+        http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_CAP_URL }, 200, ADMIN_CAPS.replace("suspend", "other"))
+        assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Suspend)) is .Err(.NotAllowed)
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "server administration treats ambiguous writes as unconfirmed and never retries" {
+    for body in ["{}", r#"{"locked":false}"#, r#"{"locked":true,"locked":true}"#, r#"{"locked":"true"}"#,
+        r#"{"locked":true,"error":"private"}"#, r#"{"locked":true} trailing"#] {
+        provide { http.Client.Stub(.empty()) } {
+            admin_routes()
+            http.ClientStubCtrl.on(.Put, .Url { url: ADMIN_LOCK_URL }, 200, body)
+            assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Lock)) is .Err(.Unconfirmed)
+            assert http.ClientStubCtrl.request_count() == 3
+        }
+    }
+    for status in [204u16, 307u16, 403u16, 503u16] {
+        provide { http.Client.Stub(.empty()) } {
+            admin_routes()
+            http.ClientStubCtrl.on(.Put, .Url { url: ADMIN_LOCK_URL }, status, r#"{"errcode":"private","error":"private"}"#)
+            let .Err(err) = try admin_change_account(admin_fixture(), ADMIN_TARGET, .Lock) else { assert false; return }
+            if status == 403 { assert err == .Http(403) } else { assert err == .Unconfirmed }
+            assert !std.text.show(err).contains("private")
+            assert http.ClientStubCtrl.request_count() == 3
+        }
+    }
+    provide { http.Client.Stub(.empty()) } {
+        admin_routes()
+        http.ClientStubCtrl.on_error(.Put, .Url { url: ADMIN_SUSPEND_URL }, .Transport { detail: "private" })
+        assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Suspend)) is .Err(.Unconfirmed)
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+priv const ADMIN_RECORD: str = r#"{"user_id":"@test/user:example.org","devices":{"DEVICE":{"sessions":[{"connections":[{"ip":"192.0.2.1","last_seen":1411996332123,"user_agent":"private"},{}]},{}]},"OTHER":{}}}"#
+
+test "Matrix whois returns private typed records with optional connection metadata" {
+    provide { http.Client.Stub(.empty()) } {
+        admin_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_WHOIS_URL }, 200, ADMIN_RECORD)
+        let result = admin_whois(admin_fixture(), ADMIN_TARGET)?
+        let printed = std.text.show(result)
+        assert !printed.contains("192.0.2.1") && !printed.contains("private") && !printed.contains("DEVICE")
+        assert result.expose().user_id == ADMIN_TARGET && result.expose().devices.len() == 2
+        let device = result.expose().devices.get("DEVICE")?
+        assert device.sessions.len() == 2 && device.sessions[1].connections.is_empty()
+        let rows = device.sessions[0].connections
+        assert rows.len() == 2 && rows[0].ip == .Some("192.0.2.1")
+        assert rows[0].last_seen == .Some(1411996332123) && rows[0].user_agent == .Some("private")
+        assert rows[1].last_seen.is_none() && rows[1].ip.is_none()
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[1].max_response_bytes == 262_144
+        assert sent[1].headers.get("Authorization") == .Some("Bearer fixture-token")
+    }
+}
+
+test "Matrix whois rejects mismatched records malformed details and denials without disclosure" {
+    for raw in ["{}", ADMIN_RECORD.replace("@test", "@other"), ADMIN_RECORD.replace("1411996332123", "-1"),
+        ADMIN_RECORD.replace("DEVICE", "DEVICE\":{},\"DEVICE"), ADMIN_RECORD.replace("ip", "ip\":false,\"ip"),
+        ADMIN_RECORD.replace("\"192.0.2.1\"", "true"), ADMIN_RECORD.replace("\"private\"", "null")] {
+        provide { http.Client.Stub(.empty()) } {
+            admin_routes()
+            http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_WHOIS_URL }, 200, raw)
+            assert (try admin_whois(admin_fixture(), ADMIN_TARGET)) is .Err(.InvalidResponse)
+        }
+    }
+    for status in [302u16, 403u16] {
+        provide { http.Client.Stub(.empty()) } {
+            admin_routes()
+            http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_WHOIS_URL }, status, ADMIN_RECORD)
+            assert (try admin_whois(admin_fixture(), ADMIN_TARGET)) is .Err(.Http(code)) && code == status
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "server administration stops at failed preflight and refuses oversized acknowledgements" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 200, ADMIN_ME)
+        http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_CAP_URL }, 403, ADMIN_CAPS)
+        assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Lock)) is .Err(.Http(403))
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 302, ADMIN_ME)
+        assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Suspend)) is .Err(.Http(302))
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+    provide { http.Client.Stub(.empty()) } {
+        admin_routes()
+        let body = r#"{"locked":true}"#
+        for _ in 0..4096 { body.push("                ") }
+        http.ClientStubCtrl.on(.Put, .Url { url: ADMIN_LOCK_URL }, 200, body)
+        assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Lock)) is .Err(.Unconfirmed)
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}

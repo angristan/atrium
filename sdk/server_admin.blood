@@ -1,0 +1,210 @@
+namespace matrix.api
+
+@derive(Copy, Eq, Show)
+pub enum AccountRestriction { Lock, Suspension }
+
+/// Each call requests one specific transition for one local account.
+@derive(Copy, Eq, Show)
+pub enum AccountChange { Lock, Unlock, Suspend, Unsuspend }
+
+/// Never include server-controlled strings, request URLs or account data.
+@derive(Copy, Eq, Show)
+pub enum ServerAdminError {
+    InvalidSession
+    InvalidTarget
+    NotAllowed
+    Http(u16)
+    Transport
+    InvalidResponse
+    /// The PUT may have taken effect. Read the status before deciding again.
+    Unconfirmed
+}
+
+priv fn admin_failure(status: u16, writing: bool) -> ServerAdminError {
+    if writing && (status < 400 || status >= 500 || status == 408) { return .Unconfirmed }
+    .Http(status)
+}
+
+priv fn admin_object(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    unique_send_fields(c)? && c.get_field("errcode")?.is_none() && c.get_field("error")?.is_none()
+}
+
+// Use a plain http.Client without redirect, retry or request logging middleware.
+// No external identifiers, request bodies or server error text enter diagnostics.
+priv fn admin_request(req: http.ClientRequest) -> http.ClientResponse
+    needs { http.Client } fails { ServerAdminError } {
+    let writing = req.method == .Put
+    let invalid: ServerAdminError = if writing { .Unconfirmed } else { .InvalidResponse }
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Response { kind: .Status, status, .. } => fail admin_failure(status, writing)
+        _ => {
+            if writing { fail .Unconfirmed }
+            fail .Transport
+        }
+    }
+    if resp.status != 200 { fail admin_failure(resp.status, writing) }
+    if resp.bytes().len > req.max_response_bytes { fail invalid }
+    let doc = std.json.Doc.parse_bytes_with(resp.bytes(), std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch { _ => fail invalid }
+    if !(admin_object(std.json.Cursor.new(doc.raw())) ?? false) { fail invalid }
+    move resp
+}
+
+priv fn admin_get(account: matrix.types.Session, url: str, limit: u64 = 65_536) -> http.ClientResponse
+    needs { http.Client } fails { ServerAdminError } {
+    let req = build_request(.Get, url, account.access_token, 15_000, limit) catch { _ => fail .InvalidSession }
+    admin_request(req)?
+}
+
+priv fn admin_flag(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(value) = c.get_field(key)? else { return false }
+    value.as_bool()?
+}
+
+priv fn admin_identity(c: std.json.Cursor, account: matrix.types.Session) -> bool fails { std.json.Bad } {
+    c.field("user_id")?.as_str()? == account.user_id && c.field("device_id")?.as_str()? == account.device_id
+        && !admin_flag(c, "is_guest")?
+}
+
+// Delegation means the account's server name can differ from the HTTPS host.
+// Never construct a destination from the supplied target.
+priv fn admin_base(account: matrix.types.Session, target: str) -> str
+    needs { http.Client } fails { ServerAdminError } {
+    let base = identity_origin(account) catch { _ => fail .InvalidSession }
+    if !base.starts_with("https://") { fail .InvalidSession }
+    let (_, own) = matrix.types.split_user_id(account.user_id) catch { _ => fail .InvalidSession }
+    let (_, server) = matrix.types.split_user_id(target) catch { _ => fail .InvalidTarget }
+    if target.len() > 255 || !matrix.types.valid_server_name(server) || server != own { fail .InvalidTarget }
+    let resp = admin_get(account, "${base}/_matrix/client/v3/account/whoami")?
+    if !(admin_identity(std.json.Cursor.new(resp.bytes()), account) ?? false) { fail .InvalidSession }
+    base
+}
+
+priv fn AccountRestriction.path(kind: AccountRestriction) -> str {
+    match kind { .Lock => "lock", .Suspension => "suspend" }
+}
+
+priv fn AccountRestriction.field_name(kind: AccountRestriction) -> str {
+    match kind { .Lock => "locked", .Suspension => "suspended" }
+}
+
+priv fn admin_status(c: std.json.Cursor, target: str, kind: AccountRestriction) -> Option<bool> fails { std.json.Bad } {
+    if c.get_field("user_id")? is .Some(id) && id.as_str()? != target { return .None }
+    .Some(c.field(kind.field_name())?.as_bool()?)
+}
+
+/// Read a single restriction. The homeserver authorizes reads independently
+/// of the account moderation write capabilities.
+pub fn admin_account_status(account: matrix.types.Session, target: str, kind: AccountRestriction) -> bool
+    needs { http.Client } fails { ServerAdminError } {
+    let base = admin_base(account, target)?
+    let url = "${base}/_matrix/client/v1/admin/${kind.path()}/${matrix.types.url_encode_component(target)}"
+    let resp = admin_get(account, url)?
+    let .Some(value) = (admin_status(std.json.Cursor.new(resp.bytes()), target, kind) ?? .None) else {
+        fail .InvalidResponse
+    }
+    value
+}
+
+priv fn admin_allowed(root: std.json.Cursor, kind: AccountRestriction) -> bool fails { std.json.Bad } {
+    let caps = root.field("capabilities")?
+    if !admin_object(caps)? { return false }
+    let moderation = caps.field("m.account_moderation")?
+    admin_object(moderation)? && admin_flag(moderation, kind.path())?
+}
+
+/// Explicit single-account change. No retries or redirects. Only a matching
+/// 200 acknowledgement confirms the requested state.
+pub fn admin_change_account(account: matrix.types.Session, target: str, change: AccountChange)
+    needs { http.Client } fails { ServerAdminError } {
+    if std.text.eq_ignore_ascii_case(target, account.user_id) { fail .InvalidTarget }
+    let base = admin_base(account, target)?
+    let kind: AccountRestriction = match change {
+        .Lock | .Unlock => .Lock
+        .Suspend | .Unsuspend => .Suspension
+    }
+    let desired = change == .Lock || change == .Suspend
+    let caps = admin_get(account, "${base}/_matrix/client/v3/capabilities")?
+    if !(admin_allowed(std.json.Cursor.new(caps.bytes()), kind) ?? false) { fail .NotAllowed }
+    let url = "${base}/_matrix/client/v1/admin/${kind.path()}/${matrix.types.url_encode_component(target)}"
+    let req = build_request(.Put, url, account.access_token, 15_000, 65_536) catch { _ => fail .InvalidSession }
+    let body = "{\"${kind.field_name()}\":${std.json.encode(desired)}}"
+    let resp = admin_request(req.with_json_body(body))?
+    if (admin_status(std.json.Cursor.new(resp.bytes()), target, kind) ?? .None) != .Some(desired) {
+        fail .Unconfirmed
+    }
+}
+
+// Intentionally omit Show and serialization for all exposed whois records.
+pub struct WhoisConnection {
+    pub ip: Option<str> = .None
+    pub last_seen: Option<u64> = .None
+    pub user_agent: Option<str> = .None
+}
+
+pub struct WhoisSession {
+    pub connections: Vec<WhoisConnection> = []
+}
+
+pub struct WhoisDevice {
+    pub sessions: Vec<WhoisSession> = []
+}
+
+pub struct AdminWhois {
+    pub user_id: str
+    pub devices: Map<str, WhoisDevice> = Map.new()
+}
+
+priv fn whois_session(c: std.json.Cursor) -> Option<WhoisSession> fails { std.json.Bad } {
+    if !admin_object(c)? { return .None }
+    let session = WhoisSession {}
+    if c.get_field("connections")? is .Some(items) {
+        let list = items
+        loop {
+            let .Some(item) = list.next_elem()? else { break }
+            if !admin_object(item)? { return .None }
+            let entry = WhoisConnection {}
+            if item.get_field("ip")? is .Some(ip) { entry.ip = .Some(ip.as_str()?) }
+            if item.get_field("last_seen")? is .Some(ts) { entry.last_seen = .Some(ts.as_u64()?) }
+            if item.get_field("user_agent")? is .Some(ua) { entry.user_agent = .Some(ua.as_str()?) }
+            session.connections.push(move entry)
+        }
+    }
+    .Some(move session)
+}
+
+priv fn decode_whois(root: std.json.Cursor, target: str) -> Option<AdminWhois> fails { std.json.Bad } {
+    // Bind private records to the requested identity even on a 200 response.
+    if root.field("user_id")?.as_str()? != target { return .None }
+    let result = AdminWhois { user_id: target.clone() }
+    if root.get_field("devices")? is .Some(devices) {
+        let fields = devices
+        loop {
+            let .Some(field) = fields.next_field()? else { break }
+            let id = field.key_str()?
+            if result.devices.contains_str(id) || !admin_object(field.value)? { return .None }
+            let device = WhoisDevice {}
+            if field.value.get_field("sessions")? is .Some(items) {
+                let list = items
+                loop {
+                    let .Some(item) = list.next_elem()? else { break }
+                    let .Some(session) = whois_session(item)? else { return .None }
+                    device.sessions.push(move session)
+                }
+            }
+            result.devices.insert(move id, move device)
+        }
+    }
+    .Some(move result)
+}
+
+/// One local account, including self where permitted. Keep the result private.
+pub fn admin_whois(account: matrix.types.Session, target: str) -> std.Redacted<AdminWhois>
+    needs { http.Client } fails { ServerAdminError } {
+    let base = admin_base(account, target)?
+    let url = "${base}/_matrix/client/v3/admin/whois/${matrix.types.url_encode_component(target)}"
+    let resp = admin_get(account, url, 262_144)?
+    let .Some(info) = (decode_whois(std.json.Cursor.new(resp.bytes()), target) ?? .None) else {
+        fail .InvalidResponse
+    }
+    std.Redacted.new(move info)
+}
