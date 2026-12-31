@@ -1,0 +1,153 @@
+namespace atrium.worker
+
+priv struct FollowLane {
+    priv serial: u64 = 0
+    priv prepared: Option<PreparedFollow> = .None
+    priv departures: u64 = 0
+    priv departed: bool = false
+    priv pending: Option<(atrium.FollowRequest, atrium.FollowResult)> = .None
+}
+
+priv struct PreparedFollow {
+    priv request: atrium.FollowRequest
+    priv api: matrix.api.ThreadSubscriptions
+    priv refresh_serial: u64
+    priv window: u64
+    priv checked_ns: u64
+}
+
+priv fn follow_allowed(st: WorkerState, r: atrium.FollowRequest) -> bool {
+    let t = r.target
+    let .Some(sess) = st.session else { return false }
+    st.active_session_gen == t.generation && st.has_initial_sync && !st.storage_blocked
+        && st.pending_session.is_none() && st.oauth_attempts.is_none() && st.pending_refresh.is_none()
+        && !st.pending_upgrades.contains_str(t.room) && sess.user_id == st.store.me_user_id
+        && matrix.api.valid_device_session(sess) && t.matches(sess)
+        && r.revision == st.store.thread_subscription_revision()
+        && atrium.confirmed_follow_target(st.store, t.room, t.root)
+}
+
+priv fn follow_error(mut st: WorkerState, err: matrix.types.MatrixError) -> atrium.FollowResult {
+    match err {
+        .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } => {
+            // Let the actor rotate and persist credentials. A retry from the
+            // drawer always starts with a read; never replay an uncertain write.
+            if st.session is .Some(sess) && sess.refresh_token.is_some() { st.refresh_required = true }
+            else { st.force_sync_now = true }
+            .Failed
+        }
+        .Http { status, errcode: "M_UNRECOGNIZED", .. } if status == 400 || status == 404 => .Unsupported
+        .Http { status, .. } if status == 403 || status == 404 => .Unavailable
+        _ => .Failed
+    }
+}
+
+/// A changed subscription is a fresh read, never authority to reverse it.
+priv fn prepare_follow(st: WorkerState, r: atrium.FollowRequest)
+    -> Result<matrix.api.ThreadSubscriptions, atrium.FollowResult> needs { http.Client } fails { matrix.types.MatrixError } {
+    if !follow_allowed(st, r) { return .Err(.Stale) }
+    let t = r.target
+    if r.action != .Check {
+        let .Some(cached) = st.store.thread_subscription(t.room, t.root) else { return .Err(.Stale) }
+        if r.expected != .Some(cached.status) { return .Err(.Stale) }
+        let following = cached.status == .Manual || cached.status == .Automatic
+        if following != (r.action == .Unfollow) { return .Err(.Stale) }
+    }
+    let .Some(sess) = st.session else { return .Err(.Unavailable) }
+    let cfg = make_client_cfg(sess, 8_000)
+    let (owner, device) = matrix.api.whoami(cfg)?
+    if owner != sess.user_id || device != sess.device_id { return .Err(.Unavailable) }
+    let .Some(api) = matrix.api.thread_subscriptions(cfg)? else { return .Err(.Unsupported) }
+    if r.action != .Check && !api.joined(cfg, t.room, t.user)? { return .Err(.Unavailable) }
+    let current = api.get_thread_subscription(cfg, t.room, t.root)?
+    match r.action {
+        .Follow if current.status == .Missing => .Ok(move api)
+        .Unfollow if current.status == .Missing => .Err(.Unavailable)
+        .Unfollow if r.expected == .Some(current.status) => .Ok(move api)
+        _ => .Err(.Known(move current))
+    }
+}
+
+/// Round-trip through the desktop after the blocking GETs so navigation,
+/// sign-out and sync changes during preflight can still cancel the write.
+priv fn begin_follow(mut st: WorkerState, move request: atrium.FollowRequest)
+    -> Option<atrium.WorkerEvent> needs { http.Client, std.sys.Clock } {
+    if request.target.generation != st.active_session_gen || request.serial <= st.follow.serial { return .None }
+    st.follow = FollowLane { serial: request.serial }
+    let result = match try prepare_follow(st, request) {
+        .Ok(.Ok(api)) => {
+            st.follow.prepared = .Some(PreparedFollow {
+                request: request.clone(), api: api.clone(), window: st.thread_windows.lookup_str(request.target.room) ?? 0,
+                refresh_serial: st.refresh_serial, checked_ns: std.sys.Clock.now(),
+            })
+            return .Some(.ThreadFollowReady(move request))
+        }
+        .Ok(.Err(outcome)) => outcome.clone()
+        .Err(err) => follow_error(mut st, err)
+    }
+    st.follow.pending = .Some((request.clone(), result.clone()))
+    .Some(.ThreadFollowResult { request, result })
+}
+
+priv fn commit_follow(mut st: WorkerState, move request: atrium.FollowRequest)
+    -> Option<atrium.WorkerEvent> needs { http.Client, std.sys.Clock } {
+    if !(st.follow.prepared is .Some(p) && p.request == request) { return .None }
+    let .Some(prepared) = st.follow.prepared.take() else { return .None }
+    let t = request.target
+    let result: atrium.FollowResult = if follow_allowed(st, request) && prepared.refresh_serial == st.refresh_serial
+        && prepared.window == (st.thread_windows.lookup_str(t.room) ?? 0)
+        && std.sys.Clock.now() <= prepared.checked_ns + 5_000_000_000 && st.session is .Some(sess) {
+        let cfg = make_client_cfg(sess, 8_000)
+        let outcome = try {
+            match request.action {
+                .Follow => prepared.api.subscribe_thread(cfg, t.room, t.root)?
+                .Unfollow => prepared.api.unsubscribe_thread(cfg, t.room, t.root)?
+                .Check => return .None
+            }
+        }
+        match outcome {
+            .Ok(entry) => .Known(entry.clone())
+            .Err(err) => follow_error(mut st, err)
+        }
+    } else { .Stale }
+    st.follow.pending = .Some((request.clone(), result.clone()))
+    .Some(.ThreadFollowResult { request, result })
+}
+
+priv fn cancel_follow_command(mut st: WorkerState, generation: u64, serial: u64) {
+    if st.active_session_gen != generation { return }
+    st.after_refresh.retain { held =>
+        !(held.cmd is .ThreadFollow(r) && r.serial == serial)
+            && !(held.cmd is .CommitThreadFollow(r) && r.serial == serial)
+    }
+    if serial >= st.follow.serial { st.follow = FollowLane { serial } }
+}
+
+/// The actor may already have processed /sync departures queued behind the
+/// result. Each remove_room increments both stores' subscription revisions.
+/// Replay the accepted update in that order, never reviving a departed room.
+priv fn follow_departure(mut st: WorkerState, room: str) {
+    if st.follow.pending is .Some((request, _)) {
+        st.follow.departures += 1
+        if request.target.room == room { st.follow.departed = true }
+    }
+}
+
+/// The desktop accepts only the current drawer's result. Until then neither
+/// a cancelled read nor a delayed write may change notification evaluation.
+priv fn accept_follow(mut st: WorkerState, r: atrium.FollowRequest) {
+    // This local acknowledgement can arrive during a credential rotation.
+    // It must not be held with bearer requests or discarded on that basis.
+    if !(st.follow.pending is .Some((pending, _)) && pending == r)
+        || r.target.generation != st.active_session_gen || !(st.session is .Some(sess) && r.target.matches(sess))
+        || st.store.me_user_id != r.target.user { return }
+    let .Some((_, result)) = st.follow.pending.take() else { return }
+    if result is .Stale { return }
+    let t = r.target
+    let revision = r.revision + st.follow.departures
+    if result is .Known(entry) && !st.follow.departed && joined_thread_room(st, t.room) {
+        let _ = st.store.record_thread_subscription(t.room, t.root, revision, entry.clone())
+    } else {
+        let _ = st.store.invalidate_thread_subscription(t.room, t.root, revision)
+    }
+}

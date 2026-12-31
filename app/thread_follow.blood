@@ -1,0 +1,212 @@
+namespace atrium
+
+@derive(Copy, Eq, Show)
+pub enum ThreadFollowAction {
+    Check
+    Follow
+    Unfollow
+}
+
+@derive(Eq, Show)
+pub struct FollowTarget {
+    pub generation: u64
+    pub user: str
+    pub device: str
+    pub homeserver: str
+    pub room: str
+    pub root: str
+}
+
+pub fn FollowTarget.matches(t: FollowTarget, sess: matrix.types.Session) -> bool {
+    t.user == sess.user_id && t.device == sess.device_id && t.homeserver == sess.homeserver
+}
+
+@derive(Eq, Show)
+pub struct FollowRequest {
+    pub target: FollowTarget
+    pub serial: u64
+    pub revision: u64
+    pub action: ThreadFollowAction
+    pub expected: Option<matrix.api.ThreadSubscriptionStatus> = .None
+}
+
+pub enum FollowResult {
+    Stale
+    Known(matrix.api.ThreadSubscription)
+    Unsupported
+    Unavailable
+    Failed
+}
+
+pub struct FollowPanel {
+    pub request: FollowRequest
+    pub checked_store: u64 = 0
+    pub committing: bool = false
+    pub result: Option<FollowResult> = .None
+}
+
+/// A message's "Reply in Thread" drawer can open before the first reply.
+pub fn confirmed_follow_target(store: matrix.store.MatrixStore, room: str, root: str) -> bool {
+    if (try matrix.types.validate_room_id(room)).is_err() || (try matrix.types.validate_event_id(root)).is_err() { return false }
+    let .Some(summary) = store.rooms.get_view_str(room) else { return false }
+    if summary.room_id != room || summary.membership != "join" || summary.kind == .Space || summary.upgraded() { return false }
+    if store.members.get_view_str(room) is .Some(members) && members.get_view_str(store.me_user_id) is .Some(me)
+        && !me.membership.is_empty() && me.membership != "join" { return false }
+    let .Some(idx) = store.find_event_index(room, root) else { return false }
+    let .Some(rows) = store.timelines.get_view_str(room) else { return false }
+    let ev = rows[idx]
+    if ev.room_id != room || ev.event_id != root || ev.is_local_echo || ev.send_failed || ev.relation.kind == .Thread { return false }
+    if ev.thread_listed || ev.bundled_thread_count > 0 { return true }
+    for reply in rows {
+        if reply.room_id == room && matrix.store.confirmed_thread_reply(reply, root) { return true }
+    }
+    false
+}
+
+priv fn follow_drawer_visible(s: AppState) -> bool {
+    !s.demo_mode && s.screen is .Workspace && s.main_pane is .Room && s.drawer_tab is .Thread
+        && !s.active_thread_root_id.is_empty() && s.sync_phase.has_initial_sync()
+        && s.pending_final_save.is_none() && !s.storage_blocked && eligible_thread_room(s, s.active_room_id)
+        && !s.pending_upgrades.contains_str(s.active_room_id) && !s.awaiting_room_state.contains_str(s.active_room_id)
+}
+
+priv fn follow_current(s: AppState, t: FollowTarget) -> bool {
+    if !follow_drawer_visible(s) || s.session_gen != t.generation || s.active_room_id != t.room
+        || s.active_thread_root_id != t.root { return false }
+    let .Some(sess) = s.session else { return false }
+    sess.user_id == s.store.me_user_id && t.matches(sess)
+}
+
+priv fn follow_pending(s: AppState, r: FollowRequest) -> bool {
+    s.follow_panel is .Some(panel) && panel.request == r && panel.result.is_none()
+        && r.revision == s.store.thread_subscription_revision() && follow_current(s, r.target)
+        && confirmed_follow_target(s.store, r.target.room, r.target.root)
+}
+
+priv fn cancel_follow(mut s: AppState) {
+    let .Some(panel) = s.follow_panel.take() else { return }
+    if panel.result.is_some() { return }
+    let serial = panel.request.serial
+    s.pending_worker_cmds.retain { cmd =>
+        !(cmd is .ThreadFollow(r) && r.serial == serial) && !(cmd is .CommitThreadFollow(r) && r.serial == serial)
+    }
+    if panel.request.target.generation == s.session_gen {
+        s.pending_worker_cmds.push(.CancelThreadFollow { generation: s.session_gen, serial })
+    }
+}
+
+priv fn start_follow(mut s: AppState, target: FollowTarget, action: ThreadFollowAction, expected: Option<matrix.api.ThreadSubscriptionStatus>) {
+    s.thread_request_id += 1
+    let request = FollowRequest {
+        target: target.clone(), serial: s.thread_request_id, revision: s.store.thread_subscription_revision(), action, expected,
+    }
+    s.follow_panel = .Some(FollowPanel { checked_store: s.store_revision, request: request.clone() })
+    s.pending_worker_cmds.push(.ThreadFollow(move request))
+}
+
+/// Called on reducer transitions only. No rendering, timer or scroll work
+/// can retry an outage or rediscover a server that declined the feature.
+priv fn reconcile_follow(mut s: AppState) {
+    if s.follow_panel is .Some(p) {
+        if follow_current(s, p.request.target) && p.request.revision == s.store.thread_subscription_revision() {
+            if p.checked_store == s.store_revision { return }
+            if confirmed_follow_target(s.store, p.request.target.room, p.request.target.root) {
+                if move s.follow_panel.take() is .Some(panel) {
+                    panel.checked_store = s.store_revision
+                    s.follow_panel = .Some(move panel)
+                }
+                return
+            }
+        }
+        cancel_follow(mut s)
+    }
+    if !follow_drawer_visible(s) { return }
+    let .Some(sess) = s.session else { return }
+    if sess.user_id != s.store.me_user_id || !confirmed_follow_target(s.store, s.active_room_id, s.active_thread_root_id) { return }
+    let t = FollowTarget {
+        generation: s.session_gen, user: sess.user_id.clone(), device: sess.device_id.clone(), homeserver: sess.homeserver.clone(),
+        room: s.active_room_id.clone(), root: s.active_thread_root_id.clone(),
+    }
+    if s.follow_unsupported == .Some((s.session_gen, atrium.local.device_account_id(t.homeserver, t.user, t.device))) {
+        s.follow_panel = .Some(FollowPanel {
+            checked_store: s.store_revision, request: FollowRequest { target: move t, serial: 0, revision: s.store.thread_subscription_revision(), action: .Check },
+            result: .Some(.Unsupported),
+        })
+    } else { start_follow(mut s, t, .Check, .None) }
+}
+
+priv fn follow_control(result: Option<FollowResult>) -> (str, str, Option<ThreadFollowAction>) {
+    match result {
+        .None => ("Checking thread…", "", .None)
+        .Some(.Unsupported) => ("Following isn’t supported", "", .None)
+        .Some(.Stale) | .Some(.Unavailable) => ("Thread unavailable", "Retry", .Some(.Check))
+        .Some(.Failed) => ("Status unknown", "Retry", .Some(.Check))
+        .Some(.Known(entry)) => match entry.status {
+            .Manual | .Automatic => ("Following", "Unfollow", .Some(.Unfollow))
+            .Missing => ("No subscription found", "Follow", .Some(.Follow))
+            .Unsubscribed => ("Not following", "Follow", .Some(.Follow))
+        }
+    }
+}
+
+priv fn click_follow(mut s: AppState, rendered: FollowTarget, serial: u64, action: ThreadFollowAction) {
+    let .Some(p) = s.follow_panel else { return }
+    let t = p.request.target
+    if rendered != t || serial != p.request.serial || !follow_current(s, t) || !(s.modal is .None)
+        || p.request.revision != s.store.thread_subscription_revision()
+        || !confirmed_follow_target(s.store, t.room, t.root) || follow_control(p.result).2 != .Some(action) { return }
+    let expected: Option<matrix.api.ThreadSubscriptionStatus> = if p.result is .Some(.Known(entry)) { .Some(entry.status) } else { .None }
+    let target = t.clone()
+    start_follow(mut s, target, action, expected)
+}
+
+priv fn ready_follow(mut s: AppState, r: FollowRequest) {
+    if !follow_pending(s, r) || r.action == .Check || (s.follow_panel is .Some(p) && p.committing) { return }
+    s.follow_panel = .Some(FollowPanel { checked_store: s.store_revision, request: r.clone(), committing: true })
+    s.pending_worker_cmds.push(.CommitThreadFollow(r.clone()))
+}
+
+priv fn finish_follow(mut s: AppState, r: FollowRequest, move result: FollowResult) {
+    if !follow_pending(s, r) { return }
+    let t = r.target
+    if result is .Stale {
+        s.follow_panel = .Some(FollowPanel { checked_store: s.store_revision, request: r.clone(), result: .Some(.Stale) })
+        return
+    }
+    if result is .Unsupported { s.follow_unsupported = .Some((t.generation, atrium.local.device_account_id(t.homeserver, t.user, t.device))) }
+    if result is .Known(entry) {
+        if !s.store.record_thread_subscription(t.room, t.root, r.revision, entry.clone()) { return }
+    } else {
+        let _ = s.store.invalidate_thread_subscription(t.room, t.root, r.revision)
+    }
+    s.pending_worker_cmds.push(.AcceptThreadFollow(r.clone()))
+    let request = r.clone()
+    request.revision = s.store.thread_subscription_revision()
+    s.follow_panel = .Some(FollowPanel { checked_store: s.store_revision, request, result: .Some(move result) })
+}
+
+pub fn draw_follow(s: AppState, pal: atrium.theme.Palette, width: f32, mut v: ui.View<Msg>) {
+    let .Some(panel) = s.follow_panel else { return }
+    if panel.request.revision != s.store.thread_subscription_revision() || !follow_current(s, panel.request.target) || width < 116.0 { return }
+    let (label, action, op) = follow_control(panel.result)
+    let text = atrium.theme.text_style(mut v, pal.ink_muted, 12.0, ui.FACE_REGULAR)
+    let link = atrium.theme.text_style(mut v, atrium.theme.accent_ink(pal.is_dark), 12.0, ui.FACE_SEMIBOLD)
+    let button = v.style(ui.Style { bg: .Some(pal.bg_hover), hover_bg: .Some(pal.bg_active), radius: 7.0 })
+    v.row("thread-follow", ui.Box {
+        w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0),
+    }) { mut v =>
+        let available = if op.is_some() { width - 106.0 } else { width - 24.0 }
+        if available > 24.0 {
+            let status = if panel.result.is_none() && panel.request.action != .Check { "Updating…" } else { label.clone() }
+            v.text("status", atrium.theme.truncate_ellipsis(status, (available / 8.0).to_u64()), text)
+        }
+        v.space()
+        if op is .Some(a) {
+            v.row("action", ui.Box { style: button, w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                v.text("label", action, link)
+            }
+            v.on_click(.FollowThread { target: panel.request.target.clone(), serial: panel.request.serial, action: a })
+            atrium.theme.describe_icon_button(mut v, if a == .Check { "Retry thread status" } else { "${action} thread" })
+        }
+    }
+}

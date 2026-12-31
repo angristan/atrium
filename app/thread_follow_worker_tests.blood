@@ -1,0 +1,300 @@
+namespace atrium.worker
+
+priv fn follow_fixture(mut st: WorkerState) -> atrium.AppState {
+    st.has_initial_sync = true
+    st.session = .Some(renewable())
+    st.store.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!r:s", timeline_events: [
+            matrix.types.TimelineEvent { event_id: "$$root", room_id: "!r:s", sender: "@b:s", event_type: "m.room.message", bundled_thread_count: 2 },
+            matrix.types.TimelineEvent { event_id: "$$other", room_id: "!r:s", sender: "@b:s", event_type: "m.room.message", thread_listed: true },
+            matrix.types.TimelineEvent { event_id: "$$reply", room_id: "!r:s", sender: "@b:s", event_type: "m.room.message",
+                relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" } },
+        ],
+    }] })
+    let app = atrium.AppState {
+        store: st.store.clone(), session: st.session.clone(), session_gen: 7, demo_mode: false, active_room_id: "!r:s",
+        sync_phase: .Live { megolm_in: 0, megolm_out: 0 },
+    }
+    let _ = atrium.handle_msg(mut app, .OpenThread("$$root"), ui.Cmds.new<atrium.Msg>())
+    move app
+}
+
+priv fn follow_stub(subscribed: bool, supported: bool = true, status: u16 = 200, membership: str = "join") needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:srv","device_id":"A"}"#)
+    let versions = if supported { r#"{"versions":["v1.20"],"unstable_features":{"org.matrix.msc4306":true}}"# }
+        else { r#"{"versions":["v1.20"]}"# }
+    http.ClientStubCtrl.on_get("/_matrix/client/versions", 200, versions)
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r%3As/state/m.room.member/%40alice%3Asrv", 200, r#"{"membership":"join"}"#.replace("join", membership))
+    let path = "/_matrix/client/unstable/io.element.msc4306/rooms/%21r%3As/thread/%24root/subscription"
+    if subscribed { http.ClientStubCtrl.on_get(path, 200, r#"{"automatic":false,"extra":42}"#) }
+    else { http.ClientStubCtrl.on_get(path, 404, r#"{"errcode":"M_NOT_FOUND"}"#) }
+    let method: http.Method = if subscribed { .Delete } else { .Put }
+    http.ClientStubCtrl.on(method, .Exact { path }, status, if status == 200 { "{}" } else { r#"{"errcode":"M_NOT_FOUND"}"# })
+}
+
+priv fn press_follow(mut app: atrium.AppState, action: atrium.ThreadFollowAction) {
+    let .Some(p) = app.follow_panel else { assert false; return }
+    let msg = atrium.Msg.FollowThread { target: p.request.target.clone(), serial: p.request.serial, action }
+    let _ = atrium.handle_msg(mut app, move msg, ui.Cmds.new<atrium.Msg>())
+}
+
+priv fn deliver_follow(mut st: WorkerState, mut app: atrium.AppState) needs { http.Client } fails { std.NotFound } {
+    let events = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+    assert events.len() == 1
+    if events[0] is .ThreadFollowReady(_) {
+        synapse_apply(mut app, events.pop()?)
+        events = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+    }
+    synapse_apply(mut app, events.pop()?)
+    let ack = app.pending_worker_cmds.pop()?
+    assert ack is .AcceptThreadFollow(_)
+    assert dispatch_stubbed(mut st, move ack).is_empty()
+    assert st.store.thread_subscription("!r:s", "$$root") == app.store.thread_subscription("!r:s", "$$root")
+    assert st.store.thread_subscription_revision() == app.store.thread_subscription_revision()
+}
+
+test "thread follow checks, explicitly follows and unfollows, with consistent actor and UI caches" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        let rules = matrix.types.SyncResponse { next_batch: "c", account_data: [matrix.types.AccountDataEvent {
+            event_type: "m.push_rules",
+            content_json: r#"{"global":{"postcontent":[{"rule_id":".io.element.msc4306.rule.subscribed_thread","default":true,"enabled":true,"conditions":[{"kind":"io.element.msc4306.thread_subscription","subscribed":true}],"actions":["notify"]}]}}"#,
+        }] }
+        st.store.apply_sync(rules)
+        app.store.apply_sync(rules)
+        let reply = matrix.types.TimelineEvent { room_id: "!r:s", event_id: "$$new", event_type: "m.room.message",
+            sender: "@b:s", relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" } }
+        follow_stub(false)
+        deliver_follow(mut st, mut app)?
+        assert http.ClientStubCtrl.request_count() == 3
+        assert app.store.thread_subscription("!r:s", "$$root") is .Some(entry) && entry.status == .Missing
+        app.pending_worker_cmds.clear()
+        press_follow(mut app, .Unfollow)
+        assert app.pending_worker_cmds.is_empty()
+        press_follow(mut app, .Follow)
+        press_follow(mut app, .Follow)
+        assert app.pending_worker_cmds.len() == 1
+        deliver_follow(mut st, mut app)?
+        assert app.store.thread_subscription("!r:s", "$$root") is .Some(entry) && entry.status == .Manual
+        assert app.store.push_decision(reply).notify && st.store.push_decision(reply).notify
+        follow_stub(true)
+        press_follow(mut app, .Unfollow)
+        deliver_follow(mut st, mut app)?
+        assert app.store.thread_subscription("!r:s", "$$root") is .Some(entry) && entry.status == .Unsubscribed
+        assert !app.store.push_decision(reply).notify && !st.store.push_decision(reply).notify
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 13 && sent[7].method == .Put && sent[12].method == .Delete
+        for req in sent { assert req.headers.get("Authorization") == .Some("Bearer first") }
+    }
+}
+
+test "thread follow never turns a 404, capability loss or changed state into a successful write" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        follow_stub(true)
+        deliver_follow(mut st, mut app)?
+        follow_stub(false)
+        press_follow(mut app, .Unfollow)
+        deliver_follow(mut st, mut app)?
+        assert http.ClientStubCtrl.request_count() == 7 && app.store.thread_subscription("!r:s", "$$root").is_none()
+        assert app.follow_panel is .Some(p) && p.result is .Some(.Unavailable)
+        press_follow(mut app, .Check)
+        deliver_follow(mut st, mut app)?
+        follow_stub(false, true, 404)
+        press_follow(mut app, .Follow)
+        deliver_follow(mut st, mut app)?
+        assert app.store.thread_subscription("!r:s", "$$root").is_none()
+        press_follow(mut app, .Check)
+        deliver_follow(mut st, mut app)?
+        follow_stub(true)
+        press_follow(mut app, .Follow)
+        deliver_follow(mut st, mut app)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 22 && sent[21].method == .Get
+        follow_stub(true, false)
+        press_follow(mut app, .Unfollow)
+        deliver_follow(mut st, mut app)?
+        assert app.follow_panel is .Some(p) && p.result is .Some(.Unsupported)
+        app.pending_worker_cmds.clear()
+        let _ = atrium.handle_msg(mut app, .OpenThread("$$other"), ui.Cmds.new<atrium.Msg>())
+        for cmd in app.pending_worker_cmds { assert !(cmd is .ThreadFollow(_)) }
+        assert app.follow_panel is .Some(p) && p.result is .Some(.Unsupported)
+    }
+}
+
+test "thread follow rejects cancelled, reordered and stale panel results and wrong account clicks" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        follow_stub(false)
+        let cmd = app.pending_worker_cmds.pop()?
+        let .ThreadFollow(r) = cmd else { assert false; return }
+        let click = atrium.Msg.FollowThread { target: r.target.clone(), serial: r.serial, action: .Follow }
+        let events = dispatch_stubbed(mut st, cmd.clone())
+        let first = events.pop()?
+        assert dispatch_stubbed(mut st, cmd.clone()).is_empty()
+        let _ = atrium.handle_msg(mut app, .CloseDrawer, ui.Cmds.new<atrium.Msg>())
+        let _ = atrium.handle_msg(mut app, .OpenThread("$$root"), ui.Cmds.new<atrium.Msg>())
+        synapse_apply(mut app, first.clone())
+        assert app.store.thread_subscription("!r:s", "$$root").is_none()
+        deliver_follow(mut st, mut app)?
+        synapse_apply(mut app, first.clone())
+        assert app.store.thread_subscription_revision() == 1
+        app.pending_worker_cmds.clear()
+        let _ = atrium.handle_msg(mut app, click.clone(), ui.Cmds.new<atrium.Msg>())
+        assert app.pending_worker_cmds.is_empty()
+        press_follow(mut app, .Follow)
+        let request = app.pending_worker_cmds.pop()?
+        let later = dispatch_stubbed(mut st, move request)
+        let late = later.pop()?
+        app.session_gen += 1
+        synapse_apply(mut app, move late)
+        assert app.store.thread_subscription("!r:s", "$$root") is .Some(entry) && entry.status == .Missing
+        assert st.store.thread_subscription("!r:s", "$$root") is .Some(entry) && entry.status == .Missing
+        assert !atrium.confirmed_follow_target(st.store, "!r:s", "$$reply")
+        assert !atrium.confirmed_follow_target(st.store, "!other:s", "$$root")
+    }
+}
+
+test "thread follow cancels refresh-held writes, gates credentials and rejects stale revisions" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        follow_stub(false)
+        deliver_follow(mut st, mut app)?
+        press_follow(mut app, .Follow)
+        let cmd = app.pending_worker_cmds.pop()?
+        st.refresh_required = true
+        assert dispatch_stubbed(mut st, cmd.clone()).is_empty() && st.after_refresh.len() == 1
+        let _ = atrium.handle_msg(mut app, .CloseDrawer, ui.Cmds.new<atrium.Msg>())
+        let cancel = app.pending_worker_cmds.pop()?
+        assert cancel is .CancelThreadFollow { .. }
+        assert dispatch_stubbed(mut st, move cancel).is_empty() && st.after_refresh.is_empty()
+        st.refresh_required = false
+        assert dispatch_stubbed(mut st, cmd.clone()).is_empty()
+        let .ThreadFollow(r) = cmd else { assert false; return }
+        let newer = r.clone()
+        st.has_initial_sync = false
+        newer.serial += 1
+        assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Stale, .. }
+        st.has_initial_sync = true
+        let other = renewable()
+        other.device_id = "B"
+        st.session = .Some(other.clone())
+        newer.serial += 1
+        assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Stale, .. }
+        st.session = .Some(renewable())
+        assert http.ClientStubCtrl.request_count() == 3
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:srv","device_id":"B"}"#)
+        newer.serial += 1
+        assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Unavailable, .. } && http.ClientStubCtrl.request_count() == 4
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        newer.serial += 1
+        assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Failed, .. } && st.refresh_required && st.after_refresh.is_empty()
+        st.refresh_required = false
+        assert st.store.invalidate_thread_subscription("!r:s", "$$root", 1)
+        newer.serial += 1
+        assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Stale, .. }
+        st.store.remove_room("!r:s")
+        newer.revision = st.store.thread_subscription_revision()
+        newer.serial += 1
+        assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Stale, .. } && http.ClientStubCtrl.request_count() == 5
+    }
+}
+
+test "thread follow preflight is cancelled before a write, and a commit is single-use" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        follow_stub(false)
+        deliver_follow(mut st, mut app)?
+        press_follow(mut app, .Follow)
+        let events = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+        let ready = events.pop()?
+        assert ready is .ThreadFollowReady(_)
+        assert http.ClientStubCtrl.request_count() == 7
+        let _ = atrium.handle_msg(mut app, .CloseDrawer, ui.Cmds.new<atrium.Msg>())
+        synapse_apply(mut app, ready.clone())
+        let cancel = app.pending_worker_cmds.pop()?
+        assert cancel is .CancelThreadFollow { .. }
+        let _ = dispatch_stubbed(mut st, move cancel)
+        let .ThreadFollowReady(request) = ready else { assert false; return }
+        assert dispatch_stubbed(mut st, .CommitThreadFollow(request.clone())).is_empty()
+        assert http.ClientStubCtrl.request_count() == 7
+        let _ = atrium.handle_msg(mut app, .OpenThread("$$root"), ui.Cmds.new<atrium.Msg>())
+        deliver_follow(mut st, mut app)?
+        press_follow(mut app, .Follow)
+        let next = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+        let preflight = next.pop()?
+        synapse_apply(mut app, preflight.clone())
+        synapse_apply(mut app, move preflight)
+        let commit = app.pending_worker_cmds.pop()?
+        assert commit is .CommitThreadFollow(_)
+        for cmd in app.pending_worker_cmds { assert !(cmd is .CommitThreadFollow(_)) }
+        st.refresh_serial += 1
+        assert dispatch_stubbed(mut st, commit.clone())[0] is .ThreadFollowResult { result: .Stale, .. }
+        assert dispatch_stubbed(mut st, move commit).is_empty()
+        assert http.ClientStubCtrl.request_count() == 14
+    }
+}
+
+test "thread follow checks live membership, keeps outages retryable and waits for durable refresh" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        let fresh = renewable()
+        fresh.access_token = "rotated"
+        st.pending_refresh = .Some(move fresh)
+        st.refresh_serial = 4
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 503, "{}")
+        assert dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?).is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 3 }).is_empty()
+        let events = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 4 })
+        assert events.len() == 1 && events[0] is .ThreadFollowResult { result: .Failed, .. }
+        assert http.ClientStubCtrl.requests()[0].headers.get("Authorization") == .Some("Bearer rotated")
+        synapse_apply(mut app, events.pop()?)
+        assert app.follow_unsupported.is_none() && app.follow_panel is .Some(p) && p.result is .Some(.Failed)
+        let _ = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+        press_follow(mut app, .Check)
+        follow_stub(false)
+        deliver_follow(mut st, mut app)?
+        press_follow(mut app, .Follow)
+        follow_stub(false, true, 200, "leave")
+        deliver_follow(mut st, mut app)?
+        assert app.follow_panel is .Some(p) && p.result is .Some(.Unavailable)
+        assert st.store.thread_subscription("!r:s", "$$root").is_none()
+        assert http.ClientStubCtrl.request_count() == 7
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+    }
+}
+
+test "thread follow cache acknowledgement commutes with leaves and ignores a newer subscription" {
+    provide { http.Client.Stub(.empty()) } {
+        for room in ["room", "!r:s", "changed"] {
+            let st = signed_in_worker()
+            let app = follow_fixture(mut st)
+            follow_stub(true)
+            let events = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+            synapse_apply(mut app, events.pop()?)
+            let ack = app.pending_worker_cmds.pop()?
+            if room == "changed" {
+                assert st.store.invalidate_thread_subscription("!r:s", "$$root", 0)
+                let _ = dispatch_stubbed(mut st, move ack)
+                assert st.store.thread_subscription("!r:s", "$$root").is_none()
+                continue
+            }
+            follow_departure(mut st, room)
+            st.store.remove_room(room)
+            app.store.remove_room(room)
+            let _ = dispatch_stubbed(mut st, move ack)
+            assert st.store.thread_subscription("!r:s", "$$root") == app.store.thread_subscription("!r:s", "$$root")
+            assert st.store.thread_subscription_revision() == app.store.thread_subscription_revision()
+        }
+    }
+}
