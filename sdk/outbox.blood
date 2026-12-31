@@ -1,0 +1,157 @@
+namespace matrix.outbox
+
+@derive(Copy, Eq)
+pub enum Phase { Pending, Saving, Waiting, Sending, Failed }
+
+/// Keep entries in insertion order, keyed by echo.txn_id. The caller owns
+/// the command codec and any extra data needed to reopen the composer.
+pub struct Entry<C, M> {
+    pub room_id: str
+    pub echo: matrix.types.TimelineEvent
+    pub command: C
+    pub preview: str
+    pub metadata: M
+    pub phase: Phase = .Pending
+    // A held or recovered send needs fresh room state before delivery.
+    pub recheck: bool = false
+    pub retried: bool = false
+}
+
+/// Only a durable failure and the retry budget survive restart. An interrupted
+/// send waits for reconciliation with sync before replaying its transaction.
+@derive(Copy)
+pub struct Checkpoint { pub failed: bool, pub retried: bool }
+
+pub fn restore<C, M>(mut item: Entry<C, M>, saved: Checkpoint) {
+    item.phase = if saved.failed { .Failed } else { .Waiting }
+    item.recheck = true
+    item.retried = saved.retried
+}
+
+pub fn valid_echo(ev: matrix.types.TimelineEvent, me: str) -> bool {
+    !ev.txn_id.is_empty() && !ev.room_id.is_empty() && ev.sender == me
+        && ev.is_local_echo && ev.event_id == "~local:${ev.txn_id}"
+}
+
+/// A server echo can have reached the timeline before the journal was cleared.
+pub fn delivered(store: matrix.store.MatrixStore, room_id: str, txn_id: str) -> bool {
+    if txn_id.is_empty() || room_id.is_empty() { return false }
+    let .Some(list) = store.timelines.get_view_str(room_id) else { return false }
+    for ev in list {
+        if !ev.is_local_echo && ev.txn_id == txn_id && ev.sender == store.me_user_id { return true }
+    }
+    false
+}
+
+pub fn find<C, M>(items: Map<str, Entry<C, M>>, room_id: str, txn_id: str) -> Option<u64> {
+    let .Some(slot) = items.index_of_str_opt(txn_id) else { return .None }
+    let item = items.values_view()[slot]
+    if item.room_id != room_id || item.echo.room_id != room_id || item.echo.txn_id != txn_id { return .None }
+    .Some(slot)
+}
+
+/// Both PUT and sync may acknowledge a send. Preserve the order of survivors.
+pub fn settle<C, M>(mut items: Map<str, Entry<C, M>>, room_id: str, txn_id: str) -> bool {
+    if find(items, room_id, txn_id).is_none() { return false }
+    let _ = items.shift_remove(txn_id)
+    true
+}
+
+/// One snapshot at a time. Entries queued after staging stay pending.
+pub fn stage<C, M>(mut items: Map<str, Entry<C, M>>) {
+    let entries = items.values_view_mut()
+    for item in mut entries {
+        if item.phase is .Pending { item.phase = .Saving }
+    }
+}
+
+pub fn finish<C, M>(mut items: Map<str, Entry<C, M>>, mut store: matrix.store.MatrixStore, ok: bool) {
+    let entries = items.values_view_mut()
+    for item in mut entries {
+        if !(item.phase is .Saving) { continue }
+        item.phase = if ok { .Waiting } else { .Failed }
+        if !ok { store.mark_local_echo_failed(item.room_id, item.echo.txn_id) }
+    }
+}
+
+/// Call after successful sync. The first nonfailed entry reserves its room
+/// even while saving an upload result or waiting for a network response.
+/// Consume the returned slots before inserting or removing entries.
+pub fn dispatch<C, M>(
+    mut items: Map<str, Entry<C, M>>, blocked: (str) -> bool,
+) -> Vec<u64> {
+    let ready: Vec<u64> = []
+    let seen: Set<str> = Set.new()
+    let entries = items.values_view_mut()
+    for i in 0u64..entries.len() {
+        if entries[i].phase is .Failed { continue }
+        if !seen.insert(entries[i].room_id.clone()) {
+            entries[i].recheck = true
+            continue
+        }
+        if !(entries[i].phase is .Waiting) { continue }
+        if blocked(entries[i].room_id) {
+            entries[i].recheck = true
+            continue
+        }
+        entries[i].phase = .Sending
+        ready.push(i)
+    }
+    ready
+}
+
+/// Replace the raw upload with its event PUT. Persist the new command before
+/// dispatch, retaining the original transaction and automatic retry budget.
+pub fn uploaded<C, M>(mut item: Entry<C, M>, move command: C) {
+    item.command = move command
+    item.phase = .Pending
+}
+
+@derive(Copy)
+pub struct Failure { pub transient: bool, pub durable: bool }
+
+/// Only durable sends can queue one automatic retry after a transport error.
+/// The caller must commit this transition and sync before dispatching again.
+pub fn send_failed<C, M>(mut item: Entry<C, M>, failure: Failure) -> bool {
+    if failure.transient && failure.durable && !item.retried {
+        item.retried = true
+        item.recheck = true
+        item.phase = .Pending
+        return true
+    }
+    item.phase = .Failed
+    false
+}
+
+@derive(Copy, Eq)
+pub enum Retry { Queued, EncryptionChanged, Unavailable }
+
+/// A manual retry is the only way to reset the budget for a failed send.
+/// Use the protection recorded with the original transaction, even if the
+/// room state has changed while offline.
+pub fn retry<C, M>(mut item: Entry<C, M>, mut store: matrix.store.MatrixStore, now_ms: i64) -> Retry {
+    if item.phase != .Failed || item.echo.room_id != item.room_id { return .Unavailable }
+    let .Some(room) = store.rooms.get_view_str(item.room_id) else { return .Unavailable }
+    match eligibility(room, item.echo.is_encrypted) {
+        .NotJoined | .Upgraded => return .Unavailable
+        .EncryptionChanged => return .EncryptionChanged
+        .Ready => {}
+    }
+    item.phase = .Pending
+    item.retried = false
+    item.recheck = true
+    item.echo.origin_server_ts = now_ms
+    store.retry_local_echo(item.room_id, item.echo.txn_id, now_ms)
+    .Queued
+}
+
+@derive(Copy, Eq)
+pub enum Eligibility { Ready, NotJoined, Upgraded, EncryptionChanged }
+
+/// Check the latest room state before POST or PUT, including retries.
+pub fn eligibility(room: matrix.types.RoomSummary, encrypted: bool) -> Eligibility {
+    if room.upgraded() { return .Upgraded }
+    if room.membership != "join" || room.kind == .Space { return .NotJoined }
+    if !encrypted && room.is_encrypted { return .EncryptionChanged }
+    .Ready
+}

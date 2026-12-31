@@ -1,0 +1,126 @@
+namespace matrix.outbox
+
+priv fn message(room: str, txn: str) -> Entry<str, str> {
+    Entry<str, str> {
+        room_id: room.clone(), command: "POST", preview: "file", metadata: "draft"
+        echo: matrix.types.TimelineEvent {
+            room_id: room.clone(), txn_id: txn.clone(), sender: "@me:srv", event_type: "m.room.message"
+            event_id: "~local:${txn}", is_local_echo: true
+        }
+    }
+}
+
+priv fn ready(mut items: Map<str, Entry<str, str>>) -> Vec<u64> {
+    dispatch(mut items) { _ => false }
+}
+
+test "only staged sends become eligible; each room waits for its own head" {
+    let store = matrix.store.MatrixStore.new("@me:srv")
+    let items: Map<str, Entry<str, str>> = Map.new()
+    items.insert("a", message("!one:srv", "a"))
+    items.insert("b", message("!one:srv", "b"))
+    items.insert("c", message("!two:srv", "c"))
+    stage(mut items)
+    items.insert("d", message("!three:srv", "d"))
+    assert ready(mut items).is_empty()
+    finish(mut items, mut store, true)
+    let first = dispatch(mut items) { room => room == "!two:srv" }
+    assert first == [0u64]
+    assert !items.get("a")?.recheck && items.get("b")?.recheck && items.get("c")?.recheck
+    assert ready(mut items) == [2u64]
+    assert !settle(mut items, "!two:srv", "a")
+    assert !settle(mut items, "!one:srv", "missing")
+    assert ready(mut items).is_empty()
+    assert settle(mut items, "!one:srv", "a")
+    assert !settle(mut items, "!one:srv", "a")
+    assert items.keys_view()[0] == "b" && ready(mut items) == [0u64]
+    assert items.get("d")?.phase == .Pending
+}
+
+test "an upload receipt gates PUT and retains the transaction retry budget through restart" {
+    let store = matrix.store.MatrixStore.new("@me:srv")
+    let items: Map<str, Entry<str, str>> = Map.new()
+    let item = message("!one:srv", "t")
+    restore(mut item, Checkpoint { failed: false, retried: false })
+    assert item.phase == .Waiting && item.command == "POST" && item.recheck
+    items.insert("t", move item)
+    assert ready(mut items) == [0u64]
+    let entries = items.values_view_mut()
+    assert send_failed(mut entries[0], Failure { transient: true, durable: true })
+    stage(mut items)
+    finish(mut items, mut store, true)
+    assert ready(mut items) == [0u64]
+    let sent = items.values_view_mut()
+    uploaded(mut sent[0], "PUT")
+    assert ready(mut items).is_empty()
+    stage(mut items)
+    assert ready(mut items).is_empty()
+    finish(mut items, mut store, true)
+    let resumed = items.get("t")?
+    assert resumed.retried && resumed.command == "PUT"
+    restore(mut resumed, Checkpoint { failed: false, retried: true })
+    assert !send_failed(mut resumed, Failure { transient: true, durable: true })
+    assert resumed.phase == .Failed
+    assert retry(mut resumed, mut store, 42) == .Unavailable
+    store.rooms.insert("!one:srv", matrix.types.RoomSummary { room_id: "!one:srv", is_encrypted: true })
+    assert retry(mut resumed, mut store, 42) == .EncryptionChanged
+    assert resumed.retried && resumed.phase == .Failed
+    store.rooms.insert("!one:srv", matrix.types.RoomSummary { room_id: "!one:srv" })
+    assert retry(mut resumed, mut store, 42) == .Queued
+    assert retry(mut resumed, mut store, 43) == .Unavailable
+    assert !resumed.retried && resumed.phase == .Pending && resumed.echo.origin_server_ts == 42
+    assert resumed.echo.txn_id == "t" && resumed.command == "PUT"
+    assert !send_failed(mut resumed, Failure { transient: false, durable: true })
+    restore(mut resumed, Checkpoint { failed: true, retried: false })
+    assert resumed.phase == .Failed
+    assert retry(mut resumed, mut store, 43) == .Queued
+    assert !send_failed(mut resumed, Failure { transient: true, durable: false })
+}
+
+test "failed writes mark only the staged echo and require explicit recovery" {
+    let store = matrix.store.MatrixStore.new("@me:srv")
+    let items: Map<str, Entry<str, str>> = Map.new()
+    let first = message("!one:srv", "t")
+    store.add_local_echo(first.echo.clone())
+    items.insert("t", move first)
+    stage(mut items)
+    items.insert("later", message("!one:srv", "later"))
+    finish(mut items, mut store, false)
+    assert items.get("t")?.phase == .Failed && items.get("later")?.phase == .Pending
+    assert store.timelines.get("!one:srv")?[0].send_failed
+    stage(mut items)
+    finish(mut items, mut store, true)
+    assert ready(mut items) == [1u64]
+}
+
+test "restore checks local identity and reconciles only our server echo in the same room" {
+    let store = matrix.store.MatrixStore.new("@me:srv")
+    let ev = message("!one:srv", "t").echo
+    assert valid_echo(ev, "@me:srv") && !valid_echo(ev, "@other:srv")
+    store.add_local_echo(ev.clone())
+    assert !delivered(store, "!one:srv", "t")
+    ev.event_id = "$$server"
+    assert !valid_echo(ev, "@me:srv")
+    ev.is_local_echo = false
+    ev.sender = "@other:srv"
+    store.timelines.insert("!one:srv", [ev.clone()])
+    assert !delivered(store, "!one:srv", "t")
+    ev.sender = "@me:srv"
+    store.timelines.insert("!one:srv", [move ev])
+    assert !delivered(store, "!two:srv", "t")
+    assert delivered(store, "!one:srv", "t")
+}
+
+test "dispatch cannot downgrade protection or follow a room upgrade" {
+    let room = matrix.types.RoomSummary { room_id: "!one:srv", membership: "leave" }
+    assert eligibility(room, true) == .NotJoined
+    room.membership = "join"
+    assert eligibility(room, false) == .Ready
+    let space = room.clone()
+    space.kind = .Space
+    assert eligibility(space, false) == .NotJoined
+    room.is_encrypted = true
+    assert eligibility(room, false) == .EncryptionChanged && eligibility(room, true) == .Ready
+    room.tombstone_replacement = "!next:srv"
+    assert eligibility(room, true) == .Upgraded
+}

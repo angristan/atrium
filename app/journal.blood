@@ -59,7 +59,7 @@ priv struct JournalFile {
 pub struct RecoveredJournal {
     priv followups: Map<str, FollowUp> = Map.new()
     priv drafts: Drafts = Drafts {}
-    priv outgoing: Map<str, Outgoing> = Map.new()
+    priv outgoing: Map<str, matrix.outbox.Entry<WorkerCmd, SendMetadata>> = Map.new()
 }
 
 /// The writer only receives immutable snapshots. A draft edit while a save is
@@ -108,7 +108,7 @@ priv fn active_draft(s: AppState) -> ActiveDraft {
     }
 }
 
-priv fn pack_send(item: Outgoing) -> SavedSend fails { matrix.types.MatrixError } {
+priv fn pack_send(item: matrix.outbox.Entry<WorkerCmd, SendMetadata>) -> SavedSend fails { matrix.types.MatrixError } {
     let payload: SavedPayload = match item.command {
         .SendComposed { mode, .. } => .Composed(mode.clone())
         .SendThreadReply { .. } => .Thread
@@ -119,9 +119,9 @@ priv fn pack_send(item: Outgoing) -> SavedSend fails { matrix.types.MatrixError 
         _ => fail .Store { message: "Unsupported outbox command." }
     }
     SavedSend {
-        marks: item.marks.clone()
+        marks: item.metadata.marks.clone()
         echo: item.echo.clone(), preview: item.preview.clone(), payload: move payload
-        failed: item.phase is .Failed, retried: item.retried, reply: item.reply.clone()
+        failed: item.phase is .Failed, retried: item.retried, reply: item.metadata.reply.clone()
     }
 }
 
@@ -175,23 +175,23 @@ pub fn load_journal(a: atrium.local.Account, me: str) -> RecoveredJournal
     let raw = a.read_text("outbox", JOURNAL_LIMIT)?
     let record = std.json.decode<JournalFile>(raw) catch { _ => fail .Store { message: BAD_JOURNAL } }
     if record.version != 1u64 { fail .Store { message: BAD_JOURNAL } }
-    let outgoing: Map<str, Outgoing> = Map.new()
+    let outgoing: Map<str, matrix.outbox.Entry<WorkerCmd, SendMetadata>> = Map.new()
     let remaining = UPLOAD_BUDGET
     let kept: Set<str> = Set.new()
     for entry in move record.sends {
         let txn = entry.echo.txn_id.clone()
         let rid = entry.echo.room_id.clone()
-        if txn.is_empty() || rid.is_empty() || outgoing.contains_str(txn)
-            || entry.echo.sender != me || !entry.echo.is_local_echo || entry.echo.event_id != "~local:${txn}" {
+        if outgoing.contains_str(txn) || !matrix.outbox.valid_echo(entry.echo, me) {
             fail .Store { message: BAD_JOURNAL }
         }
         let command = unpack_send(a, entry, mut remaining)?
         if entry.payload is .Upload { let _ = kept.insert(upload_name(txn)) }
-        outgoing.insert(move txn, Outgoing {
-            marks: entry.marks
+        let item = matrix.outbox.Entry<WorkerCmd, SendMetadata> {
+            metadata: SendMetadata { marks: entry.marks, reply: entry.reply }
             room_id: move rid, preview: entry.preview, echo: entry.echo, command: move command
-            recheck: true, phase: if entry.failed { .Failed } else { .Waiting }, retried: entry.retried, reply: entry.reply
-        })
+        }
+        matrix.outbox.restore(mut item, matrix.outbox.Checkpoint { failed: entry.failed, retried: entry.retried })
+        outgoing.insert(move txn, move item)
     }
     // A crash between publishing the index and removing old blobs can leave
     // encrypted orphans. Only prune after the entire index authenticated.
@@ -236,10 +236,7 @@ pub fn snapshot_journal(mut s: AppState, final_save: bool = false) -> Option<Jou
         if !present.contains_str(txn) { work.obsolete.push(txn.clone()) }
     }
     s.journal.staged_uploads = move present
-    let entries = s.outgoing.values_view_mut()
-    for item in mut entries {
-        if item.phase is .Pending { item.phase = .Saving }
-    }
+    matrix.outbox.stage(mut s.outgoing)
     s.journal.last = move active
     s.journal.dirty = false
     s.journal.serial = work.serial
@@ -268,13 +265,7 @@ priv fn finish_journal(mut s: AppState, ok: bool, now: u64) {
     s.journal.failed = !ok
     schedule_saved(mut s, ok, now)
     if ok { s.journal.uploads = std.mem.replace(mut s.journal.staged_uploads, Set.new()) }
-    let entries = s.outgoing.values_view_mut()
-    for item in mut entries {
-        if item.phase is .Saving {
-            item.phase = if ok { .Waiting } else { .Failed }
-            if !ok { s.store.mark_local_echo_failed(item.room_id, item.echo.txn_id) }
-        }
-    }
+    matrix.outbox.finish(mut s.outgoing, mut s.store, ok)
     if !ok {
         s.journal.switch_to_demo = false
         s.push_toast("Cannot save drafts, Inbox and outbox. Check disk space and permissions before retrying.", true, now)
@@ -289,27 +280,13 @@ pub fn dispatch_saved(mut s: AppState) {
     if s.pending_final_save.is_some() { return }
     if s.journal.account.is_none() || s.journal.switch_to_demo || !(s.sync_phase is .Live { .. }) || s.demo_mode
         || s.storage_blocked || s.journal.failed || s.outgoing.is_empty() { return }
-    let blocked: Set<str> = Set.new()
-    let entries = s.outgoing.values_view_mut()
-    for item in mut entries {
-        if item.phase is .Failed { continue }
-        if !blocked.insert(item.room_id.clone()) { item.recheck = true; continue }
-        if !(item.phase is .Waiting) || s.leaving_rooms.contains_str(item.room_id)
-            || s.pending_upgrades.contains_str(item.room_id) || s.awaiting_room_state.contains_str(item.room_id) {
-            if item.phase is .Waiting { item.recheck = true }
-            continue
-        }
-        item.phase = .Sending
-        s.pending_worker_cmds.push(outgoing_command(item))
+    let leaving = s.leaving_rooms
+    let upgrading = s.pending_upgrades
+    let syncing = s.awaiting_room_state
+    let ready = matrix.outbox.dispatch(mut s.outgoing) { room =>
+        leaving.contains_str(room) || upgrading.contains_str(room) || syncing.contains_str(room)
     }
-}
-
-priv fn already_delivered(store: matrix.store.MatrixStore, room_id: str, txn_id: str) -> bool {
-    let .Some(list) = store.timelines.get_view_str(room_id) else { return false }
-    for ev in list {
-        if !ev.is_local_echo && ev.txn_id == txn_id && ev.sender == store.me_user_id { return true }
-    }
-    false
+    for i in ready { s.pending_worker_cmds.push(outgoing_command(s.outgoing.values_view()[i])) }
 }
 
 // Each room has one recovery slot. Reserve it before entering edit mode,
@@ -384,7 +361,7 @@ priv fn restore_journal(mut s: AppState, move a: atrium.local.Account, move save
         if item.command is .SendPoll { .. } { item.command = poll_worker_cmd(item.echo, s.session_gen) }
         let txn = item.echo.txn_id
         if item.command is .UploadAndSendAttachment { .. } { let _ = s.journal.uploads.insert(txn.clone()) }
-        if already_delivered(s.store, item.room_id, txn) {
+        if matrix.outbox.delivered(s.store, item.room_id, txn) {
             done.push(txn.clone())
             continue
         }
