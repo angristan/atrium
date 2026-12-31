@@ -1,0 +1,178 @@
+namespace atrium
+
+priv fn live_room() -> AppState {
+    let s = AppState { demo_mode: false, active_room_id: "!a:srv", session_gen: 7u64 }
+    s.store = matrix.store.MatrixStore.new("@me:srv")
+    s.store.rooms.insert("!a:srv", matrix.types.RoomSummary { room_id: "!a:srv", membership: "join" })
+    s
+}
+
+priv fn receive(mut s: AppState, move event: WorkerEvent) {
+    let retries: Map<str, u8> = Map.new()
+    let _ = apply_worker_event(mut s, move event, 1000u64, mut retries)
+}
+
+priv fn receipt_count(s: AppState, thread: str) -> u64 {
+    let count = 0u64
+    for cmd in s.pending_worker_cmds {
+        if cmd is .SendReadReceipt { thread_id, .. } && thread_id == thread { count += 1u64 }
+    }
+    count
+}
+
+priv fn receive_messages(mut s: AppState) {
+    receive(mut s, .SyncOk {
+        session_gen: s.session_gen
+        is_initial: false
+        sync: matrix.types.SyncResponse {
+            next_batch: "b2"
+            joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv"
+                has_unread_counts: true
+                unread_count: 1u64
+                timeline_events: [
+                    matrix.types.TimelineEvent {
+                        event_id: "$$root", room_id: "!a:srv", event_type: "m.room.message"
+                        sender: "@other:srv", body: "Question", origin_server_ts: 5000i64
+                    },
+                    matrix.types.TimelineEvent {
+                        event_id: "$$reply", room_id: "!a:srv", event_type: "m.room.message"
+                        sender: "@other:srv", body: "Reply", origin_server_ts: 6000i64
+                        relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+                    },
+                ]
+            }]
+        }
+    })
+}
+
+test "background sync leaves the room and thread unread until the reader returns" {
+    let s = live_room()
+    s.window_focused = false
+    s.drawer_tab = .Thread
+    s.active_thread_root_id = "$$root"
+    receive_messages(mut s)
+    assert (s.store.rooms.lookup("!a:srv") ?? matrix.types.RoomSummary { room_id: "" }).unread_count == 1u64
+    assert receipt_count(s, "main") == 0u64
+    assert receipt_count(s, "$$root") == 0u64
+    assert s.store.receipt_for("!a:srv", "@me:srv", "$$root").is_none()
+
+    focus_window(mut s)
+    focus_window(mut s)
+    assert (s.store.rooms.lookup("!a:srv") ?? matrix.types.RoomSummary { room_id: "" }).unread_count == 0u64
+    assert receipt_count(s, "main") == 1u64
+    assert receipt_count(s, "$$root") == 1u64
+}
+
+test "focus respects scroll position and the all-threads pane" {
+    let s = live_room()
+    s.window_focused = false
+    s.timeline_stick_bottom = false
+    receive_messages(mut s)
+    focus_window(mut s)
+    assert receipt_count(s, "main") == 0u64
+    assert (s.store.rooms.lookup("!a:srv") ?? matrix.types.RoomSummary { room_id: "" }).unread_count == 1u64
+    let _ = handle_msg(mut s, .JumpToLatest, ui.Cmds.new<Msg>())
+    assert receipt_count(s, "main") == 1u64
+
+    let other = live_room()
+    other.main_pane = .AllThreads
+    receive_messages(mut other)
+    assert receipt_count(other, "main") == 0u64
+    assert (other.store.rooms.lookup("!a:srv") ?? matrix.types.RoomSummary { room_id: "" }).unread_count == 1u64
+}
+
+test "live leave keeps the room until acknowledgement and restores the destination draft" {
+    let s = live_room()
+    s.store.rooms.insert("!b:srv", matrix.types.RoomSummary { room_id: "!b:srv", membership: "join" })
+    s.room_drafts.insert("!b:srv", "other draft")
+    s.draft = "editing in a"
+    s.composer_mode = .Edit { event_id: "$$old", original_body: "original", prior_draft: "draft in a" }
+    s.typing_sent_room = "!a:srv"
+    s.active_thread_root_id = "$$thread"
+    s.thread_draft = "thread in a"
+    s.thread_reply_to = .Some(ThreadReplyTarget { event_id: "$$reply", sender: "alice", preview: "old" })
+    s.modal = .ConfirmLeaveRoom { room_id: "!a:srv", room_name: "A" }
+    let _ = handle_msg(mut s, .ConfirmLeaveRoom, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds[0] is .LeaveRoom { room_id } && room_id == "!a:srv"
+    assert s.store.rooms.contains("!a:srv") && s.active_room_id == "!a:srv"
+    assert s.draft == "editing in a"
+    receive(mut s, .RoomLeft { room_id: "!a:srv", session_gen: 6u64 })
+    assert s.active_room_id == "!a:srv"
+    receive(mut s, .RoomLeft { room_id: "!a:srv", session_gen: 7u64 })
+    assert !s.store.rooms.contains("!a:srv")
+    assert s.active_room_id == "!b:srv" && s.draft == "other draft"
+    assert s.composer_mode is .Normal
+    assert s.active_thread_root_id.is_empty() && s.thread_draft.is_empty()
+    assert s.thread_reply_to.is_none() && s.typing_sent_room.is_empty()
+}
+
+test "sync removing the last room detaches both composers even before leave acknowledgement" {
+    let s = live_room()
+    s.draft = "private"
+    s.composer_mode = .Reply { event_id: "$$old", sender: "alice", preview: "old" }
+    s.active_thread_root_id = "$$thread"
+    s.thread_draft = "private reply"
+    receive(mut s, .SyncOk {
+        session_gen: 7u64, is_initial: false
+        sync: matrix.types.SyncResponse { next_batch: "b3", left_room_ids: ["!a:srv"] }
+    })
+    assert s.active_room_id.is_empty() && s.draft.is_empty()
+    assert s.composer_mode is .Normal
+    assert s.thread_draft.is_empty() && s.active_thread_root_id.is_empty()
+    receive(mut s, .RoomLeft { room_id: "!a:srv", session_gen: 7u64 })
+    assert s.active_room_id.is_empty()
+}
+
+test "accepting or declining an invitation waits for the server" {
+    let s = live_room()
+    s.store.rooms.insert("!invite:srv", matrix.types.RoomSummary { room_id: "!invite:srv", membership: "invite" })
+    let _ = handle_msg(mut s, .DeclineInvite("!invite:srv"), ui.Cmds.new<Msg>())
+    assert (s.store.rooms.lookup("!invite:srv") ?? matrix.types.RoomSummary { room_id: "" }).membership == "invite"
+    let _ = handle_msg(mut s, .AcceptInvite("!invite:srv"), ui.Cmds.new<Msg>())
+    assert s.active_room_id == "!a:srv" && (s.store.rooms.lookup("!invite:srv") ?? matrix.types.RoomSummary { room_id: "" }).membership == "invite"
+    receive(mut s, .RoomJoined { room_id: "!invite:srv", session_gen: 7u64 })
+    assert s.active_room_id == "!invite:srv" && (s.store.rooms.lookup("!invite:srv") ?? matrix.types.RoomSummary { room_id: "" }).membership == "join"
+}
+
+test "dependent actions wait for a server event id" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .SetDraft("Waiting"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    let sent = s.store.aggregated_timeline("!a:srv")
+    let local = sent[0].event.event_id.clone()
+    assert sent[0].event.is_local_echo
+    s.pending_worker_cmds.clear()
+    let _ = handle_msg(mut s, .StartReply { event_id: local.clone(), sender: "Me", preview: "" }, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .OpenThread(local.clone()), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .ToggleReaction { event_id: local.clone(), key: "👍" }, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .StartEdit { event_id: local.clone(), body: "edited" }, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .RequestDeleteMessage {
+        room_id: "!a:srv", event_id: local.clone(), preview: "Waiting"
+    }, ui.Cmds.new<Msg>())
+    assert s.composer_mode is .Normal && s.active_thread_root_id.is_empty()
+    assert s.modal is .None && s.pending_worker_cmds.is_empty()
+    receive(mut s, .SendConfirmed {
+        room_id: "!a:srv", txn_id: sent[0].event.txn_id.clone(), event_id: "$$real", session_gen: 7u64
+    })
+    let _ = handle_msg(mut s, .ToggleReaction { event_id: "$$real", key: "👍" }, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds[0] is .ToggleReaction { event_id, .. } && event_id == "$$real"
+}
+
+test "delete requires confirmation in the same room" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .RequestDeleteMessage {
+        room_id: "!a:srv", event_id: "$$message", preview: "Delete?"
+    }, ui.Cmds.new<Msg>())
+    assert s.modal is .ConfirmDelete { .. }
+    assert s.pending_worker_cmds.is_empty()
+    s.active_room_id = "!b:srv"
+    let _ = handle_msg(mut s, .ConfirmDeleteMessage, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.is_empty()
+    let _ = handle_msg(mut s, .RequestDeleteMessage {
+        room_id: "!b:srv", event_id: "$$message", preview: "Delete?"
+    }, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .ConfirmDeleteMessage, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 1u64
+    assert s.pending_worker_cmds[0] is .RedactEvent { room_id, .. } && room_id == "!b:srv"
+}

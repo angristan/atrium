@@ -694,6 +694,8 @@ priv fn emit_latest_read_receipt(mut s: AppState, room_id: str) {
     }
     if !latest.is_empty() {
         let rtype = if s.private_read_receipts { "m.read.private" } else { "m.read" }
+        if s.store.receipt_for_type(room_id, s.store.me_user_id, "main", rtype) is .Some(prev)
+            && prev.event_id == latest { return }
         s.store.record_receipt(room_id, latest, s.store.me_user_id, rtype, "main", s.wall_time_ms)
         s.pending_worker_cmds.push(.SendReadReceipt {
             room_id: room_id.clone()
@@ -719,6 +721,8 @@ priv fn emit_latest_thread_read_receipt(mut s: AppState, room_id: str, root_even
                 "m.read"
             }
             let rc_ts = if s.wall_time_ms > ev.origin_server_ts { s.wall_time_ms } else { ev.origin_server_ts }
+            if s.store.receipt_for_type(room_id, s.store.me_user_id, root_event_id, rtype) is .Some(prev)
+                && prev.event_id == ev.event_id { return }
             s.store.record_receipt(room_id, ev.event_id, s.store.me_user_id, rtype, root_event_id, rc_ts)
             bump_store_rev(mut s)
             if !s.demo_mode && s.send_read_receipts {
@@ -731,6 +735,27 @@ priv fn emit_latest_thread_read_receipt(mut s: AppState, room_id: str, root_even
             }
             return
         }
+    }
+}
+
+priv fn viewing_room(s: AppState) -> bool {
+    s.window_focused && (s.screen is .Workspace) && (s.main_pane is .Room)
+        && (s.modal is .None) && !s.active_room_id.is_empty()
+}
+
+priv fn read_visible_timeline(mut s: AppState) {
+    if !viewing_room(s) || !s.timeline_stick_bottom { return }
+    let rid = s.active_room_id.clone()
+    clear_room_unread(mut s, rid)
+    emit_latest_read_receipt(mut s, rid)
+}
+
+priv fn focus_window(mut s: AppState) {
+    if s.window_focused { return }
+    s.window_focused = true
+    read_visible_timeline(mut s)
+    if viewing_room(s) && (s.drawer_tab is .Thread) && !s.active_thread_root_id.is_empty() {
+        emit_latest_thread_read_receipt(mut s, s.active_room_id.clone(), s.active_thread_root_id.clone())
     }
 }
 
@@ -809,25 +834,45 @@ priv fn open_all_threads_impl(mut s: AppState, now: u64, record_history: bool) {
 
 /// Switches to `room_id`, saving drafts cleanly and resetting transient room-scoped overlays.
 priv fn activate_room(mut s: AppState, room_id: str, now: u64) {
+    if room_id.is_empty() { return }
     activate_room_impl(mut s, room_id, now, true)
 }
 
-priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, record_history: bool) {
-    if room_id.is_empty() { return }
+priv fn select_replacement_room(mut s: AppState, now: u64) {
+    let ids = visible_sidebar_room_ids(s)
+    let next = if ids.is_empty() { "" } else { ids[0].clone() }
+    if next == s.active_room_id { return }
+    // A sync departure can arrive before the leave response. Detach both
+    // composers even when the sidebar has no room to select.
+    activate_room_impl(mut s, next, now, false, true)
+}
+
+priv fn acknowledge_leave(mut s: AppState, room_id: str, now: u64) {
+    let name = matrix.store.room_display_name(s.store, room_id)
+    let present = s.store.rooms.contains(room_id)
+    s.store.remove_room(room_id)
+    let _ = s.loaded_members_rooms.remove(room_id)
+    bump_store_rev(mut s)
+    if s.active_room_id == room_id { select_replacement_room(mut s, now) }
+    if present { s.push_toast("Left ${name}", false, now) }
+}
+
+priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, record_history: bool, replacing: bool = false) {
     if record_history {
         seed_nav_history_if_empty(mut s)
     }
-    if s.main_pane is .AllThreads {
-        mark_all_followed_threads_read(mut s)
+    if !replacing {
+        if s.window_focused && (s.main_pane is .AllThreads) {
+            mark_all_followed_threads_read(mut s)
+        }
+        s.main_pane = .Room
     }
-    s.main_pane = .Room
     let old_room = s.active_room_id.clone()
     if record_history {
         record_nav_visit(mut s, .Room(room_id.clone()))
     }
     if old_room == room_id {
-        clear_room_unread(mut s, room_id)
-        emit_latest_read_receipt(mut s, room_id)
+        read_visible_timeline(mut s)
         s.pending_focus = .Composer
         return
     }
@@ -855,11 +900,14 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, record_histo
         }
     }
     s.active_room_id = room_id.clone()
-    clear_room_unread(mut s, room_id)
+    s.context_menu = .None
+    s.studio_sticker = .None
     s.composer_mode = .Normal
     refresh_shortcode_autocomplete(mut s)
     s.active_thread_root_id = ""
     s.thread_draft = ""
+    s.thread_draft_sel = DraftSel.at(0u64)
+    s.pending_thread_scroll_bottom = false
     s.thread_reply_to = .None
     s.room_search_query = ""
     if !s.is_loading_history_for(room_id) {
@@ -878,8 +926,14 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, record_histo
     s.pending_focus = .Composer
     atrium.theme.trigger_picker(mut s, false, now)
 
+    if room_id.is_empty() {
+        s.drawer_tab = .None
+        s.pending_focus = .None
+        s.scroll_intent = .None
+        return
+    }
     let msgs = s.store.aggregated_timeline(s.active_room_id)
-    emit_latest_read_receipt(mut s, room_id)
+    read_visible_timeline(mut s)
     queue_unseen_media_downloads(mut s)
 
     // Kick off backward history backfill immediately on channel open when the cached window
@@ -979,6 +1033,20 @@ priv fn find_my_reaction_event_id(
     move fallback_echo
 }
 
+/// A server-side relation must never point to a synthetic event, including
+/// a stale menu action that arrives after its local echo was reconciled.
+priv fn is_pending_target(s: AppState, event_id: str) -> bool {
+    if event_id.is_empty() || s.active_room_id.is_empty() || event_id.starts_with("~local:") { return true }
+    if s.store.find_event_index(s.active_room_id, event_id) is .Some(i)
+        && s.store.timelines.get_view_str(s.active_room_id) is .Some(events) && i < events.len() {
+        return events[i].is_local_echo
+    }
+    false
+}
+
+priv fn echo_id(s: AppState, kind: str, txn_id: str) -> str {
+    if s.demo_mode { "$$${kind}_${txn_id}" } else { "~local:${txn_id}" }
+}
 priv fn append_local_event(mut s: AppState, room_id: str, move ev: matrix.types.TimelineEvent) {
     if ev.is_local_echo {
         s.store.add_local_echo(move ev)
@@ -1823,6 +1891,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .JumpToLatest => {
             s.timeline_stick_bottom = true
             s.scroll_intent = .SnapToBottom
+            read_visible_timeline(mut s)
         }
         .LoadOlderMessages => {
             if !s.active_room_id.is_empty() && !s.is_loading_history() {
@@ -1842,6 +1911,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .AcceptInvite(room_id) => {
             if !s.demo_mode {
                 s.pending_worker_cmds.push(.JoinRoom { room_id_or_alias: room_id.clone() })
+                return move cmds
             }
             if s.store.rooms.lookup(room_id) is .Some(r) {
                 let joined = r.clone()
@@ -1854,9 +1924,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .DeclineInvite(room_id) => {
             if !s.demo_mode {
                 s.pending_worker_cmds.push(.LeaveRoom { room_id: room_id.clone() })
+            } else {
+                acknowledge_leave(mut s, room_id, now)
             }
-            let _ = s.store.rooms.remove(room_id)
-            bump_store_rev(mut s)
         }
 
         // --- Composer & Messaging ---
@@ -1976,7 +2046,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     i -= 1u64
                     let m = msgs[i]
                     let is_text = m.event.msgtype is .Text || m.event.msgtype is .Emote || m.event.msgtype is .Notice
-                    if m.event.sender == s.store.me_user_id && !m.redacted && is_text {
+                    if m.event.sender == s.store.me_user_id && !m.event.is_local_echo && !m.redacted && is_text {
                         let body = m.event.body.clone()
                         return handle_msg(mut s, .StartEdit { event_id: m.event.event_id.clone(), body: move body }, move cmds)
                     }
@@ -1984,6 +2054,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .StartReply { event_id, sender, preview } => {
+            if is_pending_target(s, event_id) { return move cmds }
             if std.mem.replace(mut s.composer_mode, .Normal) is .Edit { prior_draft, .. } {
                 reset_draft(mut s, move prior_draft)
                 refresh_shortcode_autocomplete(mut s)
@@ -1992,6 +2063,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.pending_focus = .Composer
         }
         .StartEdit { event_id, body } => {
+            if is_pending_target(s, event_id) { return move cmds }
             let prior = match s.composer_mode.clone() {
                 .Edit { prior_draft, .. } => move prior_draft
                 _ => s.draft.clone()
@@ -2022,7 +2094,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 let rid = s.active_room_id.clone()
                 let is_enc = room_is_encrypted(s, rid)
                 let ev = matrix.types.TimelineEvent {
-                    event_id: "$$ev_${txn_id}"
+                    event_id: echo_id(s, "ev", txn_id)
                     room_id: rid.clone()
                     sender: s.store.me_user_id.clone()
                     event_type: "m.room.message"
@@ -2061,29 +2133,11 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.pending_focus = .Composer
             }
         }
-        .RedactMessage(target_id) => {
-            if !s.active_room_id.is_empty() {
-                let txn_id = s.alloc_txn_id()
-                let rid = s.active_room_id.clone()
-                if !s.demo_mode {
-                    s.pending_worker_cmds.push(.RedactEvent { room_id: rid.clone(), txn_id: txn_id.clone(), event_id: target_id.clone() })
-                }
-                let ev = matrix.types.TimelineEvent {
-                    event_id: "$$red_${txn_id}"
-                    room_id: rid.clone()
-                    sender: s.store.me_user_id.clone()
-                    event_type: "m.room.redaction"
-                    origin_server_ts: ts_ms
-                    txn_id: move txn_id
-                    redacts: move target_id
-                    is_local_echo: !s.demo_mode
-                }
-                append_local_event(mut s, rid, move ev)
-            }
-        }
         .ToggleReaction { event_id, key } => {
+            if is_pending_target(s, event_id) { return move cmds }
             if !s.active_room_id.is_empty() {
                 let existing_id = find_my_reaction_event_id(s.store, s.active_room_id, event_id, key)
+                if !existing_id.is_empty() && is_pending_target(s, existing_id) { return move cmds }
                 let txn_id = s.alloc_txn_id()
                 let rid = s.active_room_id.clone()
                 if !s.demo_mode {
@@ -2097,7 +2151,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 }
                 if !existing_id.is_empty() {
                     let red = matrix.types.TimelineEvent {
-                        event_id: "$$unreact_${txn_id}"
+                        event_id: echo_id(s, "unreact", txn_id)
                         room_id: rid.clone()
                         sender: s.store.me_user_id.clone()
                         event_type: "m.room.redaction"
@@ -2110,7 +2164,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 } else {
                     record_emoji_usage(mut s, key)
                     let react_ev = matrix.types.TimelineEvent {
-                        event_id: "$$react_${txn_id}"
+                        event_id: echo_id(s, "react", txn_id)
                         room_id: rid.clone()
                         sender: s.store.me_user_id.clone()
                         event_type: "m.reaction"
@@ -2164,7 +2218,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     matrix.types.EventRelation {}
                 }
                 let ev = matrix.types.TimelineEvent {
-                    event_id: "$$stk_${txn_id}"
+                    event_id: echo_id(s, "stk", txn_id)
                     room_id: rid.clone()
                     sender: s.store.me_user_id.clone()
                     event_type: "m.sticker"
@@ -2314,6 +2368,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             atrium.theme.trigger_drawer(mut s, false, now)
         }
         .OpenThread(root_id) => {
+            if !root_id.is_empty() && is_pending_target(s, root_id) { return move cmds }
             save_active_thread_draft(mut s)
             s.active_thread_root_id = root_id.clone()
             s.thread_reply_to = .None
@@ -2330,7 +2385,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             if !root_id.is_empty() {
                 s.pending_focus = .ThreadComposer
                 s.pending_thread_scroll_bottom = true
-                emit_latest_thread_read_receipt(mut s, s.active_room_id.clone(), root_id)
+                if viewing_room(s) { emit_latest_thread_read_receipt(mut s, s.active_room_id.clone(), root_id) }
                 if !s.demo_mode && !s.active_room_id.is_empty() {
                     let tkey = "${s.active_room_id}|${root_id}"
                     if !s.loaded_threads.contains(tkey) {
@@ -2351,6 +2406,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             save_active_thread_draft(mut s)
         }
         .StartThreadReplyTo { event_id, sender, preview } => {
+            if is_pending_target(s, event_id) { return move cmds }
             s.thread_reply_to = .Some(ThreadReplyTarget { event_id: move event_id, sender: move sender, preview: move preview })
             s.pending_focus = .ThreadComposer
         }
@@ -2395,7 +2451,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 let in_reply_to = if is_fallback { root_id.clone() } else { reply_target.clone() }
                 let is_enc = room_is_encrypted(s, rid)
                 let ev = matrix.types.TimelineEvent {
-                    event_id: "$$thr_${txn_id}"
+                    event_id: echo_id(s, "thr", txn_id)
                     room_id: rid.clone()
                     sender: s.store.me_user_id.clone()
                     event_type: "m.room.message"
@@ -2515,6 +2571,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             atrium.theme.trigger_picker(mut s, s.picker_open, now)
         }
         .OpenReactionPicker(event_id) => {
+            if is_pending_target(s, event_id) { return move cmds }
             s.picker_target = .Reaction { event_id }
             s.picker_open = true
             s.picker_anchor = .None
@@ -3291,7 +3348,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .TogglePinMessage { room_id, event_id } => {
             s.context_menu = .None
-            if room_id.is_empty() || event_id.is_empty() { return move cmds }
+            if room_id != s.active_room_id || is_pending_target(s, event_id) { return move cmds }
             let next_pinned: Vec<str> = []
             let was_pinned = false
             if s.store.rooms.get_view_str(room_id) is .Some(rm) {
@@ -3321,14 +3378,29 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .RequestDeleteMessage { room_id, event_id, preview } => {
             s.context_menu = .None
-            if room_id.is_empty() || event_id.is_empty() { return move cmds }
+            if room_id != s.active_room_id || is_pending_target(s, event_id) { return move cmds }
             s.modal = .ConfirmDelete { room_id: move room_id, event_id: move event_id, preview: move preview }
             atrium.theme.trigger_modal_pop(mut s, now)
         }
         .ConfirmDeleteMessage => {
             if std.mem.replace(mut s.modal, .None) is .ConfirmDelete { room_id, event_id, .. } {
-                let _ = room_id
-                return handle_msg(mut s, .RedactMessage(move event_id), move cmds)
+                if room_id != s.active_room_id || is_pending_target(s, event_id) { return move cmds }
+                let txn_id = s.alloc_txn_id()
+                let rid = s.active_room_id.clone()
+                if !s.demo_mode {
+                    s.pending_worker_cmds.push(.RedactEvent { room_id: rid.clone(), txn_id: txn_id.clone(), event_id: event_id.clone() })
+                }
+                let ev = matrix.types.TimelineEvent {
+                    event_id: echo_id(s, "red", txn_id)
+                    room_id: rid.clone()
+                    sender: s.store.me_user_id.clone()
+                    event_type: "m.room.redaction"
+                    origin_server_ts: ts_ms
+                    txn_id: move txn_id
+                    redacts: move event_id
+                    is_local_echo: !s.demo_mode
+                }
+                append_local_event(mut s, rid, move ev)
             }
         }
         .RequestLeaveRoom { room_id, room_name } => {
@@ -3338,20 +3410,12 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             atrium.theme.trigger_modal_pop(mut s, now)
         }
         .ConfirmLeaveRoom => {
-            if std.mem.replace(mut s.modal, .None) is .ConfirmLeaveRoom { room_id, room_name } {
+            if std.mem.replace(mut s.modal, .None) is .ConfirmLeaveRoom { room_id, .. } {
                 if !s.demo_mode {
-                    s.pending_worker_cmds.push(.LeaveRoom { room_id: room_id.clone() })
+                    s.pending_worker_cmds.push(.LeaveRoom { room_id })
+                } else {
+                    acknowledge_leave(mut s, room_id, now)
                 }
-                let _ = s.store.rooms.remove(room_id)
-                let _ = s.store.timelines.remove(room_id)
-                if s.active_room_id == room_id {
-                    let ids = visible_sidebar_room_ids(s)
-                    s.active_room_id = if !ids.is_empty() { ids[0u64].clone() } else { "" }
-                    s.timeline_stick_bottom = true
-                    s.scroll_intent = .SnapToBottom
-                }
-                bump_store_rev(mut s)
-                s.push_toast("Left ${room_name}", false, now)
             }
         }
         .MarkRoomRead(room_id) => {
@@ -3798,7 +3862,7 @@ fn apply_worker_event(
                         }
                     }
                     // Also notify for active-room messages when the Atrium window is unfocused/backgrounded.
-                    if !is_initial && s.desktop_notifications && !s.window_focused && !jr.timeline_events.is_empty() {
+                    if !is_initial && s.desktop_notifications && !viewing_room(s) && !jr.timeline_events.is_empty() {
                         notif_candidates.push((jr.room_id.clone(), jr.timeline_events.clone()))
                     }
                 } else if !is_initial && s.desktop_notifications && !jr.timeline_events.is_empty() {
@@ -3859,22 +3923,12 @@ fn apply_worker_event(
             }
 
             if s.active_room_id.is_empty() || (s.store.rooms.lookup(s.active_room_id) is .None) {
-                let ids = visible_sidebar_room_ids(s)
-                if !ids.is_empty() {
-                    s.active_room_id = ids[0].clone()
-                    clear_room_unread(mut s, s.active_room_id.clone())
-                    s.timeline_stick_bottom = true
-                    s.scroll_intent = .SnapToBottom
-                    s.pending_focus = .Composer
-                }
+                select_replacement_room(mut s, now_ns)
             } else if active_had_new && s.timeline_stick_bottom {
                 s.scroll_intent = .SnapToBottom
-                if !is_initial {
-                    clear_room_unread(mut s, s.active_room_id.clone())
-                    emit_latest_read_receipt(mut s, s.active_room_id.clone())
-                }
+                if !is_initial { read_visible_timeline(mut s) }
             }
-            if active_thread_had_new && !s.active_room_id.is_empty() && !s.active_thread_root_id.is_empty() {
+            if active_thread_had_new && viewing_room(s) && !s.active_thread_root_id.is_empty() {
                 s.pending_thread_scroll_bottom = true
                 emit_latest_thread_read_receipt(mut s, s.active_room_id.clone(), s.active_thread_root_id.clone())
             }
@@ -3908,7 +3962,7 @@ fn apply_worker_event(
             let _ = s.store.merge_room_events(room_id, events.view_of())
             bump_store_rev(mut s)
             eff.queue_media = true
-            if s.active_room_id == room_id && s.active_thread_root_id == root_event_id && (s.drawer_tab is .Thread) {
+            if viewing_room(s) && s.active_room_id == room_id && s.active_thread_root_id == root_event_id && (s.drawer_tab is .Thread) {
                 s.pending_thread_scroll_bottom = true
                 emit_latest_thread_read_receipt(mut s, room_id, root_event_id)
             }
@@ -4088,8 +4142,17 @@ fn apply_worker_event(
             activate_room(mut s, room_id, now_ns)
         }
         .RoomJoined { room_id, session_gen } => {
-            if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
+            if session_gen != s.session_gen { return move eff }
+            if s.store.rooms.index_of_str_opt(room_id) is .Some(slot) {
+                let rooms = s.store.rooms.values_view_mut()
+                rooms[slot].membership = "join"
+                bump_store_rev(mut s)
+            }
             activate_room(mut s, room_id, now_ns)
+        }
+        .RoomLeft { room_id, session_gen } => {
+            if session_gen != s.session_gen { return move eff }
+            acknowledge_leave(mut s, room_id, now_ns)
         }
         .MediaDecoded { asset, session_gen } => {
             if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
@@ -4275,7 +4338,7 @@ fn dispatch_attachment(
             matrix.types.EventRelation {}
         }
         let ev = matrix.types.TimelineEvent {
-            event_id: "$$att_${txn_id}"
+            event_id: echo_id(app, "att", txn_id)
             room_id: rid.clone()
             sender: app.store.me_user_id.clone()
             event_type: "m.room.message"
