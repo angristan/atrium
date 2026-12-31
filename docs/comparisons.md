@@ -10,7 +10,7 @@ The tables compare public APIs in the [Blood package](../sdk/), [matrix-rust-sdk
 
 ## Sign-in and devices
 
-- **Blood:** [Discovery][b-discover], [password login][b-password], [login tokens][b-token], [token refresh][b-refresh] and [logout][b-logout]. For SSO, the caller handles the browser redirect.
+- **Blood:** [Discovery][b-discover], [password login][b-password], [login tokens][b-token], [token refresh][b-refresh] and [logout][b-logout]. Build a [loopback SSO redirect][b-sso] and handle the browser callback in your app. [List and rename devices][b-devices] or [remove another device][b-delete-device] with password authentication when required.
 - **Rust:** [Discovery][r-discover], [registration][r-register], [password login][r-password], [login tokens][r-token], [SSO redirects][r-sso], [OAuth][r-oauth], [refresh][r-refresh], [logout][r-logout], [OpenID][r-openid], [device list][r-devices], [rename and delete][r-manage].
 - **JS:** [Discovery][j-discover], [registration][j-register], [password login][j-password], [login tokens][j-token], [SSO redirects][j-sso], [OAuth][j-oauth], [refresh][j-refresh], [logout][j-logout], [OpenID][j-openid], [device list][j-devices], [rename and delete][j-manage].
 
@@ -70,48 +70,51 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-apply]: ../sdk/store.blood#L329-L341
 [b-at-rest]: ../sdk/secure_store_tests.blood#L48-L81
 [b-backup-import]: ../sdk/recovery.blood#L638-L660
-[b-ban]: ../sdk/api.blood#L1626-L1654
+[b-ban]: ../sdk/api.blood#L1659-L1687
 [b-context]: ../sdk/client.blood#L79-L98
-[b-data]: ../sdk/api.blood#L1675-L1700
+[b-data]: ../sdk/api.blood#L1708-L1733
 [b-db]: ../sdk/secure_store.blood#L434-L451
 [b-device]: ../sdk/crypto_megolm.blood#L755-L771
 [b-direct-invite]: ../sdk/direct.blood#L3-L33
-[b-discover]: ../sdk/api.blood#L647-L666
-[b-dm]: ../sdk/api.blood#L1562-L1591
-[b-download]: ../sdk/api.blood#L1808-L1832
+[b-discover]: ../sdk/api.blood#L657-L676
+[b-dm]: ../sdk/api.blood#L1595-L1624
+[b-download]: ../sdk/api.blood#L1841-L1865
 [b-echo]: ../sdk/store.blood#L536-L569
-[b-edit]: ../sdk/api.blood#L1368-L1382
+[b-edit]: ../sdk/api.blood#L1401-L1415
 [b-file]: ../sdk/crypto_media.blood#L7-L58
 [b-filter]: ../sdk/client.blood#L46-L58
 [b-history]: ../sdk/room_policy.blood#L34-L42
 [b-ignore]: ../sdk/store.blood#L132-L155
-[b-invite]: ../sdk/api.blood#L1614-L1624
+[b-invite]: ../sdk/api.blood#L1647-L1657
 [b-join]: ../sdk/join.blood#L3-L39
 [b-keyfile]: ../sdk/recovery.blood#L545-L634
 [b-knock]: ../sdk/room_admin_api.blood#L82-L93
-[b-leave]: ../sdk/api.blood#L1545-L1559
+[b-leave]: ../sdk/api.blood#L1578-L1592
 [b-local]: ../sdk/store.blood#L1328-L1354
-[b-logout]: ../sdk/api.blood#L789-L795
+[b-logout]: ../sdk/api.blood#L822-L828
 [b-markdown]: ../sdk/format.blood#L2608-L2635
-[b-marker]: ../sdk/api.blood#L1507-L1533
+[b-marker]: ../sdk/api.blood#L1540-L1566
 [b-match]: ../sdk/store.blood#L638-L658
 [b-members]: ../sdk/client.blood#L68-L77
-[b-mentions]: ../sdk/api.blood#L1308-L1332
+[b-mentions]: ../sdk/api.blood#L1341-L1365
 [b-packs]: ../sdk/emote_registry.blood#L3-L16
 [b-pages]: ../sdk/client.blood#L19-L29
-[b-password]: ../sdk/api.blood#L707-L730
+[b-sso]: ../sdk/login.blood#L95-L105
+[b-devices]: ../sdk/devices.blood#L45-L75
+[b-delete-device]: ../sdk/devices.blood#L106-L138
+[b-password]: ../sdk/api.blood#L717-L741
 [b-power]: ../sdk/room_admin.blood#L142-L167
 [b-presence]: ../sdk/presence_api.blood#L9-L26
-[b-public]: ../sdk/api.blood#L1869-L1889
+[b-public]: ../sdk/api.blood#L1902-L1922
 [b-push]: ../sdk/push_rules.blood#L213-L230
 [b-pusher]: ../sdk/push_api.blood#L233-L261
-[b-reaction]: ../sdk/api.blood#L1384-L1402
-[b-receipts]: ../sdk/api.blood#L1486-L1504
+[b-reaction]: ../sdk/api.blood#L1417-L1435
+[b-receipts]: ../sdk/api.blood#L1519-L1537
 [b-recent]: ../sdk/emote_registry.blood#L223-L238
-[b-redact]: ../sdk/api.blood#L1437-L1462
-[b-refresh]: ../sdk/api.blood#L759-L775
+[b-redact]: ../sdk/api.blood#L1470-L1495
+[b-refresh]: ../sdk/api.blood#L770-L820
 [b-relations]: ../sdk/client.blood#L99-L110
-[b-reply]: ../sdk/api.blood#L1334-L1346
+[b-reply]: ../sdk/api.blood#L1367-L1379
 [b-report]: ../sdk/report.blood#L15-L29
 [b-restore]: ../sdk/recovery.blood#L482-L537
 [b-room]: ../sdk/crypto_megolm.blood#L1186-L1210
@@ -120,23 +123,23 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-sas]: ../sdk/crypto_olm.blood#L1102-L1123
 [b-search]: ../sdk/client.blood#L228-L237
 [b-secret]: ../sdk/recovery.blood#L189-L251
-[b-send-device]: ../sdk/api.blood#L2057-L2068
+[b-send-device]: ../sdk/api.blood#L2090-L2101
 [b-set-ignore]: ../sdk/inbox_api.blood#L38-L59
 [b-set-unread]: ../sdk/inbox_api.blood#L3-L9
 [b-shortcode]: ../sdk/format_tests.blood#L271-L281
 [b-space]: ../sdk/client.blood#L123-L133
-[b-state]: ../sdk/api.blood#L1656-L1673
-[b-sticker]: ../sdk/api.blood#L1404-L1435
+[b-state]: ../sdk/api.blood#L1689-L1706
+[b-sticker]: ../sdk/api.blood#L1437-L1468
 [b-sync]: ../sdk/client.blood#L3-L17
-[b-tag]: ../sdk/api.blood#L1702-L1719
-[b-thread]: ../sdk/api.blood#L1348-L1366
+[b-tag]: ../sdk/api.blood#L1735-L1752
+[b-thread]: ../sdk/api.blood#L1381-L1399
 [b-time]: ../sdk/client.blood#L218-L226
-[b-token]: ../sdk/api.blood#L733-L756
-[b-typing]: ../sdk/api.blood#L1464-L1484
+[b-token]: ../sdk/api.blood#L744-L767
+[b-typing]: ../sdk/api.blood#L1497-L1517
 [b-unread]: ../sdk/store.blood#L2788-L2804
 [b-upgrade]: ../sdk/room_policy_store.blood#L112-L121
-[b-upload]: ../sdk/api.blood#L1739-L1763
-[b-users]: ../sdk/api.blood#L1923-L1939
+[b-upload]: ../sdk/api.blood#L1772-L1796
+[b-users]: ../sdk/api.blood#L1956-L1972
 
 [r-account]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1078-L1090
 [r-alias]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1824-L1829

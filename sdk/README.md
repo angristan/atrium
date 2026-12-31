@@ -8,7 +8,7 @@ A [Matrix Client-Server SDK](https://spec.matrix.org/v1.20/client-server-api/) w
 
 ## Sync
 
-Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1618-L1662) before [calling `apply_sync`](../app/worker.blood#L3958-L3973). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
+Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1608-L1652) before [calling `apply_sync`](../app/worker.blood#L4029-L4044). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
 
 Create a store with `matrix.store.MatrixStore.new(session.user_id)`. Set `homeserver` and `access_token` on [`ClientConfig`](api.blood). The first request uses an empty `next_batch`; `apply_sync` sets it for the next one.
 
@@ -68,14 +68,14 @@ blood --frozen test sdk
 | Register an account                    |  ❌   |  ✅   |  ✅   |
 | Sign in with a password                |  ✅   |  ✅   |  ✅   |
 | Exchange a login token                 |  ✅   |  ✅   |  ✅   |
-| Build an SSO redirect URL              |  ❌   |  ✅   |  ✅   |
+| Build an SSO redirect URL              |  ✅   |  ✅   |  ✅   |
 | OAuth authorization code flow          |  ❌   |  ✅   |  ✅   |
 | Refresh an access token                |  ✅   |  ✅   |  ✅   |
 | Sign out of the current session        |  ✅   |  ✅   |  ✅   |
 | Request an OpenID token                |  ❌   |  ✅   |  ✅   |
-| List devices                           |  ❌   |  ✅   |  ✅   |
-| Rename a device                        |  ❌   |  ✅   |  ✅   |
-| Delete a device                        |  ❌   |  ✅   |  ✅   |
+| List devices                           |  ✅   |  ✅   |  ✅   |
+| Rename a device                        |  ✅   |  ✅   |  ✅   |
+| Delete a device                        |  ✅   |  ✅   |  ✅   |
 
 | [Sync and search][sync]                | Blood | Rust  |  JS   |
 | :------------------------------------- | :---: | :---: | :---: |
