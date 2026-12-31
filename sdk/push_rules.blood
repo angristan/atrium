@@ -1,0 +1,286 @@
+namespace matrix.store
+
+@derive(Eq, Show)
+pub struct PushDecision {
+    pub rule_id: str = ""
+    pub notify: bool = false
+    pub highlight: bool = false
+    pub sound: str = ""
+}
+
+priv fn word_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+/// Match '?' by Unicode scalar. A star only needs the most recent retry point:
+/// earlier stars cannot help once a later one has been reached.
+priv fn push_match(value: str, pattern: str, words: bool, literal: bool = false) -> bool {
+    let text = std.text.ascii_lower_str(value)
+    let pat = std.text.ascii_lower_str(pattern)
+    let i = 0u64
+    let j = 0u64
+    let start = 0u64
+    let star = std.u64.MAX
+    let retry = 0u64
+    loop {
+        if j == pat.len() {
+            if i == text.len() || (words && !word_byte(text.byte(i))) { return true }
+        } else if !literal && pat.byte(j) == 42u8 {
+            j += 1u64
+            star = j
+            retry = i
+            continue
+        } else if i < text.len() {
+            let a = std.text.decode_char(text, i)
+            let b = std.text.decode_char(pat, j)
+            if a.c == b.c || (!literal && pat.byte(j) == 63u8) {
+                i += a.len
+                j += b.len
+                continue
+            }
+        }
+        if star != std.u64.MAX {
+            if retry == text.len() { return false }
+            retry += std.text.decode_char(text, retry).len
+            i = retry
+            j = star
+        } else {
+            if !words || start == text.len() { return false }
+            start += std.text.decode_char(text, start).len
+            while start < text.len() && word_byte(text.byte(start - 1u64)) {
+                start += std.text.decode_char(text, start).len
+            }
+            if word_byte(text.byte(start - 1u64)) { return false }
+            i = start
+            j = 0u64
+        }
+    }
+}
+
+/// Matrix property paths escape literal dots and backslashes; never index arrays.
+priv fn push_keys(path: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let key = ""
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 46u8 {
+            keys.push(move key)
+            key = ""
+            i += 1u64
+            continue
+        }
+        if b == 92u8 && i + 1u64 < path.len()
+            && (path.byte(i + 1u64) == 46u8 || path.byte(i + 1u64) == 92u8) { i += 1u64 }
+        let next = i + std.text.decode_char(path, i).len
+        key.push(path[i..next])
+        i = next
+    }
+    keys.push(move key)
+    move keys
+}
+
+priv fn push_equal(a: std.json.Cursor, b: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let kind = a.kind()?
+    if b.kind()? != kind { return false }
+    match kind {
+        .Str => a.as_str()? == b.as_str()?
+        .Bool => a.as_bool()? == b.as_bool()?
+        .Null => true
+        .Number => {
+            let n = a.as_i64()?
+            n >= -9007199254740991i64 && n <= 9007199254740991i64 && b.as_i64()? == n
+        }
+        _ => false
+    }
+}
+
+priv fn count_matches(count: u64, expr: str) -> bool {
+    let ops: Vec<str> = ["<=", ">=", "==", "<", ">", ""]
+    for op in ops {
+        if !expr.starts_with(op) { continue }
+        let digits = expr[op.len()..]
+        if digits.is_empty() { return false }
+        for i in 0u64..digits.len() {
+            if digits.byte(i) < 48u8 || digits.byte(i) > 57u8 { return false }
+        }
+        let n = std.num.parse_u64(digits) catch {
+            std.Malformed { .. } => return false
+            std.Overflow { .. } => return false
+        }
+        return match op {
+            "<" => count < n
+            ">" => count > n
+            "<=" => count <= n
+            ">=" => count >= n
+            _ => count == n
+        }
+    }
+    false
+}
+
+priv fn push_condition(s: MatrixStore, ev: matrix.types.TimelineEvent, event: std.json.Cursor, cond: std.json.Cursor)
+    -> bool fails { std.json.Bad } {
+    let kind = cond.field("kind")?.as_str()?
+    if kind == "room_member_count" {
+        let .Some(room) = s.rooms.get_view_str(ev.room_id) else { return false }
+        let n = if room.joined_member_count > 0u64 { room.joined_member_count } else { room.member_count }
+        return n > 0u64 && count_matches(n, cond.field("is")?.as_str()?)
+    }
+    if kind == "contains_display_name" {
+        let .Some(members) = s.members.get_view_str(ev.room_id) else { return false }
+        let .Some(me) = members.get_view_str(s.me_user_id) else { return false }
+        return !me.display_name.is_empty() && push_match(event.field("content")?.field("body")?.as_str()?, me.display_name, true, true)
+    }
+    let key = cond.field("key")?.as_str()?
+    if kind == "sender_notification_permission" { return sender_permission(s, ev, key) }
+    let keys = push_keys(key)
+    let actual = event
+    for i in 0u64..keys.len() { actual = actual.field(keys[i])? }
+    if kind == "event_match" { return push_match(actual.as_str()?, cond.field("pattern")?.as_str()?, key == "content.body") }
+    let expected = cond.field("value")?
+    if kind == "event_property_is" { return push_equal(actual, expected)? }
+    if kind == "event_property_contains" {
+        loop {
+            let .Some(item) = actual.next_elem()? else { break }
+            if (try push_equal(item, expected)).ok() ?? false { return true }
+        }
+    }
+    false
+}
+
+priv fn push_matches(s: MatrixStore, ev: matrix.types.TimelineEvent, event: std.json.Cursor, rule: matrix.api.PushRule)
+    -> bool fails { std.json.Bad } {
+    match rule.kind {
+        .Room => rule.rule_id == ev.room_id
+        .Sender => rule.rule_id == ev.sender
+        .Content => push_match(event.field("content")?.field("body")?.as_str()?, rule.pattern, true)
+        .Override | .Underride => {
+            let bytes = std.bytes.of_str(rule.conditions_json)
+            let conditions = std.json.Cursor.new(bytes)
+            loop {
+                let .Some(cond) = conditions.next_elem()? else { break }
+                if !push_condition(s, ev, event, cond)? { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn push_actions(rule: matrix.api.PushRule) -> PushDecision fails { std.json.Bad } {
+    let result = PushDecision { rule_id: rule.rule_id.clone() }
+    let bytes = std.bytes.of_str(rule.actions_json)
+    let actions = std.json.Cursor.new(bytes)
+    loop {
+        let .Some(a) = actions.next_elem()? else { break }
+        if a.kind()? == .Str {
+            if a.as_str()? == "notify" { result.notify = true }
+        } else if a.kind()? == .Object {
+            match a.str_or("set_tweak", "")? {
+                "highlight" => result.highlight = a.bool_or("value", true)?
+                "sound" => result.sound = a.str_or("value", "")?
+                _ => {}
+            }
+        }
+    }
+    move result
+}
+
+/// Reconstruct the event using the decrypted type and unmodified outer content
+/// (the displayed body of an edit belongs to m.new_content).
+priv fn push_event(ev: matrix.types.TimelineEvent) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", ev.event_type)
+    w.field_str("room_id", ev.room_id)
+    w.field_str("sender", ev.sender)
+    w.field_str("event_id", ev.event_id)
+    w.field_i64("origin_server_ts", ev.origin_server_ts)
+    if ev.state_key is .Some(key) { w.field_str("state_key", key) }
+    if !ev.raw_content.is_empty() {
+        w.field_raw("content", ev.raw_content)?
+    } else {
+        w.key("content")
+        w.begin_object()
+        if !ev.body.is_empty() { w.field_str("body", ev.body) }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn MatrixStore.push_decision(s: MatrixStore, ev: matrix.types.TimelineEvent) -> PushDecision {
+    if ev.sender == s.me_user_id || ev.sender.is_empty() || s.me_user_id.is_empty() || s.is_user_ignored(ev.sender)
+        || ev.is_local_echo || ev.msgtype == .Redacted { return PushDecision {} }
+    if !s.account_data.contains_str("m.push_rules") { return default_push(s, ev) }
+    let .Ok(json) = try push_event(ev) else { return PushDecision {} }
+    let bytes = std.bytes.of_str(json)
+    let event = std.json.Cursor.new(bytes)
+    for rule in s.push_rules {
+        if !rule.enabled { continue }
+        // Older homeservers still include the pre-v1.17 body-based mention rules.
+        if (rule.rule_id == ".m.rule.contains_user_name" || rule.rule_id == ".m.rule.contains_display_name"
+            || rule.rule_id == ".m.rule.roomnotif") && (try { event.field("content")?.field("m.mentions")? }).is_ok() { continue }
+        if (try push_matches(s, ev, event, rule)).ok() ?? false {
+            return (try push_actions(rule)).ok() ?? PushDecision {}
+        }
+    }
+    PushDecision {}
+}
+
+/// v1.20 predefined rules until the homeserver supplies an authoritative ruleset.
+priv fn default_push(s: MatrixStore, ev: matrix.types.TimelineEvent) -> PushDecision {
+    if ev.msgtype == .Notice || json_str_field(ev.raw_content, "msgtype", "") == "m.notice" {
+        return PushDecision { rule_id: ".m.rule.suppress_notices" }
+    }
+    if ev.event_type == "m.room.member" {
+        if ev.state_key == .Some(s.me_user_id.clone()) && json_str_field(ev.raw_content, "membership", "") == "invite" {
+            return PushDecision { rule_id: ".m.rule.invite_for_me", notify: true, sound: "default" }
+        }
+        return PushDecision { rule_id: ".m.rule.member_event" }
+    }
+    let m = matrix.types.content_mentions(ev.raw_content)
+    if m.user_ids.contains(s.me_user_id) {
+        return PushDecision { rule_id: ".m.rule.is_user_mention", notify: true, highlight: true, sound: "default" }
+    }
+    if m.room && s.can_notify_room(ev.room_id, ev.sender) {
+        return PushDecision { rule_id: ".m.rule.is_room_mention", notify: true, highlight: true }
+    }
+    if ev.state_key == .Some("") {
+        if ev.event_type == "m.room.tombstone" {
+            return PushDecision { rule_id: ".m.rule.tombstone", notify: true, highlight: true }
+        }
+        if ev.event_type == "m.room.server_acl" { return PushDecision { rule_id: ".m.rule.room.server_acl" } }
+    }
+    if ev.event_type == "m.reaction" { return PushDecision { rule_id: ".m.rule.reaction" } }
+    if ev.relation.kind == .Replace { return PushDecision { rule_id: ".m.rule.suppress_edits" } }
+    if ev.event_type == "m.call.invite" { return PushDecision { rule_id: ".m.rule.call", notify: true, sound: "ring" } }
+    let encrypted = ev.event_type == "m.room.encrypted"
+    if !encrypted && ev.event_type != "m.room.message" { return PushDecision {} }
+    if s.rooms.get_view_str(ev.room_id) is .Some(room)
+        && (room.joined_member_count == 2u64 || (room.joined_member_count == 0u64 && room.member_count == 2u64)) {
+        let id = if encrypted { ".m.rule.encrypted_room_one_to_one" } else { ".m.rule.room_one_to_one" }
+        return PushDecision { rule_id: id, notify: true, sound: "default" }
+    }
+    PushDecision { rule_id: if encrypted { ".m.rule.encrypted" } else { ".m.rule.message" }, notify: true }
+}
+
+priv fn notification_permissions(root: std.json.Cursor) -> Map<str, i64> {
+    let levels: Map<str, i64> = Map.new()
+    let .Ok(fields) = try root.field("notifications") else { return move levels }
+    loop {
+        let .Ok(.Some(field)) = try fields.next_field() else { break }
+        let .Ok(key) = try field.key_str() else { continue }
+        if key == "room" || key.is_empty() { continue }
+        if (try field.value.as_i64()) is .Ok(n) { levels.insert(move key, n) }
+    }
+    move levels
+}
+
+priv fn sender_permission(s: MatrixStore, ev: matrix.types.TimelineEvent, key: str) -> bool {
+    if key == "room" { return s.can_notify_room(ev.room_id, ev.sender) }
+    let .Some(levels) = s.power_levels.get_view_str(ev.room_id) else { return false }
+    let .Some(required) = levels.notifications.lookup_str(key) else { return false }
+    (levels.users.lookup_str(ev.sender) ?? levels.users_default) >= required
+}

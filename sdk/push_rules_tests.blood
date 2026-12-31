@@ -1,0 +1,125 @@
+namespace matrix.store
+
+priv fn rules_delta(mut s: MatrixStore, json: str) {
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "b", account_data: [
+        matrix.types.AccountDataEvent { event_type: "m.push_rules", content_json: json.clone() }
+    ] })
+}
+
+priv fn push_message() -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: "$$msg", room_id: "!r:x", sender: "@a:x", event_type: "m.room.message"
+        body: "Tea time!", raw_content: r#"{"msgtype":"m.text","body":"Tea time!","m.mentions":{"user_ids":["@me:x"]},"n":[{},null,2,true],"m.flag":false}"#
+    }
+}
+
+test "push rules use master first, stable kinds, first match and authoritative replacements" {
+    let s = MatrixStore.new("@me:x")
+    let ev = push_message()
+    let rules = r#"{"global":{"sender":[{"rule_id":"@a:x","default":false,"enabled":true,"actions":["notify"]}],"room":[{"rule_id":"!r:x","default":false,"enabled":true,"actions":["dont_notify"]}],"content":[{"rule_id":"tea","default":false,"enabled":true,"pattern":"te?","actions":["coalesce","notify",{"set_tweak":"sound","value":"ring"},{"set_tweak":"highlight"}]},{"rule_id":"time","default":false,"enabled":true,"pattern":"time","actions":[]}],"override":[{"rule_id":"future","default":false,"enabled":true,"conditions":[{"kind":"future"}],"actions":[]},{"rule_id":"disabled","default":false,"enabled":false,"actions":[]},{ "rule_id":".m.rule.master","default":true,"enabled":false,"actions":[]}]}}"#
+    rules_delta(mut s, rules)
+    assert s.push_decision(ev) == PushDecision { rule_id: "tea", notify: true, sound: "ring", highlight: true }
+    let plain = ev.clone()
+    plain.raw_content = r#"{"body":"teapot"}"#
+    assert s.push_decision(plain) == PushDecision { rule_id: "!r:x" }
+    plain.room_id = "!other:x"
+    assert s.push_decision(plain).rule_id == "@a:x"
+    plain.sender = "@b:x"
+    assert !s.push_decision(plain).notify
+    rules_delta(mut s, rules.replace(r#""disabled","default":false,"enabled":false"#, r#""disabled","default":false,"enabled":true"#).replace(r#"".m.rule.master","default":true,"enabled":false"#, r#"".m.rule.master","default":true,"enabled":true"#))
+    assert s.push_decision(ev).rule_id == ".m.rule.master"
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "c" })
+    assert s.push_decision(ev).rule_id == ".m.rule.master"
+    rules_delta(mut s, r#"{"global":{}}"#)
+    assert s.push_decision(ev) == PushDecision {}
+    rules_delta(mut s, r#"{"global":{"override":[{"enabled":true}]}}"#)
+    assert !s.push_decision(ev).notify
+}
+
+test "push property paths, exact scalar types, sender permissions and counts all required" {
+    let s = MatrixStore.new("@me:x")
+    let ev = push_message()
+    s.rooms.insert("!r:x", matrix.types.RoomSummary { room_id: "!r:x", joined_member_count: 7u64 })
+    let rules = r#"{"global":{"override":[{"default":true,"enabled":true,"rule_id":".miss","actions":[]},{"default":false,"enabled":true,"rule_id":"custom","conditions":[{"kind":"event_match","key":"type","pattern":"M.Room.*"},{"kind":"event_match","key":"content.body","pattern":"t*a"},{"kind":"event_property_contains","key":"content.m\\.mentions.user_ids","value":"@me:x"},{"kind":"event_property_is","key":"content.m\\.flag","value":false},{"kind":"room_member_count","is":">=7"},{"kind":"sender_notification_permission","key":"room"},{"kind":"event_property_contains","key":"content.n","value":null}],"actions":["notify",{"set_tweak":"highlight","value":false}]}]}}"#
+    rules_delta(mut s, rules)
+    assert !s.push_decision(ev).notify
+    s.power_levels.insert("!r:x", RoomPowerLevels { users_default: 50i64 })
+    assert s.push_decision(ev) == PushDecision { rule_id: "custom", notify: true }
+    for value in ["true", "2"] {
+        rules_delta(mut s, rules.replace("null", value))
+        assert s.push_decision(ev).notify
+    }
+    for value in ["\"2\"", "1", "{}", "[]", "2.1", "9007199254740992"] {
+        rules_delta(mut s, rules.replace("null", value))
+        assert !s.push_decision(ev).notify
+    }
+    rules_delta(mut s, rules.replace(">=7", ">7"))
+    assert !s.push_decision(ev).notify
+    rules_delta(mut s, rules.replace("content.body", "content.missing").replace("t*a", "*"))
+    assert !s.push_decision(ev).notify
+    rules_delta(mut s, rules.replace("content.body", "content.m\\\\.flag").replace("t*a", "*"))
+    assert !s.push_decision(ev).notify
+    rules_delta(mut s, rules.replace("@me:x", "@ME:x"))
+    assert !s.push_decision(ev).notify
+    assert count_matches(2u64, "2") && count_matches(2u64, "==2") && count_matches(2u64, "<3")
+    assert !count_matches(2u64, "=2") && !count_matches(2u64, ">=-1") && !count_matches(2u64, "<=1")
+}
+
+test "push globs respect word boundaries, Unicode scalars, empty and whole fields" {
+    assert push_match("An exciting triple-whammy", "ex*ple", true)
+    assert push_match("hello,☕!", "?", true)
+    assert push_match("LUNCH", "lunc?*", false)
+    assert !push_match(" lunch", "lunc?*", false)
+    assert !push_match("xtea tea_2 2tea", "tea", true)
+    assert push_match("tea-time", "tea", true)
+    assert push_match("", "", false) && push_match("", "*", false)
+    assert !push_match("x", "", false)
+    assert !push_match("tea", "t*a", true, true)
+}
+
+test "push defaults use intentional mentions, not body names; muted state survives SQLite" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("push-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "store.sqlite")
+        let s = MatrixStore.new("@me:x")
+        let ev = push_message()
+        assert s.push_decision(ev) == PushDecision { rule_id: ".m.rule.is_user_mention", notify: true, highlight: true, sound: "default" }
+        ev.raw_content = r#"{"body":"@room @me:x","m.mentions":{"room":true}}"#
+        assert !s.push_decision(ev).highlight
+        s.power_levels.insert("!r:x", RoomPowerLevels { users_default: 51i64 })
+        assert s.push_decision(ev).rule_id == ".m.rule.is_room_mention"
+        ev.raw_content = r#"{"body":"@room @me:x","m.mentions":{}}"#
+        assert s.push_decision(ev).rule_id == ".m.rule.message"
+        ev.msgtype = .Notice
+        assert !s.push_decision(ev).notify
+        ev.msgtype = .Text
+        rules_delta(mut s, r#"{"global":{"override":[{"rule_id":"!r:x","default":false,"enabled":true,"conditions":[{"kind":"event_match","key":"room_id","pattern":"!r:x"}],"actions":[]}]}}"#)
+        save_to_sqlite(s, path)?
+        let restored = load_from_sqlite(path, "@me:x")?
+        assert restored.push_decision(ev) == PushDecision { rule_id: "!r:x" }
+    }
+}
+
+test "push display names are literal, legacy rules respect m.mentions and extensions survive reload" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("push-power-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "store.sqlite")
+        let s = MatrixStore.new("@me:x")
+        let sync = matrix.types.parse_sync_response_json(r#"{"next_batch":"s","account_data":{"events":[{"type":"m.push_rules","content":{"global":{"override":[{"default":true,"enabled":true,"rule_id":".m.rule.contains_display_name","conditions":[{"kind":"contains_display_name"}],"actions":["notify"]},{"default":true,"enabled":true,"rule_id":".custom","conditions":[{"kind":"sender_notification_permission","key":"project"}],"actions":["notify"]}]}}}]},"rooms":{"join":{"!r:x":{"state":{"events":[{"type":"m.room.member","event_id":"$me","state_key":"@me:x","sender":"@me:x","content":{"membership":"join","displayname":"T*a"}},{"event_id":"$pl","type":"m.room.power_levels","state_key":"","sender":"@a:x","content":{"notifications":{"project":60},"users":{"@a:x":60}}}]}}}}}"#)?
+        s.apply_sync(sync)
+        let ev = push_message()
+        assert s.push_decision(ev).rule_id == ".custom"
+        ev.raw_content = r#"{"body":"T*a","m.mentions":{}}"#
+        assert s.push_decision(ev).rule_id == ".custom"
+        ev.raw_content = r#"{"body":"T*a"}"#
+        assert s.push_decision(ev).rule_id == ".m.rule.contains_display_name"
+        ev.raw_content = r#"{"body":"Tea"}"#
+        save_to_sqlite(s, path)?
+        let restored = load_from_sqlite(path, "@me:x")?
+        assert restored.push_decision(ev).rule_id == ".custom"
+        ev.sender = "@other:x"
+        assert !restored.push_decision(ev).notify
+    }
+}
