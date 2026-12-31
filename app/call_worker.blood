@@ -1,0 +1,150 @@
+namespace atrium.worker
+
+pub struct CallTarget {
+    pub room_id: str
+    pub peer_user_id: str
+    pub call_id: str
+}
+
+/// The media adapter owns consent, capture, peer connections and media state.
+/// Watch explicitly binds one trusted private room; no default subscriptions.
+pub enum CallAction {
+    Watch { room_id: str, peer_user_id: str, encrypted: bool }
+    StopWatching
+    Dial { room_id: str, peer_user_id: str, local_offer_sdp: str }
+    Accept { target: CallTarget }
+    Answer { target: CallTarget, local_answer_sdp: str }
+    Reject { target: CallTarget }
+    Hangup { target: CallTarget, reason: str }
+    LocalIce { target: CallTarget, candidates: Vec<matrix.calls.Candidate>, gathering_complete: bool }
+}
+
+/// Ephemeral events only. Apply the remote description before its candidates.
+/// Discard updates from stale session generations and close media on Ended,
+/// Invalid, a replaced call ID or logout. Never log or journal these fields.
+pub struct CallUpdate {
+    pub target: CallTarget
+    pub phase: CallPhase
+    pub polite: bool
+    pub end_reason: str
+    pub remote_offer_sdp: Option<str> = .None
+    pub remote_answer_sdp: Option<str> = .None
+    pub remote_candidates: Vec<matrix.calls.Candidate> = []
+}
+
+priv fn call_now() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000u64
+}
+
+priv fn call_authorized(st: WorkerState, sess: matrix.types.Session, c: CallController) -> bool needs { http.Client } {
+    if !st.has_initial_sync || st.storage_blocked || st.keys_dirty || sess.user_id != c.user ||
+        st.store.is_user_ignored(c.peer) { return false }
+    let .Some(summary) = st.store.rooms.get_view_str(c.room) else { return false }
+    if summary.membership != "join" || summary.is_encrypted != c.encrypted { return false }
+    // /state is one authoritative snapshot of both membership and encryption.
+    // The local member map is lazy, may contain stale joins, and is never proof.
+    let .Ok(state) = (try matrix.api.get_room_state(make_client_cfg(sess, 5000), c.room)) else { return false }
+    let users: Vec<str> = []
+    let encrypted = false
+    let private_room = false
+    for ev in state {
+        if ev.room_id != c.room { return false }
+        let bytes = std.bytes.of_str(ev.raw_content)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        match ev.event_type {
+            "m.room.member" => {
+                let .Some(uid) = ev.state_key else { return false }
+                let membership = cur.str_or("membership", "") ?? ""
+                if membership == "join" { users.push(uid.clone()) }
+                else if membership != "leave" && membership != "ban" { return false }
+            }
+            "m.room.encryption" => {
+                if ev.state_key != .Some("") || (cur.str_or("algorithm", "") ?? "") != "m.megolm.v1.aes-sha2" { return false }
+                encrypted = true
+            }
+            "m.room.join_rules" => {
+                if ev.state_key != .Some("") || (cur.str_or("join_rule", "") ?? "") != "invite" { return false }
+                private_room = true
+            }
+            _ => ()
+        }
+    }
+    private_room && encrypted == c.encrypted && users.len() == 2 && users.contains(c.user) && users.contains(c.peer)
+}
+
+priv fn call_batch_valid(c: CallController, sync: matrix.types.SyncResponse) -> bool {
+    if sync.left_room_ids.contains(c.room) || sync.knocked_room_ids.contains(c.room) { return false }
+    for invite in sync.invited_rooms {
+        if invite.room_id == c.room { return false }
+    }
+    for room in sync.joined_rooms {
+        if room.room_id != c.room { continue }
+        if room.timeline_limited || (room.joined_member_count ?? 2u64) != 2 || (room.invited_member_count ?? 0u64) != 0 { return false }
+        for ev in room.state_events {
+            if ev.room_id != c.room || invalidates(c, ev) { return false }
+        }
+        for ev in room.timeline_events {
+            // An unknown encrypted event might be a hangup or a sibling's
+            // answer. Never ring through that gap or replay historical keys.
+            if ev.room_id != c.room || invalidates(c, ev) || (ev.is_encrypted && !ev.decrypted_ok) { return false }
+        }
+    }
+    true
+}
+
+priv fn call_shared(st: WorkerState, c: CallController) -> bool {
+    let .Some(machine) = st.crypto else { return false }
+    // The ordinary chat pipeline can skip devices without keys. A call
+    // requires an actual recipient on the peer account and no third party.
+    let .Some(session) = machine.outbound_sessions.get_view(c.room) else { return false }
+    let .Some(shared) = st.shared_sessions.get_view("${c.room}|${session.session_id}") else { return false }
+    let delivered = false
+    for target in shared.items_view() {
+        if target.starts_with("${c.peer}|") { delivered = true }
+        else if !target.starts_with("${c.user}|") { return false }
+    }
+    delivered
+}
+
+priv fn call_send(mut st: WorkerState, sess: matrix.types.Session, c: CallController, event: CallSend) -> bool
+    needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    if event.room_id != c.room || event.encrypted != c.encrypted || !call_authorized(st, sess, c) { return false }
+    if event.valid_until_ms > 0 && call_now() >= event.valid_until_ms { return false }
+    let cfg = make_client_cfg(sess, 5000)
+    let txn = alloc_worker_txn(mut st, "call")
+    let p = event.payload
+    if !c.encrypted {
+        return (try matrix.api.send_event(cfg, c.room, p.event_type, txn, p.content_json)).is_ok()
+    }
+    // Start with a new session for the first local signal. An older group
+    // session could already have been shared with former room members.
+    if p.event_type == "m.call.invite" || p.event_type == "m.call.answer" || p.event_type == "m.call.reject" {
+        let .Some(machine) = std.mem.replace(mut st.crypto, .None) else { return false }
+        let _ = machine.discard_outbound_session(c.room)
+        st.crypto = .Some(move machine)
+    }
+    let users: Vec<str> = [c.user.clone(), c.peer.clone()]
+    if (try share_room_keys_with(mut st, sess, c.room, users)).is_err() { return false }
+    if !call_shared(st, c) || !call_authorized(st, sess, c) { return false }
+    if event.valid_until_ms > 0 && call_now() >= event.valid_until_ms { return false }
+    let .Some(machine) = std.mem.replace(mut st.crypto, .None) else { return false }
+    let result = try machine.encrypt_room_event(c.room, p.event_type, p.content_json)
+    st.crypto = .Some(move machine)
+    let .Ok(ciphertext) = move result else { return false }
+    (try matrix.api.send_event(cfg, c.room, "m.room.encrypted", txn, ciphertext)).is_ok()
+}
+
+priv fn call_strip(mut resp: matrix.types.SyncResponse) {
+    for room in mut resp.joined_rooms {
+        room.timeline_events.retain { ev => !ev.event_type.starts_with("m.call.") }
+        room.state_events.retain { ev => !ev.event_type.starts_with("m.call.") }
+    }
+}
+
+priv fn call_wait_ns(st: WorkerState) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(c) = st.call else { return .None }
+    if c.state != .Ringing && c.state != .PreparingAnswer && c.state != .Offering && c.state != .AwaitingSelection { return .None }
+    let now = call_now()
+    if now >= c.deadline { return .Some(0) }
+    .Some((c.deadline - now) * 1000000u64)
+}

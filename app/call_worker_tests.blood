@@ -1,0 +1,226 @@
+namespace atrium.worker
+
+priv fn call_fixture_worker() -> WorkerState {
+    let st = signed_in_worker()
+    st.has_initial_sync = true
+    st.store.rooms.insert("!r:hs", matrix.types.RoomSummary { room_id: "!r:hs", joined_member_count: 2 })
+    st
+}
+
+priv fn stub_call_room(extra: str) needs { http.ClientStubCtrl } {
+    let state = """
+        [{"type":"m.room.join_rules","state_key":"","content":{"join_rule":"invite"}},
+         {"type":"m.room.member","state_key":"@alice:srv","content":{"membership":"join"}},
+         {"type":"m.room.member","state_key":"@a:hs","content":{"membership":"join"}}${extra}]
+        """
+    http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/%21r%3Ahs/state" }, 200u16, state)
+}
+
+priv fn call_dispatch(mut st: WorkerState, move action: CallAction) -> CallUpdate needs { http.Client } fails { NotFound } {
+    let output = dispatch_stubbed(mut st, .Call { session_gen: 7, action: move action })
+    if output.len() != 1 { fail NotFound {} }
+    let .CallUpdate { update, session_gen: 7 } = output[0] else { fail NotFound {} }
+    update.clone()
+}
+
+priv fn watch() -> CallAction {
+    .Watch { room_id: "!r:hs", peer_user_id: "@a:hs", encrypted: false }
+}
+
+priv fn call_batch(mut st: WorkerState, move sync: matrix.types.SyncResponse) -> Vec<atrium.WorkerEvent>
+    needs { http.Client } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
+        let cache = matrix.store.ProtectedWriter.new()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        defer { cache.close(); tx.release(); pulse.release(); events.release(); wake.release() }
+        st.sync_in_flight_gen = .Some(7)
+        apply_sync_done_http(mut st, mut cache, SyncDone {
+            session_gen: 7, is_initial: false, was_manual: false, outcome: .Ok { resp: move sync, filter_id: "" }
+        }, tx, pulse)
+        let out: Vec<atrium.WorkerEvent> = []
+        let _ = events.drain(mut out)
+        move out
+    }
+}
+
+test "worker rejects partial local proof and rechecks the full roster before sending" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = call_fixture_worker()
+        let third = r#",{"type":"m.room.member","state_key":"@third:hs","content":{"membership":"join"}}"#
+        stub_call_room(third)
+        assert call_dispatch(mut st, watch())?.phase == .Invalid
+        assert st.call.is_none()
+        http.ClientStubCtrl.clear_routes()
+        stub_call_room("")
+        assert call_dispatch(mut st, watch())?.phase == .Idle
+        http.ClientStubCtrl.clear_routes()
+        stub_call_room(third)
+        let update = call_dispatch(mut st, .Dial { room_id: "!r:hs", peer_user_id: "@a:hs", local_offer_sdp: "private" })?
+        assert update.phase == .Invalid && st.call.is_none()
+        for req in http.ClientStubCtrl.requests() {
+            assert req.method == .Get && req.headers.get("Authorization") == .Some("Bearer test")
+        }
+    }
+}
+
+test "worker validates the entire sync before handling an answer or releasing a select" {
+    provide { http.Client.Stub(.empty()) } {
+        stub_call_room("")
+        http.ClientStubCtrl.on(.Put, .Target { target: "/_matrix/client/v3/rooms/%21r%3Ahs/send/m.call.invite/call_1" },
+            200u16, r#"{"event_id":"$call"}"#)
+        for i in 0..5 {
+            let st = call_fixture_worker()
+            assert call_dispatch(mut st, watch())?.phase == .Idle
+            let dial = call_dispatch(mut st, .Dial { room_id: "!r:hs", peer_user_id: "@a:hs", local_offer_sdp: "v=0" })?
+            assert dial.phase == .Offering
+            let answer = fixture(dial.target.call_id, "caller", .Answer { sdp: "private" })?
+            let room = matrix.types.JoinedRoomSync { room_id: "!r:hs", timeline_events: [answer] }
+            let sync = matrix.types.SyncResponse { next_batch: "next" }
+            if i == 0 { sync.left_room_ids.push("!r:hs") }
+            if i == 1 { room.timeline_limited = true }
+            if i == 2 { room.joined_member_count = .Some(3) }
+            if i == 3 || i == 4 {
+                room.state_events.push(matrix.types.TimelineEvent {
+                    room_id: "!r:hs", sender: "@a:hs", event_id: "state"
+                    state_key: .Some(if i == 3 { "@a:hs" } else { "" })
+                    event_type: if i == 3 { "m.room.member" } else { "m.room.encryption" }
+                    raw_content: r#"{"membership":"leave"}"#
+                })
+            }
+            sync.joined_rooms.push(move room)
+            let count = http.ClientStubCtrl.request_count()
+            let output = call_batch(mut st, move sync)
+            assert output[0] is .CallUpdate { update: CallUpdate { phase: .Invalid, .. }, .. }
+            assert st.call.is_none() && http.ClientStubCtrl.request_count() == count
+        }
+    }
+}
+
+test "worker gates SDP and ICE on acceptance and strips the UI and store copy" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = call_fixture_worker()
+        stub_call_room("")
+        assert call_dispatch(mut st, watch())?.phase == .Idle
+        let incoming = fixture("x", "caller", .Invite { invitee: .None, lifetime: 90000, sdp: "private" })?
+        let ice = fixture("x", "caller", .Candidates { items: [matrix.calls.Candidate { candidate: "" }] })?
+        let output = call_batch(mut st, matrix.types.SyncResponse { next_batch: "next", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "!r:hs", timeline_events: [incoming, ice] }
+        ] })
+        let .CallUpdate { update, .. } = output[0] else { fail NotFound {} }
+        assert update.phase == .Ringing && update.remote_offer_sdp.is_none() && update.remote_candidates.is_empty()
+        assert st.store.aggregated_timeline("!r:hs").is_empty()
+        let .SyncOk { sync, .. } = output[1] else { fail NotFound {} }
+        assert sync.joined_rooms[0].timeline_events.is_empty()
+        let stale = dispatch_stubbed(mut st, .Call { session_gen: 6, action: .Accept { target: update.target.clone() } })
+        assert stale.is_empty()
+        let wrong = update.target.clone()
+        wrong.room_id = "!different:hs"
+        assert call_dispatch(mut st, .Accept { target: move wrong })?.remote_offer_sdp.is_none()
+        let accepted = call_dispatch(mut st, .Accept { target: update.target.clone() })?
+        assert accepted.phase == .PreparingAnswer
+        assert accepted.remote_offer_sdp == .Some("private") && accepted.remote_candidates.len() == 1
+        http.ClientStubCtrl.on(.Put, .Target { target: "/_matrix/client/v3/rooms/%21r%3Ahs/send/m.call.answer/call_1" }, 503u16, "{}")
+        let failed = call_dispatch(mut st, .Answer { target: update.target.clone(), local_answer_sdp: "v=0" })?
+        assert failed.phase == .Ended && failed.end_reason == "send_failed"
+        assert failed.remote_offer_sdp.is_none() && failed.remote_candidates.is_empty()
+    }
+}
+
+test "worker delivers a Megolm call via authenticated room and to-device transport" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Live } {
+        let st = call_fixture_worker()
+        st.store.rooms.insert("!r:hs", matrix.types.RoomSummary { room_id: "!r:hs", is_encrypted: true })
+        let self_account = matrix.crypto.OlmAccount.from_seeds("@alice:srv", "A", [1u8; 32], [2u8; 32])
+        let peer = matrix.crypto.OlmAccount.from_seeds("@a:hs", "B", [3u8; 32], [4u8; 32])
+        let otk = matrix.crypto.OlmAccount.from_seeds("@a:hs", "B", [5u8; 32], [6u8; 32])
+        peer.add_one_time_key("test", [6u8; 32])
+        let peer_key = peer.curve25519_key_b64()
+        let local = matrix.crypto.CryptoMachine.new(move self_account)
+        local.create_outbound_olm_session(peer_key, otk.curve25519_key_b64(), [7u8; 32])?
+        st.crypto = .Some(move local)
+        st.peer_keys.insert("@alice:srv", [])
+        st.peer_keys.insert("@a:hs", [PeerDevice {
+            user_id: "@a:hs", device_id: "B", curve25519_b64: peer_key.clone(), ed25519_b64: peer.ed25519_key_b64()
+        }])
+        let remote = matrix.crypto.CryptoMachine.new(move peer)
+        stub_call_room(r#",{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}"#)
+        http.ClientStubCtrl.on(.Put, .Target { target: "/_matrix/client/v3/sendToDevice/m.room.encrypted/td_2" }, 200u16, "{}")
+        http.ClientStubCtrl.on(.Put, .Target { target: "/_matrix/client/v3/rooms/%21r%3Ahs/send/m.room.encrypted/call_1" },
+            200u16, r#"{"event_id":"$encrypted"}"#)
+        assert call_dispatch(mut st, .Watch { room_id: "!r:hs", peer_user_id: "@a:hs", encrypted: true })?.phase == .Idle
+        let sent = call_dispatch(mut st, .Dial { room_id: "!r:hs", peer_user_id: "@a:hs", local_offer_sdp: "private SDP" })?
+        assert sent.phase == .Offering
+        let delivered = false
+        for req in http.ClientStubCtrl.requests() {
+            if req.method != .Put { continue }
+            assert req.headers.get("Authorization") == .Some("Bearer test")
+            let .Json { data } = req.body else { fail NotFound {} }
+            assert !data.contains("private SDP")
+            let bytes = std.bytes.of_str(data)
+            let root = std.json.Cursor.new(bytes.view_of())
+            if req.url.contains("/sendToDevice/") {
+                let body = root.field("messages")?.field("@a:hs")?.field("B")?.raw()?
+                assert remote.process_to_device_event(matrix.types.ToDeviceEvent {
+                    sender: "@alice:srv", event_type: "m.room.encrypted", content_json: std.bytes.to_str(body)?
+                })
+            } else {
+                let (kind, content) = remote.decrypt_room_event("!r:hs", root.field("sender_key")?.as_str()?,
+                    root.field("session_id")?.as_str()?, root.field("ciphertext")?.as_str()?)?
+                assert kind == "m.call.invite" && content.contains("private SDP")
+                delivered = true
+            }
+        }
+        assert delivered
+    }
+}
+
+test "call history, server search and reply previews never hand signaling to chat" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Live } {
+        let st = call_fixture_worker()
+        let content = r#"{"type":"m.call.candidates","room_id":"!r:hs","event_id":"ev","sender":"@a:hs","content":{"body":"private ICE"}}"#
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/%21r%3Ahs/event/ev" }, 200u16, content)
+        let search = "{\"search_categories\":{\"room_events\":{\"count\":1,\"results\":[{\"result\":${content}}]}}}"
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/search" }, 200u16, search)
+        assert dispatch_stubbed(mut st, .FetchEventPreview { room_id: "!r:hs", event_id: "ev" }).is_empty()
+        let hits = dispatch_stubbed(mut st, .SearchServerEvents { query: "private", session_gen: 7 })
+        let .SearchServerResults { hits: results, count, .. } = hits[0] else { fail NotFound {} }
+        assert results.is_empty() && count == 0
+        assert decrypt_history(mut st, "!r:hs", [offer("x")?]).is_empty()
+        let crypto = fixture_identity(storage_session())
+        let raw = crypto.encrypt_room_event("!r:hs", "m.call.candidates", r#"{"body":"private ICE"}"#)?
+        let encrypted = matrix.types.TimelineEvent {
+            room_id: "!r:hs", event_id: "locked", sender: "@alice:srv", event_type: "m.room.encrypted",
+            is_encrypted: true, decrypted_ok: false, raw_content: raw.clone(), msgtype: .Encrypted
+        }
+        st.crypto = .Some(move crypto)
+        assert decrypt_history(mut st, "!r:hs", [encrypted]).is_empty()
+        let preview = "{\"type\":\"m.room.encrypted\",\"sender\":\"@alice:srv\",\"content\":${raw}}"
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/%21r%3Ahs/event/locked" }, 200u16, preview)
+        assert dispatch_stubbed(mut st, .FetchEventPreview { room_id: "!r:hs", event_id: "locked" }).is_empty()
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "late Megolm keys clear encrypted placeholders without replaying a call" {
+    provide { std.sys.Random.Live } {
+        let st = call_fixture_worker()
+        let crypto = fixture_identity(storage_session())
+        let raw = crypto.encrypt_room_event("!r:hs", "m.call.invite", r#"{"body":"private SDP"}"#)?
+        let locked = matrix.types.TimelineEvent {
+            room_id: "!r:hs", event_id: "late", sender: "@alice:srv", event_type: "m.room.encrypted",
+            is_encrypted: true, decrypted_ok: false, raw_content: move raw, msgtype: .Encrypted
+        }
+        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "late", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "!r:hs", timeline_events: [locked] }
+        ] })
+        let (count, updates) = redecrypt_store_events(mut crypto, mut st.store)
+        assert count == 1
+        let (_, events) = updates[0]
+        assert events[0].raw_content.is_empty() && events[0].body.is_empty()
+        assert st.store.aggregated_timeline("!r:hs").is_empty()
+        assert st.store.rooms.get("!r:hs")?.last_message_body.is_empty()
+    }
+}

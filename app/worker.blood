@@ -75,6 +75,7 @@ priv enum SyncOutcome {
 
 /// Completed `/sync` result posted back to the single-owner `atrium-matrix` actor.
 priv struct SyncDone {
+    pub received_ms: u64 = 0
     pub session_gen: u64
     pub is_initial: bool
     pub was_manual: bool
@@ -156,6 +157,7 @@ priv struct WorkerState {
     priv uncommitted_login: Option<matrix.types.Session> = .None
     priv browser_login: Option<BrowserLogin> = .None
     priv comparisons: Comparisons = Comparisons {}
+    priv call: Option<CallController> = .None
     pub account: Option<atrium.local.Account> = .None
     priv pending_session: Option<PendingSession> = .None
     priv profile: ProfileLookup = .AfterSync(0u64)
@@ -1785,7 +1787,14 @@ priv fn ensure_room_keys_shared(
     }
     if !member_ids.contains(sess.user_id) { member_ids.push(sess.user_id.clone()) }
 
-    fetch_missing_peer_keys(mut st, cfg, member_ids.view_of())?
+    share_room_keys_with(mut st, sess, room_id, member_ids)?
+}
+
+priv fn share_room_keys_with(
+    mut st: WorkerState, sess: matrix.types.Session, room_id: str, member_ids: [str],
+) needs { http.Client, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let cfg = make_client_cfg(sess, 12_000u64)
+    fetch_missing_peer_keys(mut st, cfg, member_ids)?
 
     let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
         fail .Crypto { message: "E2EE crypto engine not initialized" }
@@ -2409,6 +2418,11 @@ priv fn handle_cmd_http(
     }
     match move cmd {
         .Compare(r) => compare_command(mut st, r, ev_sink, wake_tx)
+        .Call { session_gen, action } => {
+            if session_gen != st.active_session_gen { return }
+            let .Some(sess) = st.session.clone() else { return }
+            drive_call(mut st, sess, .Some(move action), matrix.types.SyncResponse { next_batch: "" }, .None, ev_sink, wake_tx)
+        }
         .Shutdown => { st.should_stop = true }
 
         .Register { homeserver, registration, invite, session_gen } => {
@@ -3242,6 +3256,7 @@ priv fn handle_cmd_http(
             let cur = std.json.Cursor.new(raw_b.view_of())
             let sender = (try cur.str_or("sender", "")).ok() ?? ""
             let ev_type = (try cur.str_or("type", "")).ok() ?? ""
+            if ev_type.starts_with("m.call.") { return }
             let content_json = match (try cur.opt_field("content")).ok() ?? .None {
                 .Some(cc) => match try cc.raw() {
                     .Ok(rb) => std.text.from_utf8_lossy(rb)
@@ -3264,6 +3279,7 @@ priv fn handle_cmd_http(
                     }
                     let dec = decrypt_timeline_event(mut crypto, room_id, move stub)
                     st.crypto = .Some(move crypto)
+                    if dec.event_type.starts_with("m.call.") { return }
                     if dec.decrypted_ok {
                         preview_body = if !dec.body.is_empty() { dec.body.clone() }
                             else if dec.msgtype == .Image { "Image" }
@@ -3541,14 +3557,19 @@ priv fn handle_cmd_http(
             let .Some(sess) = st.session.clone() else { return }
             let cfg = make_client_cfg(sess, 12_000u64)
             match try matrix.api.search_room_events(cfg, query, room_id_filter, "", 30u64) {
-                .Ok(page) => emit_event(ev_sink, wake_tx, .SearchServerResults {
-                    query: move query
-                    room_id_filter: move room_id_filter
-                    request_id: request_id
-                    hits: move page.hits
-                    count: page.count
-                    session_gen: session_gen
-                })
+                .Ok(page) => {
+                    let before = page.hits.len()
+                    page.hits.retain { hit => !hit.event.event_type.starts_with("m.call.") }
+                    let hidden = before - page.hits.len()
+                    emit_event(ev_sink, wake_tx, .SearchServerResults {
+                        query: move query
+                        room_id_filter: move room_id_filter
+                        request_id: request_id
+                        hits: move page.hits
+                        count: page.count - std.num.min(page.count, hidden)
+                        session_gen: session_gen
+                    })
+                }
                 .Err(err) => emit_event(ev_sink, wake_tx, .SearchServerErr {
                     query: move query
                     request_id: request_id
@@ -3819,6 +3840,7 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     st.sync_presence = .Offline
     st.browser_login = .None
     st.comparisons = Comparisons {}
+    st.call = .None
     st.session = .None
     st.pending_session = .None
     st.pending_refresh = .None
@@ -3969,7 +3991,7 @@ priv fn sync_failure(err: matrix.types.MatrixError) -> SyncOutcome {
 }
 
 /// Executes a single stateless `/sync` HTTP long-poll on the dedicated `atrium-sync` thread.
-priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client } {
+priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client, std.sys.Clock } {
     let detected_auth_media: Option<bool> = .None
     if req.probe_auth_media {
         if (try matrix.api.discover_homeserver(req.sess.homeserver)) is .Ok(disc) {
@@ -3992,6 +4014,7 @@ priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client } {
         .Err(err) => sync_failure(err)
     }
     SyncDone {
+        received_ms: call_now()
         session_gen: req.session_gen
         is_initial: req.is_initial
         was_manual: req.was_manual
@@ -4164,6 +4187,10 @@ priv fn apply_sync_done_http(
             }
 
             let (dec_resp, megolm_in, megolm_out, got_new_keys) = process_sync_e2ee(mut st, sess, move resp, is_initial, ev_sink, wake_tx)
+            if st.call.is_some() {
+                drive_call(mut st, sess, .None, dec_resp, .Some(done.received_ms), ev_sink, wake_tx)
+            }
+            call_strip(mut dec_resp)
             for left in dec_resp.left_room_ids {
                 invalidate_thread_window(mut st, left)
                 retire_room_key(mut st, left)
@@ -4324,10 +4351,12 @@ priv fn drain_priority_inputs(
     let drained = std.mem.replace(mut batch, [])
     let urgent: Vec<atrium.WorkerCmd> = []
     let syncs: Vec<SyncDone> = []
+    let calls: Vec<atrium.WorkerCmd> = []
     for item in move drained {
         match move item {
             .Cmd(cmd) => {
                 if cmd is .DownloadMedia { .. } { st.deferred_media.push(move cmd) }
+                else if cmd is .Call { .. } { calls.push(move cmd) }
                 else { urgent.push(move cmd) }
             }
             .RetryLightbox { session_gen, refresh_serial, cmd } => {
@@ -4351,6 +4380,12 @@ priv fn drain_priority_inputs(
     }
     for done in move syncs {
         apply_sync_done(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
+        if st.should_stop { return }
+    }
+    // Apply already queued membership and encryption changes before any
+    // pending consent, offer, answer or candidate command.
+    for cmd in move calls {
+        dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
         if st.should_stop { return }
     }
 }
@@ -4934,6 +4969,14 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                 )
             }
 
+            // Timers are independent of sync backoff, even while offline.
+            if call_wait_ns(st) == .Some(0) {
+                if st.session.clone() is .Some(sess) {
+                    drive_call(mut st, sess, .None, matrix.types.SyncResponse { next_batch: "" }, .None, ev_sink, wake_tx)
+                } else { st.call = .None }
+                continue
+            }
+
             // 3. When logged in and no `/sync` is in flight for the current session, dispatch one on `atrium-sync`.
             if st.session.is_some() && st.pending_refresh.is_none() && !st.storage_blocked && !is_sync_in_flight_for_current(st)
                 && (st.oauth_attempts ?? 0) < OAUTH_CHECK_LIMIT {
@@ -4959,6 +5002,12 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
 
             // 4. Block at 0% CPU until either the UI sends an interactive command or `atrium-sync`
             //    posts a completed `/sync` response.
+            if call_wait_ns(st) is .Some(wait_ns) {
+                if wait_ns > 0 && cmd_ch.recv_timeout(wait_ns) is .Ok(item) {
+                    handle_single_input(login_gate, mut st, mut cache, ev_sink, wake_tx, move item)
+                }
+                continue
+            }
             match move (try cmd_ch.recv()) {
                 .Ok(item) => handle_single_input(login_gate, mut st, mut cache, ev_sink, wake_tx, move item)
                 .Err(_) => { st.should_stop = true }

@@ -1,33 +1,35 @@
-namespace atrium.calls
+namespace atrium.worker
 
 // https://spec.matrix.org/v1.20/client-server-api/#voice-over-ip
-// Controller methods and their tests stay file-private until the app has a
-// media adapter. One controller per trusted conversation and login. The owner must
+// One controller per trusted conversation and login. The owner must
 // invalidate on logout, membership, trust or encryption changes. No media or
-// network effects: route Send through the room worker with a fresh txn ID.
-pub struct Send {
+// network effects: route CallSend through the room worker with a fresh txn ID.
+priv struct CallSend {
     pub room_id: str
     pub encrypted: bool
     pub payload: matrix.calls.Payload
+    pub valid_until_ms: u64 = 0
 }
 
 @derive(Eq, Copy, Show)
-pub enum Phase { Idle, Offering, Ringing, AwaitingSelection, Selected, Ended, Invalid }
+pub enum CallPhase { Idle, Offering, Ringing, PreparingAnswer, AwaitingSelection, Selected, Ended, Invalid }
 
-priv struct Pending {
+priv struct PendingIce {
     party: str
     items: Vec<matrix.calls.Candidate>
 }
 
-pub struct Controller {
+priv struct CallController {
     priv room: str
     priv user: str
     priv peer: str
     priv encrypted: bool
-    priv state: Phase = .Idle
+    priv state: CallPhase = .Idle
     priv id: str = ""
     priv local: str = ""
     priv remote: str = ""
+    priv description_sent: bool = false
+    priv consented: bool = false
     priv outgoing: bool = false
     priv deadline: u64 = 0
     priv sdp: str = ""
@@ -35,39 +37,37 @@ pub struct Controller {
     priv sent_end: bool = false
     priv got_end: bool = false
     priv ice: Vec<matrix.calls.Candidate> = []
-    priv pending: Vec<Pending> = []
+    priv pending: Vec<PendingIce> = []
     priv recent: Vec<str> = []
 }
 
-/// Pass the complete joined roster, never a partial lazy-loaded member list.
-priv fn Controller.new(room: str, user: str, peer: str, encrypted: bool, joined: [str]) -> Option<Controller> {
-    if user == peer || joined.len != 2 ||
-        !((joined[0] == user && joined[1] == peer) || (joined[1] == user && joined[0] == peer)) ||
-        (try matrix.types.validate_room_id(room)).is_err() ||
+// Identity binding only. drive_call requires a fresh authoritative state snapshot.
+priv fn CallController.new(room: str, user: str, peer: str, encrypted: bool) -> Option<CallController> {
+    if user == peer || (try matrix.types.validate_room_id(room)).is_err() ||
         (try matrix.types.validate_user_id(user)).is_err() ||
         (try matrix.types.validate_user_id(peer)).is_err() { return .None }
-    .Some(Controller { room: room.clone(), user: user.clone(), peer: peer.clone(), encrypted: encrypted })
+    .Some(CallController { room: room.clone(), user: user.clone(), peer: peer.clone(), encrypted: encrypted })
 }
 
-priv fn Controller.phase(c: Controller) -> Phase { c.state }
-priv fn Controller.call_id(c: Controller) -> str { c.id.clone() }
-priv fn Controller.end_reason(c: Controller) -> str { c.reason.clone() }
-priv fn Controller.polite(c: Controller) -> bool { !c.outgoing }
+priv fn CallController.phase(c: CallController) -> CallPhase { c.state }
+priv fn CallController.call_id(c: CallController) -> str { c.id.clone() }
+priv fn CallController.end_reason(c: CallController) -> str { c.reason.clone() }
+priv fn CallController.polite(c: CallController) -> bool { !c.outgoing }
 
 /// Only read the offer after explicit consent. Selected means signaling only;
 /// the media engine independently reports ICE, DTLS and actual media state.
-priv fn Controller.remote_sdp(c: Controller, id: str) -> Option<str> {
-    if c.id != id || c.sdp.is_empty() { return .None }
+priv fn CallController.remote_sdp(c: CallController, id: str) -> Option<str> {
+    if !c.consented || c.id != id || c.sdp.is_empty() { return .None }
     .Some(c.sdp.clone())
 }
 
 /// Drain only after applying the remote description to this exact peer connection.
-priv fn Controller.take_candidates(mut c: Controller, id: str) -> Vec<matrix.calls.Candidate> {
-    if c.id != id { return [] }
+priv fn CallController.take_candidates(mut c: CallController, id: str) -> Vec<matrix.calls.Candidate> {
+    if !c.consented || c.id != id { return [] }
     std.mem.replace(mut c.ice, [])
 }
 
-priv fn finish(mut c: Controller, reason: str) {
+priv fn finish(mut c: CallController, reason: str) {
     c.state = .Ended
     c.reason = reason.clone()
     c.sdp = ""
@@ -75,12 +75,12 @@ priv fn finish(mut c: Controller, reason: str) {
     c.pending.clear()
 }
 
-priv fn Controller.invalidate(mut c: Controller) {
+priv fn CallController.invalidate(mut c: CallController) {
     finish(mut c, "conversation_changed")
     c.state = .Invalid
 }
 
-priv fn start(mut c: Controller, id: str, outgoing: bool, now: u64, remaining: u64) {
+priv fn start(mut c: CallController, id: str, outgoing: bool, now: u64, remaining: u64) {
     if c.recent.len() >= 64 { c.recent = c.recent.slice(1, 64) }
     c.recent.push(id.clone())
     c.id = id.clone()
@@ -92,19 +92,21 @@ priv fn start(mut c: Controller, id: str, outgoing: bool, now: u64, remaining: u
     c.pending.clear()
     c.sent_end = false
     c.got_end = false
+    c.description_sent = false
+    c.consented = outgoing
     c.outgoing = outgoing
     c.state = if outgoing { .Offering } else { .Ringing }
-    c.deadline = now + std.num.min(remaining, std.u64.MAX - now)
+    c.deadline = now + std.num.min(std.num.min(remaining, 90000u64), std.u64.MAX - now)
 }
 
-priv fn send(c: Controller, id: str, party: str, signal: matrix.calls.Signal) -> Option<Send> {
+priv fn send(c: CallController, id: str, party: str, signal: matrix.calls.Signal) -> Option<CallSend> {
     let .Some(payload) = matrix.calls.encode(id, party, signal) else { return .None }
-    .Some(Send { room_id: c.room.clone(), encrypted: c.encrypted, payload: move payload })
+    .Some(CallSend { room_id: c.room.clone(), encrypted: c.encrypted, payload: move payload })
 }
 
 /// Call only when the local offer is ready. If another invite arrived during
 /// preparation, dial refuses and the incoming call still requires user consent.
-priv fn Controller.dial(mut c: Controller, offer: str, now: u64) -> Option<Send> needs { std.sys.Random } fails { std.os.Errno } {
+priv fn CallController.dial(mut c: CallController, offer: str, now: u64) -> Option<CallSend> needs { std.sys.Random } fails { std.os.Errno } {
     if c.state != .Idle && c.state != .Ended { return .None }
     let id = matrix.calls.fresh_id()?
     let party = matrix.calls.fresh_id()?
@@ -116,24 +118,33 @@ priv fn Controller.dial(mut c: Controller, offer: str, now: u64) -> Option<Send>
     .Some(move event)
 }
 
-priv fn Controller.answer(mut c: Controller, id: str, answer: str, now: u64) -> Option<Send> needs { std.sys.Random } fails { std.os.Errno } {
-    if c.state != .Ringing || id != c.id || now >= c.deadline { return .None }
+priv fn CallController.consent(mut c: CallController, id: str, now: u64) -> bool {
+    if c.id != id || c.state != .Ringing || now >= c.deadline { return false }
+    c.state = .PreparingAnswer
+    c.consented = true
+    true
+}
+
+priv fn CallController.answer(mut c: CallController, id: str, answer: str, now: u64) -> Option<CallSend> needs { std.sys.Random } fails { std.os.Errno } {
+    if !c.consented || c.state != .PreparingAnswer || id != c.id || now >= c.deadline { return .None }
     let party = matrix.calls.fresh_id()?
     let .Some(event) = send(c, id, party, .Answer { sdp: answer.clone() }) else { return .None }
+    event.valid_until_ms = c.deadline
     c.local = move party
+    c.deadline = now + std.num.min(15000u64, std.u64.MAX - now)
     c.state = if c.remote.is_empty() { .Selected } else { .AwaitingSelection }
     .Some(move event)
 }
 
-priv fn Controller.reject(mut c: Controller, id: str, now: u64) -> Option<Send> needs { std.sys.Random } fails { std.os.Errno } {
-    if c.state != .Ringing || id != c.id || now >= c.deadline { return .None }
+priv fn CallController.reject(mut c: CallController, id: str, now: u64) -> Option<CallSend> needs { std.sys.Random } fails { std.os.Errno } {
+    if (c.state != .Ringing && c.state != .PreparingAnswer) || id != c.id || now >= c.deadline { return .None }
     let signal: matrix.calls.Signal = if c.remote.is_empty() { .Hangup { reason: "user_hangup" } } else { .Reject }
     let event = send(c, id, matrix.calls.fresh_id()?, signal)
     finish(mut c, "rejected")
     move event
 }
 
-priv fn Controller.hangup(mut c: Controller, id: str, reason: str = "user_hangup") -> Option<Send> {
+priv fn CallController.hangup(mut c: CallController, id: str, reason: str = "user_hangup") -> Option<CallSend> {
     if id != c.id || (c.state != .Offering && c.state != .AwaitingSelection && c.state != .Selected) { return .None }
     let .Some(event) = send(c, id, c.local, .Hangup { reason: reason.clone() }) else { return .None }
     finish(mut c, reason)
@@ -141,16 +152,18 @@ priv fn Controller.hangup(mut c: Controller, id: str, reason: str = "user_hangup
 }
 
 /// Use monotonic milliseconds for all now arguments. Schedule even without sync.
-priv fn Controller.tick(mut c: Controller, now: u64) -> Option<Send> {
+priv fn CallController.tick(mut c: CallController, now: u64) -> Option<CallSend> {
     if now < c.deadline { return .None }
     if c.state == .Offering { return c.hangup(c.id.clone(), "invite_timeout") }
-    if c.state == .Ringing { finish(mut c, "invite_timeout") }
+    if c.state == .Ringing || c.state == .PreparingAnswer { finish(mut c, "invite_timeout") }
+    // Do not hang up a call another device may have won.
+    if c.state == .AwaitingSelection { finish(mut c, "selection_timeout") }
     .None
 }
 
 /// Batch trickle ICE. Set complete once at gathering completion, even if the
 /// engine emitted no candidates; this adds the required empty candidate.
-priv fn Controller.candidates(mut c: Controller, id: str, items: [matrix.calls.Candidate], complete: bool) -> Option<Send> {
+priv fn CallController.candidates(mut c: CallController, id: str, items: [matrix.calls.Candidate], complete: bool) -> Option<CallSend> {
     if id != c.id || c.sent_end || (c.state != .Offering && c.state != .AwaitingSelection && c.state != .Selected) { return .None }
     let batch = items.to_vec()
     for item in batch {
@@ -162,7 +175,7 @@ priv fn Controller.candidates(mut c: Controller, id: str, items: [matrix.calls.C
     .Some(move event)
 }
 
-priv fn receive_ice(mut c: Controller, items: [matrix.calls.Candidate]) {
+priv fn receive_ice(mut c: CallController, items: [matrix.calls.Candidate]) {
     for item in items {
         if c.got_end || c.ice.len() >= 256 { return }
         if item.candidate.is_empty() { c.got_end = true }
@@ -170,7 +183,7 @@ priv fn receive_ice(mut c: Controller, items: [matrix.calls.Candidate]) {
     }
 }
 
-priv fn select_party(mut c: Controller, party: str, sdp: str) -> Option<Send> {
+priv fn select_party(mut c: CallController, party: str, sdp: str) -> Option<CallSend> {
     c.remote = party.clone()
     if sdp.is_empty() {
         finish(mut c, "rejected")
@@ -186,7 +199,7 @@ priv fn select_party(mut c: Controller, party: str, sdp: str) -> Option<Send> {
     send(c, c.id, c.local, .Select { selected: party.clone() })
 }
 
-priv fn receive(mut c: Controller, ev: matrix.types.TimelineEvent, now: u64, elapsed: u64, wall_ms: u64) -> Option<Send> {
+priv fn receive(mut c: CallController, ev: matrix.types.TimelineEvent, now: u64, elapsed: u64, wall_ms: u64) -> Option<CallSend> {
     if ev.room_id != c.room || (ev.sender != c.peer && ev.sender != c.user) || ev.is_local_echo ||
         ev.position != .Ordered || ev.state_key.is_some() || ev.msgtype == .Redacted ||
         ev.is_encrypted != c.encrypted || !ev.decrypted_ok || ev.event_id.is_empty() { return .None }
@@ -196,7 +209,7 @@ priv fn receive(mut c: Controller, ev: matrix.types.TimelineEvent, now: u64, ela
     if ev.sender == c.user {
         // Another device can silence ringing. After answering, only the
         // caller's selection decides which answering device won.
-        if id == c.id && c.state == .Ringing {
+        if id == c.id && (c.state == .Ringing || c.state == .PreparingAnswer) {
             match event.signal {
                 .Answer { .. } => finish(mut c, "answered_elsewhere")
                 .Reject | .Hangup { .. } => finish(mut c, "rejected")
@@ -217,7 +230,7 @@ priv fn receive(mut c: Controller, ev: matrix.types.TimelineEvent, now: u64, ela
             wall_ms - ev.origin_server_ts.to_u64()
         }
         if age >= lifetime || lifetime - age < 1000 { return .None }
-        let abort: Option<Send> = .None
+        let abort: Option<CallSend> = .None
         if c.state == .Offering {
             // Glare: keep the lexicographically lesser call, never auto-answer.
             if id >= c.id { return .None }
@@ -235,7 +248,7 @@ priv fn receive(mut c: Controller, ev: matrix.types.TimelineEvent, now: u64, ela
             .Reject => return select_party(mut c, party, "")
             .Candidates { items } => {
                 // Out-of-order delivery: never expose another answer's ICE.
-                if c.pending.len() < 16 { c.pending.push(Pending { party: party.clone(), items: items.clone() }) }
+                if c.pending.len() < 16 { c.pending.push(PendingIce { party: party.clone(), items: items.clone() }) }
             }
             .Hangup { reason } => finish(mut c, reason)
             _ => ()
@@ -244,7 +257,7 @@ priv fn receive(mut c: Controller, ev: matrix.types.TimelineEvent, now: u64, ela
     }
     if party != c.remote { return .None }
     match event.signal {
-        .Select { selected } if !c.outgoing && (c.state == .AwaitingSelection || c.state == .Ringing) => {
+        .Select { selected } if !c.outgoing && (c.state == .AwaitingSelection || c.state == .Ringing || c.state == .PreparingAnswer) => {
             if selected != c.local { finish(mut c, "answered_elsewhere") } else { c.state = .Selected }
         }
         .Candidates { items } => receive_ice(mut c, items)
@@ -256,22 +269,22 @@ priv fn receive(mut c: Controller, ev: matrix.types.TimelineEvent, now: u64, ela
 
 // Inspect the whole batch before producing any sends, including for a peer
 // leave, kick, new participant or encryption upgrade later in the timeline.
-priv fn invalidates(c: Controller, ev: matrix.types.TimelineEvent) -> bool {
+priv fn invalidates(c: CallController, ev: matrix.types.TimelineEvent) -> bool {
     if ev.room_id != c.room || ev.is_local_echo || ev.position != .Ordered { return false }
     let .Some(member) = ev.state_key else { return false }
-    if ev.event_type == "m.room.encryption" { return !c.encrypted }
+    if ev.event_type == "m.room.encryption" || ev.event_type == "m.room.join_rules" { return true }
     if ev.event_type != "m.room.member" { return false }
     let bytes = std.bytes.of_str(ev.raw_content)
     let membership = std.json.Cursor.new(bytes.view_of()).str_or("membership", "") ?? ""
     if member == c.user || member == c.peer { return membership != "join" }
-    membership == "join"
+    membership != "leave" && membership != "ban"
 }
 
 /// Feed each live timeline once in order, after decryption. Inspect phase only
 /// after the complete batch. elapsed is time since sync receipt; wall_ms is
 /// current Unix time and used only when the server omitted unsigned.age.
-priv fn Controller.sync(mut c: Controller, events: [matrix.types.TimelineEvent], now: u64, elapsed: u64, wall_ms: u64) -> Vec<Send> {
-    let out: Vec<Send> = []
+priv fn CallController.sync(mut c: CallController, events: [matrix.types.TimelineEvent], now: u64, elapsed: u64, wall_ms: u64) -> Vec<CallSend> {
+    let out: Vec<CallSend> = []
     if c.state == .Invalid { return out }
     for ev in events {
         if invalidates(c, ev) {
@@ -286,13 +299,112 @@ priv fn Controller.sync(mut c: Controller, events: [matrix.types.TimelineEvent],
     move out
 }
 
-priv fn pair(user: str, peer: str, encrypted: bool = false) -> Controller fails { NotFound } {
-    let roster: Vec<str> = [user.clone(), peer.clone()]
-    let .Some(c) = Controller.new("!r:hs", user, peer, encrypted, roster) else { fail NotFound {} }
+priv fn call_update(mut c: CallController) -> CallUpdate {
+    let id = c.call_id()
+    let update = CallUpdate {
+        target: CallTarget { room_id: c.room.clone(), peer_user_id: c.peer.clone(), call_id: id.clone() }
+        phase: c.phase(), polite: c.polite(), end_reason: c.end_reason()
+    }
+    if !c.consented || c.state == .Ended || c.state == .Invalid { return update }
+    if !c.description_sent && c.remote_sdp(id) is .Some(sdp) {
+        if c.outgoing { update.remote_answer_sdp = .Some(move sdp) }
+        else { update.remote_offer_sdp = .Some(move sdp) }
+        c.description_sent = true
+    }
+    if c.description_sent { update.remote_candidates = c.take_candidates(id) }
+    move update
+}
+
+priv fn call_command(mut c: CallController, action: CallAction, now: u64) -> Option<CallSend>
+    needs { std.sys.Random } fails { std.os.Errno } {
+    match action {
+        .Accept { target } | .Answer { target, .. } | .Reject { target } |
+        .Hangup { target, .. } | .LocalIce { target, .. } => {
+            if target.room_id != c.room || target.peer_user_id != c.peer || target.call_id != c.id { return .None }
+        }
+        _ => ()
+    }
+    match action {
+        .Watch { .. } => .None
+        .StopWatching => { c.invalidate(); .None }
+        .Dial { room_id, peer_user_id, local_offer_sdp } => {
+            if room_id != c.room || peer_user_id != c.peer { return .None }
+            c.dial(local_offer_sdp, now)?
+        }
+        .Accept { target } => { let _ = c.consent(target.call_id, now); .None }
+        .Answer { target, local_answer_sdp } => c.answer(target.call_id, local_answer_sdp, now)?
+        .Reject { target } => c.reject(target.call_id, now)?
+        .Hangup { target, reason } => c.hangup(target.call_id, reason)
+        .LocalIce { target, candidates, gathering_complete } => c.candidates(target.call_id, candidates, gathering_complete)
+    }
+}
+
+priv fn drive_call(mut st: WorkerState, sess: matrix.types.Session, action: Option<CallAction>,
+    sync: matrix.types.SyncResponse, received_ms: Option<u64>,
+    sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) needs { std.sys.Clock, http.Client, std.sys.Random, std.sys.Fs } {
+    if action is .Some(.Watch { room_id, peer_user_id, encrypted }) {
+        if st.call is .Some(old) && old.state != .Ended && old.state != .Idle { return }
+        st.call = CallController.new(room_id, sess.user_id, peer_user_id, encrypted)
+    }
+    let .Some(c) = std.mem.replace(mut st.call, .None) else { return }
+    let batch_valid = call_batch_valid(c, sync)
+    if received_ms.is_some() && batch_valid {
+        let relevant = false
+        for room in sync.joined_rooms {
+            if room.room_id == c.room { relevant = true }
+        }
+        if !relevant {
+            st.call = .Some(move c)
+            return
+        }
+    }
+    let sends: Vec<CallSend> = []
+    let previous = c.state
+    let previous_id = c.id.clone()
+    if action.is_none() && received_ms.is_none() && c.state != .Offering {
+        let _ = c.tick(call_now())
+    } else if action is .Some(.StopWatching) || !batch_valid ||
+        !call_authorized(st, sess, c) {
+        c.invalidate()
+    } else {
+        let now = call_now()
+        if received_ms is .Some(received) {
+            let elapsed = now - std.num.min(now, received)
+            let wall = std.num.max(0i64, std.sys.Clock.wall().ns / 1000000i64).to_u64()
+            for room in sync.joined_rooms {
+                if room.room_id == c.room { sends = c.sync(room.timeline_events, now, elapsed, wall) }
+            }
+        } else if c.tick(now) is .Some(timeout) {
+            sends.push(move timeout)
+        } else if action is .Some(command) {
+            match try call_command(mut c, command, now) {
+                .Ok(.Some(event)) => sends.push(move event)
+                .Ok(.None) => ()
+                .Err(_) => finish(mut c, "random_failed")
+            }
+        }
+        for outgoing in sends {
+            if outgoing.payload.event_type == "m.call.select_answer" && c.state != .Selected && c.reason != "rejected" { continue }
+            if !call_send(mut st, sess, c, outgoing) {
+                finish(mut c, "send_failed")
+                break
+            }
+            st.force_sync_now = true
+        }
+    }
+    if action.is_some() || previous_id != c.id || previous != c.state || (c.consented && !c.ice.is_empty()) {
+        emit_event(sink, wake, .CallUpdate { session_gen: st.active_session_gen, update: call_update(mut c) })
+    }
+    if c.state != .Invalid { st.call = .Some(move c) }
+}
+
+priv fn pair(user: str, peer: str, encrypted: bool = false) -> CallController fails { NotFound } {
+    let .Some(c) = CallController.new("!r:hs", user, peer, encrypted) else { fail NotFound {} }
     move c
 }
 
-priv fn wire(sender: str, sent: Option<Send>) -> matrix.types.TimelineEvent fails { NotFound } {
+priv fn wire(sender: str, sent: Option<CallSend>) -> matrix.types.TimelineEvent fails { NotFound } {
     let .Some(event) = sent else { fail NotFound {} }
     matrix.types.TimelineEvent {
         event_id: "fixture"
@@ -307,7 +419,7 @@ priv fn wire(sender: str, sent: Option<Send>) -> matrix.types.TimelineEvent fail
 
 priv fn fixture(id: str, party: str, signal: matrix.calls.Signal) -> matrix.types.TimelineEvent fails { NotFound } {
     let .Some(payload) = matrix.calls.encode(id, party, signal) else { fail NotFound {} }
-    wire("@a:hs", .Some(Send { room_id: "!r:hs", encrypted: false, payload: move payload }))?
+    wire("@a:hs", .Some(CallSend { room_id: "!r:hs", encrypted: false, payload: move payload }))?
 }
 
 priv fn offer(id: str) -> matrix.types.TimelineEvent fails { NotFound } {
@@ -327,12 +439,15 @@ test "two participants exchange ICE and select one answering device in an encryp
         assert a.candidates(id, items, false).is_none()
         assert b.sync([invite.clone(), ice], 10, 0, 0).is_empty()
         assert b.phase() == .Ringing && b.polite()
+        assert b.remote_sdp(id).is_none() && b.take_candidates(id).is_empty()
+        assert b.consent(id, 10)
         assert b.remote_sdp(id) == .Some("v=0\r\na=offer")
         assert b.take_candidates(id).len() == 2
         assert b.candidates(id, items, false).is_none()
         assert b.answer("stale", "v=0", 11)?.is_none()
         assert other.sync([invite], 11, 0, 0).is_empty()
         let answer = wire("@b:hs", b.answer(id, "v=0\r\na=answer", 12)?)?
+        assert other.consent(id, 12)
         let rival = wire("@b:hs", other.answer(id, "v=0\r\na=rival", 12)?)?
         let bad_ice = wire("@b:hs", other.candidates(id, items, false))?
         let end = wire("@b:hs", b.candidates(id, [], true))?
@@ -396,8 +511,7 @@ test "age, processing time, same-sync hangup and answered elsewhere suppress rin
 }
 
 test "only authorized room, peer, invitee, encryption, call and selected party can change state" {
-    let group: Vec<str> = ["@a:hs", "@b:hs", "@c:hs"]
-    assert Controller.new("!r:hs", "@b:hs", "@a:hs", false, group).is_none()
+    assert CallController.new("!r:hs", "@b:hs", "@b:hs", false).is_none()
     let b = pair("@b:hs", "@a:hs")?
     let encrypted = pair("@b:hs", "@a:hs", true)?
     let invite = offer("x")?
@@ -493,4 +607,20 @@ test "without unsigned age only a fresh origin timestamp permits ringing" {
     invite.origin_server_ts = 90000
     assert b.sync([invite], 3, 0, 100000).is_empty() && b.phase() == .Ringing
     assert b.tick(80003).is_none() && b.phase() == .Ended
+}
+
+test "wire lifetime cannot keep ringing indefinitely and selection has a watchdog" {
+    provide { std.sys.Random.Live } {
+        let b = pair("@b:hs", "@a:hs")?
+        let long = fixture("long", "a", .Invite { invitee: .None, lifetime: 9007199254740991, sdp: "v=0" })?
+        assert b.sync([long], 100, 0, 0).is_empty()
+        assert b.tick(90100).is_none() && b.phase() == .Ended
+        assert b.sync([offer("fresh")?], 90101, 0, 0).is_empty()
+        assert b.answer("fresh", "v=0", 90102)?.is_none()
+        assert b.consent("fresh", 90103)
+        assert b.answer("fresh", "v=0", 90104)?.is_some()
+        assert b.tick(105103).is_none() && b.phase() == .AwaitingSelection
+        assert b.tick(105104).is_none() && b.end_reason() == "selection_timeout"
+        assert b.remote_sdp("fresh").is_none()
+    }
 }
