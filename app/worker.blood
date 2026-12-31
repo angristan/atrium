@@ -16,6 +16,9 @@ priv linear struct WakerLaunch {
 
 /// Self-contained media fetch job executed by one of the parallel `atrium-media` threads.
 priv struct MediaDownloadJob {
+    priv lightbox_id: u64 = 0
+    priv refresh_serial: u64 = 0
+    priv retried: bool = false
     pub sess: matrix.types.Session
     pub allow_local_http: bool
     pub authenticated_media: bool = true
@@ -83,6 +86,7 @@ priv struct SyncDone {
 priv enum WorkerInput {
     Cmd(atrium.WorkerCmd)
     SyncDone(SyncDone)
+    RetryLightbox { session_gen: u64, refresh_serial: u64, cmd: atrium.WorkerCmd }
     RetryProfile { session_gen: u64, retry_at_ns: u64 }
 }
 
@@ -94,6 +98,7 @@ priv linear struct SyncWorkerLaunch {
 
 /// Linear launch bundle moved into the dedicated Matrix OS worker thread.
 priv linear struct WorkerLaunch {
+    urgent_sink: std.sync.Sink<MediaWork>
     login_gate: LoginGate
     cmd_ch: std.sync.Channel<WorkerInput>
     cmd_self_sink: std.sync.Sink<WorkerInput>
@@ -384,6 +389,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
 
     let login_gate = new_login_gate()
     let launch = WorkerLaunch {
+        urgent_sink: urgent_sink.share()
         login_gate: share_login_gate(login_gate)
         cmd_ch: move cmd_ch
         cmd_self_sink: cmd_sink.share()
@@ -397,7 +403,8 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         .Ok(t) => move t
         .Err(err) => {
             let _ = stop_writer(move writer)
-            let WorkerLaunch { login_gate: gate, cmd_ch: c, cmd_self_sink: cs, ev_sink: e, wake_tx: ws } = move err.arg
+            let WorkerLaunch { urgent_sink: urgent, login_gate: gate, cmd_ch: c, cmd_self_sink: cs, ev_sink: e, wake_tx: ws } = move err.arg
+            urgent.release()
             urgent_sink.close()
             urgent_sink.release()
             let _ = std.sys.Thread.join(move urgent_media_thread)
@@ -427,36 +434,6 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         urgent_media_thread: move urgent_media_thread
         waker_thread: move waker_thread
     }
-}
-
-/// Dispatches an interactive full-resolution Lightbox media download immediately to the dedicated
-/// `atrium-lightbox` thread, bypassing both `/sync` long-polling and queued avatar/emote jobs.
-pub fn MatrixWorker.fetch_lightbox_media(
-    w: MatrixWorker,
-    sess: matrix.types.Session,
-    allow_local_http: bool,
-    db_path: str,
-    move mxc_url: str,
-    width: u32,
-    height: u32,
-    move encrypted_file: Option<matrix.types.EncryptedFile>,
-    session_gen: u64 = 0u64,
-    authenticated_media: bool = true,
-) -> bool {
-    let job = MediaDownloadJob {
-        sess: sess.clone()
-        allow_local_http: allow_local_http
-        authenticated_media: authenticated_media
-        cache_dir: atrium.platform.media_cache_dir(db_path)
-        mxc_url: move mxc_url
-        is_thumbnail: false
-        width: width
-        height: height
-        encrypted_file: move encrypted_file
-        for_lightbox: true
-        session_gen: session_gen
-    }
-    w.urgent_media_sink.send(.Download(move job)).is_ok()
 }
 
 /// Enqueues a `WorkerCmd` for immediate execution on the background Matrix thread.
@@ -4122,14 +4099,14 @@ priv fn handle_single_input(
 } {
     match move item {
         .Cmd(cmd) => {
-            match move cmd {
-                .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only, crop_square } => {
-                    st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only, crop_square })
-                }
-                other => {
-                    dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move other)
-                }
+            if cmd is .DownloadMedia { .. } {
+                st.deferred_media.push(move cmd)
+            } else {
+                dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
             }
+        }
+        .RetryLightbox { session_gen, refresh_serial, cmd } => {
+            retry_lightbox(mut st, session_gen, refresh_serial, move cmd)
         }
         .RetryProfile { session_gen, retry_at_ns } => retry_profile(mut st, session_gen, retry_at_ns)
         .SyncDone(done) => {
@@ -4164,12 +4141,11 @@ priv fn drain_priority_inputs(
     for item in move drained {
         match move item {
             .Cmd(cmd) => {
-                match move cmd {
-                    .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only, crop_square } => {
-                        st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only, crop_square })
-                    }
-                    other => urgent.push(move other)
-                }
+                if cmd is .DownloadMedia { .. } { st.deferred_media.push(move cmd) }
+                else { urgent.push(move cmd) }
+            }
+            .RetryLightbox { session_gen, refresh_serial, cmd } => {
+                retry_lightbox(mut st, session_gen, refresh_serial, move cmd)
             }
             .RetryProfile { session_gen, retry_at_ns } => retry_profile(mut st, session_gen, retry_at_ns)
             .SyncDone(done) => {
@@ -4314,13 +4290,14 @@ pub fn cached_avatar_file_path(db_path: str, mxc_url: str) -> str needs { std.sy
 
 priv fn run_media_job_http(
     job: MediaDownloadJob,
+    reply_sink: std.sync.Sink<WorkerInput>,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Fs } {
     let mxc_url = job.mxc_url.clone()
     let sgen = job.session_gen
     let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
-        emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen })
+        emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen, lightbox_id: job.lightbox_id })
         return
     }
     let is_enc = job.encrypted_file is .Some(_)
@@ -4377,7 +4354,7 @@ priv fn run_media_job_http(
                     }
                     if move decoded_opt is .Some(asset) {
                         asset.for_lightbox = job.for_lightbox
-                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset, session_gen: sgen })
+                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset, session_gen: sgen, lightbox_id: job.lightbox_id })
                         return
                     }
                 }
@@ -4421,15 +4398,26 @@ priv fn run_media_job_http(
                             }
                         }
                         asset.for_lightbox = job.for_lightbox
-                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset, session_gen: sgen })
+                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset, session_gen: sgen, lightbox_id: job.lightbox_id })
                     } else {
-                        emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen })
+                        emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen, lightbox_id: job.lightbox_id })
                     }
                 }
-                .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen })
+                .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen, lightbox_id: job.lightbox_id })
             }
         }
-        .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen })
+        .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. })
+            if job.for_lightbox && !job.retried && job.sess.refresh_token.is_some() => {
+            let _ = reply_sink.send(.RetryLightbox {
+                session_gen: sgen, refresh_serial: job.refresh_serial,
+                cmd: .DownloadMedia {
+                    session_gen: sgen, lightbox_id: job.lightbox_id, retried: true, mxc_url,
+                    is_thumbnail: false, width: job.width, height: job.height,
+                    encrypted_file: job.encrypted_file.clone(), for_lightbox: true
+                }
+            })
+        }
+        .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen, lightbox_id: job.lightbox_id })
     }
 }
 
@@ -4495,7 +4483,7 @@ priv fn run_media_work_http(
 ) needs { http.Client, std.sys.Fs, std.sys.Clock } {
     match move work {
         .PruneCache(dir) => { let _ = prune_media_cache_dir(dir) }
-        .Download(job) => run_media_job_http(job, ev_sink, wake_tx)
+        .Download(job) => run_media_job_http(job, reply_sink, ev_sink, wake_tx)
         .Profile { session, session_gen, .. } => {
             let cfg = make_client_cfg(session, 8_000u64)
             match try matrix.api.get_profile(cfg, session.user_id) {
@@ -4567,6 +4555,7 @@ priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
 
 priv fn dispatch_deferred_media_to_pool(
     mut st: WorkerState,
+    urgent_sink: std.sync.Sink<MediaWork>,
     media_sinks: [std.sync.Sink<MediaWork>],
     bg_media_sinks: [std.sync.Sink<MediaWork>],
     mut media_rr: u64,
@@ -4596,8 +4585,11 @@ priv fn dispatch_deferred_media_to_pool(
     let n = media_sinks.len()
     let bg_n = bg_media_sinks.len()
     for cmd in move jobs {
-        if move cmd is .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only, crop_square } {
+        if move cmd is .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox,
+            cache_only, crop_square, session_gen, lightbox_id, retried } {
+            if for_lightbox && session_gen != st.active_session_gen { continue }
             let job = MediaDownloadJob {
+                lightbox_id, retried, refresh_serial: st.refresh_serial
                 sess: sess.clone()
                 allow_local_http: st.allow_local_http
                 authenticated_media: st.authenticated_media
@@ -4612,7 +4604,9 @@ priv fn dispatch_deferred_media_to_pool(
                 crop_square: crop_square
                 session_gen: st.active_session_gen
             }
-            if cache_only && bg_n > 0u64 {
+            if for_lightbox && !cache_only {
+                let _ = urgent_sink.send(.Download(move job))
+            } else if cache_only && bg_n > 0u64 {
                 let slot = bg_media_rr % bg_n
                 bg_media_rr += 1u64
                 let _ = bg_media_sinks[slot].send(.Download(move job))
@@ -4672,7 +4666,8 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
-    let WorkerLaunch { login_gate, cmd_ch, cmd_self_sink, ev_sink, wake_tx } = move launch
+    let WorkerLaunch { urgent_sink, login_gate, cmd_ch, cmd_self_sink, ev_sink, wake_tx } = move launch
+    defer urgent_sink.release()
     defer release_login_gate(move login_gate)
 
     // Spawn dedicated `/sync` long-poll thread so blocking `/sync` calls never stall
@@ -4745,6 +4740,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                 && st.session is .Some {
                 dispatch_deferred_media_to_pool(
                     mut st,
+                    urgent_sink,
                     media_sinks.view_of(),
                     bg_media_sinks.view_of(),
                     mut media_rr,
