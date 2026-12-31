@@ -11,7 +11,7 @@ priv struct PeerDevice {
 /// Linear launch bundle moved into the dedicated wake-pulse relay thread.
 priv linear struct WakerLaunch {
     wake_ch: std.sync.Channel<u8>
-    wake_fd: std.os.Fd
+    wake_fd: atrium.platform.WakeWriter
 }
 
 /// Self-contained media fetch job executed by one of the parallel `atrium-media` threads.
@@ -95,8 +95,7 @@ priv linear struct WorkerLaunch {
 
 /// Owned, non-blocking OS-thread Matrix worker handle.
 ///
-/// Communicates with the UI thread via MPMC channels and wakes `ui.Window.watch_fd`
-/// in <1ms over a non-blocking Unix socketpair so the UI sleeps at 0% CPU when idle.
+/// Communicates with the UI through channels. A platform wake interrupts the idle wait.
 /// Blocking `/sync` long-polling runs on its own dedicated `atrium-sync` thread so
 /// interactive sends, reactions, pagination, threads, and verification never stall.
 pub linear struct MatrixWorker {
@@ -104,7 +103,7 @@ pub linear struct MatrixWorker {
     priv urgent_media_sink: std.sync.Sink<MediaWork>
     priv ev_ch: std.sync.Channel<atrium.WorkerEvent>
     priv done_ch: std.sync.Channel<u8>
-    priv wake_rx: std.os.Fd
+    priv wake_rx: atrium.platform.WakeReader
     priv thread: std.sys.Thread<()>
     priv urgent_media_thread: std.sys.Thread<()>
     priv waker_thread: std.sys.Thread<()>
@@ -228,34 +227,21 @@ priv struct PersistedOlmState {
     pub olm_sessions: Vec<PersistedPeerOlmSessions> = []
 }
 
-/// Closes a non-blocking wake socket descriptor without propagating teardown errors.
-priv fn close_fd_quietly(move fd: std.os.Fd) needs { std.sys.Net } {
-    match try std.sys.Net.close(move fd) {
-        .Ok(_) => {}
-        .Err(_) => {}
-    }
-}
-
 priv fn waker_thread_main(move launch: WakerLaunch) needs { std.sys.Net } {
     let WakerLaunch { wake_ch, wake_fd } = move launch
     defer {
         wake_ch.release()
-        close_fd_quietly(move wake_fd)
+        wake_fd.close()
     }
     let drain_buf: Vec<u8> = []
-    let pulse = std.bytes.Bytes.with_capacity(1u64)
-    pulse.push_byte(1u8)
     while (try wake_ch.recv()) is .Ok(_) {
         drain_buf.clear()
         let _ = wake_ch.drain(mut drain_buf)
-        match try std.sys.Net.send_from(wake_fd, pulse, 0u64) {
-            .Ok(_) => {}
-            .Err(_) => {}
-        }
+        wake_fd.signal()
     }
 }
 
-/// Spawns the dedicated OS-thread Matrix worker, wake-relay thread, and non-blocking wake pipe.
+/// Spawns the Matrix worker, urgent media worker and wake relay.
 pub fn MatrixWorker.start() -> MatrixWorker needs {
     std.tasks.Tasks,
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock,
@@ -270,7 +256,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     let done_ch = std.sync.Channel.unbounded<u8>()
     let done_sink = done_ch.sink()
 
-    let pair_res = try std.sys.Unix.pair_nonblocking()
+    let pair_res = try atrium.platform.worker_wake()
     let (wake_rx, wake_fd) = match move pair_res {
         .Ok((rx, tx)) => (move rx, move tx)
         .Err(err) => {
@@ -298,8 +284,8 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
             done_ch.release()
             wake_sink.release()
             wc.release()
-            close_fd_quietly(move wf)
-            close_fd_quietly(move wake_rx)
+            wf.close()
+            wake_rx.close()
             cmd_sink.release()
             cmd_ch.release()
             ev_sink.release()
@@ -336,7 +322,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
             wake_sink.close()
             wake_sink.release()
             let _ = std.sys.Thread.join(move waker_thread)
-            close_fd_quietly(move wake_rx)
+            wake_rx.close()
             fail err.error
         }
     }
@@ -366,7 +352,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
             ws.close()
             ws.release()
             let _ = std.sys.Thread.join(move waker_thread)
-            close_fd_quietly(move wake_rx)
+            wake_rx.close()
             cmd_sink.release()
             ev_ch.release()
             fail err.error
@@ -427,21 +413,14 @@ pub fn MatrixWorker.drain_events(w: MatrixWorker) -> Vec<atrium.WorkerEvent> {
     out
 }
 
-/// Returns the non-blocking read descriptor to register with `ui.Window.watch_fd`.
+/// Returns a watchable descriptor, or -1 for hosts with bounded polling.
 pub fn MatrixWorker.wake_fd(w: MatrixWorker) -> i32 {
-    w.wake_rx.borrow().raw_fd()
+    w.wake_rx.fd()
 }
 
 /// Non-blockingly drains all pending wake bytes from `wake_rx` before re-arming `ui.FdWake`.
 pub fn MatrixWorker.drain_wake(w: MatrixWorker) needs { std.sys.Net } {
-    let scratch = std.bytes.Bytes.with_capacity(64u64)
-    loop {
-        scratch.clear()
-        match try std.sys.Net.recv_upto(w.wake_rx, mut scratch, 64u64) {
-            .Ok(n) => { if n == 0u64 { break } }
-            .Err(_) => break
-        }
-    }
+    w.wake_rx.drain()
 }
 
 /// Shuts down the background worker thread and releases channels/descriptors.
@@ -458,7 +437,7 @@ pub fn MatrixWorker.shutdown(
     cmd_sink.release()
     urgent_media_sink.close()
     urgent_media_sink.release()
-    close_fd_quietly(move wake_rx)
+    wake_rx.close()
     ev_ch.release()
 
     if max_wait_ms is .Some(limit_ms) {
