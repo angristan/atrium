@@ -1,0 +1,38 @@
+namespace atrium.worker
+
+// Disposable Synapse only: back up rotated sessions and recover a real event
+// from another login without using that device's existing local key store.
+priv fn synapse_backup(
+    st: WorkerState, sess: matrix.types.Session, tablet: matrix.types.Session, room: str, message: SynapseMessage,
+) needs { http.Client, std.sys.Random } fails { matrix.types.MatrixError } {
+    let .Some(machine) = st.crypto else { fail .Crypto { message: "Missing backup device" } }
+    let failure = matrix.types.MatrixError.Crypto { message: "Backup scenario failed" }
+    let random = std.sys.Random.bytes(32) catch { _ => fail failure }
+    synapse_check(random.len() == 32)?
+    let secret = [0u8; 32]
+    for i in 0..32 { secret[i] = random[i] }
+    let target = matrix.api.create_first_backup(sess, secret) catch { _ => fail failure }
+    synapse_check((try matrix.api.create_first_backup(tablet, secret)) is .Err(.AlreadyExists))?
+    let offset: u64 = 0
+    loop {
+        let page = matrix.api.prepare_backup(target, machine, offset, 1) catch { _ => fail failure }
+        let .Some(batch) = page else { break }
+        let status = matrix.api.upload_backup(sess, batch) catch { _ => fail failure }
+        offset = batch.next_offset()
+        synapse_check(status.count == offset)?
+        let retry = matrix.api.upload_backup(sess, batch) catch { _ => fail failure }
+        synapse_check(retry.count == status.count && retry.etag == status.etag)?
+    }
+    let latest = matrix.api.lookup_backup(tablet, secret) catch { _ => fail failure }
+    synapse_check(offset >= 2 && latest.status.count == offset && latest.id() == target.id())?
+    let version = matrix.types.url_encode_component(latest.id())
+    let (status, body) = matrix_get_json(tablet, "/_matrix/client/v3/room_keys/keys?version=${version}", 10_000, 524_288)?
+    let (keys, failed, _) = matrix.recovery.decrypt_backup_keys_response(secret, body)
+    synapse_check(status == 200 && failed == 0 && keys.len() == offset)?
+    let restored = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.create(tablet.user_id, tablet.device_id)?)
+    synapse_check(matrix.recovery.import_keys_into_crypto(mut restored, keys.view_of()) == offset)?
+    let wire = matrix.api.get_event(make_client_cfg(tablet), room, message.event_id)?
+    let .Some((sender, id, ct)) = parse_megolm_envelope(wire.raw_content) else { fail failure }
+    let (kind, content) = restored.decrypt_room_event(room, sender, id, ct)?
+    synapse_check(kind == "m.room.message" && content.contains(message.body))?
+}
