@@ -87,13 +87,14 @@ priv fn verify_backup_key(sess: matrix.types.Session, input: str, allowed: () ->
     }
     if !allowed() { fail .InvalidAccount }
     let cfg = make_client_cfg(sess, 10_000)
-    let encrypted = matrix.api.get_account_data(cfg, sess.user_id, "m.megolm_backup.v1") catch { _ => fail .WrongKey }
+    let encrypted = matrix.api.get_account_data(cfg, sess.user_id, "m.megolm_backup.v1") catch {
+        matrix.types.MatrixError.Http { status: 401, errcode, retry_after_ms, soft_logout, .. } =>
+            fail .Http { status: 401, retry_after_ms, soft_logout, unknown_token: errcode == "M_UNKNOWN_TOKEN" }
+        _ => fail .WrongKey
+    }
     if encrypted.len() > 8192 { fail .Malformed }
     if !allowed() { fail .InvalidAccount }
-    let (status, body) = matrix_get_json(sess, "/_matrix/client/v3/room_keys/version", 10_000, 524_288) catch { _ => fail .Transport }
-    if status != 200 { fail .WrongKey }
-    let public = try { std.json.Cursor.new(std.bytes.of_str(body)).field("auth_data")?.field("public_key")?.as_str()? }
-        catch { _ => fail .Malformed }
+    let public = matrix.api.backup_recipient(sess)?
     let data = Map.new<str, str>()
     data.insert("m.megolm_backup.v1", move encrypted)
     let secret = matrix.recovery.resolve_backup_private_key(input, public, data) catch { _ => fail .WrongKey }
@@ -222,14 +223,22 @@ priv fn finish_backup(g: LoginGate, mut st: WorkerState, move reply: BackupReply
         report_backup(mut st, status, events, wake)
         return
     }
-    // Only the sync actor rotates credentials. A rejected bearer says
-    // nothing about the backup version, even before sync sees the expiry.
-    if reply.result is .Failed(.Http { status: 401, .. }) && st.backup.sync.is_some() {
-        if !st.refreshed_since_sync && st.session is .Some(sess) && sess.refresh_token.is_some() {
-            st.refresh_required = true
+    // Only a Matrix rejection of this bearer ends capture. Sync owns rotation
+    // and expiry, including the first poll after a saved replacement.
+    if reply.result is .Failed(.Http { status: 401, unknown_token, .. }) {
+        if unknown_token {
+            interrupt_call(mut st, events, wake)
+            emit_event(events, wake, .CaptureInterrupted { session_gen: st.active_session_gen })
+            if !st.refreshed_since_sync && st.session is .Some(sess) && sess.refresh_token.is_some() {
+                st.refresh_required = true
+            }
         }
-        st.backup.due = std.sys.Clock.now() + 30_000_000_000
-        report_backup(mut st, .Paused, events, wake)
+        if st.backup.sync.is_some() {
+            st.backup.due = std.sys.Clock.now() + 30_000_000_000
+            report_backup(mut st, .Paused, events, wake)
+        } else {
+            report_backup(mut st, .Rejected, events, wake)
+        }
         return
     }
     let .Some(a) = st.account else { return }
