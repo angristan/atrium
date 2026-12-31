@@ -1078,6 +1078,57 @@ priv fn space_pill_target_y(s: AppState) -> f32 {
     56.0
 }
 
+pub fn AppState.reaction_room_available(s: AppState, room_id: str) -> bool {
+    if room_id != s.active_room_id && !(s.main_pane is .AllThreads) { return false }
+    let .Some(room) = s.store.rooms.get_view_str(room_id) else { return false }
+    room.membership == "join" && room.kind != .Space && !room.upgraded()
+        && !s.leaving_rooms.contains_str(room_id) && !s.awaiting_room_state.contains_str(room_id)
+}
+
+// The rendered card or open picker can outlive a redaction, ignore change or local echo.
+priv fn reaction_target_available(s: AppState, room_id: str, event_id: str) -> bool {
+    if !s.reaction_room_available(room_id) || event_id.is_empty() || event_id.starts_with("~local:") { return false }
+    let .Some(events) = s.store.timelines.get_view_str(room_id) else { return false }
+    let found = false
+    for ev in events {
+        if ev.event_type == "m.room.redaction" && ev.redacts == event_id { return false }
+        if ev.event_id == event_id {
+            found = ev.room_id == room_id && !ev.is_local_echo && !ev.send_failed
+                && ev.msgtype != .Redacted && !s.store.is_user_ignored(ev.sender)
+        }
+    }
+    found
+}
+
+priv fn picker_return_focus(s: AppState) -> FocusTarget {
+    if s.picker_target is .ThreadComposer { return .ThreadComposer }
+    if s.picker_target is .Reaction { .. } {
+        if s.main_pane is .AllThreads { return .None }
+        if s.drawer_tab is .Thread && !s.active_thread_root_id.is_empty() { return .ThreadComposer }
+    }
+    .Composer
+}
+
+priv fn close_picker(mut s: AppState, now: u64) {
+    let focus = picker_return_focus(s)
+    s.picker_open = false
+    s.picker_query = ""
+    s.picker_target = .Composer
+    s.picker_anchor = .None
+    s.picker_selected_ix = 0u64
+    s.pending_focus = focus
+    atrium.theme.trigger_picker(mut s, false, now)
+}
+
+priv fn accept_picker_choice(mut s: AppState, target: PickerTarget, now: u64) -> bool {
+    if !s.picker_open || target != s.picker_target { return false }
+    close_picker(mut s, now)
+    if target is .Reaction { room_id, event_id } {
+        return reaction_target_available(s, room_id, event_id)
+    }
+    !s.room_upgraded()
+}
+
 /// Finds the current user's active (non-redacted) `m.reaction` event ID for `(room_id, target_event_id, key)`
 /// across the full raw room timeline, including main-timeline messages, thread roots, and thread replies.
 /// Prefers a confirmed server event ID over a pending local echo.
@@ -1120,9 +1171,13 @@ priv fn find_my_reaction_event_id(
 /// A server-side relation must never point to a synthetic event, including
 /// a stale menu action that arrives after its local echo was reconciled.
 priv fn is_pending_target(s: AppState, event_id: str) -> bool {
-    if event_id.is_empty() || s.active_room_id.is_empty() || event_id.starts_with("~local:") { return true }
-    if s.store.find_event_index(s.active_room_id, event_id) is .Some(i)
-        && s.store.timelines.get_view_str(s.active_room_id) is .Some(events) && i < events.len() {
+    is_pending_in(s, s.active_room_id, event_id)
+}
+
+priv fn is_pending_in(s: AppState, room_id: str, event_id: str) -> bool {
+    if event_id.is_empty() || room_id.is_empty() || event_id.starts_with("~local:") { return true }
+    if s.store.find_event_index(room_id, event_id) is .Some(i)
+        && s.store.timelines.get_view_str(room_id) is .Some(events) && i < events.len() {
         return events[i].is_local_echo
     }
     false
@@ -1317,7 +1372,7 @@ priv fn request_custom_emote_mxc(mut s: AppState, e: matrix.types.CustomEmote) {
 /// Queues ALL custom emotes/stickers currently rendered by the open Emoji Picker (top-to-bottom),
 /// avoiding arbitrary 120-item cutoffs that left lower tiles stuck on placeholders.
 fn queue_picker_media_downloads(mut s: AppState) {
-    if s.demo_mode || s.session is .None || !s.picker_open || s.active_room_id.is_empty() { return }
+    if s.demo_mode || s.session is .None || !s.picker_open || s.picker_room_id().is_empty() { return }
     s.refresh_picker_cache()
     let eff_tab = effective_picker_tab(s)
     let has_q = !s.picker_query.trim().is_empty()
@@ -1350,12 +1405,12 @@ fn queue_picker_media_downloads(mut s: AppState) {
             } else {
                 // Queue the entire active pack AND pack-rail preview thumbnails with no 120-tile cutoff.
                 let (_, _, active_items) = collect_picker_single_pack(
-                    s.store.emotes, s.active_room_id, s.picker_selected_pack_id,
+                    s.store.emotes, s.picker_room_id(), s.picker_selected_pack_id,
                 )
                 for e in active_items {
                     request_custom_emote_mxc(mut s, e)
                 }
-                let catalog = collect_picker_pack_catalog(s.store.emotes, s.active_room_id)
+                let catalog = collect_picker_pack_catalog(s.store.emotes, s.picker_room_id())
                 for pm in catalog {
                     if !pm.preview_mxc.is_empty() {
                         request_mxc_if_unseen(mut s, pm.preview_mxc, true, 64u32, 64u32)
@@ -1736,8 +1791,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     if (msg is .Composer { .. } | .ThreadComposer { .. } | .SetDraft(_) | .SetThreadDraft(_)
         | .ChooseMention { .. } | .ToggleReplyPing { .. } | .SelectAutocomplete(_) | .AutocompleteConfirm
         | .StartReply { .. } | .StartEdit { .. } | .EditLastOwnMessage | .StartThreadReplyTo { .. }
-        | .PickUnicodeEmoji(_) | .PickCustomEmote(_) | .InsertComposerEmote(_)
-        | .OpenReactionPicker(_) | .ToggleEmojiPicker | .OpenThreadEmojiPicker | .ToggleStudioSticker(_)
+        | .InsertComposerEmote(_)
+        | .ToggleEmojiPicker | .OpenThreadEmojiPicker | .ToggleStudioSticker(_)
         | .RequestDeleteMessage { .. } | .TogglePinMessage { .. }) && s.room_upgraded() {
         return move cmds
     }
@@ -2242,65 +2297,62 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.pending_focus = .Composer
             }
         }
-        .ToggleReaction { event_id, key } => {
-            if send_blocked(mut s, now) { return move cmds }
-            if is_pending_target(s, event_id) { return move cmds }
-            if !s.active_room_id.is_empty() {
-                let existing_id = find_my_reaction_event_id(s.store, s.active_room_id, event_id, key)
-                if !existing_id.is_empty() && is_pending_target(s, existing_id) { return move cmds }
-                let txn_id = s.alloc_txn_id()
-                let rid = s.active_room_id.clone()
-                if !s.demo_mode {
-                    s.pending_worker_cmds.push(.ToggleReaction {
-                        room_id: rid.clone()
-                        txn_id: txn_id.clone()
-                        event_id: event_id.clone()
-                        key: key.clone()
-                        remove_event_id: existing_id.clone()
-                    })
+        .ToggleReaction { room_id, event_id, key } => {
+            if key.is_empty() || !reaction_target_available(s, room_id, event_id) { return move cmds }
+            let existing_id = find_my_reaction_event_id(s.store, room_id, event_id, key)
+            if !existing_id.is_empty() && is_pending_in(s, room_id, existing_id) { return move cmds }
+            let txn_id = s.alloc_txn_id()
+            let rid = move room_id
+            if !s.demo_mode {
+                s.pending_worker_cmds.push(.ToggleReaction {
+                    room_id: rid.clone()
+                    txn_id: txn_id.clone()
+                    event_id: event_id.clone()
+                    key: key.clone()
+                    remove_event_id: existing_id.clone()
+                })
+            }
+            if !existing_id.is_empty() {
+                let red = matrix.types.TimelineEvent {
+                    event_id: echo_id(s, "unreact", txn_id)
+                    room_id: rid.clone()
+                    sender: s.store.me_user_id.clone()
+                    event_type: "m.room.redaction"
+                    origin_server_ts: ts_ms
+                    txn_id: move txn_id
+                    redacts: move existing_id
+                    is_local_echo: !s.demo_mode
                 }
-                if !existing_id.is_empty() {
-                    let red = matrix.types.TimelineEvent {
-                        event_id: echo_id(s, "unreact", txn_id)
-                        room_id: rid.clone()
-                        sender: s.store.me_user_id.clone()
-                        event_type: "m.room.redaction"
-                        origin_server_ts: ts_ms
-                        txn_id: move txn_id
-                        redacts: move existing_id
-                        is_local_echo: !s.demo_mode
-                    }
-                    append_local_event(mut s, rid, move red)
-                } else {
-                    record_emoji_usage(mut s, key)
-                    let react_ev = matrix.types.TimelineEvent {
-                        event_id: echo_id(s, "react", txn_id)
-                        room_id: rid.clone()
-                        sender: s.store.me_user_id.clone()
-                        event_type: "m.reaction"
-                        origin_server_ts: ts_ms
-                        txn_id: move txn_id
-                        relation: matrix.types.EventRelation { kind: .Annotation, event_id: event_id.clone(), key: key.clone() }
-                        is_local_echo: !s.demo_mode
-                    }
-                    append_local_event(mut s, rid.clone(), move react_ev)
-                    atrium.theme.trigger_reaction_pop(mut s, "${event_id}|${key}", now)
-                    // Keep the reacted message's new reaction bar visible when reacting at the bottom
-                    // of a thread or main timeline instead of letting it clip below the composer.
-                    if (s.drawer_tab is .Thread) && !s.active_thread_root_id.is_empty() {
-                        let th_msgs = s.store.thread_timeline(rid, s.active_thread_root_id)
-                        let n_th = th_msgs.len()
-                        if n_th > 0u64 {
-                            let is_near_bottom = th_msgs[n_th - 1u64].event.event_id == event_id
-                                || (n_th >= 2u64 && th_msgs[n_th - 2u64].event.event_id == event_id)
-                            if is_near_bottom {
-                                s.pending_thread_scroll_bottom = true
-                            }
+                append_local_event(mut s, rid, move red)
+            } else {
+                record_emoji_usage(mut s, key)
+                let react_ev = matrix.types.TimelineEvent {
+                    event_id: echo_id(s, "react", txn_id)
+                    room_id: rid.clone()
+                    sender: s.store.me_user_id.clone()
+                    event_type: "m.reaction"
+                    origin_server_ts: ts_ms
+                    txn_id: move txn_id
+                    relation: matrix.types.EventRelation { kind: .Annotation, event_id: event_id.clone(), key: key.clone() }
+                    is_local_echo: !s.demo_mode
+                }
+                append_local_event(mut s, rid.clone(), move react_ev)
+                atrium.theme.trigger_reaction_pop(mut s, "${event_id}|${key}", now)
+                // Keep the reacted message's new reaction bar visible when reacting at the bottom
+                // of a thread or main timeline instead of letting it clip below the composer.
+                if (s.main_pane is .Room) && following_thread(s) {
+                    let th_msgs = s.store.thread_timeline(rid, s.active_thread_root_id)
+                    let n_th = th_msgs.len()
+                    if n_th > 0u64 {
+                        let is_near_bottom = th_msgs[n_th - 1u64].event.event_id == event_id
+                            || (n_th >= 2u64 && th_msgs[n_th - 2u64].event.event_id == event_id)
+                        if is_near_bottom {
+                            s.pending_thread_scroll_bottom = true
                         }
                     }
-                    if s.timeline_stick_bottom {
-                        s.scroll_intent = .SnapToBottom
-                    }
+                }
+                if (s.main_pane is .Room) && s.timeline_stick_bottom {
+                    s.scroll_intent = .SnapToBottom
                 }
             }
         }
@@ -2673,9 +2725,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
             atrium.theme.trigger_picker(mut s, s.picker_open, now)
         }
-        .OpenReactionPicker(event_id) => {
-            if is_pending_target(s, event_id) { return move cmds }
-            s.picker_target = .Reaction { event_id }
+        .OpenReactionPicker { room_id, event_id } => {
+            if !reaction_target_available(s, room_id, event_id) { return move cmds }
+            s.picker_target = .Reaction { room_id, event_id }
             s.picker_open = true
             s.picker_anchor = .None
             s.picker_query = ""
@@ -2685,14 +2737,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             atrium.theme.trigger_picker(mut s, true, now)
         }
         .CloseEmojiPicker => {
-            let was_thread = s.picker_target is .ThreadComposer
-            s.picker_open = false
-            s.picker_query = ""
-            s.picker_target = .Composer
-            s.picker_anchor = .None
-            s.picker_selected_ix = 0u64
-            s.pending_focus = if was_thread { .ThreadComposer } else { .Composer }
-            atrium.theme.trigger_picker(mut s, false, now)
+            close_picker(mut s, now)
         }
         .SetPickerTab(tab) => {
             s.picker_tab = tab
@@ -2731,13 +2776,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             queue_unseen_media_downloads(mut s)
             atrium.theme.trigger_drawer(mut s, true, now)
         }
-        .PickUnicodeEmoji(emoji) => {
-            let target = std.mem.replace(mut s.picker_target, .Composer)
-            s.picker_open = false
-            s.picker_query = ""
-            s.picker_selected_ix = 0u64
-            s.pending_focus = .Composer
-            atrium.theme.trigger_picker(mut s, false, now)
+        .PickUnicodeEmoji { target, emoji } => {
+            if !accept_picker_choice(mut s, target, now) { return move cmds }
             match move target {
                 .Composer => {
                     record_emoji_usage(mut s, emoji)
@@ -2748,22 +2788,16 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     record_emoji_usage(mut s, emoji)
                     s.thread_draft.push(emoji)
                     save_active_thread_draft(mut s)
-                    s.pending_focus = .ThreadComposer
                 }
-                .Reaction { event_id } => {
-                    return handle_msg(mut s, .ToggleReaction { event_id, key: move emoji }, move cmds)
+                .Reaction { room_id, event_id } => {
+                    return handle_msg(mut s, .ToggleReaction { room_id, event_id, key: move emoji }, move cmds)
                 }
             }
         }
-        .PickCustomEmote(emote) => {
+        .PickCustomEmote { target, emote } => {
+            if !accept_picker_choice(mut s, target, now) { return move cmds }
             s.store.emotes.record_recent(emote.shortcode)
             bump_store_rev(mut s)
-            let target = std.mem.replace(mut s.picker_target, .Composer)
-            s.picker_open = false
-            s.picker_query = ""
-            s.picker_selected_ix = 0u64
-            s.pending_focus = .Composer
-            atrium.theme.trigger_picker(mut s, false, now)
             match move target {
                 .Composer => {
                     if !emote.url.is_empty() { record_emoji_usage(mut s, emote.url) }
@@ -2776,10 +2810,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     if !s.thread_draft.is_empty() && !s.thread_draft.ends_with(" ") { s.thread_draft.push(" ") }
                     s.thread_draft.push(":${emote.shortcode}: ")
                     save_active_thread_draft(mut s)
-                    s.pending_focus = .ThreadComposer
                 }
-                .Reaction { event_id } => {
-                    return handle_msg(mut s, .ToggleReaction { event_id, key: emote.url }, move cmds)
+                .Reaction { room_id, event_id } => {
+                    return handle_msg(mut s, .ToggleReaction { room_id, event_id, key: emote.url }, move cmds)
                 }
             }
         }
