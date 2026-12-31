@@ -39,6 +39,7 @@ assert blood.version == "0.0.28";
   (
     final: prev: {
       passthru = prev.passthru // {
+        flatpak = pkgs.callPackage ./nix/flatpak.nix { atrium = final.finalPackage; };
         tests.graphics = pkgs.callPackage ./nix/graphics.nix { atrium = final.finalPackage; };
       };
     }
