@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import runpy
+import select
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,9 @@ def desktop(conn, proc, directory):
             check(args[6]["desktop-entry"] == ("s", "atrium"), "desktop entry")
             conn.send(new_method_return(call, "u", (123,)))
             notifications += 1
+        elif interface == NOTIFY and name == "CloseNotification":
+            check(args == (123,), "shutdown dismissal")
+            conn.send(new_method_return(call))
         elif interface == "org.freedesktop.DBus.Properties":
             if name == "Get":
                 conn.send(new_method_return(call, "v", (("u", 4),)))
@@ -100,6 +104,117 @@ def desktop(conn, proc, directory):
           f"incomplete service exchange ({count} requests, {notifications} alerts)")
 
 
+def alerts(client, env, directory):
+    address = env["DBUS_SESSION_BUS_ADDRESS"]
+    path = DBusAddress("/org/freedesktop/Notifications", interface=NOTIFY)
+    with BUS["daemon"]([client, "alerts"], cwd=directory, env=env, stdin=subprocess.PIPE,
+                       stdout=subprocess.PIPE) as proc:
+        def reply():
+            check(select.select([proc.stdout], [], [], 1)[0], "UI blocked by D-Bus")
+            return proc.stdout.readline().strip().decode()
+
+        def command(text):
+            proc.stdin.write(text.encode())
+            proc.stdin.flush()
+            if text == "quit":
+                check(proc.wait(timeout=1) == 0, "shutdown blocked")
+            else:
+                return reply()
+
+        def method(conn, name):
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                call = conn.receive(timeout=2)
+                if call.header.message_type == MessageType.method_call:
+                    check(call.header.fields[HeaderFields.member] == name, f"expected {name}")
+                    return call
+            raise RuntimeError(f"Missing {name}")
+
+        def accept(conn, call, number):
+            conn.send(new_method_return(call, "u", (number,)))
+
+        def close(conn, number):
+            call = method(conn, "CloseNotification")
+            check(call.body == (number,), "dismissed wrong notification")
+            conn.send(new_method_return(call))
+
+        def signal(conn, number, action="default"):
+            conn.send(new_signal(path, "ActionInvoked", "us", (number, action)))
+
+        def owner(conn):
+            check(conn.send_and_get_reply(message_bus.RequestName(NOTIFY), timeout=2).body == (1,),
+                  "could not claim private notification service")
+            # Let the private client's name watcher observe the new owner.
+            time.sleep(0.1)
+
+        fd = int(reply())
+        check(fd >= 0, "missing eventfd")
+
+        def wake_count():
+            info = Path(f"/proc/{proc.pid}/fdinfo/{fd}").read_text()
+            return int(next(line.split()[1] for line in info.splitlines() if line.startswith("eventfd-count:")), 16)
+
+        check(command("absent") == "ok", "missing daemon")
+        time.sleep(0.1)
+        with open_dbus_connection(address) as conn, open_dbus_connection(address) as stranger:
+            owner(conn)
+            command("silent")
+            first = method(conn, "Notify")
+            check(first.body[1] == 0 and first.body[4] == "Robin: silent", "first alert")
+            check(first.body[5] == ["default", "Open"], "default action")
+            check(first.body[6].get("suppress-sound") == ("b", True), "silent hint")
+            check("local-1" not in repr(first.body), "local identifier escaped")
+            # No reply until another UI action has completed.
+            check(command("sound") == "ok", "replacement blocked on daemon")
+            accept(conn, first, 123)
+            second = method(conn, "Notify")
+            check(second.body[1] == 123 and second.body[4] == "Robin: sound", "replacement")
+            check("suppress-sound" not in second.body[6] and "sound-name" in second.body[6], "sound hint")
+            accept(conn, second, 123)
+            signal(stranger, 123)
+            signal(conn, 123, "unexpected")
+            signal(conn, 0)
+            signal(conn, 999)
+            time.sleep(0.05)
+            check(command("poll") == "none", "foreign action accepted")
+            signal(conn, 123)
+            close(conn, 123)
+            check(wake_count() > 0, "click did not wake the window")
+            check(command("poll") == "local-1" and command("poll") == "none", "click once")
+            check(wake_count() == 0, "click wake remained readable")
+            command("read")
+            pending = method(conn, "Notify")
+            command("dismiss")
+            accept(conn, pending, 17)
+            close(conn, 17)
+            command("old")
+            accept(conn, method(conn, "Notify"), 19)
+            conn.send(new_signal(path, "NotificationClosed", "uu", (19, 2)))
+            signal(conn, 19)
+            time.sleep(0.05)
+            command("old-owner")
+            old = method(conn, "Notify")
+            check(old.body[1] == 0, "closed ID retained")
+            accept(conn, old, 42)
+        with open_dbus_connection(address) as conn:
+            owner(conn)
+            signal(conn, 42)
+            command("other")
+            fresh = method(conn, "Notify")
+            check(fresh.body[1] == 0, "reused ID across daemons")
+            accept(conn, fresh, 42)
+            command("reset")
+            close(conn, 42)
+            signal(conn, 42)
+            check(command("poll") == "none", "stale session or daemon action")
+            command("reject")
+            rejected = method(conn, "Notify")
+            conn.send(new_error(rejected, "org.freedesktop.DBus.Error.Failed"))
+            command("no-reply")
+            method(conn, "Notify")
+            command("quit")
+
+
 def clipboard(client):
     with BUS["daemon"](["xclip", "-selection", "clipboard", "-target", "image/png",
                         "-quiet", "-in", "image.png"]) as owner:
@@ -128,9 +243,10 @@ def main():
                     check(result.body == (1,), "could not claim private service")
                 with BUS["daemon"]([client], cwd=directory, env=env) as proc:
                     desktop(conn, proc, directory)
+            alerts(client, env, directory)
             subprocess.run(["xvfb-run", "-a", sys.executable, "-PB", __file__, "--clipboard", client],
                            cwd=directory, env=env, check=True, timeout=15)
-    print("Portal: file filters, paths, cancellation, save, reveal and browser; alerts; X11 PNG paste")
+    print("Portal: file filters, paths, cancellation, save, reveal and browser; async alerts, sound, replacement, clicks, restart, shutdown; X11 PNG paste")
 
 
 if __name__ == "__main__":

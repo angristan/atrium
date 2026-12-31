@@ -147,27 +147,280 @@ int32_t atrium_linux_open(uint32_t reveal, const uint8_t *value, uint64_t len) {
 #endif
 }
 
-int32_t atrium_linux_notify(const uint8_t *title, uint64_t title_len,
-                            const uint8_t *body, uint64_t body_len) {
+// Alert state belongs to a private GLib thread. Only immutable commands and
+// click identifiers cross threads. No portal context or UI callbacks run here.
 #ifdef HAVE_DESKTOP
-    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
-    if (!bus) return UNSUPPORTED;
-    g_autofree char *heading = title_len ? g_strndup((const char *)title, title_len) : g_strdup("Atrium");
-    g_autofree char *plain = body_len ? g_markup_escape_text((const char *)body, body_len) : g_strdup("");
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#define NOTIFICATIONS "org.freedesktop.Notifications"
+#define NOTIFY_PATH "/org/freedesktop/Notifications"
+enum { MAX_ALERTS = 128, MAX_IDENTIFIER = 255 };
+
+typedef struct {
+    char *key, *title, *body;
+    gboolean audible;
+} AlertCommand;
+
+typedef struct {
+    char *key;
+    guint id, epoch;
+    gboolean pending, retired;
+    AlertCommand *next;
+} Alert;
+
+static struct {
+    GMainContext *context;
+    GMainLoop *loop;
+    GThread *thread;
+    GAsyncQueue *clicks;
+    int fd;
+    gint queued;
+    // Worker only below this line.
+    GDBusConnection *bus;
+    GCancellable *cancel;
+    char *owner;
+    GList *items;
+    guint subscription, epoch, pending;
+    gboolean resolved, stopping;
+} alerts = { .fd = -1 };
+
+static void free_command(AlertCommand *cmd) {
+    if (!cmd) return;
+    g_free(cmd->key);
+    g_free(cmd->title);
+    g_free(cmd->body);
+    g_free(cmd);
+}
+
+static void close_alert(guint id) {
+    if (!id || !alerts.owner) return;
+    g_dbus_connection_call(alerts.bus, alerts.owner, NOTIFY_PATH, NOTIFICATIONS,
+        "CloseNotification", g_variant_new("(u)", id), NULL,
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, 2000, NULL, NULL, NULL);
+}
+
+static void retire_alert(Alert *a, gboolean dismiss) {
+    if (!a->retired) alerts.items = g_list_remove(alerts.items, a);
+    if (dismiss) close_alert(a->id);
+    g_clear_pointer(&a->next, free_command);
+    a->retired = TRUE;
+    if (!a->pending) {
+        g_free(a->key);
+        g_free(a);
+    }
+}
+
+static void clear_alerts(gboolean dismiss) {
+    while (alerts.items) retire_alert(alerts.items->data, dismiss);
+    char *key;
+    while ((key = g_async_queue_try_pop(alerts.clicks))) g_free(key);
+}
+
+static Alert *find_alert(guint id, const char *key) {
+    for (GList *p = alerts.items; p; p = p->next) {
+        Alert *a = p->data;
+        if ((id && a->id == id) || (key && *key && !strcmp(a->key, key))) return a;
+    }
+    return NULL;
+}
+
+static void send_alert(Alert *a);
+
+static void notify_done(GObject *source, GAsyncResult *result, gpointer data) {
+    Alert *a = data;
+    g_autoptr(GVariant) reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, NULL);
+    guint id = 0;
+    if (reply) g_variant_get(reply, "(u)", &id);
+    a->pending = FALSE;
+    alerts.pending--;
+    if (a->retired) {
+        // A read/signout can overtake Notify. Never close an ID on a new daemon.
+        if (a->epoch == alerts.epoch && id && !find_alert(id, NULL)) close_alert(id);
+        retire_alert(a, FALSE);
+    } else {
+        Alert *other = find_alert(id, NULL);
+        if (other && other != a) retire_alert(other, FALSE);
+        if (id) a->id = id;
+        if (a->next) send_alert(a);
+        else if (!a->id) retire_alert(a, FALSE);
+    }
+    if (alerts.stopping && !alerts.pending) g_main_loop_quit(alerts.loop);
+}
+
+static void send_alert(Alert *a) {
+    if (!alerts.owner || a->pending || !a->next) return;
+    AlertCommand *cmd = g_steal_pointer(&a->next);
     GVariantBuilder hints;
     g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
     g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string("atrium"));
     g_variant_builder_add(&hints, "{sv}", "category", g_variant_new_string("im.received"));
-    // The local bus may release its last reference right after this call.
-    // Flush the write before dropping it; don't wait for the daemon to reply.
-    g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-                           "org.freedesktop.Notifications", "Notify",
-                           g_variant_new("(susssasa{sv}i)", "Atrium", 0u, "atrium", heading, plain,
-                                         NULL, &hints, -1),
-                           G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, NULL, NULL);
-    return g_dbus_connection_flush_sync(bus, NULL, NULL) ? OK : FAILED;
+    if (cmd->audible)
+        g_variant_builder_add(&hints, "{sv}", "sound-name", g_variant_new_string("message-new-instant"));
+    else
+        g_variant_builder_add(&hints, "{sv}", "suppress-sound", g_variant_new_boolean(TRUE));
+    const char *actions[] = { *a->key ? "default" : NULL, "Open", NULL };
+    a->pending = TRUE;
+    a->epoch = alerts.epoch;
+    alerts.pending++;
+    g_dbus_connection_call(alerts.bus, alerts.owner, NOTIFY_PATH, NOTIFICATIONS, "Notify",
+        g_variant_new("(susss^asa{sv}i)", "Atrium", a->id, "atrium", cmd->title, cmd->body,
+                      actions, &hints, -1),
+        G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000, alerts.cancel, notify_done, a);
+    free_command(cmd);
+}
+
+static void alert_signal(GDBusConnection *bus, const char *sender, const char *path,
+                         const char *interface, const char *name, GVariant *args, gpointer data) {
+    (void)bus; (void)path; (void)interface; (void)data;
+    if (g_strcmp0(sender, alerts.owner)) return;
+    guint id;
+    if (!strcmp(name, "NotificationClosed") && g_variant_is_of_type(args, G_VARIANT_TYPE("(uu)"))) {
+        g_variant_get_child(args, 0, "u", &id);
+        Alert *a = find_alert(id, NULL);
+        if (a) retire_alert(a, FALSE);
+    } else if (!strcmp(name, "ActionInvoked") && g_variant_is_of_type(args, G_VARIANT_TYPE("(us)"))) {
+        const char *action;
+        g_variant_get(args, "(u&s)", &id, &action);
+        Alert *a = find_alert(id, NULL);
+        if (!a || !*a->key || strcmp(action, "default")) return;
+        if (g_async_queue_length(alerts.clicks) < MAX_ALERTS) {
+            g_async_queue_push(alerts.clicks, g_strdup(a->key));
+            eventfd_write(alerts.fd, 1);
+        }
+        retire_alert(a, TRUE);
+    }
+}
+
+static void alert_appeared(GDBusConnection *bus, const char *name, const char *owner, gpointer data) {
+    (void)name; (void)data;
+    alerts.resolved = TRUE;
+    alerts.bus = g_object_ref(bus);
+    alerts.owner = g_strdup(owner);
+    alerts.subscription = g_dbus_connection_signal_subscribe(bus, owner, NOTIFICATIONS, NULL,
+        NOTIFY_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE, alert_signal, NULL, NULL);
+    for (GList *p = alerts.items; p; p = p->next) send_alert(p->data);
+}
+
+static void alert_vanished(GDBusConnection *bus, const char *name, gpointer data) {
+    (void)bus; (void)name; (void)data;
+    alerts.resolved = TRUE;
+    alerts.epoch++;
+    if (alerts.subscription) g_dbus_connection_signal_unsubscribe(alerts.bus, alerts.subscription);
+    alerts.subscription = 0;
+    g_clear_pointer(&alerts.owner, g_free);
+    g_clear_object(&alerts.bus);
+    clear_alerts(FALSE);
+}
+
+static gpointer alert_thread(gpointer unused) {
+    (void)unused;
+    g_main_context_push_thread_default(alerts.context);
+    alerts.cancel = g_cancellable_new();
+    guint watch = g_bus_watch_name(G_BUS_TYPE_SESSION, NOTIFICATIONS, G_BUS_NAME_WATCHER_FLAGS_NONE,
+                                   alert_appeared, alert_vanished, NULL, NULL);
+    g_main_loop_run(alerts.loop);
+    g_bus_unwatch_name(watch);
+    alert_vanished(NULL, NULL, NULL);
+    g_clear_object(&alerts.cancel);
+    g_main_context_pop_thread_default(alerts.context);
+    return NULL;
+}
+
+static gboolean alert_command(gpointer data) {
+    AlertCommand *cmd = data;
+    g_atomic_int_add(&alerts.queued, -1);
+    Alert *a = find_alert(0, cmd->key);
+    if (!cmd->title) {
+        if (!*cmd->key) clear_alerts(TRUE);
+        else if (a) retire_alert(a, TRUE);
+    } else if ((!alerts.resolved || alerts.owner) && (a || alerts.pending < MAX_ALERTS)) {
+        if (!a) {
+            if (g_list_length(alerts.items) >= MAX_ALERTS) retire_alert(alerts.items->data, TRUE);
+            a = g_new0(Alert, 1);
+            a->key = g_strdup(cmd->key);
+            alerts.items = g_list_append(alerts.items, a);
+        }
+        free_command(a->next);
+        a->next = cmd;
+        send_alert(a);
+        return G_SOURCE_REMOVE;
+    }
+    free_command(cmd);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean stop_alerts(gpointer unused) {
+    (void)unused;
+    alerts.stopping = TRUE;
+    clear_alerts(TRUE);
+    g_cancellable_cancel(alerts.cancel);
+    if (!alerts.pending) g_main_loop_quit(alerts.loop);
+    return G_SOURCE_REMOVE;
+}
+
+// Called only by the UI. The worker never waits for a method reply on quit.
+static void shutdown_alerts(void) {
+    if (alerts.thread) {
+        g_main_context_invoke(alerts.context, stop_alerts, NULL);
+        g_thread_join(alerts.thread);
+        g_main_loop_unref(alerts.loop);
+        g_main_context_unref(alerts.context);
+        g_async_queue_unref(alerts.clicks);
+    }
+    if (alerts.fd >= 0) close(alerts.fd);
+    memset(&alerts, 0, sizeof alerts);
+    alerts.fd = -1;
+}
+#endif
+
+// One FFI entry point for the UI-owned alert channel. Poll returns a byte
+// count, watch returns a borrowed eventfd, other operations return status.
+int32_t atrium_linux_notify(uint32_t op, const uint8_t *key, uint64_t key_len,
+                           const uint8_t *title, uint64_t title_len,
+                           const uint8_t *body, uint64_t body_len,
+                           uint8_t *out, uint64_t cap) {
+#ifdef HAVE_DESKTOP
+    enum { SILENT, AUDIBLE, DISMISS, RESET, POLL_CLICK, WATCH, STOP };
+    if (op == STOP) { shutdown_alerts(); return OK; }
+    if (op == WATCH) {
+        if (alerts.fd < 0) alerts.fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        return alerts.fd;
+    }
+    if (op == POLL_CLICK) {
+        if (!alerts.thread) return 0;
+        eventfd_t count;
+        eventfd_read(alerts.fd, &count);
+        g_autofree char *clicked = g_async_queue_try_pop(alerts.clicks);
+        if (!clicked || strlen(clicked) > cap) return 0;
+        memcpy(out, clicked, strlen(clicked));
+        return (int32_t)strlen(clicked);
+    }
+    if (op > RESET || key_len > MAX_IDENTIFIER || (key_len && memchr(key, 0, key_len))
+        || (op == DISMISS && !key_len)) return FAILED;
+    if (op >= DISMISS && !alerts.thread) return OK;
+    if (op < DISMISS && g_atomic_int_get(&alerts.queued) >= MAX_ALERTS) return FAILED;
+    if (!alerts.thread) {
+        if (alerts.fd < 0) alerts.fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (alerts.fd < 0) return FAILED;
+        alerts.context = g_main_context_new();
+        alerts.loop = g_main_loop_new(alerts.context, FALSE);
+        alerts.clicks = g_async_queue_new_full(g_free);
+        alerts.thread = g_thread_new("atrium-alerts", alert_thread, NULL);
+    }
+    AlertCommand *cmd = g_new0(AlertCommand, 1);
+    cmd->key = key_len ? g_strndup((const char *)key, key_len) : g_strdup("");
+    if (op < DISMISS) {
+        cmd->title = title_len ? g_strndup((const char *)title, title_len) : g_strdup("Atrium");
+        cmd->body = body_len ? g_markup_escape_text((const char *)body, body_len) : g_strdup("");
+        cmd->audible = op == AUDIBLE;
+    }
+    g_atomic_int_inc(&alerts.queued);
+    g_main_context_invoke(alerts.context, alert_command, cmd);
+    return OK;
 #else
-    (void)title; (void)title_len; (void)body; (void)body_len;
-    return UNSUPPORTED;
+    (void)key; (void)key_len; (void)title; (void)title_len; (void)body; (void)body_len; (void)out; (void)cap;
+    if (op == 5) return -1;
+    return op == 4 ? 0 : UNSUPPORTED;
 #endif
 }
