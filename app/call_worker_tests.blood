@@ -542,3 +542,61 @@ test "shutdown waits for a delayed active hangup but bounds stalls and releases 
         }
     }
 }
+
+test "voice consent and release cannot wait in a renewed poll queue" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = call_fixture_worker()
+        stub_call_room("")
+        st.refreshed_since_sync = true
+        assert dispatch_stubbed(mut st, poll_vote(false)).is_empty()
+        assert st.after_refresh.len() == 1
+        // New consent uses the verified bearer and its own live room check.
+        let watched = dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() })
+        assert watched.len() == 1 && watched[0] is .CallUpdate { update: CallUpdate { phase: .Idle, .. }, .. }
+        assert st.after_refresh.len() == 1 && http.ClientStubCtrl.request_count() == 1
+        assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: .Release }).is_empty()
+        assert st.call.is_none() && st.after_refresh.len() == 1
+        assert st.after_refresh[0].cmd is .SendPoll { .. }
+        st.pending_refresh = st.session.clone()
+        assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty()
+        assert st.call.is_none() && st.after_refresh.len() == 1
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "renewed poll catch-up honors the live voice release gate while resuming a vote" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        stub_call_room("")
+        stub_send_state()
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/%21r%3Ahs/send/m.call.invite/call_1",
+            200, r#"{"event_id":"$call"}"#)
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/${matrix.poll.RESPONSE}/txn",
+            200, r#"{"event_id":"$vote"}"#)
+        let st = open_poll_worker()
+        st.has_initial_sync = true
+        st.store.rooms.insert("!r:hs", matrix.types.RoomSummary { room_id: "!r:hs", joined_member_count: 2 })
+        assert call_dispatch(mut st, watch())?.phase == .Idle
+        let sent = dispatch_stubbed(mut st, queued_dial())
+        let .CallUpdate { update, .. } = sent[0] else { fail NotFound {} }
+        assert update.phase == .Offering
+        st.refreshed_since_sync = true
+        assert dispatch_stubbed(mut st, poll_vote(false)).is_empty()
+        let answer = fixture(update.target.call_id, "peer", .Answer { sdp: "private" })?
+        let sync = matrix.types.SyncResponse { next_batch: "after", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "!r:hs", timeline_events: [answer] }
+        ] }
+        st.sync_in_flight_gen = .Some(7)
+        let done = SyncDone { session_gen: 7, is_initial: false, was_manual: false,
+            outcome: .Ok { resp: move sync, filter_id: "" } }
+        drain_calls(mut st, [.Call { session_gen: 7, action: .Release }], .Some(move done), true)
+        assert st.call.is_none() && st.store.next_batch == "after" && st.after_refresh.is_empty()
+        let votes = 0u64
+        let hangups = 0u64
+        for req in http.ClientStubCtrl.requests() {
+            assert !req.url.contains("m.call.select_answer")
+            if req.url.ends_with("/m.call.hangup/call_2") { hangups += 1 }
+            if req.url.ends_with("/${matrix.poll.RESPONSE}/txn") { votes += 1 }
+        }
+        assert votes == 1 && hangups == 1
+    }
+}
