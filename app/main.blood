@@ -393,6 +393,19 @@ priv fn space_rail_scroll_id() -> ui.Id {
         .child("rail-spaces-scroll")
 }
 
+// Use presented rectangles to choose a visible row, but measure its top in
+// unscrolled content coordinates. Input or a wheel ease can move the viewport
+// between layouts, independently of any content added above the reader.
+priv fn timeline_row_top(w: ui.Scene<Msg>, event: str) -> Option<f32> {
+    let id = timeline_scroll_id()
+    let d = w.slab.v.decl
+    let .Some(parent) = d.find(id) else { return .None }
+    let .Some(index) = d.find(id.child("msg-$event")) else { return .None }
+    let target = w.slab.laid.target.view_of()
+    if index.to_u64() >= target.len() || parent.to_u64() >= target.len() { return .None }
+    .Some(target[index.to_u64()].y - target[parent.to_u64()].y)
+}
+
 /// Preserve a search result or the first visible row during backfill.
 /// Opening the thread drawer instead keeps its root in place.
 priv fn capture_timeline_anchor(app: AppState, w: ui.Scene<Msg>, resizing: bool) -> Option<(str, f32)> {
@@ -411,7 +424,7 @@ priv fn capture_timeline_anchor(app: AppState, w: ui.Scene<Msg>, resizing: bool)
     }
     if !preferred.is_empty() && w.rect_of(scroll_id.child("msg-${preferred}")) is .Some(r)
         && r.y + r.h >= vp.y && r.y <= vp.y + vp.h {
-        return .Some((preferred.clone(), r.y - vp.y))
+        if timeline_row_top(w, preferred) is .Some(top) { return .Some((preferred.clone(), top)) }
     }
 
     // Index just the visible siblings in one pass. rect_of scans the whole
@@ -421,11 +434,12 @@ priv fn capture_timeline_anchor(app: AppState, w: ui.Scene<Msg>, resizing: bool)
     let offsets: Map<u64, f32> = Map.new()
     let i = node.to_u64() + 1
     let end = d.end[node.to_u64()].to_u64()
-    if end > w.slab.shown.presented.len() { return .None }
+    let target = w.slab.laid.target.view_of()
+    if end > w.slab.shown.presented.len() || end > target.len() { return .None }
     while i < end {
         let r = w.slab.shown.presented[i]
         if r.y + r.h >= vp.y + 6.0 && r.y <= vp.y + vp.h {
-            offsets.insert(d.id[i].bits, r.y - vp.y)
+            offsets.insert(d.id[i].bits, target[i].y - target[node.to_u64()].y)
         }
         i = d.end[i].to_u64()
     }
@@ -719,12 +733,32 @@ priv fn maybe_auto_load_history(mut app: AppState, cur_y: f32, max_scroll: f32) 
 priv fn history_scroll_y(
     w: ui.Scene<Msg>, anchor: Option<(str, f32)>, cur: f32, prev_max: f32, max_scroll: f32,
 ) -> f32 {
-    let id = timeline_scroll_id()
-    if anchor is .Some((event_id, offset)) && w.rect_of(id) is .Some(vp)
-        && w.rect_of(id.child("msg-${event_id}")) is .Some(row) {
-        return std.f32.clamp(cur + (row.y - vp.y) - offset, 0.0, max_scroll)
+    if anchor is .Some((event_id, old_top)) && timeline_row_top(w, event_id) is .Some(top) {
+        return std.f32.clamp(cur + (top - old_top), 0.0, max_scroll)
     }
     std.f32.clamp(cur + std.f32.max(0.0, max_scroll - prev_max), 0.0, max_scroll)
+}
+
+// scroll_by cancels an active wheel ease. Blood's WheelEase.follow translates
+// the whole curve, preserving both its velocity and the remaining travel.
+priv fn shift_timeline(mut w: ui.Scene<Msg>, delta: f32, most: f32) -> bool {
+    if std.f32.abs(delta) <= 0.5 { return false }
+    let id = timeline_scroll_id()
+    let y = std.f32.clamp(w.eph.scroll_at(id, w.now_ns).x + delta, 0.0, most)
+    for slot in mut w.eph.scroll {
+        if slot.id == id && slot.wheel is .Some(curve) {
+            let ease = curve
+            ease.follow(y.to_f64())
+            if ease.target() >= 0.0 && ease.target() <= most.to_f64() {
+                slot.y = ui.engine.Sprung.rest(y)
+                slot.wheel = .Some(ease)
+                w.eph.scroll_clock = w.eph.scroll_clock.wrapping_add(1)
+                slot.touched = w.eph.scroll_clock
+                return true
+            }
+        }
+    }
+    w.eph.scroll_by(id, delta, most, w.now_ns)
 }
 
 /// A short, disconnected window can temporarily fit in the viewport.
@@ -735,6 +769,17 @@ priv fn timeline_at_bottom(app: AppState, max_y: f32, dest: f32) -> bool {
         || !app.store.has_history_gap_after(app.active_room_id, app.timeline_search_anchor)
 }
 
+priv fn step_timeline(
+    mut app: AppState, mut w: ui.Scene<Msg>, mut sh: ui.Window, mut room: str,
+    force_snap: bool, anchor: Option<(str, f32)>,
+) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    // When the new content is shorter, fit_scrolls may clamp the pose before
+    // we can apply the change in the anchor's top. Keep the pre-layout pose.
+    let before = if anchor.is_some() { w.eph.scroll_at(timeline_scroll_id(), w.now_ns).x } else { 0.0 }
+    let kind = w.step_host_with(app, mut sh, draw)
+    sync_timeline_scroll(mut app, mut w, mut sh, mut room, force_snap, kind, anchor, before)
+}
+
 priv fn sync_timeline_scroll(
     mut app: AppState,
     mut w: ui.Scene<Msg>,
@@ -743,10 +788,12 @@ priv fn sync_timeline_scroll(
     force_snap: bool,
     cur_kind: ui.engine.FrameKind,
     resize_anchor: Option<(str, f32)> = .None,
+    before: f32 = 0.0,
 ) -> ui.engine.FrameKind needs { ui.WindowHost } {
     let scroll_id = timeline_scroll_id()
     let .Some(rng) = scroll_range_for(w, scroll_id.bits) else { return cur_kind }
     let max_scroll = ui.nonneg_f32(rng.most)
+    let clamped = std.f32.max(0.0, before - max_scroll)
     let prev_max = app.prev_timeline_max_scroll
     let cur_y = w.scroll_of(scroll_id)
     let room_changed = app.active_room_id != last_scrolled_room
@@ -786,10 +833,9 @@ priv fn sync_timeline_scroll(
                 let next_y = if app.timeline_stick_bottom {
                     max_scroll
                 } else {
-                    history_scroll_y(w, resize_anchor, cur_y, prev_max, max_scroll)
+                    history_scroll_y(w, resize_anchor, cur_y + clamped, prev_max, max_scroll)
                 }
-                let moved = std.f32.abs(next_y - cur_y) > 0.5
-                if moved { let _ = w.eph.scroll_by(scroll_id, next_y - cur_y, max_scroll, w.now_ns) }
+                let moved = shift_timeline(mut w, next_y - cur_y, max_scroll)
                 let queued = maybe_auto_load_history(mut app, next_y, max_scroll)
                 if moved || queued {
                     return redraw_scrolled(mut app, mut w, mut sh)
@@ -831,18 +877,9 @@ priv fn sync_timeline_scroll(
                 app.timeline_stick_bottom = true
                 return redraw_scrolled(mut app, mut w, mut sh)
             }
-        } else if resize_anchor is .Some((anchor_eid, anchor_rel_y)) {
-            if w.rect_of(scroll_id) is .Some(vp_rect) {
-                if w.rect_of(scroll_id.child("msg-${anchor_eid}")) is .Some(row_rect) {
-                    let cur_pose = w.eph.scroll_at(scroll_id, w.now_ns)
-                    let drift = (row_rect.y - vp_rect.y) - anchor_rel_y
-                    let desired = std.f32.clamp(cur_pose.x + drift, 0.0, max_scroll)
-                    let delta = desired - cur_pose.x
-                    if std.f32.abs(delta) > 0.5 {
-                        let _ = w.eph.scroll_by(scroll_id, delta, max_scroll, w.now_ns)
-                        return redraw_scrolled(mut app, mut w, mut sh)
-                    }
-                }
+        } else if resize_anchor is .Some((event, old_top)) && timeline_row_top(w, event) is .Some(top) {
+            if shift_timeline(mut w, top - old_top + clamped, max_scroll) {
+                return redraw_scrolled(mut app, mut w, mut sh)
             }
         }
     } else {
@@ -1520,17 +1557,29 @@ pub fn ScrollHoverGuard.on_scroll(mut g: ScrollHoverGuard, time_ns: u64) -> bool
     true
 }
 
+priv fn after_timeline_wheel(mut app: AppState, mut w: ui.Scene<Msg>, before: f32) {
+    let dest = w.scroll_of(timeline_scroll_id())
+    if dest == before { return }
+    app.timeline_search_anchor = ""
+    // Sync queues SnapToBottom before input. A room switch also queues
+    // it, but resets prev_timeline_max_scroll until the new room is laid out.
+    if app.timeline_stick_bottom && dest < before && app.prev_timeline_max_scroll - dest > 36.0 {
+        w.invalidate()
+        app.timeline_stick_bottom = false
+        if app.scroll_intent is .SnapToBottom { app.scroll_intent = .None }
+    }
+}
+
 /// A wheel event may belong to a dialog or a nested scroller. Only abandon
 /// an anchor if routing actually moved that conversation's scroll target.
 priv fn route_wheel(mut app: AppState, mut w: ui.Scene<Msg>, wheel: ui.Input) {
-    let track_timeline = !app.timeline_search_anchor.is_empty()
     let track_thread = (app.drawer_tab is .Thread) && (app.pending_thread_scroll_bottom
         || app.thread_reader_anchor.is_some() || !app.thread_search_anchor.is_empty())
-    let timeline_y = if track_timeline { w.scroll_of(timeline_scroll_id()) } else { 0.0 }
+    let timeline_y = w.scroll_of(timeline_scroll_id())
     let thread_id = if track_thread { thread_scroll_id(app) } else { ui.Id.none() }
     let thread_y = if track_thread { w.scroll_of(thread_id) } else { 0.0 }
     w.input_with(mut app, wheel, draw, handle_msg)
-    if track_timeline && w.scroll_of(timeline_scroll_id()) != timeline_y { app.timeline_search_anchor = "" }
+    after_timeline_wheel(mut app, mut w, timeline_y)
     if track_thread && w.scroll_of(thread_id) != thread_y {
         if w.scroll_of(thread_id) < thread_y { app.pending_thread_scroll_bottom = false }
         app.thread_search_anchor = ""
@@ -1603,7 +1652,9 @@ priv fn poll_inputs_scroll_aware(
                     route_wheel(mut app, mut w, wheel_in)
                 }
             } else {
+                let timeline_y = w.scroll_of(timeline_scroll_id())
                 if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
+                after_timeline_wheel(mut app, mut w, timeline_y)
                 if w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0 {
                     guard.pointer_x = w.eph.pointer_x
                     guard.pointer_y = w.eph.pointer_y
@@ -1769,8 +1820,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             let shot_anchor = update_chat_pane_width(mut app, mut w)
             w.input_with(mut app, .Tick { now_ns: tick_ns }, draw, handle_msg)
             app.refresh_derived_cache()
-            let kind = w.step_host_with(app, mut sh, draw)
-            kind = sync_timeline_scroll(mut app, mut w, mut sh, mut shot_room, true, kind, shot_anchor)
+            let kind = step_timeline(mut app, mut w, mut sh, mut shot_room, true, shot_anchor)
             if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, w.wants_frame()) }
             f += 1u64
         }
@@ -2148,8 +2198,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             }
             app.refresh_derived_cache()
             update_dock_badge(app, mut last_badge)
-            let kind = w.step_host_with(app, mut sh, draw)
-            kind = sync_timeline_scroll(mut app, mut w, mut sh, mut last_scrolled_room, !presented_first, kind, resize_anchor)
+            let kind = step_timeline(mut app, mut w, mut sh, mut last_scrolled_room, !presented_first, resize_anchor)
             kind = sync_thread_scroll(mut app, mut w, mut sh, kind)
             dispatch_commands(mut app, worker, mut keys, linux)
             if reveal_result(mut app, mut w) { kind = w.step_host_with(app, mut sh, draw) }
