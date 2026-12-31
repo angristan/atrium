@@ -181,6 +181,7 @@ static struct {
     // Worker only below this line.
     GDBusConnection *bus;
     GCancellable *cancel;
+    GSource *grace;
     char *owner;
     GList *items;
     guint subscription, epoch, pending;
@@ -315,6 +316,29 @@ static void alert_vanished(GDBusConnection *bus, const char *name, gpointer data
     clear_alerts(FALSE);
 }
 
+static gboolean finish_flush(gpointer loop) {
+    g_main_loop_quit(loop);
+    return G_SOURCE_REMOVE;
+}
+
+static void alerts_flushed(GObject *source, GAsyncResult *result, gpointer loop) {
+    g_dbus_connection_flush_finish(G_DBUS_CONNECTION(source), result, NULL);
+    finish_flush(loop);
+    g_main_loop_unref(loop);
+}
+
+// The bus may drop its last reference on teardown. Give CloseNotification
+// writes a separate deadline; don't wait for the notification service to ack.
+static void flush_closes(void) {
+    if (!alerts.bus) return;
+    g_autoptr(GSource) deadline = g_timeout_source_new(100);
+    g_source_set_callback(deadline, finish_flush, alerts.loop, NULL);
+    g_source_attach(deadline, alerts.context);
+    g_dbus_connection_flush(alerts.bus, NULL, alerts_flushed, g_main_loop_ref(alerts.loop));
+    g_main_loop_run(alerts.loop);
+    g_source_destroy(deadline);
+}
+
 static gpointer alert_thread(gpointer unused) {
     (void)unused;
     g_main_context_push_thread_default(alerts.context);
@@ -322,6 +346,11 @@ static gpointer alert_thread(gpointer unused) {
     guint watch = g_bus_watch_name(G_BUS_TYPE_SESSION, NOTIFICATIONS, G_BUS_NAME_WATCHER_FLAGS_NONE,
                                    alert_appeared, alert_vanished, NULL, NULL);
     g_main_loop_run(alerts.loop);
+    if (alerts.grace) {
+        g_source_destroy(alerts.grace);
+        g_source_unref(alerts.grace);
+    }
+    flush_closes();
     g_bus_unwatch_name(watch);
     alert_vanished(NULL, NULL, NULL);
     g_clear_object(&alerts.cancel);
@@ -356,12 +385,19 @@ static gboolean stop_alerts(gpointer unused) {
     (void)unused;
     alerts.stopping = TRUE;
     clear_alerts(TRUE);
-    g_cancellable_cancel(alerts.cancel);
-    if (!alerts.pending) g_main_loop_quit(alerts.loop);
+    if (!alerts.pending) {
+        g_main_loop_quit(alerts.loop);
+    } else {
+        // A daemon may have displayed the preview before returning its ID.
+        // Keep notify_done alive briefly so it can retire that ID too.
+        alerts.grace = g_timeout_source_new(200);
+        g_source_set_callback(alerts.grace, atrium_cancel, alerts.cancel, NULL);
+        g_source_attach(alerts.grace, alerts.context);
+    }
     return G_SOURCE_REMOVE;
 }
 
-// Called only by the UI. The worker never waits for a method reply on quit.
+// Called only on final shutdown, after the window loop stops.
 static void shutdown_alerts(void) {
     if (alerts.thread) {
         g_main_context_invoke(alerts.context, stop_alerts, NULL);

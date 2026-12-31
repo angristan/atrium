@@ -211,8 +211,16 @@ def alerts(client, env, directory):
             rejected = method(conn, "Notify")
             conn.send(new_error(rejected, "org.freedesktop.DBus.Error.Failed"))
             command("no-reply")
-            method(conn, "Notify")
-            command("quit")
+            method(conn, "Notify")  # deliberately unanswered
+            command("other")
+            late = method(conn, "Notify")
+            proc.stdin.write(b"quit")
+            proc.stdin.flush()
+            time.sleep(0.05)
+            accept(conn, late, 193)
+            check(proc.wait(timeout=1) == 0, "shutdown blocked on an unanswered Notify")
+            # Read only after teardown: the worker must flush the close itself.
+            check(method(conn, "CloseNotification").body == (193,), "late preview survived quit")
 
 
 def clipboard(client):
