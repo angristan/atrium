@@ -1,0 +1,85 @@
+namespace atrium.worker
+
+priv fn invited_worker() -> WorkerState {
+    let st = signed_in_worker()
+    st.store.rooms.insert("!r:s", matrix.types.RoomSummary {
+        room_id: "!r:s", membership: "invite", kind: .Direct, direct_inviter: "@bob:s"
+    })
+    st
+}
+
+test "direct invitation joins first and preserves the server's full mapping" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = invited_worker()
+        let path = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/m.direct"
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/join/%21r%3As" }, 200u16, r#"{"room_id":"!r:s"}"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: path.clone() }, 200u16, r#"{"@bob:s":["!old:s"],"@c:s":["!c:s"]}"#)
+        http.ClientStubCtrl.on(.Put, .Target { target: path }, 200u16, "{}")
+        let events = dispatch_stubbed(mut st, .JoinRoom {
+            room_id_or_alias: "!r:s", accept_invite: true, session_gen: 7u64
+        })
+        assert events.len() == 1u64 && events[0] is .RoomJoined { room_id: "!r:s", session_gen: 7u64, .. }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3u64 && requests[0].url.contains("/join/")
+        let content = st.store.account_data.get("m.direct")?
+        assert requests[2].body is .Json { data } && data == content
+        let rooms = std.json.decode<Map<str, Vec<str>>>(content)?
+        assert rooms.get("@bob:s")? == ["!old:s", "!r:s"] && rooms.get("@c:s")? == ["!c:s"]
+    }
+}
+
+test "ordinary invite, manual join, failed join and switched account never write direct data" {
+    for (ordinary, accept, status, gen) in [
+        (true, true, 200u16, 7u64), (false, false, 200u16, 7u64),
+        (false, true, 403u16, 7u64), (false, true, 200u16, 6u64),
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = invited_worker()
+            if ordinary {
+                st.store.rooms.insert("!r:s", matrix.types.RoomSummary { room_id: "!r:s", membership: "invite" })
+            }
+            http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/join/%21r%3As" }, status, r#"{"room_id":"!r:s"}"#)
+            let _ = dispatch_stubbed(mut st, .JoinRoom {
+                room_id_or_alias: "!r:s", accept_invite: accept, session_gen: gen
+            })
+            assert http.ClientStubCtrl.request_count() == (if gen == 7u64 { 1u64 } else { 0u64 })
+            assert !st.store.account_data.contains("m.direct")
+        }
+    }
+}
+
+test "outgoing encrypted direct chat sets is_direct and initializes missing account data" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let path = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/m.direct"
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/createRoom" }, 200u16, r#"{"room_id":"!r:s"}"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: path.clone() }, 404u16, r#"{"errcode":"M_NOT_FOUND","error":"missing"}"#)
+        http.ClientStubCtrl.on(.Put, .Target { target: path }, 200u16, "{}")
+        let events = dispatch_stubbed(mut st, .CreateDm { user_id: "@bob:s", session_gen: 7u64 })
+        assert events.len() == 1u64 && events[0] is .RoomCreated { is_direct: true, encrypted: true, .. }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3u64
+        let .Json { data } = requests[0].body else { assert false; return }
+        assert std.json.Cursor.new(std.bytes.of_str(data)).field("is_direct")?.as_bool()?
+        assert data.contains("@bob:s") && data.contains("m.room.encryption")
+        assert st.store.account_data.get("m.direct")? == r#"{"@bob:s":["!r:s"]}"#
+    }
+}
+
+test "failed direct PUT reports partial success without changing account data" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = invited_worker()
+        let old = r#"{"@c:s":["!c:s"]}"#
+        st.store.apply_direct_rooms(old)
+        let path = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/m.direct"
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/join/%21r%3As" }, 200u16, r#"{"room_id":"!r:s"}"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: path.clone() }, 200u16, old.clone())
+        http.ClientStubCtrl.on(.Put, .Target { target: path }, 503u16, "{}")
+        let events = dispatch_stubbed(mut st, .JoinRoom {
+            room_id_or_alias: "!r:s", accept_invite: true, session_gen: 7u64
+        })
+        assert events.len() == 2u64 && events[0] is .StatusToast { is_error: true, .. }
+        assert events[1] is .RoomJoined { room_id: "!r:s", direct_json: "", session_gen: 7u64 }
+        assert st.store.account_data.get("m.direct")? == old && !st.store.direct_room_ids.contains("!r:s")
+    }
+}
