@@ -2329,6 +2329,22 @@ priv fn activate_session_http(
     })
 }
 
+/// Keep the rejected PUT ahead of the held commands. Room state cannot
+/// establish whether a poll ended or was redacted during token rotation.
+priv fn resume_after_refresh(
+    login_gate: LoginGate, mut st: WorkerState, mut cache: matrix.store.ProtectedWriter,
+    ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>, use_local: bool,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    if st.refreshed_since_sync && st.rejected_put is .Some(put)
+        && put.poll is .Some(action) && !action.target.is_empty() { return }
+    retry_rejected_put(mut st, ev_sink, wake_tx)
+    resume_comparisons(mut st, ev_sink, wake_tx)
+    let held = std.mem.replace(mut st.after_refresh, [])
+    for queued in move held {
+        handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move queued.cmd, use_local, queued.retried_check)
+    }
+}
+
 priv fn handle_cmd_http(
     login_gate: LoginGate,
     mut st: WorkerState,
@@ -2344,6 +2360,14 @@ priv fn handle_cmd_http(
     // Preserve each command intact, including transaction IDs and uploads.
     if requires_bearer(cmd) && bearer_blocked(st, now_ms) {
         st.refresh_required = true
+        st.after_refresh.push(HeldCommand { cmd: move cmd, retried_check })
+        return
+    }
+    // Hold the first vote or close and everything behind it until the
+    // post-refresh sync lands. This wait must not trigger another refresh.
+    if st.refreshed_since_sync && requires_bearer(cmd)
+        && (st.rejected_put.is_some() || !st.after_refresh.is_empty()
+            || (cmd is .SendPoll { target, .. } && !target.is_empty())) {
         st.after_refresh.push(HeldCommand { cmd: move cmd, retried_check })
         return
     }
@@ -4187,7 +4211,20 @@ priv fn apply_sync_done_http(
     }
 }
 
+priv fn apply_sync_and_resume_http(
+    login_gate: LoginGate, mut st: WorkerState, mut cache: matrix.store.ProtectedWriter,
+    move done: SyncDone, ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let renewed = st.refreshed_since_sync && (done.outcome is .Ok { .. })
+    apply_sync_done_http(mut st, mut cache, move done, ev_sink, wake_tx)
+    if renewed && !st.refreshed_since_sync && (st.rejected_put.is_some() || !st.after_refresh.is_empty()) {
+        let local = st.allow_local_http
+        resume_after_refresh(login_gate, mut st, mut cache, ev_sink, wake_tx, local)
+    }
+}
+
 priv fn apply_sync_done(
+    login_gate: LoginGate,
     mut st: WorkerState,
     mut cache: matrix.store.ProtectedWriter,
     move done: SyncDone,
@@ -4202,17 +4239,17 @@ priv fn apply_sync_done(
     if st.session is .Some(sess) && sess.oauth.is_some()
         && ((done.outcome is .RefreshDue) || (done.outcome is .UnknownToken { .. })) {
         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
-            apply_sync_done_http(mut st, mut cache, move done, ev_sink, wake_tx)
+            apply_sync_and_resume_http(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
         }
     } else if st.allow_local_http {
         provide {
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         } {
-            apply_sync_done_http(mut st, mut cache, move done, ev_sink, wake_tx)
+            apply_sync_and_resume_http(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
         }
     } else {
-        apply_sync_done_http(mut st, mut cache, move done, ev_sink, wake_tx)
+        apply_sync_and_resume_http(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
     }
 }
 
@@ -4249,7 +4286,7 @@ priv fn handle_single_input(
         }
         .RetryProfile { session_gen, retry_at_ns } => retry_profile(mut st, session_gen, retry_at_ns)
         .SyncDone(done) => {
-            apply_sync_done(mut st, mut cache, move done, ev_sink, wake_tx)
+            apply_sync_done(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
         }
     }
 }
@@ -4303,7 +4340,7 @@ priv fn drain_priority_inputs(
         if st.should_stop { return }
     }
     for done in move syncs {
-        apply_sync_done(mut st, mut cache, move done, ev_sink, wake_tx)
+        apply_sync_done(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
         if st.should_stop { return }
     }
 }
@@ -4904,7 +4941,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                     continue
                 }
                 if begin_refresh(mut st, atrium.overlays.wall_time_ms()) is .Some(due) {
-                    apply_sync_done(mut st, mut cache, move due, ev_sink, wake_tx)
+                    apply_sync_done(login_gate, mut st, mut cache, move due, ev_sink, wake_tx)
                     continue
                 }
                 maybe_launch_sync(mut st, sync_req_sink)

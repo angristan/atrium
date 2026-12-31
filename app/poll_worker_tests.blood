@@ -238,3 +238,128 @@ test "poll state checks preserve the bearer retry limit and report transport err
         assert http.ClientStubCtrl.request_count() == 1
     }
 }
+
+priv fn poll_vote(close: bool, encrypted: bool = false) -> atrium.WorkerCmd {
+    .SendPoll {
+        room_id: "room", txn_id: "txn", target: "$$q", session_gen: 7, encrypted
+        event_type: if close { matrix.poll.END } else { matrix.poll.RESPONSE }
+        content_json: if close { matrix.poll.end("$$q") } else { matrix.poll.response("$$q", ["1"]) }
+    }
+}
+
+priv fn open_poll_worker() -> WorkerState {
+    let st = signed_in_worker()
+    st.session = .Some(renewable())
+    let root = matrix.types.TimelineEvent {
+        room_id: "room", event_id: "$$q", sender: "@alice:srv", event_type: matrix.poll.START
+        raw_content: matrix.poll.start("Test", ["A", "B"], true) ?? ""
+    }
+    st.store.apply_sync(matrix.types.SyncResponse { next_batch: "before", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [root] }
+    ] })
+    st
+}
+
+test "renewed poll votes and closes wait for timeline reconciliation after state or PUT rejection and while queued" {
+    for close in [false, true] {
+        for phase in ["queued", "state", "put"] {
+            provide { std.sys.Host, http.Client.Stub(.empty()) } {
+                let st = open_poll_worker()
+                let kind = if close { matrix.poll.END } else { matrix.poll.RESPONSE }
+                let path = "/_matrix/client/v3/rooms/room/send/${kind}/txn"
+                if phase == "queued" { st.pending_refresh = st.session.clone() }
+                if phase == "state" {
+                    http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/room/state", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+                }
+                if phase == "put" { stub_send_state(); reject_put(path) }
+                assert dispatch_stubbed(mut st, poll_vote(close)).is_empty()
+                let count = http.ClientStubCtrl.request_count()
+                assert count == (if phase == "queued" { 0u64 } else if phase == "state" { 1u64 } else { 2u64 })
+                st.pending_refresh = st.session.clone()
+                http.ClientStubCtrl.clear_routes()
+                stub_send_state()
+                http.ClientStubCtrl.on_put(path, 200, r#"{"event_id":"$sent"}"#)
+                assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 }).is_empty()
+                assert http.ClientStubCtrl.request_count() == count
+                st.sync_in_flight_gen = .Some(7)
+                let end = matrix.types.TimelineEvent {
+                    room_id: "room", event_id: "$$end", sender: "@alice:srv", event_type: matrix.poll.END
+                    relation: matrix.types.EventRelation { kind: .Reference, event_id: "$$q" }
+                    raw_content: matrix.poll.end("$$q"), origin_server_ts: 10
+                }
+                let resp = matrix.types.SyncResponse { next_batch: "after", joined_rooms: [
+                    matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [end] }
+                ] }
+                let events = finish_poll(mut st, .Ok { resp, filter_id: "" })
+                assert st.store.poll("room", "$$q") is .Some(p) && p.closed
+                assert events[events.len() - 1] is .SendFailed { txn_id: "txn", transient: false, .. }
+                assert http.ClientStubCtrl.request_count() == count
+            }
+        }
+    }
+}
+
+test "renewed vote preserves the exact PUT and queue order across a failed sync and an empty catch-up" {
+    for encrypted in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = open_poll_worker()
+            if encrypted {
+                let rooms = st.store.rooms.values_view_mut()
+                rooms[0].is_encrypted = true
+                st.peer_keys.insert("@alice:srv", [])
+                let _ = st.loaded_member_rooms.insert("room")
+                st.crypto = .Some(fixture_identity(renewable()))
+            }
+            let kind = if encrypted { "m.room.encrypted" } else { matrix.poll.RESPONSE }
+            let path = "/_matrix/client/v3/rooms/room/send/${kind}/txn"
+            stub_send_state(encrypted)
+            reject_put(path)
+            assert dispatch_stubbed(mut st, poll_vote(false, encrypted)).is_empty()
+            assert st.rejected_put.is_some()
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"second"}"#)
+            let .Some(due) = begin_refresh(mut st, 1) else { assert false; return }
+            let ready = finish_poll(mut st, due.outcome)
+            let .RefreshReady { serial, .. } = ready[0] else { assert false; return }
+            http.ClientStubCtrl.clear_routes()
+            stub_send_state(encrypted)
+            http.ClientStubCtrl.on_put(path, 200, r#"{"event_id":"$sent"}"#)
+            assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial }).is_empty()
+            assert dispatch_stubbed(mut st, recover_media()).is_empty()
+            st.sync_in_flight_gen = .Some(7)
+            assert finish_poll(mut st, .Err { message: "offline", retry_after_ms: 10 })[0] is .SyncErr { .. }
+            assert http.ClientStubCtrl.request_count() == 3 && st.after_refresh.len() == 1
+            st.sync_in_flight_gen = .Some(7)
+            let events = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "after" }, filter_id: "" })
+            assert events[events.len() - 2] is .SendConfirmed { txn_id: "txn", .. }
+            assert events[events.len() - 1] is .SendFailed { txn_id: "media", .. }
+            let requests = http.ClientStubCtrl.requests()
+            assert requests[3].url.ends_with("/state") && requests[4].url == requests[1].url
+            assert requests[4].headers.get("Authorization") == .Some("Bearer second")
+            assert requests[1].body is .Json { data: before } && requests[4].body is .Json { data: after } && before == after
+            assert st.after_refresh.is_empty() && st.rejected_put.is_none()
+        }
+    }
+}
+
+test "a vote arriving after refresh waits through a superseded sync and rejects a redacted root" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = open_poll_worker()
+        st.pending_refresh = st.session.clone()
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 }).is_empty()
+        st.sync_in_flight_gen = .Some(7)
+        assert dispatch_stubbed(mut st, poll_vote(false)).is_empty()
+        membership_changed(mut st)
+        assert finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "stale" }, filter_id: "" }).is_empty()
+        assert st.after_refresh.len() == 1 && st.store.next_batch == "before"
+        st.sync_in_flight_gen = .Some(7)
+        let redaction = matrix.types.TimelineEvent {
+            room_id: "room", event_id: "$$r", sender: "@alice:srv", event_type: "m.room.redaction", redacts: "$$q"
+        }
+        let resp = matrix.types.SyncResponse { next_batch: "after", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [redaction] }
+        ] }
+        let events = finish_poll(mut st, .Ok { resp, filter_id: "" })
+        assert events[events.len() - 1] is .SendFailed { txn_id: "txn", transient: false, .. }
+        assert http.ClientStubCtrl.request_count() == 0 && st.after_refresh.is_empty()
+    }
+}
