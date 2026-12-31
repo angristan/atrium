@@ -103,6 +103,41 @@ def exercise(binary, wayland):
         thread = "340x405+890+138"
         if image_visible(room) or image_visible(thread):
             raise RuntimeError("PNG fixture already visible")
+        # Offer a path which does not exist until the review is visible.
+        # A premature read would fail. The offer itself expires before Send.
+        fixture = Path.cwd() / ("Wayland file.png" if wayland else "X11 file.png")
+        offer = (fixture.as_uri() + "\r\n").encode()
+        file_png = run("magick", "-size", "192x100", "xc:#02fa94", "png32:-")
+
+        def send_button():
+            # The only large accent rectangle in the middle of the workspace
+            # is the confirmation button. Find it independently of font metrics.
+            pixels = region("170x230+720+320")
+            accent = bytes([186, 61, 88])
+            rows = [i for i in range(230)
+                    if pixels[i * 510:(i + 1) * 510].count(accent) > 48]
+            if len(rows) >= 18:
+                return 320 + (rows[0] + rows[-1]) // 2
+
+        def file_visible(geometry):
+            return region(geometry).count(bytes([2, 250, 148])) > 15000
+
+        for cancel in (True, False):
+            run("xdotool", "mousemove", "--window", window, "1000", "600", "click", "1")
+            with selection(wayland, "text/uri-list", offer):
+                key("ctrl+shift+o")
+                y = wait_for(app, send_button, "Missing file review")
+            if cancel:
+                key("Escape")
+                wait_for(app, lambda: not send_button(), "File review stayed visible")
+                continue
+            fixture.write_bytes(file_png)
+            run("xdotool", "mousemove", "--window", window, "815", str(y), "click", "1")
+            wait_for(app, lambda: file_visible(thread), "Missing confirmed file in thread")
+            if file_visible(room):
+                raise RuntimeError("Thread file appeared in room")
+            fixture.unlink()
+
         run("xdotool", "mousemove", "--window", window, "1000", "600", "click", "1")
         with selection(wayland, "image/png", png):
             key("ctrl+v")
@@ -119,7 +154,7 @@ def exercise(binary, wayland):
         key("ctrl+q")
         if app.wait(timeout=5) != 0:
             raise RuntimeError("Unclean exit")
-    print(f"{'Wayland' if wayland else 'X11'}: UTF-8 paste, external copy/cut, self-paste and thread/room PNG attachments")
+    print(f"{'Wayland' if wayland else 'X11'}: UTF-8 paste, external copy/cut, self-paste, file review/cancel/send and thread/room PNG attachments")
 
 
 def main():
