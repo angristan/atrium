@@ -19,34 +19,46 @@ priv fn fail_browser_launch(mut app: AppState, generation: u64) {
 /// A credential write may succeed before verification or worker handoff
 /// fails. Roll back only our own exact primary value. Never delete the legacy
 /// session, the device storage key or another login's replacement.
-priv fn undo_login_save(session: matrix.types.Session, previous: [u8]) needs { ui.desktop.CredentialHost } {
+priv fn undo_login_save(session: matrix.types.Session, previous: [u8]) -> bool needs { ui.desktop.CredentialHost } {
     let service = atrium.overlays.KEYCHAIN_SERVICE
     let name = atrium.overlays.KEYCHAIN_ACCOUNT
-    let .Ok(current) = try ui.desktop.CredentialHost.get(service, name) else { return }
+    let current = ui.desktop.CredentialHost.get(service, name) catch {
+        ui.desktop.CredentialError.NotFound => return previous.len == 0
+        ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.Unsupported
+        | ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret
+        | ui.desktop.CredentialError.Failed => return false
+    }
     defer std.Vec.zeroize(mut current)
-    if !std.crypto.ct_eq(current.view_of(), std.json.encode(session)) { return }
+    if !std.crypto.ct_eq(current.view_of(), std.json.encode(session)) { return true }
     if previous.len > 0 {
-        if !std.crypto.ct_eq(current.view_of(), previous) {
-            let _ = try ui.desktop.CredentialHost.set(service, name, previous)
-        }
-    } else {
-        let _ = try ui.desktop.CredentialHost.delete(service, name)
+        if std.crypto.ct_eq(current.view_of(), previous) { return true }
+        if (try ui.desktop.CredentialHost.set(service, name, previous)).is_err() { return false }
+        let .Ok(restored) = try ui.desktop.CredentialHost.get(service, name) else { return false }
+        defer std.Vec.zeroize(mut restored)
+        return std.crypto.ct_eq(restored.view_of(), previous)
+    }
+    match try ui.desktop.CredentialHost.delete(service, name) {
+        .Ok(_) | .Err(.NotFound) => (try ui.desktop.CredentialHost.get(service, name)) is .Err(.NotFound)
+        .Err(_) => false
     }
 }
+
+@derive(Copy)
+priv struct RollbackFailed {}
 
 priv fn save_login(
     session: matrix.types.Session, account: atrium.local.Account, worker: atrium.worker.MatrixWorker, generation: u64,
 ) -> bool needs { ui.desktop.CredentialHost } {
-    let .Some(previous) = move prepare_login_save(session, account) else { return false }
+    let .Ok(.Some(previous)) = move (try prepare_login_save(session, account)) else { return false }
     defer std.Vec.zeroize(mut previous)
     if worker.send(.SessionCommitted { session_gen: generation }) { return true }
-    undo_login_save(session, previous.view_of())
+    let _ = undo_login_save(session, previous.view_of())
     false
 }
 
 priv fn prepare_login_save(
     session: matrix.types.Session, account: atrium.local.Account, expected: Option<str> = .None,
-) -> Option<Vec<u8>> needs { ui.desktop.CredentialHost } {
+) -> Option<Vec<u8>> needs { ui.desktop.CredentialHost } fails { RollbackFailed } {
     // CredentialHost forbids empty values, so [] unambiguously means absent.
     let previous = ui.desktop.CredentialHost.get(
         atrium.overlays.KEYCHAIN_SERVICE, atrium.overlays.KEYCHAIN_ACCOUNT,
@@ -59,7 +71,10 @@ priv fn prepare_login_save(
     let a = account.clone()
     if (try a.commit()).is_ok() && (expected.is_none() || credential_snapshot() == expected) {
         if atrium.overlays.save_session_keychain(session) { return .Some(move previous) }
-        undo_login_save(session, previous.view_of())
+        if !undo_login_save(session, previous.view_of()) {
+            std.Vec.zeroize(mut previous)
+            fail RollbackFailed {}
+        }
     }
     std.Vec.zeroize(mut previous)
     .None

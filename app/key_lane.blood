@@ -9,6 +9,7 @@ priv enum KeyStep {
     Publish(WorkerEvent)
     Rotate { serial: u64, previous: matrix.types.Session, replacement: matrix.types.Session }
     Cleanup { files: Option<atrium.local.DeviceFiles>, expired: Option<ReauthDevice>, soft: bool }
+    Undo
     Finish
 }
 
@@ -25,6 +26,7 @@ priv struct KeyLane {
     followup: Option<KeyRequest> = .None
     checked: Option<(u64, str)> = .None
     opening: Option<(u64, str)> = .None
+    restore_blocked: bool = false
     failed: bool = false
 }
 
@@ -58,7 +60,7 @@ priv fn key_current(s: AppState, generation: u64, step: KeyStep) -> bool {
         .Submit(_) => false
         .Open(_) | .Publish(_) => s.session.is_none() && s.login_op.is_busy()
         .Rotate { previous, .. } => s.session == .Some(previous.clone())
-        .Cleanup { .. } | .Finish => true
+        .Cleanup { .. } | .Undo | .Finish => true
     }
 }
 
@@ -104,6 +106,10 @@ priv fn queue_cleanup(
 
 priv fn resume_keys(mut s: AppState, mut lane: KeyLane, worker: atrium.worker.MatrixWorker, move result: KeyReply)
     needs { std.sys.Env, std.sys.Fs } {
+    if lane.restore_blocked {
+        s.login_op = .Failed("Could not confirm credential rollback. Check your credential store and sign in again.")
+        return
+    }
     let .Restored { session, marker } = move result else { s.login_op = .Failed(restore_error()); return }
     s.login_op = .Idle
     let .Some(saved) = move session else {
@@ -157,8 +163,13 @@ priv fn finish_key_job(
         }
         .Publish(event) => {
             let .LoginOk { session, session_gen, .. } = event else { return .None }
+            if result is .RollbackFailed {
+                lane.failed = true
+                lane.restore_blocked = true
+            }
             if move result is .Written(previous) {
                 if current && worker.send(.SessionCommitted { session_gen }) {
+                    lane.restore_blocked = false
                     std.Vec.zeroize(mut previous)
                     if s.reauth == .Some(reauth_device(session)) {
                         lane.followup = .Some(.ClearMarker(atrium.local.account_id(session)))
@@ -198,6 +209,12 @@ priv fn finish_key_job(
                 else { s.login_op = .Failed("This device was signed out. Sign in again to continue.") }
             } else if s.login_op is .Retiring { s.login_op = .Idle }
         }
+        .Undo => if !(result is .Done) {
+            // A restore may already be queued behind this write. Require
+            // an explicit successful sign-in before resuming automatically.
+            lane.failed = true
+            lane.restore_blocked = true
+        }
         .Finish => if !(result is .Done) { lane.failed = true }
     }
     .None
@@ -217,10 +234,11 @@ priv fn poll_keys(
         return finish_key_job(mut lane, mut s, worker, std.sys.Thread.join(move thread))
     }
     let job = if move lane.followup.take() is .Some(request) {
-        KeyJob { generation: s.session_gen, request, step: .Finish }
+        let step = if request is .Undo { .. } { KeyStep.Undo } else { KeyStep.Finish }
+        KeyJob { generation: s.session_gen, request, step }
     } else { lane.pending.remove(0u64) catch { std.NotFound {} => return .None } }
     let KeyJob { generation, step, request } = move job
-    let start = step is .Cleanup { .. } || step is .Finish || key_current(s, generation, step)
+    let start = step is .Cleanup { .. } || step is .Undo || step is .Finish || key_current(s, generation, step)
     lane.active = .Some((generation, move step))
     if start && move start_key_request(move request) is .Some(thread) {
         threads.push(move thread)
