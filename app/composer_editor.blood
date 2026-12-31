@@ -5,7 +5,7 @@ namespace atrium.timeline
 // ============================================================================
 //
 // pkg/ui only edits single-line fields on the desktop, so the composer draws its own text:
-// the draft is wrapped into visual lines, each painted as one text run with the selection
+// the draft is wrapped into visual lines, each painted in directional runs with the selection
 // behind it and the caret on top. `View.on_input` turns keys, committed text, IME composition,
 // clicks, drags, and wheel scrolling into `Msg.Composer` operations; the reducer owns the text.
 //
@@ -29,6 +29,9 @@ struct EdLine {
     /// The line ends at a hard newline (or the end of the text), so a caret at `end` stays here.
     /// A soft-wrapped line shares `end` with the next line's `start`; the caret goes to the next line.
     hard: bool
+    rtl: bool = false
+    inset: f32 = 0.0
+    runs: Vec<ReadingRun> = []
 }
 
 /// Everything the input handler needs to map pointer positions and arrow keys to offsets.
@@ -58,6 +61,7 @@ priv fn wrap_lines(mut v: ui.View<atrium.Msg>, text: str, font: ui.Font, max_w: 
     let ls: u64 = 0u64
     loop {
         let le = bytes.view_of().find_byte(ls, n, 10u8)
+        let first_line = out.len()
         let start = ls
         let stops: Vec<u64> = [ls]
         let xs: Vec<f32> = [0.0]
@@ -99,6 +103,16 @@ priv fn wrap_lines(mut v: ui.View<atrium.Msg>, text: str, font: ui.Font, max_w: 
             p = q
         }
         out.push(EdLine { start, end: le, stops: move stops, xs: move xs, hard: true })
+        let order = reading_order(bytes[ls..le])
+        if order.mixed {
+            let levels = paragraph_levels(text, bytes.view_of(), ls, le, order.rtl)
+            let offset = 0u64
+            for i in first_line..out.len() {
+                let next = offset + out[i].stops.len() - 1
+                place_runs(mut v, mut out[i], bytes.view_of(), font, max_w, levels[offset..next], order.rtl)
+                offset = next
+            }
+        }
         if le >= n { break }
         ls = le + 1u64
     }
@@ -120,10 +134,52 @@ priv fn line_of(lines: [EdLine], at: u64) -> u64 {
 /// offset, which belongs to the next line.
 priv fn stop_at_x(l: EdLine, x: f32) -> u64 {
     let last = if l.hard || l.stops.len() < 2u64 { l.stops.len() - 1u64 } else { l.stops.len() - 2u64 }
+    if !l.runs.is_empty() {
+        let closest = 0u64
+        for i in 1u64..=last {
+            if std.f32.abs(x - l.xs[i]) < std.f32.abs(x - l.xs[closest]) { closest = i }
+        }
+        return l.stops[closest]
+    }
     for i in 0u64..last {
         if x < (l.xs[i] + l.xs[i + 1u64]) * 0.5 { return l.stops[i] }
     }
     l.stops[last]
+}
+
+/// Logical byte order is not monotone in x on a mixed line. Hit testing,
+/// vertical navigation, and horizontal movement use the same primary stops.
+priv fn next_visual_stop(line: EdLine, at: u64, right: bool) -> Option<u64> {
+    let x = x_of(line, at)
+    let best: Option<u64> = .None
+    let distance = 0.0f32
+    for i in 0u64..line.stops.len() {
+        if !line.hard && line.stops[i] == line.end { continue }
+        let dx = if right { line.xs[i] - x } else { x - line.xs[i] }
+        if dx > 0.0 && (best.is_none() || dx < distance) {
+            best = .Some(line.stops[i])
+            distance = dx
+        }
+    }
+    best
+}
+
+/// A logical selection can intersect disjoint visual ranges. At the ends of
+/// a run use its own edges, rather than the enclosing run's caret affinity.
+priv fn draw_run_marks(mut v: ui.View<atrium.Msg>, line: EdLine, a: u64, b: u64,
+    style: ui.StyleId, height: f32, underline: bool,
+) {
+    for run in line.runs {
+        let start = line.stops[run.first]
+        let end = line.stops[run.last]
+        if a >= end || b <= start { continue }
+        let xa = if a <= start { run.left + (if run.rtl { run.width } else { 0.0 }) } else { x_of(line, a) }
+        let xb = if b >= end { run.left + (if run.rtl { 0.0 } else { run.width }) } else { x_of(line, b) }
+        v.row("mark-$start", ui.Box { w: .Fill, h: .Fill, align: if underline { .End } else { .Center } }) { mut v =>
+            v.spacer("x", .Fixed { pt: std.f32.min(xa, xb) }, .Fixed { pt: 1.0 })
+            v.rect("ink", ui.Box { style, w: .Fixed { pt: std.f32.max(1.0, std.f32.abs(xb - xa)) }, h: .Fixed { pt: height } })
+        }
+    }
 }
 
 priv fn x_of(l: EdLine, at: u64) -> f32 {
@@ -238,12 +294,30 @@ priv fn editor_key(s: atrium.AppState, lay: EdLayout, key: ui.KeyIn, mods: ui.Mo
             if unit is .Line {
                 // Command+Left/Right go to the edges of the visual line, like NSTextView.
                 let l = lay.lines[lay.caret_line]
-                let to = if right {
+                let to = if right != l.rtl {
                     if l.hard || l.stops.len() < 2u64 { l.end } else { l.stops[l.stops.len() - 2u64] }
                 } else { l.start }
                 return op(lay, .Select { anchor: if extend { sel.anchor } else { to }, caret: to, goal_x: -1.0 })
             }
-            op(lay, .Step { unit, right, extend })
+            let line = lay.lines[lay.caret_line]
+            if !line.runs.is_empty() && lay.preedit_len == 0 && unit is .Grapheme {
+                if !extend && sel.lo() != sel.hi() && sel.lo() >= line.start && sel.hi() <= line.end {
+                    let to = if (x_of(line, sel.lo()) < x_of(line, sel.hi())) == right { sel.hi() } else { sel.lo() }
+                    return op(lay, .Select { anchor: to, caret: to, goal_x: -1.0 })
+                }
+                let to = next_visual_stop(line, sel.caret, right)
+                // A wrap inside an embedded run can leave a logical interior
+                // stop at the visual edge. Step across the wrap explicitly.
+                if to.is_none() && right != line.rtl && lay.caret_line + 1 < lay.lines.len() {
+                    to = .Some(lay.lines[lay.caret_line + 1].start)
+                } else if to.is_none() && right == line.rtl && lay.caret_line > 0 {
+                    let prev = lay.lines[lay.caret_line - 1]
+                    to = .Some(stop_at_x(prev, if prev.rtl { 0.0 } else { prev.xs[prev.xs.len() - 1] }))
+                }
+                let target = to ?? sel.caret
+                return op(lay, .Select { anchor: if extend { sel.anchor } else { target }, caret: target, goal_x: -1.0 })
+            }
+            op(lay, .Step { unit, right: right != line.rtl, extend })
         }
         ui.EditKey.Delete { unit, right } => {
             if unit is .Line && sel.lo() == sel.hi() {
@@ -397,10 +471,11 @@ pub fn draw_composer_editor(
         } else {
             for i in lay.first..lay.first + lay.shown {
                 let l = lay.lines[i]
-                let line_bytes = bytes[l.start..l.end]
                 v.stack("ln-${i}", ui.Box { w: .Fill, h: .Fixed { pt: line_h } }) { mut v =>
                     // Selection (draft offsets; hidden while composing).
-                    if !composing && sel_lo != sel_hi && sel_lo <= l.end && sel_hi >= l.start {
+                    if !l.runs.is_empty() && !composing && sel_lo != sel_hi {
+                        draw_run_marks(mut v, l, sel_lo, sel_hi, sel_st, line_h - 2.0, false)
+                    } else if !composing && sel_lo != sel_hi && sel_lo <= l.end && sel_hi >= l.start {
                         let a = if sel_lo > l.start { sel_lo } else { l.start }
                         let b = if sel_hi < l.end { sel_hi } else { l.end }
                         let xa = atrium.theme.measure_runs(mut v, bytes[l.start..a], font)
@@ -415,10 +490,12 @@ pub fn draw_composer_editor(
                         }
                     }
                     v.row("tx", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
-                        atrium.theme.draw_runs(mut v, "t", std.text.from_utf8_lossy(line_bytes), text_st)
+                        draw_reading_line(mut v, display, l, text_st)
                     }
                     // Composition underline.
-                    if composing && sel.caret < l.end && disp_caret > l.start {
+                    if composing && !l.runs.is_empty() {
+                        draw_run_marks(mut v, l, sel.caret, disp_caret, under_st, 1.0, true)
+                    } else if composing && sel.caret < l.end && disp_caret > l.start {
                         let a = if sel.caret > l.start { sel.caret } else { l.start }
                         let b = if disp_caret < l.end { disp_caret } else { l.end }
                         let xa = atrium.theme.measure_runs(mut v, bytes[l.start..a], font)
@@ -431,7 +508,7 @@ pub fn draw_composer_editor(
                         }
                     }
                     if show_caret && i == lay.caret_line {
-                        let cx = atrium.theme.measure_runs(mut v, bytes[l.start..disp_caret], font)
+                        let cx = if l.runs.is_empty() { atrium.theme.measure_runs(mut v, bytes[l.start..disp_caret], font) } else { x_of(l, disp_caret) }
                         v.row("caret-row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
                             v.spacer("caret-x", .Fixed { pt: std.f32.max(0.0, cx - 0.75) }, .Fixed { pt: 1.0 })
                             v.rect("caret", ui.Box { style: caret_st, w: .Fixed { pt: 1.5 }, h: .Fixed { pt: caret_h } })

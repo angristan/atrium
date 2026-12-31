@@ -1,0 +1,189 @@
+namespace atrium.timeline
+
+// A Linux text leaf goes through one hb_buffer_guess_segment_properties call.
+// Give the shaper a complete directional run, never visually reordered bytes.
+// Offsets in EdLine and the original Matrix content remain logical UTF-8.
+@derive(Copy)
+priv struct ReadingRun {
+    first: u64
+    last: u64
+    rtl: bool
+    left: f32
+    width: f32
+}
+
+@derive(Copy)
+priv struct ReadingOrder {
+    rtl: bool = false
+    mixed: bool = false
+    strong: bool = false
+}
+
+/// Match the first-strong convention used by ui.field offsets. A missing
+/// strong character keeps the paragraph LTR, including numeric-only input.
+priv fn reading_order(bytes: [u8]) -> ReadingOrder {
+    let order = ReadingOrder {}
+    let p = 0u64
+    while p < bytes.len {
+        let (cp, size) = ui.utf8_scalar(bytes, p, bytes.len)
+        p += size
+        let cls = ui.bidi_class(cp)
+        if cls == ui.tokens.BIDI_R || cls == ui.tokens.BIDI_AL {
+            order.rtl = !order.strong
+            order.strong = true
+            order.mixed = true
+            break
+        }
+        if cls == ui.tokens.BIDI_L { order.strong = true }
+        if cls == ui.tokens.BIDI_AN { order.mixed = true }
+    }
+    order
+}
+
+// Keep sigils and punctuation attached to ASCII Matrix addresses. Treat
+// these application tokens as LTR for layout only, like an inline link.
+priv fn address_end(text: str, p: u64, limit: u64) -> u64 {
+    let sigil = text.byte(p)
+    if sigil != '@' && sigil != '!' && sigil != '#' && sigil != '$' && sigil != 'h' { return p }
+    let end = p
+    while end < limit && text.byte(end) > 32 && text.byte(end) < 127 { end += 1 }
+    let id = text[p..end].clone()
+    let valid = match sigil {
+        '@' => (try matrix.types.validate_user_id(id)).is_ok()
+        '#' => (try matrix.types.validate_room_alias(id)).is_ok()
+        '!' => (try matrix.types.validate_room_id(id)).is_ok()
+        '$' => (try matrix.types.validate_event_id(id)).is_ok()
+        _ => id.starts_with("https://") || id.starts_with("http://")
+    }
+    if valid { end } else { p }
+}
+
+/// Resolve before wrapping so a continuation that starts with a number or a
+/// Latin word still has the surrounding paragraph's direction.
+priv fn paragraph_levels(text: str, bytes: [u8], start: u64, end: u64, rtl: bool) -> Vec<u8> {
+    let levels: Vec<u8> = []
+    let p = start
+    let address = start
+    while p < end {
+        let stop = ui.next_utf8_cluster(bytes, p, end)
+        if p == start || bytes[p - 1] == 32 { address = address_end(text, p, end) }
+        if p < address && stop <= address {
+            levels.push(ui.tokens.BIDI_L)
+        } else {
+            let cluster = ui.tokens.BidiCluster.new()
+            while p < stop {
+                let (cp, size) = ui.utf8_scalar(bytes, p, stop)
+                cluster.push(cp)
+                p += size
+            }
+            levels.push(cluster.finish())
+        }
+        p = stop
+    }
+    ui.tokens.bidi_resolve_implicit_in_place(mut levels, rtl)
+    levels
+}
+
+/// Project grapheme advances onto the measured width of each shaped run.
+/// The same positions drive clicks, vertical navigation, selection and IME.
+/// At a shared boundary prefer the enclosing run, as ui.bidi_offsets does.
+priv fn place_runs(mut v: ui.View<atrium.Msg>, mut line: EdLine, bytes: [u8], font: ui.Font,
+    max_w: f32, levels: [u8], rtl: bool,
+) {
+    let runs: Vec<ui.tokens.BidiRun> = []
+    ui.tokens.bidi_coalesce_and_reorder(levels, mut runs)
+    let pen = 0.0f32
+    for run in runs {
+        let first = run.start
+        let last = first + run.len
+        let width = atrium.theme.measure_runs(mut v, bytes[line.stops[first]..line.stops[last]], font, run.is_rtl())
+        line.runs.push(ReadingRun { first, last, rtl: run.is_rtl(), left: pen, width })
+        pen += width
+    }
+    line.rtl = rtl
+    line.inset = if rtl { std.f32.max(0.0, max_w - pen) } else { 0.0 }
+    let xs = Vec.filled<f32>(line.stops.len(), 0.0)
+    for run in mut line.runs {
+        run.left += line.inset
+        let advance = line.xs[run.last] - line.xs[run.first]
+        for i in run.first..=run.last {
+            if i == run.first && i > 0 && levels[i] > levels[i - 1] { continue }
+            if i == run.last && i < levels.len && levels[i - 1] > levels[i] { continue }
+            let local = if advance > 0.0 { (line.xs[i] - line.xs[run.first]) / advance * run.width } else { 0.0 }
+            xs[i] = run.left + (if run.rtl { run.width - local } else { local })
+        }
+    }
+    xs[0] = line.inset + (if rtl { pen } else { 0.0 })
+    xs[levels.len] = line.inset + (if rtl { 0.0 } else { pen })
+    line.xs = move xs
+}
+
+priv fn draw_reading_line(mut v: ui.View<atrium.Msg>, text: str, line: EdLine, style: ui.StyleId) {
+    if line.runs.is_empty() {
+        atrium.theme.draw_runs(mut v, "t", text[line.start..line.end], style)
+        return
+    }
+    if line.inset > 0.0 { v.spacer("indent", .Fixed { pt: line.inset }, .Fixed { pt: 1.0 }) }
+    for run in line.runs {
+        let start = line.stops[run.first]
+        atrium.theme.draw_runs(mut v, "run-$start", text[start..line.stops[run.last]], style, run.rtl)
+        v.describe_traversal(run.first.to_i32())
+    }
+}
+
+/// Plain messages share the composer's logical line breaks and shaped runs.
+/// Keep the existing native wrapping fast path for ordinary LTR messages.
+priv fn draw_reading_paragraph(mut v: ui.View<atrium.Msg>, key: str, text: str, style: ui.StyleId, width: f32) {
+    let font = v.lookup_style(style).font
+    let lines = wrap_lines(mut v, text, font, std.f32.max(1.0, width - ED_WRAP_SLACK))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        for line in lines {
+            v.row("line-${line.start}", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                draw_reading_line(mut v, text, line, style)
+            }
+        }
+    }
+}
+
+/// Interactive atoms (links, mentions, spoilers) stay intact in a rich
+/// paragraph. Mirror their boxes, leaving URL targets and event IDs alone.
+priv fn flow_direction(atoms: [FlowAtom]) -> ui.Direction {
+    for atom in atoms {
+        let order = match atom {
+            .Text { text, .. } | .Underline { text } | .Strike { text } | .Colored { text, .. }
+            | .Sup { text } | .Sub { text } | .Code { text } => reading_order(text)
+            .Link { label, .. } | .Mention { label, .. } => reading_order(label)
+            .Spoiler { .. } | .Emote { .. } => ReadingOrder {}
+        }
+        if order.strong { return if order.rtl { .RightToLeft } else { .LeftToRight } }
+    }
+    .LeftToRight
+}
+
+/// Rich flow has already wrapped and measured this span. Resolve just its
+/// contents in a physical LTR row; the outer flow handles the atom position.
+priv fn draw_inline_text(mut v: ui.View<atrium.Msg>, key: str, text: str, style: ui.StyleId) {
+    let order = reading_order(text)
+    if !order.mixed {
+        atrium.theme.draw_runs(mut v, key, text, style)
+        return
+    }
+    let bytes = std.bytes.of_str(text)
+    let levels = paragraph_levels(text, bytes.view_of(), 0, bytes.len(), order.rtl)
+    let runs: Vec<ui.tokens.BidiRun> = []
+    ui.tokens.bidi_coalesce_and_reorder(levels.view_of(), mut runs)
+    let stops: Vec<u64> = [0]
+    let p = 0u64
+    while p < bytes.len() {
+        p = ui.next_utf8_cluster(bytes, p, bytes.len())
+        stops.push(p)
+    }
+    let physical = v.style(ui.Style { direction: .LeftToRight })
+    v.row(key, ui.Box { style: physical, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        for run in runs {
+            let start = stops[run.start]
+            atrium.theme.draw_runs(mut v, "run-$start", text[start..stops[run.start + run.len]], style, run.is_rtl())
+            v.describe_traversal(run.start.to_i32())
+        }
+    }
+}
