@@ -169,7 +169,9 @@ def main():
         Path("runtime").mkdir(mode=0o700)
         render(binary)
         if not args.offscreen_only:
-            subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp",
+            # xdotool can be the first and only client before Atrium maps.
+            # Keep Xvfb available when that short-lived probe disconnects.
+            subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp -noreset",
                             sys.executable, "-IB", __file__, binary, "--x11-child"],
                            check=True, timeout=80)
             wayland(binary)

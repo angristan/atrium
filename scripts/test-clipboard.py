@@ -132,7 +132,7 @@ def main():
             os.environ.update(HOME=tmp, XDG_STATE_HOME=tmp + "/state", XDG_CONFIG_HOME=tmp + "/config",
                               XDG_CACHE_HOME=tmp + "/cache", XDG_DATA_HOME=tmp + "/data",
                               XDG_RUNTIME_DIR=tmp, DBUS_SESSION_BUS_ADDRESS="unix:path=" + tmp + "/no-bus")
-            subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp",
+            subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp -noreset",
                             sys.executable, "-IB", __file__, binary, "--child"], check=True, timeout=100)
         return
     if os.environ.get("XDG_RUNTIME_DIR") != os.getcwd() or not Path.cwd().name.startswith("atrium-clipboard-"):

@@ -86,7 +86,7 @@ def process(command, **kwargs):
 @contextmanager
 def display(directory):
     reader, writer = os.pipe()
-    cmd = ["Xvfb", "-displayfd", str(writer), "-nolisten", "tcp", "-screen", "0",
+    cmd = ["Xvfb", "-displayfd", str(writer), "-nolisten", "tcp", "-noreset", "-screen", "0",
            f"{WIDTH}x{HEIGHT}x24", "-fbdir", str(directory)]
     with os.fdopen(reader, "rb") as ready, os.fdopen(writer, "wb") as notify, \
             process(cmd, pass_fds=(writer,)) as server:

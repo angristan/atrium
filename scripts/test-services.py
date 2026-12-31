@@ -307,7 +307,8 @@ def main():
                         desktop(conn, proc, directory, entry)
             alerts(client, env, directory)
             activation(client, env, directory)
-            subprocess.run(["xvfb-run", "-a", sys.executable, "-PB", __file__, "--clipboard", client],
+            subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp -noreset",
+                            sys.executable, "-PB", __file__, "--clipboard", client],
                            cwd=directory, env=env, check=True, timeout=15)
     print("Portal: file filters, paths, cancellation, save, reveal and browser; async alerts, sound, replacement, clicks, restart, shutdown; X11 PNG paste")
 

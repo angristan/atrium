@@ -40,7 +40,7 @@ def display(env):
     auth = Path(env["HOME"]) / "Xauthority"
     auth.touch(mode=0o600)
     with subprocess.Popen([
-        "xvfb-run", "-a", "-f", auth, "-s", "-screen 0 1280x900x24 -nolisten tcp -auth Xauthority",
+        "xvfb-run", "-a", "-f", auth, "-s", "-screen 0 1280x900x24 -nolisten tcp -noreset -auth Xauthority",
         "sh", "-c", 'echo "$DISPLAY"; cat >/dev/null',
     ], cwd=auth.parent, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True) as xvfb:
         try:
