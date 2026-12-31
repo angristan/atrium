@@ -105,7 +105,7 @@ pub struct MatrixStore {
     // A redaction can precede its target in /sync, /context or a history
     // page. Rebuild this index from the same window as event_indices.
     priv redaction_targets: Map<str, Set<str>> = Map.new()
-    // Targets whose redaction rows fell out of a limited /sync window.
+    // Targets outside the timeline window (limited sync or sticky-only delivery).
     // Keep only IDs, separate from the index rebuilt from live rows.
     priv prior_redactions: Map<str, Set<str>> = Map.new()
     priv txn_indices: Map<str, Map<str, u64>> = Map.new()
@@ -409,6 +409,8 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
         // without advancing its timestamp. Rescan at most once per batch.
         let refresh_preview = false
         let redacted = redacted_event_ids(jr.timeline_events.view_of(), false)
+        let sticky = sticky_redaction_targets(jr)
+        for id in sticky.items_view() { let _ = redacted.insert(id.clone()) }
         for ev in jr.timeline_events {
             if ev.state_key.is_some() {
                 apply_state_event(mut s, jr.room_id, ev)
@@ -421,7 +423,12 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
             && s.rooms.get_view_str(jr.room_id) is .Some(room) && !room.policy.create_id.is_empty() {
             apply_power_levels(mut s, jr.room_id, "{}")
         }
-        if !redacted.is_empty() && erase_removed_bundles(mut s, jr.room_id) > 0u64 { refresh_preview = true }
+        // Sticky events have no timeline position. Their redactions remain
+        // effective after stickiness expires and the live index is rebuilt.
+        if !sticky.is_empty() {
+            remember_prior_redactions(mut s, jr.room_id, sticky)
+            if apply_page_redactions(mut s, jr.room_id, sticky) > 0u64 { refresh_preview = true }
+        } else if !redacted.is_empty() && erase_removed_bundles(mut s, jr.room_id) > 0u64 { refresh_preview = true }
         if refresh_preview { recompute_last_message(mut s, jr.room_id) }
 
         for ad in jr.account_data {
@@ -2046,7 +2053,7 @@ priv fn save_inside_db(
             sync_room_receipts_rows(mut d, s, rid)?
 
             let replace_tl = full || s.dirty_timeline_replaced.contains(rid)
-            if replace_tl {
+            if replace_tl || s.dirty_members.contains(rid) {
                 if s.prior_redactions.get_view_str(rid) is .Some(ids) {
                     let p: Vec<bsqlite.OwnedVal> = [
                         bsqlite.OwnedVal.text(rid), bsqlite.OwnedVal.text(std.json.encode(ids.items_view().to_vec()))
@@ -2823,14 +2830,36 @@ priv fn restore_prior_redactions(mut s: MatrixStore, rid: str, move ids: Vec<str
     s.prior_redactions.insert(rid.clone(), move targets)
 }
 
+priv fn sticky_redaction_targets(jr: matrix.types.JoinedRoomSync) -> Set<str> {
+    let targets: Set<str> = Set.new()
+    for ev in jr.sticky_events {
+        if ev.event_type != "m.room.redaction" || ev.room_id != jr.room_id
+            || ev.is_local_echo || ev.send_failed || ev.state_key.is_some() { continue }
+        let .Some(ms) = ev.sticky_remaining_ms else { continue }
+        let .Some(duration) = ev.sticky_duration_ms else { continue }
+        if ms <= 0 || ms > 3600000 || ms > duration { continue }
+        let target = redaction_target(ev)
+        if target != ev.event_id && (try matrix.types.validate_event_id(ev.event_id)).is_ok()
+            && (try matrix.types.validate_event_id(target)).is_ok() && (try matrix.types.validate_user_id(ev.sender)).is_ok() {
+            let _ = targets.insert(move target)
+        }
+    }
+    targets
+}
+
+priv fn remember_prior_redactions(mut s: MatrixStore, room_id: str, targets: Set<str>) {
+    let prior = s.prior_redactions.take_or(room_id, Set.new())
+    let before = prior.len()
+    for id in targets.items_view() { let _ = prior.insert(id.clone()) }
+    if prior.len() != before { let _ = s.dirty_members.insert(room_id.clone()) }
+    s.prior_redactions.insert(room_id.clone(), move prior)
+}
+
 priv fn clear_room_timeline_keep_local_echoes(mut s: MatrixStore, room_id: str) {
     // A replacement window can overlap the old one. A redaction may also
     // precede the target by several pages, including after a restart.
     if s.redaction_targets.remove(room_id) is .Some(targets) && !targets.is_empty() {
-        let prior = s.prior_redactions.take_or(room_id, Set.new())
-        for id in targets.items_view() { let _ = prior.insert(id.clone()) }
-        s.prior_redactions.insert(room_id.clone(), move prior)
-        let _ = s.dirty_members.insert(room_id.clone())
+        remember_prior_redactions(mut s, room_id, targets)
     }
     let kept: Vec<matrix.types.TimelineEvent> = []
     if s.timelines.get_view_str(room_id) is .Some(evs) {

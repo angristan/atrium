@@ -1,0 +1,87 @@
+namespace matrix.store
+
+// v1.20 #sticky-events-extensions-to-sync: a timeline filter can leave
+// the sticky section as the only delivery of a confirmed redaction.
+priv fn sticky_removals() -> str {
+    r#"{"next_batch":"b","rooms":{"join":{"!private:example.org":{
+      "timeline":{"events":[],"limited":false},
+      "sticky":{"events":[
+        {"event_id":"$remove","sender":"@mod:example.org","type":"m.room.redaction",
+         "origin_server_ts":1757920344000,"content":{"redacts":"$message"},
+         "sticky":{"duration_ms":600000},"unsigned":{"sticky_duration_remaining_ms":258170}},
+        {"event_id":"$older","sender":"@mod:example.org","type":"m.room.redaction",
+         "origin_server_ts":1757920344100,"redacts":"$past","content":{},
+         "sticky":{"duration_ms":600000},"unsigned":{"sticky_duration_remaining_ms":258270}}
+      ]}
+    }}}}"#
+}
+
+test "sticky-only redaction clears cached content, indexed search and the room preview" {
+    let rid = "!private:example.org"
+    let s = MatrixStore.new("@me:s")
+    cache_sync(mut s, make_msg_ev("$$first", rid, "@a:s", 1, "Still here"))
+    cache_sync(mut s, cache_event("$$message"))
+    s.prepare_local_search(.None)
+    assert s.search_local_events("secret", .None, 10).len() == 1
+    assert s.rooms.get(rid)?.last_message_body == "secret-edit"
+    let resp = matrix.types.parse_sync_response_json(sticky_removals())?
+    s.apply_sync(resp)
+    let rows = s.timelines.get(rid)?
+    assert rows.len() == 2 && rows[1].msgtype == .Redacted
+    assert rows[1].body.is_empty() && rows[1].formatted_body.is_empty() && rows[1].raw_content.is_empty()
+    assert rows[1].encrypted_file.is_none() && rows[1].bundled_edit_body.is_empty()
+    assert s.rooms.get(rid)?.last_message_body == "Still here"
+    assert s.search_local_events("secret", .None, 10).is_empty()
+    // The same event can appear in the timeline of another sync.
+    cache_sync(mut s, resp.joined_rooms[0].sticky_events[0].clone())
+    s.apply_sync(resp)
+    assert s.timelines.get(rid)?.len() == 3
+    assert s.rooms.get(rid)?.last_message_body == "Still here"
+}
+
+test "sticky targets survive incremental saves, timeline gaps and later pagination" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sticky-redactions-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([8u8; 32])?
+        let rid = "!private:example.org"
+        for secure in [true, false] {
+            let path = std.path.join(dir.path(), "store-$secure.sqlite")
+            let s = MatrixStore.new("@me:s")
+            cache_sync(mut s, cache_event("$$message"))
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_incremental_to_sqlite(mut s, path)? }
+            s.apply_sync(matrix.types.parse_sync_response_json(sticky_removals())?)
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_incremental_to_sqlite(mut s, path)? }
+            s = if secure { load_protected_sqlite(path, "@me:s", key)? } else { load_from_sqlite(path, "@me:s")? }
+            assert s.timelines.get(rid)?[0].raw_content.is_empty()
+            assert s.rooms.get(rid)?.last_message_body.is_empty()
+            cache_sync(mut s, make_msg_ev("$$next", rid, "@a:s", 4, "Next"), true)
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_incremental_to_sqlite(mut s, path)? }
+            s = if secure { load_protected_sqlite(path, "@me:s", key)? } else { load_from_sqlite(path, "@me:s")? }
+            s.prepend_history(rid, matrix.types.MessagesPage { chunk: [cache_event("$$message"), cache_event("$$past")] })
+            let rows = s.timelines.get(rid)?
+            assert rows.len() == 3
+            for i in 0..2 {
+                assert rows[i].msgtype == .Redacted && rows[i].raw_content.is_empty()
+            }
+            assert s.search_local_events("secret", .None, 10).is_empty()
+            assert s.rooms.get(rid)?.last_message_body == "Next"
+        }
+    }
+}
+
+test "expired, malformed and unrelated sticky events cannot erase a message" {
+    let rid = "!private:example.org"
+    let raw = sticky_removals()
+    for bad in [
+        raw.replace("258170", "0"),
+        raw.replace("258170", "600001"),
+        raw.replace("$$remove", "invalid"),
+        raw.replace("m.room.redaction", "org.example.other"),
+    ] {
+        let s = MatrixStore.new("@me:s")
+        cache_sync(mut s, cache_event("$$message"))
+        s.apply_sync(matrix.types.parse_sync_response_json(bad)?)
+        assert s.timelines.get(rid)?[0].body == "secret-preview"
+    }
+}
