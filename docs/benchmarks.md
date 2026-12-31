@@ -27,9 +27,9 @@ These measurements exclude fixture construction, network requests, sync, decrypt
 
 ## Release measurements
 
-At 10,000 rooms, the median time to find messages fell from 7.076 to 2.196 ms. The search keeps the newest 30 matches as it scans, borrows message text and skips full aggregation in rooms without edits or redactions. This fixture has a match in every room. A different query, longer histories or many edits can change the result.
+At 10,000 rooms, the median time to find messages fell from 7.076 to 2.080 ms. The search keeps the newest 30 matches as it scans, borrows message text and skips full aggregation in rooms without edits or redactions. This fixture has a match in every room. A different query, longer histories or many edits can change the result.
 
-The [baseline](https://github.com/angristan/atrium/commit/7a4b7126db265ad9434c5dcf3c8501e76e637e6e) and the [optimized SDK](https://github.com/angristan/atrium/commit/7d38ffc52e8848ca03f5fda696fc74e81c580a69) used identical fixtures and Blood 0.0.28. Both ran on an Intel Core Ultra 7 356H, Linux x86-64, with Clang and LLD 21.1.8. To match the build settings, set these variables before running the commands above:
+The [baseline](https://github.com/angristan/atrium/commit/7a4b7126db265ad9434c5dcf3c8501e76e637e6e) and the [optimized SDK](https://github.com/angristan/atrium/commit/eb6d16498ce296394940d1359e930b1647da8956) used identical fixtures and Blood 0.0.28. Both ran on an Intel Core Ultra 7 356H, Linux x86-64, with Clang and LLD 21.1.8. To match the build settings, set these variables before running the commands above:
 
 ```sh
 export BLOOD_CPU=generic BLOOD_DIRECT_LD=0 BLOOD_CALLS=off BLOOD_JOBS=4
@@ -39,26 +39,28 @@ Each revision ran three times. Each run calibrated the iteration count, warmed u
 
 | Operation | Rooms | Before median (ms) | After median (ms) | Before p95 (ms) | After p95 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Organize sidebar | 100 | 0.007 | 0.006 | 0.012 | 0.008 |
-| Organize sidebar | 1,000 | 0.116 | 0.104 | 0.117 | 0.105 |
-| Organize sidebar | 10,000 | 1.893 | 1.795 | 1.907 | 1.830 |
+| Organize sidebar | 100 | 0.007 | 0.006 | 0.012 | 0.010 |
+| Organize sidebar | 1,000 | 0.116 | 0.101 | 0.117 | 0.102 |
+| Organize sidebar | 10,000 | 1.893 | 1.796 | 1.907 | 1.819 |
 | Find rooms | 100 | 0.017 | 0.009 | 0.017 | 0.009 |
-| Find rooms | 1,000 | 0.175 | 0.079 | 0.177 | 0.080 |
-| Find rooms | 10,000 | 2.071 | 0.873 | 2.124 | 0.885 |
+| Find rooms | 1,000 | 0.175 | 0.078 | 0.177 | 0.079 |
+| Find rooms | 10,000 | 2.071 | 0.870 | 2.124 | 0.876 |
 | Find messages | 100 | 0.071 | 0.041 | 0.072 | 0.041 |
-| Find messages | 1,000 | 0.565 | 0.138 | 0.566 | 0.138 |
-| Find messages | 10,000 | 7.076 | 2.196 | 7.163 | 2.336 |
-| Sort room members | 100 | 0.011 | 0.004 | 0.011 | 0.004 |
-| Sort room members | 1,000 | 0.175 | 0.063 | 0.176 | 0.063 |
-| Sort room members | 10,000 | 2.395 | 0.776 | 2.407 | 0.788 |
-| List active threads | 100 | 0.038 | 0.028 | 0.039 | 0.028 |
-| List active threads | 1,000 | 0.291 | 0.185 | 0.293 | 0.186 |
-| List active threads | 10,000 | 3.988 | 2.717 | 4.118 | 2.786 |
-| Aggregate timeline | 100 | 0.028 | 0.027 | 0.028 | 0.027 |
-| Aggregate timeline | 1,000 | 0.029 | 0.028 | 0.029 | 0.028 |
-| Aggregate timeline | 10,000 | 0.029 | 0.028 | 0.029 | 0.028 |
+| Find messages | 1,000 | 0.565 | 0.140 | 0.566 | 0.140 |
+| Find messages | 10,000 | 7.076 | 2.080 | 7.163 | 2.169 |
+| Sort room members | 100 | 0.011 | 0.004 | 0.011 | 0.005 |
+| Sort room members | 1,000 | 0.175 | 0.062 | 0.176 | 0.063 |
+| Sort room members | 10,000 | 2.395 | 0.772 | 2.407 | 0.784 |
+| List active threads | 100 | 0.038 | 0.024 | 0.039 | 0.024 |
+| List active threads | 1,000 | 0.291 | 0.162 | 0.293 | 0.163 |
+| List active threads | 10,000 | 3.988 | 2.500 | 4.118 | 2.533 |
+| Aggregate timeline | 100 | 0.028 | 0.028 | 0.028 | 0.029 |
+| Aggregate timeline | 1,000 | 0.029 | 0.029 | 0.029 | 0.029 |
+| Aggregate timeline | 10,000 | 0.029 | 0.029 | 0.029 | 0.029 |
 
-The fastest and slowest run medians for the optimized sidebar at 10,000 rooms were 1.792 and 2.029 ms. That range overlaps the baseline. The clearer gain is the reduction in bytes allocated per call. Timeline aggregation serves as a control: its input stays fixed as the account grows.
+The optimized sidebar’s run medians ranged from 1.775 to 2.073 ms at 10,000 rooms. That range overlaps the baseline. The clearer gain is the reduction in bytes allocated per call.
+
+Timeline aggregation uses the same 240 events at each account size. At 10,000 rooms it took 28.6 microseconds in both revisions. Reserving space for event IDs reduced allocations from 426 to 411 per call. Listing active threads also uses that index, once for each room with replies.
 
 ### Allocation counters at 10,000 rooms
 
@@ -70,5 +72,5 @@ Blood reports cumulative heap bytes allocated during one operation. These counte
 | Find rooms | 20,139,080 | 757,056 |
 | Find messages | 25,686,496 | 26,016 |
 | Sort room members | 5,061,360 | 2,000,024 |
-| List active threads | 15,469,072 | 9,277,072 |
-| Aggregate timeline | 314,376 | 314,376 |
+| List active threads | 15,469,072 | 9,023,432 |
+| Aggregate timeline | 314,376 | 300,496 |
