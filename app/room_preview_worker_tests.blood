@@ -1,0 +1,71 @@
+namespace atrium.worker
+
+priv fn preview_stub_body() -> str {
+    r#"{"room_id":"!public:srv","state":[{"room_id":"!public:srv","type":"m.room.history_visibility","state_key":"","sender":"@owner:srv","event_id":"$world","origin_server_ts":1,"content":{"history_visibility":"world_readable"}}],"messages":{"start":"old","end":"now","chunk":[
+        {"room_id":"!public:srv","type":"m.room.message","sender":"@a:srv","event_id":"$first","origin_server_ts":2,"content":{"msgtype":"m.text","body":"plain\ntext","format":"org.matrix.custom.html","formatted_body":"<img src=\"mxc://s/no\">"}},
+        {"room_id":"!public:srv","type":"m.room.message","sender":"@a:srv","event_id":"$media","origin_server_ts":3,"content":{"msgtype":"m.image","url":"mxc://s/no","body":"photo"}},
+        {"room_id":"!public:srv","type":"m.room.message","sender":"@ignored:srv","event_id":"$ignored","origin_server_ts":4,"content":{"msgtype":"m.text","body":"ignored"}},
+        {"room_id":"!public:srv","type":"m.room.message","sender":"@b:srv","event_id":"$last","origin_server_ts":5,"content":{"msgtype":"m.text","body":"https://example.org"}}
+    ]}}"#
+}
+
+test "preview resolves once, returns only attributed plain text and leaves the worker store untouched" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        let _ = st.store.ignored_users.insert("@ignored:srv")
+        let .Some(session) = st.session else { assert false; return }
+        let request = atrium.PreviewRequest.new(session, 7, 1, "#public:srv")
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/directory/room/%23public%3Asrv", 200, r#"{"room_id":"!public:srv"}"#)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21public%3Asrv/initialSync", 200, preview_stub_body())
+        let events = dispatch_stubbed(mut st, .Preview(request.clone()))
+        assert events.len() == 1
+        let .PreviewResult { request: reply, result: .Ready(snapshot) } = events[0] else { assert false; return }
+        assert reply == request && snapshot.room == "!public:srv" && snapshot.limited
+        assert snapshot.messages.len() == 2 && snapshot.messages[0].body == "https://example.org"
+        assert snapshot.messages[1] == atrium.PreviewLine { sender: "@a:srv", timestamp: 2, body: "plain text" }
+        assert st.store.rooms.len() == 1 && st.store.timelines.is_empty() && st.store.next_batch.is_empty()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "preview blocks known rooms, rotated credentials and stale sessions before HTTP" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        let .Some(session) = st.session.clone() else { assert false; return }
+        let request = atrium.PreviewRequest.new(session, 7, 1, "!public:srv")
+        let stale = atrium.PreviewRequest.new(session, 6, 2, "!public:srv")
+        assert dispatch_stubbed(mut st, .Preview(move stale)).is_empty()
+        session.access_token = "rotated"
+        let rotated = atrium.PreviewRequest.new(session, 7, 3, "!public:srv")
+        let first = dispatch_stubbed(mut st, .Preview(move rotated))
+        assert first[0] is .PreviewResult { result: .Unavailable, .. }
+        st.store.rooms.insert("!public:srv", matrix.types.RoomSummary { room_id: "!public:srv" })
+        let second = dispatch_stubbed(mut st, .Preview(move request))
+        assert second[0] is .PreviewResult { result: .Unavailable, .. }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "preview rejects nonpublic history and membership, and respects bearer rotation and rate limits" {
+    for (status, body) in [
+        (200u16, preview_stub_body().replace("world_readable", "joined")),
+        (200u16, preview_stub_body().replace("\"state\":", "\"membership\":\"join\",\"state\":")),
+        (403u16, r#"{"errcode":"M_FORBIDDEN"}"#), (401u16, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#), (429u16, "{}")
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            st.has_initial_sync = true
+            let .Some(session) = st.session.clone() else { assert false; return }
+            session.refresh_token = .Some("refresh")
+            st.session = .Some(session.clone())
+            let request = atrium.PreviewRequest.new(session, 7, 1, "!public:srv")
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21public%3Asrv/initialSync", status, body)
+            let events = dispatch_stubbed(mut st, .Preview(move request))
+            if status == 429 { assert events[0] is .PreviewResult { result: .RateLimited, .. } }
+            else { assert events[0] is .PreviewResult { result: .Unavailable, .. } }
+            assert st.refresh_required == (status == 401) && http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}

@@ -1,0 +1,169 @@
+namespace atrium
+
+priv fn preview_state() -> AppState {
+    let s = live_room()
+    s.session = .Some(matrix.types.Session {
+        user_id: "@me:srv", homeserver: "https://srv", access_token: "account-a", device_id: "A"
+    })
+    s.modal = .CreateJoinRoom
+    s.create_join_tab = .Join
+    s.join_room_alias = "https://matrix.to/#/%23public%3Asrv?via=elsewhere"
+    s.modal_scale = ui.motion.Track.rest(1.0)
+    s
+}
+
+priv fn request_preview(mut s: AppState) -> PreviewRequest {
+    let _ = handle_msg(mut s, .PreviewRoom, ui.Cmds.new<Msg>())
+    let .Ok(.Preview(req)) = try s.pending_worker_cmds.pop() else {
+        assert false
+        return PreviewRequest { serial: 0, target: "", credential: "", session_gen: 0 }
+    }
+    req
+}
+
+priv fn preview_reply(req: PreviewRequest) -> WorkerEvent {
+    .PreviewResult { request: req.clone(), result: .Ready(PreviewSnapshot {
+        room: "!public:srv", limited: true, messages: [
+            PreviewLine { sender: "@sam:srv", timestamp: 123000, body: "recent message" },
+            PreviewLine { sender: "@a:srv", timestamp: 122000, body: "earlier message" }
+        ]
+    }) }
+}
+
+test "dismissed, superseded and cross-account preview callbacks cannot reopen a room or publish a timeline" {
+    let s = preview_state()
+    let old = request_preview(mut s)
+    assert old.target == "#public:srv"
+    let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    receive(mut s, preview_reply(old))
+    assert !(s.modal is .Preview(_)) && s.pending_worker_cmds.is_empty()
+    s.modal = .CreateJoinRoom
+    let current = request_preview(mut s)
+    receive(mut s, preview_reply(old))
+    assert s.modal is .Preview(d) && d.status == .Loading
+    let .Some(session) = s.session.clone() else { assert false; return }
+    session.access_token = "rotated"
+    s.session = .Some(move session)
+    receive(mut s, preview_reply(current))
+    assert !(s.modal is .Preview(d) && d.status is .Ready(_))
+    assert s.active_room_id == "!a:srv" && s.store.rooms.len() == 1 && s.store.timelines.is_empty()
+    assert s.pending_worker_cmds.is_empty() && s.pending_host_actions.is_empty()
+}
+
+test "public snapshot refresh pins the resolved room, drops stale text and stops after denial" {
+    let s = preview_state()
+    let req = request_preview(mut s)
+    receive(mut s, preview_reply(req))
+    assert s.modal is .Preview(d) && d.status is .Ready(_)
+    s.wall_time_ms += 15_001
+    assert maintain_preview(mut s)
+    let .Preview(next) = s.pending_worker_cmds.pop()? else { assert false; return }
+    assert next.target == "!public:srv" && next.serial != req.serial
+    receive(mut s, preview_reply(req))
+    assert s.modal is .Preview(d) && d.status == .Loading
+    receive(mut s, .PreviewResult { request: next.clone(), result: .Unavailable })
+    receive(mut s, preview_reply(next))
+    assert s.modal is .Preview(d) && d.status == .Unavailable
+    assert !maintain_preview(mut s) && s.pending_worker_cmds.is_empty()
+}
+
+test "joining or ignoring a sender invalidates preview text and demo mode never queues it" {
+    for joined in [true, false] {
+        let s = preview_state()
+        let req = request_preview(mut s)
+        receive(mut s, preview_reply(req))
+        if joined { s.store.rooms.insert("!public:srv", matrix.types.RoomSummary { room_id: "!public:srv" }) }
+        else { let _ = s.store.ignored_users.insert("@sam:srv") }
+        assert maintain_preview(mut s)
+        assert s.modal is .Preview(d) && d.status == .Unavailable
+    }
+    let s = preview_state()
+    s.demo_mode = true
+    let _ = handle_msg(mut s, .PreviewRoom, ui.Cmds.new<Msg>())
+    assert s.modal is .CreateJoinRoom && s.pending_worker_cmds.is_empty()
+}
+
+priv fn preview_draw(s: AppState, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { v =>
+        atrium.overlays.draw_modals(s, atrium.theme.palette(.Dark), 0, mut v)
+    }
+}
+
+test "headless join sheet previews by keyboard, browses text and dismisses without joining" {
+    let s = preview_state()
+    let w = ui.Scene.open<Msg>(1024, 760.0, 560.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText { advance: 7.5 }
+    let _ = w.step_with(s, mut sh, text, preview_draw)
+    let center = ui.key("root").child("modal-overlay").child("modal-center")
+    let sheet = center.child("create-join-dialog")
+    let button = sheet.child("cj-footer").child("preview-btn")
+    assert w.a11y.speak(button).contains("Preview room without joining")
+    let field = sheet.child("join-sec").child("alias-grp").child("box").child("join-room-alias")
+    w.input_with(mut s, .Focus { id: field }, preview_draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, preview_draw)
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods { shift: true } }, preview_draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, preview_draw)
+    assert s.modal is .Preview(d) && d.status == .Loading
+    assert s.pending_worker_cmds.len() == 1
+    let .Preview(req) = s.pending_worker_cmds.pop()? else { assert false; return }
+    let panel = center.child("public-preview")
+    assert w.rect_of(panel.child("loading")).is_some()
+    receive(mut s, preview_reply(req))
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, preview_draw)
+    assert w.rect_of(panel.child("limited")).is_some()
+    let rows = panel.child("preview-${req.serial}-0").child("messages")
+    assert w.rect_of(rows.child("item-0").child("body").child("part-0")).is_some()
+    w.input_with(mut s, .Key { key: .Down }, preview_draw, handle_msg)
+    assert s.modal is .Preview(d) && d.first == 1
+    let _ = w.step_with(s, mut sh, text, preview_draw)
+    w.input_with(mut s, .Key { key: .Escape }, preview_draw, handle_msg)
+    assert !(s.modal is .Preview(_)) && s.pending_worker_cmds.is_empty()
+}
+
+test "preview expires without background requests and ignores responses delayed beyond its lifetime" {
+    let s = preview_state()
+    let req = request_preview(mut s)
+    s.wall_time_ms += 16_000
+    receive(mut s, preview_reply(req))
+    assert maintain_preview(mut s)
+    assert s.modal is .Preview(d) && d.status == .Unavailable
+    s.modal = .CreateJoinRoom
+    let current = request_preview(mut s)
+    receive(mut s, preview_reply(current))
+    s.window_focused = false
+    s.wall_time_ms += 16_000
+    assert maintain_preview(mut s)
+    assert s.modal is .Preview(d) && d.status == .Unavailable && s.pending_worker_cmds.is_empty()
+}
+
+test "headless preview distinguishes empty, private and rate-limited rooms and cancels in flight" {
+    let w = ui.Scene.open<Msg>(1024, 760.0, 560.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText { advance: 7.5 }
+    let panel = ui.key("root").child("modal-overlay").child("modal-center").child("public-preview")
+    for (status, key) in [
+        (PreviewStatus.Ready(PreviewSnapshot { room: "!public:srv" }), "empty"),
+        (PreviewStatus.Unavailable, "unavailable"), (PreviewStatus.RateLimited, "rate")
+    ] {
+        let s = preview_state()
+        let req = request_preview(mut s)
+        receive(mut s, .PreviewResult { request: req.clone(), result: status.clone() })
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, preview_draw)
+        let parent = if key == "empty" { panel.child("preview-${req.serial}-0").child("messages") } else { panel }
+        assert w.rect_of(parent.child(key)).is_some()
+    }
+    let s = preview_state()
+    let req = request_preview(mut s)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, preview_draw)
+    let .Some(box) = w.rect_of(panel.child("footer").child("close-preview")) else { assert false; return }
+    let x = box.x + box.w * 0.5
+    let y = box.y + box.h * 0.5
+    w.input_with(mut s, .Down { x, y }, preview_draw, handle_msg)
+    w.input_with(mut s, .Up { x, y }, preview_draw, handle_msg)
+    receive(mut s, preview_reply(req))
+    assert s.modal is .CreateJoinRoom && s.pending_worker_cmds.is_empty()
+}

@@ -1,0 +1,133 @@
+namespace atrium
+
+/// Bind each disposable snapshot to its device, bearer and dialog. Neither
+/// credentials nor Matrix events or cursors cross the worker boundary here.
+@derive(Eq, Show)
+pub struct PreviewRequest {
+    pub serial: u64
+    pub session_gen: u64
+    pub target: str
+    priv credential: str
+}
+
+pub fn PreviewRequest.new(session: matrix.types.Session, session_gen: u64, serial: u64, target: str) -> PreviewRequest {
+    PreviewRequest { serial, session_gen, target: target.clone(), credential: session_fingerprint(session) }
+}
+
+pub fn PreviewRequest.current(r: PreviewRequest, session: matrix.types.Session, generation: u64, me: str) -> bool {
+    r.session_gen == generation && session.user_id == me && r.credential == session_fingerprint(session)
+}
+
+@derive(Eq, Show)
+pub struct PreviewLine {
+    pub sender: str
+    pub timestamp: i64
+    pub body: str
+}
+
+@derive(Eq, Show)
+pub struct PreviewSnapshot {
+    pub room: str
+    pub messages: Vec<PreviewLine> = []
+    pub limited: bool = false
+}
+
+@derive(Eq, Show)
+pub enum PreviewStatus {
+    Loading
+    Ready(PreviewSnapshot)
+    Unavailable
+    RateLimited
+}
+
+@derive(Eq, Show)
+pub struct PreviewDialog {
+    pub request: PreviewRequest
+    pub status: PreviewStatus = .Loading
+    pub first: u64 = 0
+    pub started_ms: i64
+}
+
+pub fn preview_address(s: AppState) -> str {
+    if s.demo_mode || !(s.screen is .Workspace) || !(s.modal is .CreateJoinRoom)
+        || !(s.create_join_tab is .Join) || s.session.is_none() { return "" }
+    let raw = s.join_room_alias.trim()
+    let target = if parse_matrix_permalink(raw) is .Some(.Room { room, .. }) { room.clone() } else { raw.clone() }
+    if target.len() > 255 || ((try matrix.types.validate_room_id(target)).is_err()
+        && (try matrix.types.validate_room_alias(target)).is_err()) { return "" }
+    target
+}
+
+priv fn preview_target_available(s: AppState, room: str) -> bool {
+    !s.store.rooms.contains(room) && !s.leaving_rooms.contains_str(room) && !s.awaiting_room_state.contains_str(room)
+        && !s.pending_upgrades.contains_str(room)
+}
+
+pub fn preview_current(s: AppState, d: PreviewDialog) -> bool {
+    let .Some(session) = s.session else { return false }
+    if s.demo_mode || !(s.screen is .Workspace) || !d.request.current(session, s.session_gen, s.store.me_user_id)
+        || !preview_target_available(s, d.request.target) { return false }
+    if d.status is .Ready(snapshot) {
+        if !preview_target_available(s, snapshot.room) { return false }
+        for item in snapshot.messages {
+            if s.store.is_user_ignored(item.sender) { return false }
+        }
+    }
+    true
+}
+
+priv fn queue_preview(mut s: AppState, target: str) {
+    let .Some(session) = s.session else { return }
+    s.preview_seq += 1
+    let request = PreviewRequest.new(session, s.session_gen, s.preview_seq, target)
+    let dialog = PreviewDialog { request: request.clone(), started_ms: s.wall_time_ms }
+    if preview_current(s, dialog) {
+        s.pending_worker_cmds.push(.Preview(move request))
+    } else {
+        dialog.status = .Unavailable
+    }
+    s.modal = .Preview(move dialog)
+}
+
+priv fn preview_age(s: AppState, d: PreviewDialog) -> u64 {
+    if s.wall_time_ms < d.started_ms || d.started_ms < 0 { return std.u64.MAX }
+    (s.wall_time_ms - d.started_ms).to_u64()
+}
+
+priv fn preview_pending(s: AppState, request: PreviewRequest) -> bool {
+    s.modal is .Preview(d) && d.status is .Loading && d.request == request && preview_current(s, d)
+        && preview_age(s, d) < 15_000
+}
+
+priv fn finish_preview(mut s: AppState, request: PreviewRequest, move result: PreviewStatus) {
+    if !preview_pending(s, request) { return }
+    if result is .Ready(snapshot) && (!request.target.starts_with("#") && snapshot.room != request.target
+        || (try matrix.types.validate_room_id(snapshot.room)).is_err()) { return }
+    let dialog = PreviewDialog { request: request.clone(), status: move result, started_ms: s.wall_time_ms }
+    if !preview_current(s, dialog) { dialog.status = .Unavailable }
+    s.modal = .Preview(move dialog)
+}
+
+/// Recheck visibility with a fresh room snapshot, never by resolving an alias
+/// again. Drop the old messages before requesting the next snapshot. Use the
+/// host clock because the motion clock limits elapsed time between frames.
+priv fn maintain_preview(mut s: AppState) -> bool {
+    let .Preview(d) = s.modal else { return false }
+    if !(s.session is .Some(session) && d.request.current(session, s.session_gen, s.store.me_user_id))
+        || s.demo_mode || !(s.screen is .Workspace) {
+        s.modal = .None
+        return true
+    }
+    if d.status is .Unavailable | .RateLimited { return false }
+    let age = preview_age(s, d)
+    if !preview_current(s, d) || age >= 30_000 || (age >= 15_000 && (!s.window_focused || d.status is .Loading)) {
+        s.modal = .Preview(PreviewDialog { request: d.request.clone(), started_ms: 0, status: .Unavailable })
+        return true
+    }
+    if d.status is .Ready(snapshot) && age >= 15_000 {
+        let room = snapshot.room.clone()
+        queue_preview(mut s, room)
+        return true
+    }
+    false
+}
