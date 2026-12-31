@@ -1,0 +1,1255 @@
+namespace matrix.crypto
+
+// Pure-Blood Megolm v1 (m.megolm.v1.aes-sha2) Group Sessions and CryptoMachine:
+// - MegolmRatchet (4x32B HMAC-SHA256 ratchet with 2^24, 2^16, 2^8, 1 boundaries)
+// - OutboundGroupSession (v2 signed & v1 exported session keys, v3 signed+MACed messages,
+//   automatic rotation after rotation_period_msgs or explicit discard)
+// - InboundGroupSession (signature-verified import, v1 forwarded key import/export,
+//   out-of-order replay from initial_ratchet, forwarding chain tracking)
+// - CryptoMachine (multi-session Olm + Megolm orchestration, strict envelope validation,
+//   unencrypted m.room_key rejection, (room_id, sender_key, session_id) keying,
+//   first_index rollback protection, m.forwarded_room_key support, and rotation)
+
+priv const MEGOLM_EXPORTED_KEY_VERSION: u8 = 0x01u8
+priv const MEGOLM_SESSION_KEY_VERSION: u8 = 0x02u8
+priv const MEGOLM_MESSAGE_VERSION: u8 = 0x03u8
+priv const MEGOLM_EXPORTED_KEY_LEN: u64 = 165u64
+priv const MEGOLM_SESSION_KEY_LEN: u64 = 229u64
+priv const MEGOLM_MAC_LEN: u64 = 8u64
+priv const MEGOLM_SIG_LEN: u64 = 64u64
+
+pub const DEFAULT_MEGOLM_ROTATION_PERIOD_MSGS: u64 = 100u64
+priv const MAX_OLM_SESSIONS_PER_PEER: u64 = 10u64
+
+// ============================================================================
+// MegolmRatchet
+// ============================================================================
+
+/// 4-component Megolm v1 ratchet state (R0..R3 and current message index).
+@derive(Eq)
+pub struct MegolmRatchet {
+    pub r: [[u8; 32]; 4]
+    pub index: u32
+}
+
+/// Create a MegolmRatchet at index 0 from initial 4x32-byte components.
+pub fn MegolmRatchet.new(init_r: [[u8; 32]; 4]) -> MegolmRatchet {
+    MegolmRatchet { r: init_r, index: 0u32 }
+}
+
+/// Advance the Megolm ratchet by exactly 1 message index using official
+/// HMAC-SHA256 single-byte inputs 0x00, 0x01, 0x02, 0x03 at 2^24, 2^16, 2^8, 1 boundaries.
+/// Fails on u32::MAX overflow rather than wrapping back to index 0.
+pub fn MegolmRatchet.advance_once(mut ratchet: MegolmRatchet) fails { matrix.types.MatrixError } {
+    if ratchet.index == 0xffff_ffffu32 {
+        fail .Crypto { message: "Megolm ratchet index overflow" }
+    }
+    let next_idx = ratchet.index + 1u32
+    let b0: [u8; 1] = [0x00u8]
+    let b1: [u8; 1] = [0x01u8]
+    let b2: [u8; 1] = [0x02u8]
+    let b3: [u8; 1] = [0x03u8]
+
+    // Per Megolm spec, every updated component R_{i,j} (j >= h) derives from pre-step R_{i-1,h}.
+    if (next_idx & 0x00ff_ffffu32) == 0u32 {
+        let base = ratchet.r[0]
+        ratchet.r[0] = std.crypto.hmac_sha256(base, b0)
+        ratchet.r[1] = std.crypto.hmac_sha256(base, b1)
+        ratchet.r[2] = std.crypto.hmac_sha256(base, b2)
+        ratchet.r[3] = std.crypto.hmac_sha256(base, b3)
+    } else if (next_idx & 0x0000_ffffu32) == 0u32 {
+        let base = ratchet.r[1]
+        ratchet.r[1] = std.crypto.hmac_sha256(base, b1)
+        ratchet.r[2] = std.crypto.hmac_sha256(base, b2)
+        ratchet.r[3] = std.crypto.hmac_sha256(base, b3)
+    } else if (next_idx & 0x0000_00ffu32) == 0u32 {
+        let base = ratchet.r[2]
+        ratchet.r[2] = std.crypto.hmac_sha256(base, b2)
+        ratchet.r[3] = std.crypto.hmac_sha256(base, b3)
+    } else {
+        ratchet.r[3] = std.crypto.hmac_sha256(ratchet.r[3], b3)
+    }
+    ratchet.index = next_idx
+}
+
+/// Fast-forward the Megolm ratchet to `target` in O(1) HMAC operations (<= 1020 steps).
+/// Fails if `target < ratchet.index`.
+pub fn MegolmRatchet.advance_to(mut ratchet: MegolmRatchet, target: u32) fails { matrix.types.MatrixError } {
+    if target < ratchet.index {
+        fail .Crypto { message: "cannot rewind Megolm ratchet to earlier index" }
+    }
+    let cur = ratchet.index
+    let b0: [u8; 1] = [0x00u8]
+    let b1: [u8; 1] = [0x01u8]
+    let b2: [u8; 1] = [0x02u8]
+    let b3: [u8; 1] = [0x03u8]
+
+    while (cur >> 24u32) < (target >> 24u32) {
+        let base = ratchet.r[0]
+        ratchet.r[0] = std.crypto.hmac_sha256(base, b0)
+        ratchet.r[1] = std.crypto.hmac_sha256(base, b1)
+        ratchet.r[2] = std.crypto.hmac_sha256(base, b2)
+        ratchet.r[3] = std.crypto.hmac_sha256(base, b3)
+        cur = ((cur >> 24u32) + 1u32) << 24u32
+    }
+    while (cur >> 16u32) < (target >> 16u32) {
+        let base = ratchet.r[1]
+        ratchet.r[1] = std.crypto.hmac_sha256(base, b1)
+        ratchet.r[2] = std.crypto.hmac_sha256(base, b2)
+        ratchet.r[3] = std.crypto.hmac_sha256(base, b3)
+        cur = ((cur >> 16u32) + 1u32) << 16u32
+    }
+    while (cur >> 8u32) < (target >> 8u32) {
+        let base = ratchet.r[2]
+        ratchet.r[2] = std.crypto.hmac_sha256(base, b2)
+        ratchet.r[3] = std.crypto.hmac_sha256(base, b3)
+        cur = ((cur >> 8u32) + 1u32) << 8u32
+    }
+    while cur < target {
+        ratchet.r[3] = std.crypto.hmac_sha256(ratchet.r[3], b3)
+        cur += 1u32
+    }
+    ratchet.index = target
+}
+
+/// Derive Megolm message keys via shared HKDF-SHA256 helper:
+/// HKDF-SHA256(salt=0x00*32, ikm=R0||R1||R2||R3, info="MEGOLM_KEYS", len=80).
+priv fn megolm_derive_keys(ratchet: MegolmRatchet) -> ([u8; 32], [u8; 32], [u8; 16]) fails { matrix.types.MatrixError } {
+    let ikm: [u8; 128] = [0u8; 128]
+    for part in 0u64..4u64 {
+        let base = part * 32u64
+        for j in 0u64..32u64 {
+            ikm[base + j] = ratchet.r[part][j]
+        }
+    }
+    let zero_salt: [u8; 32] = [0u8; 32]
+    hkdf_sha256_80(zero_salt, ikm, "MEGOLM_KEYS")?
+}
+
+// ============================================================================
+// OutboundGroupSession
+// ============================================================================
+
+/// Outbound Megolm v1 group session for encrypting room messages.
+pub struct OutboundGroupSession {
+    pub room_id: str
+    pub session_id: str
+    pub initial_ratchet: MegolmRatchet
+    pub ratchet: MegolmRatchet
+    pub signing_seed: [u8; 32]
+    pub signing_pub: [u8; 32]
+    pub message_count: u64
+    pub rotation_period_msgs: u64
+}
+
+/// Create a new OutboundGroupSession with fresh CSPRNG ratchet state and Ed25519 signing key.
+pub fn OutboundGroupSession.create(room_id: str) -> OutboundGroupSession needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let init_r: [[u8; 32]; 4] = [
+        random_bytes_32()?,
+        random_bytes_32()?,
+        random_bytes_32()?,
+        random_bytes_32()?,
+    ]
+    let signing_seed = random_bytes_32()?
+    OutboundGroupSession.from_seed(room_id, init_r, signing_seed)
+}
+
+/// Deterministic OutboundGroupSession constructor from explicit ratchet components and signing seed.
+pub fn OutboundGroupSession.from_seed(
+    room_id: str,
+    init_r: [[u8; 32]; 4],
+    signing_seed: [u8; 32],
+) -> OutboundGroupSession {
+    let signing_pub = std.crypto.ed25519_public(signing_seed)
+    let session_id = b64_encode_standard(signing_pub)
+    let init_ratchet = MegolmRatchet.new(init_r)
+    OutboundGroupSession {
+        room_id: room_id.clone(),
+        session_id: move session_id,
+        initial_ratchet: init_ratchet.clone(),
+        ratchet: move init_ratchet,
+        signing_seed: signing_seed,
+        signing_pub: signing_pub,
+        message_count: 0u64,
+        rotation_period_msgs: DEFAULT_MEGOLM_ROTATION_PERIOD_MSGS,
+    }
+}
+
+/// Return true if this outbound session has reached or exceeded its message rotation limit.
+pub fn OutboundGroupSession.needs_rotation(s: OutboundGroupSession) -> bool {
+    s.rotation_period_msgs > 0u64 && s.message_count >= s.rotation_period_msgs
+}
+
+/// Encode and Ed25519-sign a Megolm v2 session key at the specified ratchet state.
+priv fn OutboundGroupSession.sign_session_key_at(s: OutboundGroupSession, ratchet: MegolmRatchet) -> str {
+    let buf = std.bytes.Bytes.with_capacity(MEGOLM_SESSION_KEY_LEN)
+    buf.push_byte(MEGOLM_SESSION_KEY_VERSION)
+    buf.push_u32_be(ratchet.index)
+    for part in 0u64..4u64 {
+        buf.push_bytes(ratchet.r[part])
+    }
+    buf.push_bytes(s.signing_pub)
+    let sig = std.crypto.ed25519_sign_bytes(s.signing_seed, buf.view_of())
+    buf.push_bytes(sig)
+    b64_encode_standard(buf.view_of())
+}
+
+/// Export the Megolm v2 signed session key at the current ratchet index as unpadded standard base64:
+/// 0x02 || index_be32 || R0..R3 || signing_pub || Ed25519_sig (229 bytes total).
+pub fn OutboundGroupSession.session_key_b64(s: OutboundGroupSession) -> str {
+    s.sign_session_key_at(s.ratchet)
+}
+
+/// Export the Megolm v2 signed session key from index 0 (`initial_ratchet`) so peers receiving
+/// a newly rotated session can decrypt message index 0 even after encryption has advanced `ratchet`.
+pub fn OutboundGroupSession.session_key_from_start(s: OutboundGroupSession) -> str {
+    s.sign_session_key_at(s.initial_ratchet)
+}
+
+/// Export the Megolm v1 unsigned session key as unpadded standard base64 (for key forwarding):
+/// 0x01 || index_be32 || R0..R3 || signing_pub (165 bytes total).
+pub fn OutboundGroupSession.export_session_key_b64(s: OutboundGroupSession) -> str {
+    let buf = std.bytes.Bytes.with_capacity(MEGOLM_EXPORTED_KEY_LEN)
+    buf.push_byte(MEGOLM_EXPORTED_KEY_VERSION)
+    buf.push_u32_be(s.ratchet.index)
+    for part in 0u64..4u64 {
+        buf.push_bytes(s.ratchet.r[part])
+    }
+    buf.push_bytes(s.signing_pub)
+    b64_encode_standard(buf.view_of())
+}
+
+/// Encrypt a plaintext JSON payload under this Megolm v1 outbound session and advance the ratchet.
+/// Returns unpadded base64 of: 0x03 || TLV(0x08 index, 0x12 ciphertext) || 8B HMAC || 64B Ed25519 sig.
+pub fn OutboundGroupSession.encrypt(mut s: OutboundGroupSession, plaintext_json: str) -> str fails { matrix.types.MatrixError } {
+    if s.ratchet.index == 0xffff_ffffu32 {
+        fail .Crypto { message: "Megolm outbound ratchet index exhausted" }
+    }
+    let (aes_key, mac_key, aes_iv) = megolm_derive_keys(s.ratchet)?
+    let plain_bytes = std.bytes.of_str(plaintext_json)
+    let ct = aes256_cbc_encrypt_pkcs7(aes_key, aes_iv, plain_bytes.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(96u64 + ct.len())
+    out.push_byte(MEGOLM_MESSAGE_VERSION)
+    push_tlv_varint(mut out, 0x08u8, s.ratchet.index.to_u64())
+    push_tlv_bytes(mut out, 0x12u8, ct.view_of())
+
+    let full_mac = std.crypto.hmac_sha256(mac_key, out.view_of())
+    for i in 0u64..MEGOLM_MAC_LEN {
+        out.push_byte(full_mac[i])
+    }
+
+    let sig = std.crypto.ed25519_sign_bytes(s.signing_seed, out.view_of())
+    out.push_bytes(sig)
+
+    s.ratchet.advance_once()?
+    s.message_count += 1u64
+    b64_encode_standard(out.view_of())
+}
+
+/// Build the `m.room_key` event content JSON at the current ratchet index for sharing via Olm.
+pub fn OutboundGroupSession.room_key_event_json(s: OutboundGroupSession) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("algorithm", "m.megolm.v1.aes-sha2")
+    w.field_str("room_id", s.room_id)
+    w.field_str("session_id", s.session_id)
+    w.field_str("session_key", s.session_key_b64())
+    w.end_object()
+    w.finish()
+}
+
+/// Build the `m.room_key` event content JSON from index 0 (`initial_ratchet`) for sharing
+/// newly rotated sessions without losing message 0.
+pub fn OutboundGroupSession.room_key_event_json_from_start(s: OutboundGroupSession) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("algorithm", "m.megolm.v1.aes-sha2")
+    w.field_str("room_id", s.room_id)
+    w.field_str("session_id", s.session_id)
+    w.field_str("session_key", s.session_key_from_start())
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// InboundGroupSession
+// ============================================================================
+
+/// Inbound Megolm v1 group session for decrypting room messages (including out-of-order replay).
+pub struct InboundGroupSession {
+    pub room_id: str
+    pub sender_key: str
+    pub sender_claimed_ed25519_key: str
+    pub session_id: str
+    pub first_index: u32
+    pub initial_ratchet: MegolmRatchet
+    pub current_ratchet: MegolmRatchet
+    pub signing_pub: [u8; 32]
+    pub forwarding_curve25519_key_chain: Vec<str>
+}
+
+/// Construct an InboundGroupSession from parsed common header fields (index, R0..R3, signing_pub).
+priv fn build_inbound_from_raw_body(room_id: str, raw: [u8]) -> InboundGroupSession {
+    let idx: u32 = (raw[1].to_u32() << 24u32)
+        | (raw[2].to_u32() << 16u32)
+        | (raw[3].to_u32() << 8u32)
+        | raw[4].to_u32()
+
+    let r: [[u8; 32]; 4] = [[0u8; 32]; 4]
+    for part in 0u64..4u64 {
+        let base = 5u64 + part * 32u64
+        for j in 0u64..32u64 {
+            r[part][j] = raw[base + j]
+        }
+    }
+
+    let signing_pub: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        signing_pub[i] = raw[133u64 + i]
+    }
+
+    let ratchet = MegolmRatchet { r: r, index: idx }
+    let session_id = b64_encode_standard(signing_pub)
+    InboundGroupSession {
+        room_id: room_id.clone(),
+        sender_key: "",
+        sender_claimed_ed25519_key: "",
+        session_id: move session_id,
+        first_index: idx,
+        initial_ratchet: ratchet.clone(),
+        current_ratchet: move ratchet,
+        signing_pub: signing_pub,
+        forwarding_curve25519_key_chain: [],
+    }
+}
+
+/// Import a Megolm v2 signed session key (`m.room_key`), verifying its Ed25519 signature.
+pub fn InboundGroupSession.import_session_key(
+    room_id: str,
+    session_key_b64: str,
+) -> InboundGroupSession fails { matrix.types.MatrixError } {
+    let raw = b64_decode_standard(session_key_b64)?
+    if raw.len() != MEGOLM_SESSION_KEY_LEN {
+        fail .Crypto { message: "invalid Megolm session key length" }
+    }
+    if raw[0] != MEGOLM_SESSION_KEY_VERSION {
+        fail .Crypto { message: "unsupported Megolm session key version" }
+    }
+
+    let signing_pub: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        signing_pub[i] = raw[133u64 + i]
+    }
+    let signed_payload = raw.view_of()[0u64..165u64]
+    let sig_slice = raw.view_of()[165u64..229u64]
+    if !(std.crypto.ed25519_verify_bytes(signing_pub, signed_payload, sig_slice) is .Valid) {
+        fail .Crypto { message: "invalid Ed25519 signature on Megolm session key" }
+    }
+
+    build_inbound_from_raw_body(room_id, raw.view_of())
+}
+
+/// Import a Megolm v1 exported session key (165 bytes, unsigned; used by `m.forwarded_room_key`
+/// and room key backup).
+pub fn InboundGroupSession.import_exported_session_key(
+    room_id: str,
+    session_key_b64: str,
+) -> InboundGroupSession fails { matrix.types.MatrixError } {
+    let raw = b64_decode_standard(session_key_b64)?
+    if raw.len() != MEGOLM_EXPORTED_KEY_LEN {
+        fail .Crypto { message: "invalid exported Megolm session key length" }
+    }
+    if raw[0] != MEGOLM_EXPORTED_KEY_VERSION {
+        fail .Crypto { message: "unsupported exported Megolm session key version" }
+    }
+    build_inbound_from_raw_body(room_id, raw.view_of())
+}
+
+/// Export this inbound session at `at_index` (>= `first_index`) as a Megolm v1 exported key (165 bytes).
+pub fn InboundGroupSession.export_session_key_b64(
+    s: InboundGroupSession,
+    at_index: u32,
+) -> str fails { matrix.types.MatrixError } {
+    if at_index < s.first_index {
+        fail .Crypto { message: "cannot export Megolm session earlier than first_index" }
+    }
+    let work = s.initial_ratchet.clone()
+    work.advance_to(at_index)?
+    let buf = std.bytes.Bytes.with_capacity(MEGOLM_EXPORTED_KEY_LEN)
+    buf.push_byte(MEGOLM_EXPORTED_KEY_VERSION)
+    buf.push_u32_be(work.index)
+    for part in 0u64..4u64 {
+        buf.push_bytes(work.r[part])
+    }
+    buf.push_bytes(s.signing_pub)
+    b64_encode_standard(buf.view_of())
+}
+
+/// Decrypt a Megolm v1 message, verifying its Ed25519 signature and 8-byte HMAC-SHA256.
+/// Advances `current_ratchet` for forward messages or replays from `initial_ratchet`
+/// for out-of-order messages at indices >= `first_index`.
+/// Returns `(message_index, plaintext_json)`.
+pub fn InboundGroupSession.decrypt(
+    mut s: InboundGroupSession,
+    ciphertext_b64: str,
+) -> (u32, str) fails { matrix.types.MatrixError } {
+    let raw = b64_decode_standard(ciphertext_b64)?
+    if raw.len() < 1u64 + MEGOLM_MAC_LEN + MEGOLM_SIG_LEN {
+        fail .Crypto { message: "Megolm message too short" }
+    }
+    if raw[0] != MEGOLM_MESSAGE_VERSION {
+        fail .Crypto { message: "unsupported Megolm message version" }
+    }
+
+    let sig_start = raw.len() - MEGOLM_SIG_LEN
+    let mac_start = sig_start - MEGOLM_MAC_LEN
+
+    // 1. Verify Ed25519 signature over version || TLV || MAC.
+    let sig_payload = raw.view_of()[0u64..sig_start]
+    let sig_bytes = raw.view_of()[sig_start..raw.len()]
+    if !(std.crypto.ed25519_verify_bytes(s.signing_pub, sig_payload, sig_bytes) is .Valid) {
+        fail .Crypto { message: "Megolm Ed25519 signature verification failed" }
+    }
+
+    // 2. Parse TLV payload (0x08 message_index, 0x12 ciphertext).
+    let body = raw.view_of()[0u64..mac_start]
+    let pos: u64 = 1u64
+    let has_idx = false
+    let has_ct = false
+    let msg_index: u32 = 0u32
+    let ct: Vec<u8> = []
+    while pos < body.len() {
+        let tag = body[pos]
+        pos += 1u64
+        if tag == 0x08u8 {
+            let v = read_varint(body, mut pos)?
+            if v > 0xffff_ffffu64 {
+                fail .Crypto { message: "Megolm message index overflow" }
+            }
+            msg_index = v.to_u32()
+            has_idx = true
+        } else if tag == 0x12u8 {
+            ct = read_tlv_bytes(body, mut pos)?
+            has_ct = true
+        } else {
+            let wire_type = tag & 0x07u8
+            if wire_type == 0u8 {
+                let _ = read_varint(body, mut pos)?
+            } else if wire_type == 2u8 {
+                let _ = read_tlv_bytes(body, mut pos)?
+            } else {
+                fail .Crypto { message: "unknown TLV wire type in Megolm message" }
+            }
+        }
+    }
+    if !has_idx || !has_ct {
+        fail .Crypto { message: "missing required TLV fields in Megolm message" }
+    }
+
+    // 3. Derive ratchet state at msg_index without corrupting current_ratchet on failure.
+    if msg_index < s.first_index {
+        fail .Crypto { message: "Megolm message index precedes first known ratchet index" }
+    }
+    let forward = msg_index >= s.current_ratchet.index
+    let work = if forward { s.current_ratchet.clone() } else { s.initial_ratchet.clone() }
+    work.advance_to(msg_index)?
+
+    // 4. Verify 8-byte truncated HMAC-SHA256 in constant time.
+    let (aes_key, mac_key, aes_iv) = megolm_derive_keys(work)?
+    let full_mac = std.crypto.hmac_sha256(mac_key, body)
+    let expected_mac: [u8; 8] = [0u8; 8]
+    for i in 0u64..MEGOLM_MAC_LEN {
+        expected_mac[i] = full_mac[i]
+    }
+    let got_mac = raw.view_of()[mac_start..sig_start]
+    if !std.crypto.ct_eq(expected_mac, got_mac) {
+        fail .Crypto { message: "Megolm MAC verification failed" }
+    }
+
+    // 5. Decrypt AES-256-CBC ciphertext and decode UTF-8.
+    let plain_bytes = aes256_cbc_decrypt_pkcs7(aes_key, aes_iv, ct.view_of())?
+    let plain_str = std.text.from_utf8(plain_bytes) catch {
+        std.Malformed => fail .Crypto { message: "Megolm plaintext is not valid UTF-8" }
+    }
+
+    if forward {
+        s.current_ratchet = move work
+    }
+    (msg_index, move plain_str)
+}
+
+// ============================================================================
+// CryptoMachine (Multi-Session Olm + Keyed Megolm Orchestration)
+// ============================================================================
+
+/// Collision-free lookup key for inbound Megolm sessions: `(room_id, sender_key, session_id)`.
+priv fn inbound_session_key(room_id: str, sender_key: str, session_id: str) -> str {
+    "${room_id.len()}:$room_id|${sender_key.len()}:$sender_key|$session_id"
+}
+
+/// Lookup key for pending room key requests (CVE-2022-39250 mitigation).
+priv fn key_request_id(room_id: str, sender_key: str, session_id: str) -> str {
+    "${room_id}|${sender_key}|${session_id}"
+}
+
+/// Prepend `newest` as the most-recently-active Olm session (index 0), bounded by `MAX_OLM_SESSIONS_PER_PEER`.
+priv fn prepend_olm_session(move newest: OlmSession, existing: Vec<OlmSession>) -> Vec<OlmSession> {
+    let keep = if existing.len() < MAX_OLM_SESSIONS_PER_PEER - 1u64 {
+        existing.len()
+    } else {
+        MAX_OLM_SESSIONS_PER_PEER - 1u64
+    }
+    let out: Vec<OlmSession> = Vec.with_capacity(1u64 + keep)
+    out.push(move newest)
+    for i in 0u64..keep {
+        out.push(existing[i].clone())
+    }
+    out
+}
+
+/// Move `winner` to index 0 (most-recently-active) while preserving relative order of older sessions.
+priv fn promote_olm_session(move sessions: Vec<OlmSession>, winner: u64) -> Vec<OlmSession> {
+    if winner == 0u64 || winner >= sessions.len() {
+        return sessions
+    }
+    let out: Vec<OlmSession> = Vec.with_capacity(sessions.len())
+    out.push(sessions[winner].clone())
+    for i in 0u64..sessions.len() {
+        if i != winner {
+            out.push(sessions[i].clone())
+        }
+    }
+    out
+}
+
+/// High-level Matrix E2EE state machine managing multi-session Olm and Megolm sessions.
+pub struct CryptoMachine {
+    pub account: OlmAccount
+    pub inbound_sessions: Map<str, InboundGroupSession>
+    pub outbound_sessions: Map<str, OutboundGroupSession>
+    pub olm_sessions: Map<str, Vec<OlmSession>>
+    pub pending_key_requests: Set<str>
+    pub rotation_period_msgs: u64
+}
+
+/// Construct a new CryptoMachine around an OlmAccount with default Megolm rotation (100 msgs).
+pub fn CryptoMachine.new(move account: OlmAccount) -> CryptoMachine {
+    CryptoMachine {
+        account: move account,
+        inbound_sessions: Map.new(),
+        outbound_sessions: Map.new(),
+        olm_sessions: Map.new(),
+        pending_key_requests: Set.new(),
+        rotation_period_msgs: DEFAULT_MEGOLM_ROTATION_PERIOD_MSGS,
+    }
+}
+
+/// Record an outgoing room key request for `(room_id, sender_key, session_id)` so that a
+/// matching `m.forwarded_room_key` from a peer is accepted (CVE-2022-39250 mitigation).
+pub fn CryptoMachine.register_key_request(
+    mut m: CryptoMachine,
+    room_id: str,
+    sender_key: str,
+    session_id: str,
+) {
+    if room_id.is_empty() || sender_key.is_empty() || session_id.is_empty() {
+        return
+    }
+    let _ = m.pending_key_requests.insert(key_request_id(room_id, sender_key, session_id))
+}
+
+/// Configure the outbound Megolm rotation threshold (in messages).
+pub fn CryptoMachine.set_rotation_period_msgs(mut m: CryptoMachine, max_msgs: u64) {
+    m.rotation_period_msgs = max_msgs
+}
+
+/// Mark the account's uploaded one-time keys and fallback key as published.
+pub fn CryptoMachine.mark_keys_as_published(mut m: CryptoMachine) {
+    m.account.mark_keys_as_published()
+}
+
+/// Generate a fresh signed Curve25519 fallback key on the underlying OlmAccount.
+pub fn CryptoMachine.generate_fallback_key(mut m: CryptoMachine) needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    m.account.generate_fallback_key()?
+}
+
+/// Serialize the underlying OlmAccount's signed fallback key JSON object.
+pub fn CryptoMachine.fallback_key_json(m: CryptoMachine) -> str fails { matrix.types.MatrixError } {
+    m.account.fallback_key_json()?
+}
+
+/// Number of active Olm sessions currently tracked for `peer_curve25519_b64`.
+pub fn CryptoMachine.olm_session_count(m: CryptoMachine, peer_curve25519_b64: str) -> u64 {
+    if m.olm_sessions.get_view(peer_curve25519_b64) is .Some(list) {
+        return list.len()
+    }
+    0u64
+}
+
+/// Establish and prepend an outbound Olm session to a peer device (most-recently-active at index 0).
+pub fn CryptoMachine.create_outbound_olm_session(
+    mut m: CryptoMachine,
+    peer_curve25519_b64: str,
+    peer_otk_b64: str,
+    ephemeral_secret: [u8; 32],
+) fails { matrix.types.MatrixError } {
+    let peer_ik_vec = b64_decode_standard(peer_curve25519_b64)?
+    let peer_ik = slice_to_32(peer_ik_vec.view_of())?
+    let peer_otk_vec = b64_decode_standard(peer_otk_b64)?
+    let peer_otk = slice_to_32(peer_otk_vec.view_of())?
+    let sess = OlmSession.create_outbound(m.account, peer_ik, peer_otk, ephemeral_secret)?
+    let existing = m.olm_sessions.remove(peer_curve25519_b64) ?? []
+    let updated = prepend_olm_session(move sess, existing)
+    m.olm_sessions.insert(peer_curve25519_b64.clone(), move updated)
+}
+
+/// Import an InboundGroupSession keyed by `(room_id, sender_key, session_id)`.
+/// Rejects cross-room session injection (`sess.room_id != room_id`), downgrading `first_index`
+/// (rollback), advancing `first_index` past an existing session, or replacing an existing
+/// session with mismatched ratchet material.
+pub fn CryptoMachine.import_inbound_session(
+    mut m: CryptoMachine,
+    room_id: str,
+    sender_key: str,
+    move sess: InboundGroupSession,
+) fails { matrix.types.MatrixError } {
+    if room_id.is_empty() || sender_key.is_empty() {
+        fail .Crypto { message: "Megolm inbound session requires non-empty room_id and sender_key" }
+    }
+    if sess.room_id != room_id {
+        fail .Crypto { message: "Megolm inbound session room_id mismatch (cross-room injection)" }
+    }
+    let key = inbound_session_key(room_id, sender_key, sess.session_id)
+    if m.inbound_sessions.get_view(key) is .Some(existing) {
+        if sess.first_index < existing.first_index {
+            fail .Crypto { message: "refused Megolm session re-import: first_index rollback" }
+        }
+        if sess.first_index > existing.first_index {
+            fail .Crypto { message: "refused Megolm session re-import: would lose earlier ratchet indices" }
+        }
+        if sess.initial_ratchet != existing.initial_ratchet {
+            fail .Crypto { message: "refused Megolm session re-import: conflicting ratchet state" }
+        }
+        return
+    }
+    sess.sender_key = sender_key.clone()
+    m.inbound_sessions.insert(move key, move sess)
+}
+
+/// Import an InboundGroupSession for trusted historical key recovery (server backup or
+/// exported key file). When an existing session starts at a later `first_index`, verifies
+/// ratchet continuity (`advance_to(existing.first_index) == existing.initial_ratchet`) and
+/// upgrades in place so earlier messages become decryptable. Returns true if the session was
+/// newly inserted or upgraded to an earlier index, false if already present at an equal or
+/// earlier index.
+pub fn CryptoMachine.import_inbound_session_backfill(
+    mut m: CryptoMachine,
+    room_id: str,
+    sender_key: str,
+    move sess: InboundGroupSession,
+) -> bool fails { matrix.types.MatrixError } {
+    if room_id.is_empty() || sender_key.is_empty() {
+        fail .Crypto { message: "Megolm inbound session requires non-empty room_id and sender_key" }
+    }
+    if sess.room_id != room_id {
+        fail .Crypto { message: "Megolm inbound session room_id mismatch (cross-room injection)" }
+    }
+    let key = inbound_session_key(room_id, sender_key, sess.session_id)
+    if m.inbound_sessions.get_view(key) is .Some(existing) {
+        if sess.first_index < existing.first_index {
+            if sess.signing_pub != existing.signing_pub {
+                fail .Crypto { message: "refused Megolm backfill: signing key mismatch" }
+            }
+            let check = sess.initial_ratchet.clone()
+            check.advance_to(existing.first_index)?
+            if check != existing.initial_ratchet {
+                fail .Crypto { message: "refused Megolm backfill: conflicting earlier ratchet" }
+            }
+            sess.sender_key = sender_key.clone()
+            m.inbound_sessions.insert(move key, move sess)
+            return true
+        }
+        if sess.first_index > existing.first_index {
+            if sess.signing_pub != existing.signing_pub {
+                fail .Crypto { message: "refused Megolm backfill: signing key mismatch" }
+            }
+            let check = existing.initial_ratchet.clone()
+            check.advance_to(sess.first_index)?
+            if check != sess.initial_ratchet {
+                fail .Crypto { message: "refused Megolm backfill: conflicting later ratchet" }
+            }
+            return false
+        }
+        if sess.initial_ratchet != existing.initial_ratchet {
+            fail .Crypto { message: "refused Megolm backfill: conflicting ratchet state" }
+        }
+        return false
+    }
+    sess.sender_key = sender_key.clone()
+    m.inbound_sessions.insert(move key, move sess)
+    true
+}
+
+/// Look up an inbound Megolm session by `(room_id, sender_key, session_id)`.
+pub fn CryptoMachine.get_inbound_session_view(
+    m: CryptoMachine,
+    room_id: str,
+    sender_key: str,
+    session_id: str,
+) -> Option<view InboundGroupSession> {
+    let key = inbound_session_key(room_id, sender_key, session_id)
+    m.inbound_sessions.get_view(key)
+}
+
+/// Install an outbound Megolm session for `room_id` (and import its own key for self-decryption).
+pub fn CryptoMachine.set_outbound_session(
+    mut m: CryptoMachine,
+    room_id: str,
+    move sess: OutboundGroupSession,
+) fails { matrix.types.MatrixError } {
+    sess.rotation_period_msgs = m.rotation_period_msgs
+    let sk = sess.session_key_from_start()
+    let inbound = InboundGroupSession.import_session_key(room_id, sk)?
+    inbound.sender_claimed_ed25519_key = m.account.ed25519_key_b64()
+    let my_curve = m.account.curve25519_key_b64()
+    m.import_inbound_session(room_id, my_curve, move inbound)?
+    m.outbound_sessions.insert(room_id.clone(), move sess)
+}
+
+/// Discard the current outbound Megolm session for `room_id` (e.g., on member leave),
+/// forcing rotation on the next `ensure_outbound_session` or `encrypt_room_event`.
+/// Returns true if an active outbound session was removed.
+pub fn CryptoMachine.discard_outbound_session(mut m: CryptoMachine, room_id: str) -> bool {
+    m.outbound_sessions.remove(room_id).is_some()
+}
+
+/// Return true if `room_id` has no outbound Megolm session or its current session needs rotation.
+pub fn CryptoMachine.should_rotate_outbound_session(m: CryptoMachine, room_id: str) -> bool {
+    if m.outbound_sessions.get_view(room_id) is .Some(sess) {
+        return sess.needs_rotation()
+    }
+    true
+}
+
+/// Return true if `room_id` has no outbound Megolm session or its current session needs rotation.
+pub fn CryptoMachine.needs_outbound_rotation(m: CryptoMachine, room_id: str) -> bool {
+    m.should_rotate_outbound_session(room_id)
+}
+
+/// Ensure a fresh (unrotated) outbound Megolm session exists for `room_id`.
+/// Creates and installs a new CSPRNG session if absent or past `rotation_period_msgs`.
+/// Returns true if a new session was created (and should be shared with room members).
+pub fn CryptoMachine.ensure_outbound_session(
+    mut m: CryptoMachine,
+    room_id: str,
+) -> bool needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    if !m.should_rotate_outbound_session(room_id) {
+        return false
+    }
+    let sess = OutboundGroupSession.create(room_id)?
+    m.set_outbound_session(room_id, move sess)?
+    true
+}
+
+/// Encrypt a to-device event (`event_type`, `content_json`) to a peer device using the
+/// most-recently-active Olm v1 session for `peer_curve25519_b64`.
+pub fn CryptoMachine.encrypt_to_device_event(
+    mut m: CryptoMachine,
+    recipient_user_id: str,
+    peer_curve25519_b64: str,
+    peer_ed25519_b64: str,
+    event_type: str,
+    content_json: str,
+) -> matrix.types.ToDeviceEvent needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let .Some(sessions) = m.olm_sessions.remove(peer_curve25519_b64) else {
+        fail .NotFound { what: "Olm session for peer device" }
+    }
+    if sessions.is_empty() {
+        fail .NotFound { what: "Olm session for peer device" }
+    }
+
+    // Build Matrix Olm inner plaintext JSON.
+    let iw = std.json.Writer.new()
+    iw.begin_object()
+    iw.field_str("sender", m.account.user_id)
+    iw.field_str("sender_device", m.account.device_id)
+    iw.key("keys")
+    iw.begin_object()
+    iw.field_str("ed25519", m.account.ed25519_key_b64())
+    iw.end_object()
+    iw.field_str("recipient", recipient_user_id)
+    iw.key("recipient_keys")
+    iw.begin_object()
+    iw.field_str("ed25519", peer_ed25519_b64)
+    iw.end_object()
+    iw.field_str("type", event_type)
+    let raw_res = try iw.field_raw("content", content_json)
+    if raw_res.is_err() {
+        m.olm_sessions.insert(peer_curve25519_b64.clone(), move sessions)
+        fail .Parse { message: "invalid content JSON for Olm to-device event" }
+    }
+    iw.end_object()
+    let inner_json = iw.finish()
+
+    let inner_bytes = std.bytes.of_str(inner_json)
+    let enc_res = try sessions[0].encrypt(inner_bytes.view_of())
+    m.olm_sessions.insert(peer_curve25519_b64.clone(), move sessions)
+    let (msg_type, ct_b64) = enc_res?
+
+    // Wrap into Matrix m.room.encrypted to-device event.
+    let ow = std.json.Writer.new()
+    ow.begin_object()
+    ow.field_str("algorithm", "m.olm.v1.curve25519-aes-sha2")
+    ow.field_str("sender_key", m.account.curve25519_key_b64())
+    ow.key("ciphertext")
+    ow.begin_object()
+    ow.key(peer_curve25519_b64)
+    ow.begin_object()
+    ow.field_u64("type", msg_type.to_u64())
+    ow.field_str("body", ct_b64)
+    ow.end_object()
+    ow.end_object()
+    ow.end_object()
+
+    matrix.types.ToDeviceEvent {
+        sender: m.account.user_id.clone(),
+        event_type: "m.room.encrypted",
+        content_json: ow.finish(),
+    }
+}
+
+/// Share the room's current outbound Megolm key (from index 0 via `session_key_from_start`)
+/// to a peer device as an Olm-encrypted `m.room_key` to-device event.
+pub fn CryptoMachine.share_room_key_to_device(
+    mut m: CryptoMachine,
+    room_id: str,
+    recipient_user_id: str,
+    peer_curve25519_b64: str,
+    peer_ed25519_b64: str,
+) -> matrix.types.ToDeviceEvent needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let .Some(sess_view) = m.outbound_sessions.get_view(room_id) else {
+        fail .NotFound { what: "outbound Megolm session for room" }
+    }
+    let room_key_json = sess_view.room_key_event_json_from_start()
+    m.encrypt_to_device_event(
+        recipient_user_id,
+        peer_curve25519_b64,
+        peer_ed25519_b64,
+        "m.room_key",
+        room_key_json,
+    )?
+}
+
+/// Forward an inbound Megolm session key to a peer device as an Olm-encrypted `m.forwarded_room_key`.
+pub fn CryptoMachine.forward_room_key_to_device(
+    mut m: CryptoMachine,
+    room_id: str,
+    orig_sender_key: str,
+    session_id: str,
+    recipient_user_id: str,
+    peer_curve25519_b64: str,
+    peer_ed25519_b64: str,
+) -> matrix.types.ToDeviceEvent needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let key = inbound_session_key(room_id, orig_sender_key, session_id)
+    let .Some(in_view) = m.inbound_sessions.get_view(key) else {
+        fail .NotFound { what: "inbound Megolm session to forward" }
+    }
+    let exported_sk = in_view.export_session_key_b64(in_view.first_index)?
+    let claimed_ed = in_view.sender_claimed_ed25519_key.clone()
+    let chain = in_view.forwarding_curve25519_key_chain.clone()
+
+    let fw = std.json.Writer.new()
+    fw.begin_object()
+    fw.field_str("algorithm", "m.megolm.v1.aes-sha2")
+    fw.field_str("room_id", room_id)
+    fw.field_str("sender_key", orig_sender_key)
+    fw.field_str("session_id", session_id)
+    fw.field_str("session_key", exported_sk)
+    fw.field_str("sender_claimed_ed25519_key", claimed_ed)
+    fw.key("forwarding_curve25519_key_chain")
+    fw.begin_array()
+    for hop in chain {
+        fw.str(hop)
+    }
+    fw.end_array()
+    fw.end_object()
+    let content_json = fw.finish()
+
+    m.encrypt_to_device_event(
+        recipient_user_id,
+        peer_curve25519_b64,
+        peer_ed25519_b64,
+        "m.forwarded_room_key",
+        content_json,
+    )?
+}
+
+/// Try all Olm sessions for `sender_key` (most-recently-active first), falling back to
+/// `OlmSession.create_inbound` for PreKey messages (`msg_type == 0`). Always preserves
+/// existing sessions on failure and promotes the winning session to index 0 on success.
+priv fn CryptoMachine.decrypt_olm_to_device(
+    mut m: CryptoMachine,
+    sender_key: str,
+    msg_type: u8,
+    body: str,
+) -> Vec<u8> fails { matrix.types.MatrixError } {
+    let sessions: Vec<OlmSession> = m.olm_sessions.remove(sender_key) ?? []
+
+    // 1. Try existing sessions most-recently-active first.
+    for i in 0u64..sessions.len() {
+        let dec_res = try sessions[i].decrypt(msg_type, body)
+        if dec_res is .Ok(plain) {
+            let reordered = promote_olm_session(move sessions, i)
+            m.olm_sessions.insert(sender_key.clone(), move reordered)
+            return plain
+        }
+    }
+
+    // 2. For PreKey messages, attempt to establish a new inbound Olm session.
+    if msg_type == 0u8 {
+        let sk_res = try {
+            let sk_vec = b64_decode_standard(sender_key)?
+            slice_to_32(sk_vec.view_of())?
+        }
+        if sk_res is .Ok(sender_ik) {
+            let inbound_res = try OlmSession.create_inbound(mut m.account, sender_ik, body)
+            if inbound_res is .Ok((new_sess, plain)) {
+                let updated = prepend_olm_session(move new_sess, sessions)
+                m.olm_sessions.insert(sender_key.clone(), move updated)
+                return plain
+            }
+        }
+    }
+
+    if !sessions.is_empty() {
+        m.olm_sessions.insert(sender_key.clone(), move sessions)
+    }
+    fail .Crypto { message: "failed to decrypt Olm to-device event" }
+}
+
+/// Import an Olm-decrypted `m.room_key` content JSON object under `(room_id, olm_sender_key, session_id)`.
+priv fn import_room_key_content_inner(
+    mut m: CryptoMachine,
+    olm_sender_key: str,
+    sender_ed25519: str,
+    content_json: str,
+) -> bool fails { std.json.Bad, matrix.types.MatrixError } {
+    let bytes = std.bytes.of_str(content_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let algo = cur.field("algorithm")?.as_str()?
+    if algo != "m.megolm.v1.aes-sha2" {
+        return false
+    }
+    let room_id = cur.field("room_id")?.as_str()?
+    let session_id = cur.field("session_id")?.as_str()?
+    let session_key = cur.field("session_key")?.as_str()?
+    if room_id.is_empty() || session_id.is_empty() || session_key.is_empty() {
+        return false
+    }
+    let sess = InboundGroupSession.import_session_key(room_id, session_key)?
+    if session_id != sess.session_id {
+        return false
+    }
+    sess.sender_claimed_ed25519_key = sender_ed25519.clone()
+    m.import_inbound_session(room_id, olm_sender_key, move sess)?
+    true
+}
+
+/// Import an Olm-decrypted `m.forwarded_room_key` content JSON object under
+/// `(room_id, content.sender_key, session_id)`, appending `olm_sender_key` to
+/// `forwarding_curve25519_key_chain`.
+/// SECURITY (CVE-2022-39250): Rejects unsolicited forwards from third-party users unless
+/// a matching pending key request was registered via `register_key_request` OR the sender
+/// is one of our own devices (`olm_sender_user_id == m.account.user_id`).
+priv fn import_forwarded_room_key_content_inner(
+    mut m: CryptoMachine,
+    olm_sender_user_id: str,
+    olm_sender_key: str,
+    content_json: str,
+) -> bool fails { std.json.Bad, matrix.types.MatrixError } {
+    let bytes = std.bytes.of_str(content_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let algo = cur.field("algorithm")?.as_str()?
+    if algo != "m.megolm.v1.aes-sha2" {
+        return false
+    }
+    let room_id = cur.field("room_id")?.as_str()?
+    let orig_sender_key = cur.field("sender_key")?.as_str()?
+    let session_id = cur.field("session_id")?.as_str()?
+    let session_key = cur.field("session_key")?.as_str()?
+    if room_id.is_empty() || orig_sender_key.is_empty() || session_id.is_empty() || session_key.is_empty() {
+        return false
+    }
+    let req_id = key_request_id(room_id, orig_sender_key, session_id)
+    let is_requested = m.pending_key_requests.contains(req_id)
+    let is_own_device = olm_sender_user_id == m.account.user_id
+    if !is_requested && !is_own_device {
+        return false
+    }
+    let claimed_ed = cur.opt_str("sender_claimed_ed25519_key")? ?? ""
+
+    // Forwarded room keys normally use Megolm v1 exported format (165B); also accept v2 signed format (229B).
+    let raw_key = b64_decode_standard(session_key)?
+    let sess = if raw_key.len() == MEGOLM_EXPORTED_KEY_LEN && raw_key[0] == MEGOLM_EXPORTED_KEY_VERSION {
+        InboundGroupSession.import_exported_session_key(room_id, session_key)?
+    } else if raw_key.len() == MEGOLM_SESSION_KEY_LEN && raw_key[0] == MEGOLM_SESSION_KEY_VERSION {
+        InboundGroupSession.import_session_key(room_id, session_key)?
+    } else {
+        return false
+    }
+    if sess.session_id != session_id {
+        return false
+    }
+
+    // Parse existing forwarding_curve25519_key_chain (if present) and append the Olm forwarder.
+    let chain: Vec<str> = []
+    if cur.opt_field("forwarding_curve25519_key_chain")? is .Some(chain_cur) {
+        let iter = chain_cur
+        while iter.next_elem()? is .Some(elem) {
+            let hop = elem.as_str()?
+            if !hop.is_empty() {
+                chain.push(move hop)
+            }
+        }
+    }
+    chain.push(olm_sender_key.clone())
+
+    sess.sender_claimed_ed25519_key = move claimed_ed
+    sess.forwarding_curve25519_key_chain = move chain
+    m.import_inbound_session(room_id, orig_sender_key, move sess)?
+    if is_requested {
+        let _ = m.pending_key_requests.remove(req_id)
+    }
+    true
+}
+
+priv fn process_to_device_event_inner(
+    mut m: CryptoMachine,
+    ev: matrix.types.ToDeviceEvent,
+) -> bool fails { std.json.Bad, matrix.types.MatrixError } {
+    // SECURITY (P0): Only accept room keys decrypted from Olm m.room.encrypted to-device events.
+    // Unencrypted m.room_key and m.forwarded_room_key events MUST be rejected.
+    if ev.event_type != "m.room.encrypted" {
+        return false
+    }
+    let raw_bytes = std.bytes.of_str(ev.content_json)
+    let root = std.json.Cursor.new(raw_bytes.view_of())
+
+    let algo = root.field("algorithm")?.as_str()?
+    if algo != "m.olm.v1.curve25519-aes-sha2" {
+        return false
+    }
+    let sender_key = root.field("sender_key")?.as_str()?
+    if sender_key.is_empty() {
+        return false
+    }
+    let my_curve_b64 = m.account.curve25519_key_b64()
+    let ct_cur = root.field("ciphertext")?.field(my_curve_b64)?
+    let msg_type_u64 = ct_cur.field("type")?.as_u64()?
+    if msg_type_u64 > 1u64 {
+        return false
+    }
+    let msg_type = msg_type_u64.to_u8()
+    let body = ct_cur.field("body")?.as_str()?
+    if body.is_empty() {
+        return false
+    }
+
+    let plain_bytes = m.decrypt_olm_to_device(sender_key, msg_type, body)?
+
+    // Strictly validate all Matrix Olm JSON envelope binding fields.
+    let env = validate_olm_envelope(
+        plain_bytes.view_of(),
+        ev.sender,
+        m.account.user_id,
+        m.account.ed25519_key_b64(),
+    )?
+
+    if env.event_type == "m.room_key" {
+        return import_room_key_content_inner(mut m, sender_key, env.sender_ed25519, env.content_json)?
+    }
+    if env.event_type == "m.forwarded_room_key" {
+        return import_forwarded_room_key_content_inner(mut m, env.sender, sender_key, env.content_json)?
+    }
+    true
+}
+
+/// Decrypt an Olm-encrypted to-device event (`m.room.encrypted`), strictly validate its
+/// Matrix Olm JSON envelope, and import any enclosed `m.room_key` or `m.forwarded_room_key`
+/// into `m.inbound_sessions`. Rejects unencrypted `m.room_key` events.
+/// Returns true on success.
+pub fn CryptoMachine.process_to_device_event(mut m: CryptoMachine, ev: matrix.types.ToDeviceEvent) -> bool {
+    let res: Option<bool> = try process_to_device_event_inner(mut m, ev)
+    res ?? false
+}
+
+/// Splits top-level `"m.relates_to"` out of an event `content` JSON object so Matrix v1.3+
+/// (MSC2674 / MSC3440) encrypted events keep `m.relates_to` unencrypted on the outer
+/// `m.room.encrypted` `content` while encrypting all other fields inside the Megolm ciphertext.
+priv fn split_content_relates_to(content_json: str) -> (str, Option<str>) fails { matrix.types.MatrixError } {
+    let raw_bytes = std.bytes.of_str(content_json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => fail .Parse { message: "invalid content JSON for Megolm room event" }
+    }
+    if kind != .Object {
+        fail .Parse { message: "Megolm room event content must be a JSON object" }
+    }
+    let inner_w = std.json.Writer.new()
+    inner_w.begin_object()
+    let relates_raw: Option<str> = .None
+    let obj_cur = cur
+    while true {
+        let next_f = obj_cur.next_field() catch {
+            std.json.Bad { .. } => fail .Parse { message: "invalid content JSON for Megolm room event" }
+        }
+        let .Some(f) = next_f else { break }
+        let k = f.key_str() catch {
+            std.json.Bad { .. } => fail .Parse { message: "invalid JSON key in Megolm content" }
+        }
+        let v_bytes = f.value.raw() catch {
+            std.json.Bad { .. } => fail .Parse { message: "invalid JSON value in Megolm content" }
+        }
+        let v_str = std.text.from_utf8_slice(v_bytes) catch {
+            std.Malformed => fail .Parse { message: "invalid UTF-8 in Megolm content" }
+        }
+        if k == "m.relates_to" {
+            relates_raw = .Some(move v_str)
+        } else {
+            let wr = try inner_w.field_raw(k, v_str)
+            if wr.is_err() {
+                fail .Parse { message: "invalid JSON field in Megolm content" }
+            }
+        }
+    }
+    inner_w.end_object()
+    if relates_raw is .Some(_) {
+        (inner_w.finish(), move relates_raw)
+    } else {
+        (content_json.clone(), .None)
+    }
+}
+
+/// Encrypt a Matrix room event using the room's outbound Megolm v1 session.
+/// Automatically rotates the outbound session if absent or past `rotation_period_msgs`.
+/// Per Matrix v1.3+ (MSC2674 / MSC3440), top-level `m.relates_to` is hoisted onto the outer
+/// `m.room.encrypted` content so homeservers and other clients index threads, edits, and replies.
+/// Returns `(encrypted_content_json, rotated)` where `rotated` is true if a new outbound
+/// session was created and must be shared with room peers via `share_room_key_to_device`.
+pub fn CryptoMachine.encrypt_room_event_with_rotation(
+    mut m: CryptoMachine,
+    room_id: str,
+    event_type: str,
+    content_json: str,
+) -> (str, bool) needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let (inner_content_json, outer_relates_to) = split_content_relates_to(content_json)?
+    let rotated = m.ensure_outbound_session(room_id)?
+    let .Some(sess) = m.outbound_sessions.remove(room_id) else {
+        fail .NotFound { what: "outbound Megolm session for room" }
+    }
+
+    let pw = std.json.Writer.new()
+    pw.begin_object()
+    pw.field_str("room_id", room_id)
+    pw.field_str("type", event_type)
+    let raw_res = try pw.field_raw("content", inner_content_json)
+    if raw_res.is_err() {
+        m.outbound_sessions.insert(room_id.clone(), move sess)
+        fail .Parse { message: "invalid content JSON for Megolm room event" }
+    }
+    pw.end_object()
+    let plain_json = pw.finish()
+
+    let sid = sess.session_id.clone()
+    let ct_res = try sess.encrypt(plain_json)
+    m.outbound_sessions.insert(room_id.clone(), move sess)
+    let ct_b64 = ct_res?
+
+    let ow = std.json.Writer.new()
+    ow.begin_object()
+    ow.field_str("algorithm", "m.megolm.v1.aes-sha2")
+    ow.field_str("sender_key", m.account.curve25519_key_b64())
+    ow.field_str("ciphertext", ct_b64)
+    ow.field_str("session_id", sid)
+    ow.field_str("device_id", m.account.device_id)
+    if outer_relates_to is .Some(rel_json) {
+        let rel_res = try ow.field_raw("m.relates_to", rel_json)
+        if rel_res.is_err() {
+            fail .Parse { message: "invalid m.relates_to JSON in Megolm room event" }
+        }
+    }
+    ow.end_object()
+    (ow.finish(), rotated)
+}
+
+/// Encrypt a Matrix room event using the room's outbound Megolm v1 session.
+/// Automatically rotates the outbound session if absent or past `rotation_period_msgs`.
+/// Returns the `m.room.encrypted` event content JSON string.
+pub fn CryptoMachine.encrypt_room_event(
+    mut m: CryptoMachine,
+    room_id: str,
+    event_type: str,
+    content_json: str,
+) -> str needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let (enc_json, _) = m.encrypt_room_event_with_rotation(room_id, event_type, content_json)?
+    enc_json
+}
+
+/// Decrypt a Megolm v1 room event ciphertext using the matching inbound session.
+/// When `sender_key` is non-empty, requires an exact `(room_id, sender_key, session_id)` match.
+/// When `sender_key` is empty (Matrix v1.3+ / MSC3700 clients such as Element X / matrix-rust-sdk
+/// that omit the deprecated `sender_key` field), resolves the session by `(room_id, session_id)`.
+/// Verifies `room_id` binding and returns `(decrypted_event_type, decrypted_content_json)`.
+pub fn CryptoMachine.decrypt_room_event(
+    mut m: CryptoMachine,
+    room_id: str,
+    sender_key: str,
+    session_id: str,
+    ciphertext_b64: str,
+) -> (str, str) fails { matrix.types.MatrixError } {
+    if session_id.is_empty() {
+        fail .Crypto { message: "missing session_id for Megolm decryption" }
+    }
+    let key = if !sender_key.is_empty() {
+        inbound_session_key(room_id, sender_key, session_id)
+    } else {
+        // Matrix v1.3+ (MSC3700): locate inbound session by (room_id, session_id).
+        let found = ""
+        for entry in m.inbound_sessions.values_view() {
+            if entry.room_id == room_id && entry.session_id == session_id {
+                found = inbound_session_key(room_id, entry.sender_key, session_id)
+                break
+            }
+        }
+        if found.is_empty() {
+            fail .NotFound { what: "inbound Megolm session" }
+        }
+        move found
+    }
+    let .Some(sess) = m.inbound_sessions.remove(key) else {
+        fail .NotFound { what: "inbound Megolm session" }
+    }
+    let dec_res = try sess.decrypt(ciphertext_b64)
+    m.inbound_sessions.insert(key.clone(), move sess)
+    let (_, plain_json) = dec_res?
+
+    let plain_bytes = std.bytes.of_str(plain_json)
+    let cur = std.json.Cursor.new(plain_bytes.view_of())
+    let inner_room = try { cur.field("room_id")?.as_str()? } catch {
+        std.json.Bad { .. } => fail .Parse { message: "missing room_id in decrypted Megolm event" }
+    }
+    if inner_room != room_id {
+        fail .Crypto { message: "Megolm decrypted room_id mismatch (cross-room replay)" }
+    }
+    let inner_type = try { cur.field("type")?.as_str()? } catch {
+        std.json.Bad { .. } => fail .Parse { message: "missing type in decrypted Megolm event" }
+    }
+    let content_raw = try { cur.field("content")?.raw()? } catch {
+        std.json.Bad { .. } => fail .Parse { message: "missing content in decrypted Megolm event" }
+    }
+    let content_str = std.text.from_utf8_slice(content_raw) catch {
+        std.Malformed => fail .Parse { message: "invalid UTF-8 in decrypted Megolm content" }
+    }
+    (move inner_type, move content_str)
+}

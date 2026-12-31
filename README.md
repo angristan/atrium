@@ -1,27 +1,24 @@
 # Atrium
 
-A native macOS Matrix desktop client written in Blood using Blood's GPU-accelerated `pkg/ui`, `pkg/motion`, `pkg/ui/desktop`, and the standalone `matrix-blood` client library.
+A native macOS Matrix desktop client written in Blood using Blood's GPU-accelerated `pkg/ui`, `pkg/motion`, `pkg/ui/desktop`, and the workspace `matrix` SDK.
 
-## Features
+## Architecture
 
-- **Native Metal GPU UI & Liquid Glass**: Native Apple Silicon binary (zero Electron/webview), Obsidian Dark & high-contrast Light themes (`⌘⇧L`), floating frosted-glass room header and pill composer.
-- **120 FPS Spring Motion**: Timeline Carry springs on send/append, asymmetric Lead/Trail gliding Space indicator, spring-reflowing Right Contextual Drawer, and tactile reaction pop animations.
-- **Full Matrix Compatibility**: Powered by `matrix-blood` (`~/src/personal/matrix-blood`) — CS API v1.11+ with Authenticated Media & legacy v3 fallback, Spaces, DMs, Favorites/Low Priority, Invites, Replies, Edits, Redactions, MSC3440 Threads, Typing Indicators, Read Receipts, `bsqlite` persistence, and pure-Blood Olm v1 / Megolm v1 E2EE.
-- **First-Class Custom Emojis & Stickers (MSC2545)**:
-  - Inline `<img data-mx-emoticon src="mxc://...">` GPU rendering + 46pt jumbo emoji-only messages.
-  - Animated GIF custom emoji & sticker playback (`image.gif_open` + `ui.Window.replace_image`).
-  - Live `:shortcode:` frosted-glass composer autocomplete with GPU thumbnails.
-  - Custom `mxc://` emoji reactions + Discord/Slack-style Emoji & Sticker Picker (`⌘E`) with a full pack rail across all subscribed packs.
-  - Built-in **Emoji Studio** drawer to browse Room/Personal/Subscribed packs and add any emote to your personal pack (`im.ponies.user_emotes`).
-- **Power-User Desktop UX**: `⌘K` Omni Quick Switcher, Slack-style full-width All Threads view, Jump to Date, hybrid Local + Server Search Everything, right-click context menus, native `matrix.to` link navigation, video playback, macOS Keychain session storage, Dock unread badges, and avatar-rich Communication Notifications.
+This repository is a two-package Blood workspace (`workspace.blood`) with a compiler-enforced boundary between protocol logic and desktop UI:
+
+- **`sdk/matrix/` (`matrix`)** — Pure Matrix SDK: CS API v1.11+ with Authenticated Media & legacy v3 fallback, Spaces, DMs, Favorites/Low Priority, Invites, Replies, Edits, Redactions, MSC3440 Threads, MSC2545 Custom Emojis/Stickers, Typing Indicators, Read Receipts, `bsqlite` persistence, and pure-Blood Olm v1 / Megolm v1 E2EE. Has zero UI or macOS dependencies.
+- **`app/` (`crimson`, entry `crimson.main`)** — Atrium native Metal desktop client: Obsidian Dark & Light themes, 120 FPS spring motion, animated GIF emotes/stickers, `:shortcode:` autocomplete, Emoji Studio, Quick Switcher (`⌘K`), All Threads catch-up, Jump to Date, hybrid Local + Server search, full keyboard navigation (`⌘[` / `⌘]`, `⌘/`), macOS Keychain storage, Dock badges, and native notifications.
 
 ## Build & Run
 
 ```sh
 blood check
 blood lint
-blood test --all-reaching
+blood test
 ./scripts/build-app.sh
+
+# Launch signed macOS app bundle
+open ./Atrium.app
 
 # Launch interactive demo workspace
 ./atrium --demo

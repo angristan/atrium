@@ -10,7 +10,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 cd "$ROOT_DIR"
 
 echo "Building Atrium native Metal binary (release)..."
-blood build --release -o "${ROOT_DIR}/atrium"
+blood build crimson.main --release -o "${ROOT_DIR}/atrium"
 
 echo "Assembling ${APP_DIR}..."
 rm -rf "$APP_DIR"

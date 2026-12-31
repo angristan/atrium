@@ -1,0 +1,1294 @@
+namespace matrix.api
+
+priv fn test_config() -> ClientConfig {
+    ClientConfig {
+        homeserver: "https://matrix.example.org"
+        access_token: "syt_test_token_123"
+    }
+}
+
+priv fn body_str(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } => data.clone()
+        .Text { data } => data.clone()
+        .Bytes { data } => std.text.from_utf8_slice(data) ?? ""
+        .Empty => ""
+    }
+}
+
+test "discover_homeserver uses well-known and detects v1.11 authenticated media" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Url { url: "https://example.org/.well-known/matrix/client" },
+            200u16,
+            "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org/\"},\"m.identity_server\":{\"base_url\":\"https://id.example.org/\"}}"
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Url { url: "https://hs.example.org/_matrix/client/versions" },
+            200u16,
+            "{\"versions\":[\"v1.1\",\"v1.9\",\"v1.11\",\"v1.12\"]}"
+        )
+
+        let info = discover_homeserver("example.org")?
+        assert info.homeserver_url == "https://hs.example.org"
+        assert info.identity_server_url == "https://id.example.org"
+        assert info.versions.len() == 4u64
+        assert info.supports_authenticated_media
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "discover_homeserver falls back on 404 well-known and rejects pre-v1.11 media" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Exact { path: "/.well-known/matrix/client" },
+            404u16,
+            "not found"
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Url { url: "https://legacy.example.org/_matrix/client/versions" },
+            200u16,
+            "{\"versions\":[\"r0.6.1\",\"v1.1\",\"v1.2\",\"v1.9\",\"v1.10\"]}"
+        )
+
+        let info = discover_homeserver("legacy.example.org/")?
+        assert info.homeserver_url == "https://legacy.example.org"
+        assert info.identity_server_url == ""
+        assert info.versions.len() == 5u64
+        assert !info.supports_authenticated_media
+    }
+}
+
+test "discover_homeserver falls back cleanly on well-known transport failure" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(
+            .Get,
+            http.StubMatch.Exact { path: "/.well-known/matrix/client" },
+            http.RequestError.Connect { detail: "connection refused" }
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Url { url: "https://v2.example.org/_matrix/client/versions" },
+            200u16,
+            "{\"versions\":[\"v2.0\"]}"
+        )
+
+        let info = discover_homeserver("https://v2.example.org")?
+        assert info.homeserver_url == "https://v2.example.org"
+        assert info.supports_authenticated_media
+    }
+}
+
+test "login_password sends m.login.password + m.id.user and parses Session" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/login",
+            200u16,
+            "{\"user_id\":\"@alice:example.org\",\"device_id\":\"DEV01\",\"access_token\":\"syt_secret\",\"refresh_token\":\"syr_refresh\"}"
+        )
+
+        let sess = login_password(
+            "https://matrix.example.org/",
+            LoginRequest {
+                user: "@alice:example.org"
+                password: "correct-horse-battery-staple"
+                initial_device_display_name: "Matrix Blood Desktop"
+                refresh_token: true
+            }
+        )?
+
+        assert sess.homeserver == "https://matrix.example.org"
+        assert sess.user_id == "@alice:example.org"
+        assert sess.device_id == "DEV01"
+        assert sess.access_token == "syt_secret"
+        assert sess.refresh_token == .Some("syr_refresh")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let sent = body_str(reqs[0u64])
+        let c = std.json.Cursor.new(std.bytes.of_str(sent))
+        assert c.str_or("type", "")? == "m.login.password"
+        assert c.str_or("password", "")? == "correct-horse-battery-staple"
+        assert c.str_or("initial_device_display_name", "")? == "Matrix Blood Desktop"
+        assert c.bool_or("refresh_token", false)?
+        let id_cur = c.field("identifier")?
+        assert id_cur.str_or("type", "")? == "m.id.user"
+        assert id_cur.str_or("user", "")? == "@alice:example.org"
+    }
+}
+
+test "login_token, whoami, and logout work with bearer auth" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/login",
+            200u16,
+            "{\"user_id\":\"@bob:example.org\",\"device_id\":\"SSO1\",\"access_token\":\"syt_sso\"}"
+        )
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/account/whoami",
+            200u16,
+            "{\"user_id\":\"@bob:example.org\",\"device_id\":\"SSO1\"}"
+        )
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/logout", 200u16, "{}")
+
+        let sess = login_token("https://matrix.example.org", "sso_tok_99", "matrix-blood")?
+        assert sess.user_id == "@bob:example.org"
+        assert sess.refresh_token == .None
+
+        let cfg = ClientConfig {
+            homeserver: sess.homeserver
+            access_token: sess.access_token
+        }
+        let (uid, did) = whoami(cfg)?
+        assert uid == "@bob:example.org"
+        assert did == "SSO1"
+
+        logout(cfg)?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[1u64].headers.get("Authorization") == .Some("Bearer syt_sso")
+        assert reqs[2u64].headers.get("Authorization") == .Some("Bearer syt_sso")
+    }
+}
+
+test "decodes Matrix M_FORBIDDEN error JSON and transport errors into MatrixError" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/login",
+            403u16,
+            "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Invalid username or password\"}"
+        )
+        http.ClientStubCtrl.on_error(
+            .Get,
+            http.StubMatch.Exact { path: "/_matrix/client/v3/account/whoami" },
+            http.RequestError.Connect { detail: "host unreachable" }
+        )
+
+        let res = try login_password(
+            "https://matrix.example.org",
+            LoginRequest { user: "@alice:example.org", password: "wrong" }
+        )
+        match res {
+            .Err(.Http { status, errcode, message, retry_after_ms }) => {
+                assert status == 403u16
+                assert errcode == "M_FORBIDDEN"
+                assert message == "Invalid username or password"
+                assert retry_after_ms == 0u64
+            }
+            _ => assert false
+        }
+
+        let who_res = try whoami(test_config())
+        match who_res {
+            .Err(.Transport { message }) => {
+                assert !message.is_empty()
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "send_text_message and send_formatted_message encode path and HTML payload" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Put,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            "{\"event_id\":\"$$evt_fmt_1\"}"
+        )
+
+        let cfg = test_config()
+        let t_id = send_text_message(cfg, "!room:example.org", "txn-41", "plain hello")?
+        assert t_id == "$$evt_fmt_1"
+
+        let eid = send_formatted_message(
+            cfg,
+            "!room:example.org",
+            "txn-42",
+            "hello bold",
+            "hello <strong>bold</strong>",
+            "m.notice"
+        )?
+        assert eid == "$$evt_fmt_1"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1u64].url == "https://matrix.example.org/_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.room.message/txn-42"
+        assert reqs[1u64].headers.get("Authorization") == .Some("Bearer syt_test_token_123")
+
+        let c0 = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[0u64])))
+        assert c0.str_or("msgtype", "")? == "m.text"
+        assert c0.str_or("body", "")? == "plain hello"
+
+        let c = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[1u64])))
+        assert c.str_or("msgtype", "")? == "m.notice"
+        assert c.str_or("body", "")? == "hello bold"
+        assert c.str_or("format", "")? == "org.matrix.custom.html"
+        assert c.str_or("formatted_body", "")? == "hello <strong>bold</strong>"
+    }
+}
+
+test "send_reply_message, send_thread_reply, send_edit_message, and redact_event" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Put,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            "{\"event_id\":\"$$evt_ok\"}"
+        )
+
+        let cfg = test_config()
+        let r1 = send_reply_message(cfg, "!r:ex", "t1", "$$orig", "reply text", "")?
+        let r2 = send_thread_reply(cfg, "!r:ex", "t2", "$$root", "$$latest", "thread text", "<em>thread</em>")?
+        let r3 = send_edit_message(cfg, "!r:ex", "t3", "$$orig", "edited", "<b>edited</b>")?
+        let r4 = redact_event(cfg, "!r:ex", "$$bad", "t4", "spam")?
+        assert r1 == "$$evt_ok" && r2 == "$$evt_ok" && r3 == "$$evt_ok" && r4 == "$$evt_ok"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+
+        // Reply check
+        let repc = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[0u64])))
+        let reprel = repc.field("m.relates_to")?.field("m.in_reply_to")?
+        assert reprel.str_or("event_id", "")? == "$$orig"
+
+        // Thread reply check
+        let tc = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[1u64])))
+        let trel = tc.field("m.relates_to")?
+        assert trel.str_or("rel_type", "")? == "m.thread"
+        assert trel.str_or("event_id", "")? == "$$root"
+        assert trel.bool_or("is_falling_back", false)?
+        let tinr = trel.field("m.in_reply_to")?
+        assert tinr.str_or("event_id", "")? == "$$latest"
+
+        // Edit check
+        let ec = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[2u64])))
+        assert ec.str_or("body", "")? == "* edited"
+        let new_c = ec.field("m.new_content")?
+        assert new_c.str_or("body", "")? == "edited"
+        let erel = ec.field("m.relates_to")?
+        assert erel.str_or("rel_type", "")? == "m.replace"
+        assert erel.str_or("event_id", "")? == "$$orig"
+
+        // Redact check
+        assert reqs[3u64].url == "https://matrix.example.org/_matrix/client/v3/rooms/%21r%3Aex/redact/%24bad/t4"
+        let rc = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[3u64])))
+        assert rc.str_or("reason", "")? == "spam"
+    }
+}
+
+test "send_reaction supports both Unicode emoji and mxc:// custom emoji keys" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Put,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            "{\"event_id\":\"$$react_1\"}"
+        )
+
+        let cfg = test_config()
+        let e1 = send_reaction(cfg, "!room:example.org", "tx1", "$$msg_1", "🔥")?
+        let e2 = send_reaction(cfg, "!room:example.org", "tx2", "$$msg_1", "mxc://example.org/blobcat_wave")?
+        assert e1 == "$$react_1"
+        assert e2 == "$$react_1"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].url.contains("/send/m.reaction/tx1")
+        assert reqs[1u64].url.contains("/send/m.reaction/tx2")
+
+        let c1 = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[0u64])))
+        let r1 = c1.field("m.relates_to")?
+        assert r1.str_or("rel_type", "")? == "m.annotation"
+        assert r1.str_or("event_id", "")? == "$$msg_1"
+        assert r1.str_or("key", "")? == "🔥"
+
+        let c2 = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[1u64])))
+        let r2 = c2.field("m.relates_to")?
+        assert r2.str_or("rel_type", "")? == "m.annotation"
+        assert r2.str_or("event_id", "")? == "$$msg_1"
+        assert r2.str_or("key", "")? == "mxc://example.org/blobcat_wave"
+    }
+}
+
+test "send_sticker emits m.sticker event with mxc url and EmoteInfo" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Put,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            "{\"event_id\":\"$$stk_1\"}"
+        )
+
+        let info = matrix.types.EmoteInfo {
+            w: 256u32
+            h: 256u32
+            mimetype: "image/webp"
+            size: 18_432u64
+        }
+        let eid = send_sticker(
+            test_config(),
+            "!room:example.org",
+            "tx-stk",
+            "party parrot",
+            "mxc://example.org/parrot123",
+            info
+        )?
+
+        assert eid == "$$stk_1"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "https://matrix.example.org/_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.sticker/tx-stk"
+
+        let c = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[0u64])))
+        assert c.str_or("body", "")? == "party parrot"
+        assert c.str_or("url", "")? == "mxc://example.org/parrot123"
+        let ic = c.field("info")?
+        assert ic.u64_or("w", 0u64)? == 256u64
+        assert ic.u64_or("h", 0u64)? == 256u64
+        assert ic.str_or("mimetype", "")? == "image/webp"
+        assert ic.u64_or("size", 0u64)? == 18_432u64
+    }
+}
+
+test "download_media uses authenticated v1.11 first and falls back to v3 on 404" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let v1_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            http.StubMatch.Exact { path: "/_matrix/client/v1/media/download/example.org/img_v1" },
+            200u16,
+            move v1_bytes
+        )
+
+        let cfg = test_config()
+        let got_v1 = download_media(cfg, "example.org", "img_v1")?
+        assert got_v1.len() == 4u64
+        assert got_v1[0u64] == 0x89u8
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // Now test 404 on v1.11 -> fallback to v3
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v1/media/download/old.org/img_legacy",
+            404u16,
+            "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"Unrecognized request\"}"
+        )
+        let v3_bytes: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8]
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            http.StubMatch.Exact { path: "/_matrix/media/v3/download/old.org/img_legacy" },
+            200u16,
+            move v3_bytes
+        )
+
+        let got_v3 = download_media(cfg, "old.org", "img_legacy")?
+        assert got_v3.len() == 3u64
+        assert got_v3[0u64] == 0xFFu8
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].url == "https://matrix.example.org/_matrix/client/v1/media/download/old.org/img_legacy"
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer syt_test_token_123")
+        assert reqs[1u64].url == "https://matrix.example.org/_matrix/media/v3/download/old.org/img_legacy"
+
+        // Non-404 errors (e.g. 403) must NOT fall back to v3
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v1/media/download/example.org/secret",
+            403u16,
+            "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Access denied\"}"
+        )
+        let forbidden = try download_media(cfg, "example.org", "secret")
+        match forbidden {
+            .Err(.Http { status, errcode, .. }) => {
+                assert status == 403u16
+                assert errcode == "M_FORBIDDEN"
+            }
+            _ => assert false
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "download_thumbnail falls back from v1.11 to v3 on 404 with query params" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Target { target: "/_matrix/client/v1/media/thumbnail/example.org/pic1?width=64&height=64&method=crop" },
+            404u16,
+            "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"not found\"}"
+        )
+        let thumb: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8]
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            http.StubMatch.Target { target: "/_matrix/media/v3/thumbnail/example.org/pic1?width=64&height=64&method=crop" },
+            200u16,
+            move thumb
+        )
+
+        let data = download_thumbnail(test_config(), "example.org", "pic1", 64u32, 64u32, "crop")?
+        assert data.len() == 5u64
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "upload_media sends raw bytes, Content-Type, filename query, and returns content_uri" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Post,
+            http.StubMatch.Target { target: "/_matrix/media/v3/upload?filename=cat%20pic.png" },
+            200u16,
+            "{\"content_uri\":\"mxc://example.org/uploaded999\"}"
+        )
+
+        let raw: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8]
+        let res = upload_media(test_config(), "image/png", "cat pic.png", move raw)?
+        assert res.content_uri == "mxc://example.org/uploaded999"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].headers.get("Content-Type") == .Some("image/png")
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer syt_test_token_123")
+        assert reqs[0u64].body.len() == 6u64
+    }
+}
+
+test "upload_keys, query_keys, claim_keys, and send_to_device" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/keys/upload",
+            200u16,
+            "{\"one_time_key_counts\":{\"signed_curve25519\":50,\"curve25519\":10}}"
+        )
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/keys/query",
+            200u16,
+            "{\"device_keys\":{\"@bob:example.org\":{\"DEV1\":{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\"]}}},\"failures\":{\"offline.org\":{\"errcode\":\"M_UNKNOWN\"}}}"
+        )
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/keys/claim",
+            200u16,
+            "{\"one_time_keys\":{\"@bob:example.org\":{\"DEV1\":{\"signed_curve25519:AAA\":{\"key\":\"abc\"}}}},\"failures\":{}}"
+        )
+        http.ClientStubCtrl.on(
+            .Put,
+            http.StubMatch.Exact { path: "/_matrix/client/v3/sendToDevice/m.room_key/txn-dev-1" },
+            200u16,
+            "{}"
+        )
+
+        let cfg = test_config()
+        let counts = upload_keys(cfg, "{\"one_time_keys\":{}}")?
+        assert counts.len() == 2u64
+        assert counts.lookup("signed_curve25519") == .Some(50u64)
+        assert counts.lookup("curve25519") == .Some(10u64)
+
+        let q = query_keys(cfg, "{\"device_keys\":{\"@bob:example.org\":[]}}")?
+        assert q.device_keys_json.contains("@bob:example.org")
+        assert q.device_keys_json.contains("DEV1")
+        assert q.failures_json.contains("offline.org")
+
+        let cl = claim_keys(cfg, "{\"one_time_keys\":{\"@bob:example.org\":{\"DEV1\":\"signed_curve25519\"}}}")?
+        assert cl.one_time_keys_json.contains("signed_curve25519:AAA")
+        assert cl.failures_json == "{}"
+
+        send_to_device(cfg, "m.room_key", "txn-dev-1", "{\"messages\":{}}")?
+        assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}
+
+test "sync_raw, get_messages_raw, room management, typing/receipts, state, directory, and profile" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/sync" },
+            200u16,
+            "{\"next_batch\":\"s123_456\"}"
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            "{\"start\":\"t1\",\"end\":\"t0\",\"chunk\":[]}"
+        )
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/createRoom", 200u16, "{\"room_id\":\"!space1:example.org\"}")
+        http.ClientStubCtrl.on(
+            .Post,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/join/" },
+            200u16,
+            "{\"room_id\":\"!joined:example.org\"}"
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            "{}"
+        )
+        http.ClientStubCtrl.on(
+            .Put,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            "{\"event_id\":\"$$st_1\"}"
+        )
+        http.ClientStubCtrl.on(
+            .Put,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/user/" },
+            200u16,
+            "{}"
+        )
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/publicRooms",
+            200u16,
+            "{\"chunk\":[{\"room_id\":\"!pub:example.org\",\"name\":\"Blood Lang\",\"canonical_alias\":\"#blood:example.org\",\"topic\":\"Systems\",\"num_joined_members\":42,\"world_readable\":true,\"guest_can_join\":false}]}"
+        )
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/user_directory/search",
+            200u16,
+            "{\"results\":[{\"user_id\":\"@alice:example.org\",\"display_name\":\"Alice\",\"avatar_url\":\"mxc://example.org/av1\"}]}"
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/profile/" },
+            200u16,
+            "{\"displayname\":\"Alice\",\"avatar_url\":\"mxc://example.org/av1\"}"
+        )
+        http.ClientStubCtrl.on(
+            .Put,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/profile/" },
+            200u16,
+            "{}"
+        )
+
+        let cfg = test_config()
+        let sync_body = sync_raw(cfg, "s100", 15_000u64, "flt1")?
+        assert sync_body.contains("s123_456")
+
+        let msgs_body = get_messages_raw(cfg, "!r:example.org", "t1", "b", 25u64)?
+        assert msgs_body.contains("\"start\":\"t1\"")
+
+        let space_id = create_room(
+            cfg,
+            CreateRoomRequest {
+                name: "Matrix Blood Space"
+                topic: "All rooms"
+                invite: ["@bob:example.org"]
+                is_space: true
+            }
+        )?
+        assert space_id == "!space1:example.org"
+
+        let joined = join_room(cfg, "#blood:example.org")?
+        assert joined == "!joined:example.org"
+
+        invite_user(cfg, "!joined:example.org", "@bob:example.org")?
+        leave_room(cfg, "!joined:example.org")?
+        send_typing(cfg, "!r:example.org", "@alice:example.org", true, 30_000u64)?
+        send_read_receipt(cfg, "!r:example.org", "$$ev1", "m.read")?
+        set_read_marker(cfg, "!r:example.org", "$$ev1", "$$ev1")?
+        let st_ev = put_room_state(cfg, "!r:example.org", "m.room.topic", "", "{\"topic\":\"hi\"}")?
+        assert st_ev == "$$st_1"
+        put_account_data(cfg, "@alice:example.org", "im.ponies.user_emotes", "{\"images\":{}}")?
+
+        let rooms = search_public_rooms(cfg, "Blood", 10u64)?
+        assert rooms.len() == 1u64
+        assert rooms[0u64].room_id == "!pub:example.org"
+        assert rooms[0u64].num_joined_members == 42u64
+        assert rooms[0u64].world_readable
+
+        let users = search_user_directory(cfg, "alice", 5u64)?
+        assert users.len() == 1u64
+        assert users[0u64].user_id == "@alice:example.org"
+        assert users[0u64].display_name == "Alice"
+
+        let (dn, av) = get_profile(cfg, "@alice:example.org")?
+        assert dn == "Alice"
+        assert av == "mxc://example.org/av1"
+
+        set_display_name(cfg, "@alice:example.org", "Alice Updated")?
+
+        let reqs = http.ClientStubCtrl.requests()
+        let create_body = body_str(reqs[2u64])
+        assert create_body.contains("\"m.space\"")
+        assert create_body.contains("@bob:example.org")
+        assert reqs[3u64].url == "https://matrix.example.org/_matrix/client/v3/join/%23blood%3Aexample.org"
+    }
+}
+
+test "SyncBackoff grows exponentially, caps at max_ms, handles huge attempt, and resets" {
+    let b = SyncBackoff {
+        attempt: 0u32
+        base_ms: 1_000u64
+        max_ms: 60_000u64
+    }
+    assert b.next_delay_ms() == 1_000u64
+    assert b.next_delay_ms() == 2_000u64
+    assert b.next_delay_ms() == 4_000u64
+    assert b.next_delay_ms() == 8_000u64
+    assert b.next_delay_ms() == 16_000u64
+    assert b.next_delay_ms() == 32_000u64
+    assert b.next_delay_ms() == 60_000u64
+    assert b.next_delay_ms() == 60_000u64
+    assert b.attempt == 8u32
+
+    b.reset()
+    assert b.attempt == 0u32
+    assert b.next_delay_ms() == 1_000u64
+
+    // Overflow resistance on very large attempt counts
+    let huge = SyncBackoff {
+        attempt: 1_000u32
+        base_ms: 1_000u64
+        max_ms: 60_000u64
+    }
+    assert huge.next_delay_ms() == 60_000u64
+}
+
+test "discover_homeserver detects org.matrix.msc3916.stable alongside v1.11+" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Exact { path: "/.well-known/matrix/client" },
+            404u16,
+            "not found"
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Url { url: "https://msc.example.org/_matrix/client/versions" },
+            200u16,
+            r#"{"versions":["v1.1","v1.10"],"unstable_features":{"org.matrix.msc3916.stable":true}}"#
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Url { url: "https://nomsc.example.org/_matrix/client/versions" },
+            200u16,
+            r#"{"versions":["v1.1","v1.10"],"unstable_features":{"org.matrix.msc3916.stable":false}}"#
+        )
+
+        let msc_info = discover_homeserver("msc.example.org")?
+        assert msc_info.supports_authenticated_media
+
+        let nomsc_info = discover_homeserver("nomsc.example.org")?
+        assert !nomsc_info.supports_authenticated_media
+
+        assert supports_authenticated_media(["v1.10"], true)
+        assert !supports_authenticated_media(["v1.10"], false)
+        assert supports_authenticated_media(["v1.11"], false)
+    }
+}
+
+test "HTTP 429 parses retry_after_ms from JSON body and Retry-After header" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // Case 1: JSON body retry_after_ms
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/account/whoami",
+            429u16,
+            r#"{"errcode":"M_LIMIT_EXCEEDED","error":"Too Many Requests","retry_after_ms":4500}"#
+        )
+        let r1 = try whoami(test_config())
+        match r1 {
+            .Err(.Http { status, errcode, message, retry_after_ms }) => {
+                assert status == 429u16
+                assert errcode == "M_LIMIT_EXCEEDED"
+                assert message == "Too Many Requests"
+                assert retry_after_ms == 4_500u64
+            }
+            _ => assert false
+        }
+
+        // Case 2: Retry-After header fallback when JSON omits retry_after_ms
+        http.ClientStubCtrl.clear_routes()
+        let hdrs = http.ClientHeaders.new()
+        hdrs.set("Retry-After", "7")?
+        http.ClientStubCtrl.add_route(
+            http.StubRoute.ok(
+                .Get,
+                http.StubMatch.Exact { path: "/_matrix/client/v3/account/whoami" },
+                429u16,
+                move hdrs,
+                std.bytes.of_str(r#"{"errcode":"M_LIMIT_EXCEEDED","error":"Slow down"}"#)
+            )
+        )
+        let r2 = try whoami(test_config())
+        match r2 {
+            .Err(.Http { status, errcode, retry_after_ms, .. }) => {
+                assert status == 429u16
+                assert errcode == "M_LIMIT_EXCEEDED"
+                assert retry_after_ms == 7_000u64
+            }
+            _ => assert false
+        }
+
+        // Case 3: JSON retry_after_ms takes precedence over Retry-After header
+        http.ClientStubCtrl.clear_routes()
+        let hdrs2 = http.ClientHeaders.new()
+        hdrs2.set("Retry-After", "30")?
+        http.ClientStubCtrl.add_route(
+            http.StubRoute.ok(
+                .Get,
+                http.StubMatch.Exact { path: "/_matrix/client/v3/account/whoami" },
+                429u16,
+                move hdrs2,
+                std.bytes.of_str(r#"{"errcode":"M_LIMIT_EXCEEDED","error":"Rate limited","retry_after_ms":1250}"#)
+            )
+        )
+        let r3 = try whoami(test_config())
+        match r3 {
+            .Err(.Http { status, retry_after_ms, .. }) => {
+                assert status == 429u16
+                assert retry_after_ms == 1_250u64
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "get_login_flows, refresh_token, and LoginRequest default device name" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/login",
+            200u16,
+            r#"{"flows":[{"type":"m.login.password"},{"type":"m.login.sso","identity_providers":[{"id":"oidc"}]}]}"#
+        )
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/refresh",
+            200u16,
+            r#"{"access_token":"syt_new","refresh_token":"syr_new","expires_in_ms":300000}"#
+        )
+
+        let default_req = LoginRequest { user: "@alice:example.org", password: "pw" }
+        assert default_req.initial_device_display_name == "matrix-blood"
+
+        let flows = get_login_flows("https://matrix.example.org/")?
+        assert flows.len() == 2u64
+        assert flows[0u64].flow_type == "m.login.password"
+        assert flows[1u64].flow_type == "m.login.sso"
+        assert flows[1u64].raw_json.contains("identity_providers")
+
+        let ref_res = refresh_token("https://matrix.example.org", "syr_old")?
+        assert ref_res.access_token == "syt_new"
+        assert ref_res.refresh_token == .Some("syr_new")
+        assert ref_res.expires_in_ms == .Some(300_000u64)
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        let ref_body = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[1u64])))
+        assert ref_body.str_or("refresh_token", "")? == "syr_old"
+    }
+}
+
+test "default_lazy_load_filter_json and create_filter" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let flt_json = default_lazy_load_filter_json()
+        let fc = std.json.Cursor.new(std.bytes.of_str(flt_json))
+        let room_cur = fc.field("room")?
+        assert room_cur.field("state")?.bool_or("lazy_load_members", false)?
+        assert room_cur.field("timeline")?.bool_or("lazy_load_members", false)?
+
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/user/%40alice%3Aexample.org/filter",
+            200u16,
+            r#"{"filter_id":"flt_lazy_1"}"#
+        )
+        let fid = create_filter(test_config(), "@alice:example.org", flt_json)?
+        assert fid == "flt_lazy_1"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "https://matrix.example.org/_matrix/client/v3/user/%40alice%3Aexample.org/filter"
+        assert body_str(reqs[0u64]).contains("\"lazy_load_members\":true")
+    }
+}
+
+test "get_room_state, get_room_members, get_event, and get_event_context" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Exact { path: "/_matrix/client/v3/rooms/%21r%3Aexample.org/state" },
+            200u16,
+            r#"[{"event_id":"$s1","sender":"@alice:example.org","type":"m.room.name","state_key":"","origin_server_ts":1000,"content":{"name":"Blood Dev"}}]"#
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Target { target: "/_matrix/client/v3/rooms/%21r%3Aexample.org/members?at=s9_0&membership=join&not_membership=ban" },
+            200u16,
+            r#"{"chunk":[{"event_id":"$m1","sender":"@alice:example.org","type":"m.room.member","state_key":"@alice:example.org","origin_server_ts":1001,"content":{"membership":"join","displayname":"Alice"}}]}"#
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Exact { path: "/_matrix/client/v3/rooms/%21r%3Aexample.org/event/%24ev1%2Fpart" },
+            200u16,
+            r#"{"event_id":"$ev1/part","sender":"@alice:example.org","type":"m.room.message","origin_server_ts":2000,"content":{"msgtype":"m.text","body":"single event"}}"#
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Target { target: "/_matrix/client/v3/rooms/%21r%3Aexample.org/context/%24ev1?limit=10&filter=%7B%7D" },
+            200u16,
+            r#"{"start":"t_before","end":"t_after","event":{"event_id":"$ev1","sender":"@alice:example.org","type":"m.room.message","origin_server_ts":2000,"content":{"msgtype":"m.text","body":"center"}},"events_before":[{"event_id":"$ev0","sender":"@bob:example.org","type":"m.room.message","origin_server_ts":1900,"content":{"msgtype":"m.text","body":"before"}}],"events_after":[{"event_id":"$ev2","sender":"@bob:example.org","type":"m.room.message","origin_server_ts":2100,"content":{"msgtype":"m.text","body":"after"}}],"state":[{"event_id":"$st0","sender":"@alice:example.org","type":"m.room.topic","state_key":"","origin_server_ts":1000,"content":{"topic":"ctx"}}]}"#
+        )
+
+        let cfg = test_config()
+        let state = get_room_state(cfg, "!r:example.org")?
+        assert state.len() == 1u64
+        assert state[0u64].event_type == "m.room.name"
+
+        let members = get_room_members(cfg, "!r:example.org", "s9_0", "join", "ban")?
+        assert members.len() == 1u64
+        assert members[0u64].state_key == .Some("@alice:example.org")
+
+        let ev = get_event(cfg, "!r:example.org", "$$ev1/part")?
+        assert ev.event_id == "$$ev1/part"
+        assert ev.body == "single event"
+
+        let ctx = get_event_context(cfg, "!r:example.org", "$$ev1", 10u64, "{}")?
+        assert ctx.start == "t_before"
+        assert ctx.end == "t_after"
+        assert ctx.event.is_some()
+        assert ctx.events_before.len() == 1u64
+        assert ctx.events_after.len() == 1u64
+        assert ctx.state.len() == 1u64
+    }
+}
+
+test "get_relations, get_threads, get_space_hierarchy, and resolve_room_alias" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Target { target: "/_matrix/client/v1/rooms/%21r%3Aex/relations/%24root/m.annotation/m.reaction?from=tok1&limit=20" },
+            200u16,
+            r#"{"chunk":[{"event_id":"$rx1","sender":"@bob:ex","type":"m.reaction","origin_server_ts":3000,"content":{"m.relates_to":{"rel_type":"m.annotation","event_id":"$root","key":"👍"}}}],"next_batch":"tok2","prev_batch":"tok0"}"#
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Exact { path: "/_matrix/client/v1/rooms/%21r%3Aex/relations/%24root" },
+            200u16,
+            r#"{"chunk":[],"next_batch":""}"#
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Target { target: "/_matrix/client/v1/rooms/%21r%3Aex/threads?include=participated&from=th0&limit=15" },
+            200u16,
+            r#"{"chunk":[{"event_id":"$troot","sender":"@alice:ex","type":"m.room.message","origin_server_ts":4000,"content":{"msgtype":"m.text","body":"thread root"}}],"next_batch":"th1"}"#
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Target { target: "/_matrix/client/v1/rooms/%21sp%3Aex/hierarchy?from=h0&limit=5&max_depth=2&suggested_only=true" },
+            200u16,
+            r#"{"rooms":[{"room_id":"!sp:ex","name":"Root Space","room_type":"m.space","num_joined_members":12,"join_rule":"public","world_readable":true,"children_state":[{"event_id":"$c1","sender":"@alice:ex","type":"m.space.child","state_key":"!child:ex","origin_server_ts":10,"content":{"via":["ex"]}}]}],"next_batch":"h1"}"#
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Exact { path: "/_matrix/client/v3/directory/room/%23general%3Aexample.org" },
+            200u16,
+            r#"{"room_id":"!gen:example.org","servers":["example.org","backup.org"]}"#
+        )
+
+        let cfg = test_config()
+        let rels = get_relations(cfg, "!r:ex", "$$root", "m.annotation", "m.reaction", "tok1", 20u64)?
+        assert rels.chunk.len() == 1u64
+        assert rels.next_batch == "tok2"
+        assert rels.prev_batch == "tok0"
+
+        let all_rels = get_relations(cfg, "!r:ex", "$$root")?
+        assert all_rels.chunk.is_empty()
+
+        let bad_rels = try get_relations(cfg, "!r:ex", "$$root", "", "m.reaction")
+        assert bad_rels.is_err()
+
+        let threads = get_threads(cfg, "!r:ex", "participated", "th0", 15u64)?
+        assert threads.chunk.len() == 1u64
+        assert threads.chunk[0u64].event_id == "$$troot"
+        assert threads.next_batch == "th1"
+
+        let hier = get_space_hierarchy(cfg, "!sp:ex", "h0", 5u64, 2u64, true)?
+        assert hier.rooms.len() == 1u64
+        assert hier.rooms[0u64].room_type == "m.space"
+        assert hier.rooms[0u64].join_rule == "public"
+        assert hier.rooms[0u64].children_state.len() == 1u64
+        assert hier.next_batch == "h1"
+
+        let alias_res = resolve_room_alias(cfg, "#general:example.org")?
+        assert alias_res.room_id == "!gen:example.org"
+        assert alias_res.servers.len() == 2u64
+        assert alias_res.servers[1u64] == "backup.org"
+    }
+}
+
+test "kick_user, ban_user, unban_user, forget_room, set_avatar_url, room tags, and room account data" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Post, http.StubMatch.Prefix { prefix: "/_matrix/client/v3/rooms/" }, 200u16, "{}")
+        http.ClientStubCtrl.on(.Put, http.StubMatch.Prefix { prefix: "/_matrix/client/v3/profile/" }, 200u16, "{}")
+        http.ClientStubCtrl.on(.Put, http.StubMatch.Prefix { prefix: "/_matrix/client/v3/user/" }, 200u16, "{}")
+        http.ClientStubCtrl.on(.Delete, http.StubMatch.Prefix { prefix: "/_matrix/client/v3/user/" }, 200u16, "{}")
+
+        let cfg = test_config()
+        kick_user(cfg, "!r:ex", "@troll:ex", "rule violation")?
+        ban_user(cfg, "!r:ex", "@troll:ex", "spam")?
+        unban_user(cfg, "!r:ex", "@troll:ex")?
+        forget_room(cfg, "!r:ex")?
+        set_avatar_url(cfg, "@alice:ex", "mxc://ex/av2")?
+        set_avatar_url(cfg, "@alice:ex", "")?
+        put_room_tag(cfg, "@alice:ex", "!r:ex", "m.favourite", .Some(0.25))?
+        delete_room_tag(cfg, "@alice:ex", "!r:ex", "m.favourite")?
+        put_room_account_data(cfg, "@alice:ex", "!r:ex", "m.marked_unread", r#"{"unread":true}"#)?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 9u64
+
+        assert reqs[0u64].url == "https://matrix.example.org/_matrix/client/v3/rooms/%21r%3Aex/kick"
+        let kc = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[0u64])))
+        assert kc.str_or("user_id", "")? == "@troll:ex"
+        assert kc.str_or("reason", "")? == "rule violation"
+
+        assert reqs[1u64].url == "https://matrix.example.org/_matrix/client/v3/rooms/%21r%3Aex/ban"
+        let bc = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[1u64])))
+        assert bc.str_or("reason", "")? == "spam"
+
+        assert reqs[2u64].url == "https://matrix.example.org/_matrix/client/v3/rooms/%21r%3Aex/unban"
+        let uc = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[2u64])))
+        assert uc.opt_field("reason")?.is_none()
+
+        assert reqs[3u64].url == "https://matrix.example.org/_matrix/client/v3/rooms/%21r%3Aex/forget"
+
+        assert reqs[4u64].url == "https://matrix.example.org/_matrix/client/v3/profile/%40alice%3Aex/avatar_url"
+        assert body_str(reqs[4u64]) == r#"{"avatar_url":"mxc://ex/av2"}"#
+        assert body_str(reqs[5u64]) == "{}"
+
+        assert reqs[6u64].url == "https://matrix.example.org/_matrix/client/v3/user/%40alice%3Aex/rooms/%21r%3Aex/tags/m.favourite"
+        let tc = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[6u64])))
+        assert tc.field("order")?.as_f64()? == 0.25
+
+        assert reqs[7u64].method == .Delete
+        assert reqs[7u64].url == "https://matrix.example.org/_matrix/client/v3/user/%40alice%3Aex/rooms/%21r%3Aex/tags/m.favourite"
+
+        assert reqs[8u64].url == "https://matrix.example.org/_matrix/client/v3/user/%40alice%3Aex/rooms/%21r%3Aex/account_data/m.marked_unread"
+        assert body_str(reqs[8u64]) == r#"{"unread":true}"#
+    }
+}
+
+test "get_media_config, download_media, and download_thumbnail fall back on HTTP 405" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v1/media/config",
+            405u16,
+            r#"{"errcode":"M_UNRECOGNIZED","error":"Method not allowed"}"#
+        )
+        http.ClientStubCtrl.on_get(
+            "/_matrix/media/v3/config",
+            200u16,
+            r#"{"m.upload.size":10485760}"#
+        )
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v1/media/download/ex.org/id%20405",
+            405u16,
+            r#"{"errcode":"M_UNRECOGNIZED","error":"Method not allowed"}"#
+        )
+        let dl_bytes: Vec<u8> = [10u8, 20u8]
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            http.StubMatch.Exact { path: "/_matrix/media/v3/download/ex.org/id%20405" },
+            200u16,
+            move dl_bytes
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Target { target: "/_matrix/client/v1/media/thumbnail/ex.org/id%20405?width=32&height=32&method=scale" },
+            405u16,
+            r#"{"errcode":"M_UNRECOGNIZED","error":"Method not allowed"}"#
+        )
+        let th_bytes: Vec<u8> = [30u8, 40u8, 50u8]
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            http.StubMatch.Target { target: "/_matrix/media/v3/thumbnail/ex.org/id%20405?width=32&height=32&method=scale" },
+            200u16,
+            move th_bytes
+        )
+
+        let cfg = test_config()
+        let mcfg = get_media_config(cfg)?
+        assert mcfg.upload_size == 10_485_760u64
+
+        let media = download_media(cfg, "ex.org", "id 405")?
+        assert media.len() == 2u64
+
+        let thumb = download_thumbnail(cfg, "ex.org", "id 405", 32u32, 32u32, "")?
+        assert thumb.len() == 3u64
+        assert http.ClientStubCtrl.request_count() == 6u64
+    }
+}
+
+test "create_room supports initial_state_json, room_alias_name, visibility, and preset" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/createRoom", 200u16, r#"{"room_id":"!enc:example.org"}"#)
+
+        let enc_state = r#"[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]"#
+        let rid = create_room(
+            test_config(),
+            CreateRoomRequest {
+                name: "Encrypted Room"
+                room_alias_name: "secret-lab"
+                visibility: "private"
+                preset: "trusted_private_chat"
+                initial_state_json: enc_state
+            }
+        )?
+        assert rid == "!enc:example.org"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let c = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[0u64])))
+        assert c.str_or("name", "")? == "Encrypted Room"
+        assert c.str_or("room_alias_name", "")? == "secret-lab"
+        assert c.str_or("visibility", "")? == "private"
+        assert c.str_or("preset", "")? == "trusted_private_chat"
+        let init_arr = c.field("initial_state")?
+        let .Some(first) = init_arr.next_elem()? else { assert false; return }
+        assert first.str_or("type", "")? == "m.room.encryption"
+        assert first.field("content")?.str_or("algorithm", "")? == "m.megolm.v1.aes-sha2"
+
+        // Rejects non-array initial_state_json cleanly without panicking
+        let bad = try create_room(
+            test_config(),
+            CreateRoomRequest { initial_state_json: r#"{"not":"an_array"}"# }
+        )
+        assert bad.is_err()
+    }
+}
+
+test "send_edit_message preserves msgtype, send_thread_reply supports is_falling_back, send_sticker includes thumbnail" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Put,
+            http.StubMatch.Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            r#"{"event_id":"$e_upg"}"#
+        )
+
+        let cfg = test_config()
+        let _ = send_edit_message(cfg, "!r:ex", "tx1", "$$orig", "waves", "<em>waves</em>", "m.emote")?
+        let _ = send_thread_reply(cfg, "!r:ex", "tx2", "$$root", "$$target", "explicit reply", "", false)?
+        let _ = send_thread_reply(cfg, "!r:ex", "tx3", "$$root", "", "plain thread msg", "", false)?
+        let _ = send_sticker(
+            cfg,
+            "!r:ex",
+            "tx4",
+            "cat",
+            "mxc://ex/cat",
+            matrix.types.EmoteInfo { w: 512u32, h: 512u32, mimetype: "image/png", size: 40_000u64 },
+            "mxc://ex/cat_thumb",
+            .Some(matrix.types.EmoteInfo { w: 128u32, h: 128u32, mimetype: "image/webp", size: 4_000u64 })
+        )?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+
+        // Edit preserves m.emote in both top-level and m.new_content
+        let ec = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[0u64])))
+        assert ec.str_or("msgtype", "")? == "m.emote"
+        assert ec.field("m.new_content")?.str_or("msgtype", "")? == "m.emote"
+
+        // Thread reply with is_falling_back=false and explicit reply target
+        let t1 = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[1u64]))).field("m.relates_to")?
+        assert !t1.bool_or("is_falling_back", true)?
+        assert t1.field("m.in_reply_to")?.str_or("event_id", "")? == "$$target"
+
+        // Thread reply with is_falling_back=false and empty fallback_reply_id omits m.in_reply_to
+        let t2 = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[2u64]))).field("m.relates_to")?
+        assert !t2.bool_or("is_falling_back", true)?
+        assert t2.opt_field("m.in_reply_to")?.is_none()
+
+        // Sticker includes thumbnail_url and thumbnail_info
+        let si = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[3u64]))).field("info")?
+        assert si.str_or("thumbnail_url", "")? == "mxc://ex/cat_thumb"
+        let ti = si.field("thumbnail_info")?
+        assert ti.u64_or("w", 0u64)? == 128u64
+        assert ti.u64_or("h", 0u64)? == 128u64
+        assert ti.str_or("mimetype", "")? == "image/webp"
+        assert ti.u64_or("size", 0u64)? == 4_000u64
+    }
+}
+
+test "send_read_receipt supports thread_id & m.read.private, and set_read_marker omits empty IDs" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Post, http.StubMatch.Prefix { prefix: "/_matrix/client/v3/rooms/" }, 200u16, "{}")
+
+        let cfg = test_config()
+        send_read_receipt(cfg, "!r:ex", "$$ev1", "m.read", "")?
+        send_read_receipt(cfg, "!r:ex", "$$ev2", "m.read.private", "$$root1")?
+        set_read_marker(cfg, "!r:ex", "", "$$ev3", "")?
+        set_read_marker(cfg, "!r:ex", "$$ev4", "", "$$ev5")?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+
+        // Empty thread_id sends {}
+        assert reqs[0u64].url == "https://matrix.example.org/_matrix/client/v3/rooms/%21r%3Aex/receipt/m.read/%24ev1"
+        assert body_str(reqs[0u64]) == "{}"
+
+        // Private receipt with thread_id sends {"thread_id":"$root1"}
+        assert reqs[1u64].url == "https://matrix.example.org/_matrix/client/v3/rooms/%21r%3Aex/receipt/m.read.private/%24ev2"
+        let r1 = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[1u64])))
+        assert r1.str_or("thread_id", "")? == "$$root1"
+
+        // Empty fully_read and empty read_private omitted
+        let m1 = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[2u64])))
+        assert m1.opt_field("m.fully_read")?.is_none()
+        assert m1.str_or("m.read", "")? == "$$ev3"
+        assert m1.opt_field("m.read.private")?.is_none()
+
+        // Empty m.read omitted while m.fully_read and m.read.private are present
+        let m2 = std.json.Cursor.new(std.bytes.of_str(body_str(reqs[3u64])))
+        assert m2.str_or("m.fully_read", "")? == "$$ev4"
+        assert m2.opt_field("m.read")?.is_none()
+        assert m2.str_or("m.read.private", "")? == "$$ev5"
+    }
+}
+
+test "supports_authenticated_media and discover_homeserver detect 3-part v1.11.1 versions" {
+    assert supports_authenticated_media(["v1.11.1"])
+    assert supports_authenticated_media(["v1.11.0"])
+    assert supports_authenticated_media(["v2.0.1"])
+    assert !supports_authenticated_media(["v1.10.9"])
+    assert !supports_authenticated_media(["v1..1"])
+    assert !supports_authenticated_media(["r0.6.1"])
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Exact { path: "/.well-known/matrix/client" },
+            404u16,
+            "not found"
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            http.StubMatch.Url { url: "https://patch.example.org/_matrix/client/versions" },
+            200u16,
+            r#"{"versions":["v1.10","v1.11.1"]}"#
+        )
+        let info = discover_homeserver("https://patch.example.org")?
+        assert info.supports_authenticated_media
+    }
+}
+
+test "api endpoints reject invalid homeserver URLs including query and fragment before HTTP requests" {
+    assert matrix.types.normalize_homeserver_url("https://matrix.org?q=1") == ""
+    assert matrix.types.normalize_homeserver_url("https://matrix.org#frag") == ""
+    assert matrix.types.normalize_homeserver_url("matrix.org?foo=bar") == ""
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let bad_urls: Vec<str> = [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://matrix.org?redirect=evil",
+            "https://matrix.org#section",
+        ]
+        for bad in bad_urls {
+            let cfg = ClientConfig { homeserver: bad.clone(), access_token: "tok" }
+            match (try whoami(cfg)) {
+                .Err(.InvalidId { kind, .. }) => assert kind == "homeserver"
+                _ => assert false
+            }
+            match (try sync_raw(cfg, "", 0u64, "")) {
+                .Err(.InvalidId { kind, .. }) => assert kind == "homeserver"
+                _ => assert false
+            }
+            match (try download_media(cfg, "example.org", "abc")) {
+                .Err(.InvalidId { kind, .. }) => assert kind == "homeserver"
+                _ => assert false
+            }
+            match (try get_login_flows(bad)) {
+                .Err(.InvalidId { kind, .. }) => assert kind == "homeserver"
+                _ => assert false
+            }
+            match (try discover_homeserver(bad)) {
+                .Err(.InvalidId { kind, .. }) => assert kind == "homeserver"
+                _ => assert false
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "decode_matrix_http_error parses 429 retry_after_ms when errcode/error are null or non-string and guards float bounds" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // Case 1: errcode is null, error is string, retry_after_ms is integer
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/account/whoami",
+            429u16,
+            r#"{"errcode":null,"error":"Slow down","retry_after_ms":3500}"#
+        )
+        match (try whoami(test_config())) {
+            .Err(.Http { status, errcode, message, retry_after_ms }) => {
+                assert status == 429u16
+                assert errcode == ""
+                assert message == "Slow down"
+                assert retry_after_ms == 3500u64
+            }
+            _ => assert false
+        }
+
+        // Case 2: both errcode and error are null, retry_after_ms still preserved
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/login",
+            429u16,
+            r#"{"errcode":null,"error":null,"retry_after_ms":4200}"#
+        )
+        match (try get_login_flows("https://matrix.example.org")) {
+            .Err(.Http { status, errcode, retry_after_ms, .. }) => {
+                assert status == 429u16
+                assert errcode == ""
+                assert retry_after_ms == 4200u64
+            }
+            _ => assert false
+        }
+
+        // Case 3: non-string errcode/error + valid finite float retry_after_ms
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/logout",
+            429u16,
+            r#"{"errcode":123,"error":false,"retry_after_ms":1250.75}"#
+        )
+        match (try logout(test_config())) {
+            .Err(.Http { status, retry_after_ms, .. }) => {
+                assert status == 429u16
+                assert retry_after_ms == 1250u64
+            }
+            _ => assert false
+        }
+
+        // Case 4: out-of-range float retry_after_ms (> 86400000.0) safely rejected to 0
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/versions",
+            429u16,
+            r#"{"errcode":"M_LIMIT_EXCEEDED","error":"huge","retry_after_ms":1e30}"#
+        )
+        match (try get_versions("https://matrix.example.org")) {
+            .Err(.Http { status, errcode, retry_after_ms, .. }) => {
+                assert status == 429u16
+                assert errcode == "M_LIMIT_EXCEEDED"
+                assert retry_after_ms == 0u64
+            }
+            _ => assert false
+        }
+
+        // Case 5: negative float retry_after_ms safely rejected to 0
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/login",
+            429u16,
+            r#"{"errcode":"M_LIMIT_EXCEEDED","error":"neg","retry_after_ms":-10.5}"#
+        )
+        match (try login_password("https://matrix.example.org", LoginRequest { user: "a", password: "b" })) {
+            .Err(.Http { status, errcode, retry_after_ms, .. }) => {
+                assert status == 429u16
+                assert errcode == "M_LIMIT_EXCEEDED"
+                assert retry_after_ms == 0u64
+            }
+            _ => assert false
+        }
+    }
+}

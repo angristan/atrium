@@ -1,0 +1,2784 @@
+namespace matrix.format
+
+// ============================================================================
+// Rich AST and Composition Types
+// ============================================================================
+
+/// Inline rich-text node parsed from Matrix HTML or plain text.
+@derive(Eq, Show)
+pub enum RichInline {
+    Text { text: str }
+    Bold { text: str }
+    Italic { text: str }
+    BoldItalic { text: str }
+    Strike { text: str }
+    Underline { text: str }
+    Superscript { text: str }
+    Subscript { text: str }
+    Colored { text: str, fg: str = "", bg: str = "" }
+    Code { text: str }
+    Link { label: str, url: str }
+    Mention { label: str, target: str, is_room: bool }
+    Spoiler { text: str, reason: str = "" }
+    CustomEmote { shortcode: str, mxc_url: str, title: str = "", height: u32 = 32u32 }
+    LineBreak
+}
+
+/// Block-level rich-text node parsed from Matrix HTML or plain text.
+@derive(Eq, Show)
+pub enum RichBlock {
+    Paragraph { inlines: Vec<RichInline> }
+    Heading { level: u8, inlines: Vec<RichInline> }
+    CodeBlock { language: str = "", code: str }
+    Quote { inlines: Vec<RichInline> }
+    ListItem { ordered: bool = false, index: u64 = 0u64, inlines: Vec<RichInline> }
+    Divider
+}
+
+/// Parsed Matrix message document ready for UI rendering.
+@derive(Eq, Show)
+pub struct RichDoc {
+    pub blocks: Vec<RichBlock> = []
+    pub jumbo_emoji: bool = false
+}
+
+/// Result of composing user Markdown + MSC2545 `:shortcode:` input into Matrix content.
+@derive(Eq, Show)
+pub struct ComposedMessage {
+    pub body: str
+    pub formatted_body: str
+    pub has_html: bool = false
+    pub used_emotes: Vec<str> = []
+}
+
+/// Active `:shortcode` query at the composer caret for live emoji autocomplete.
+@derive(Eq, Show)
+pub struct ShortcodeQuery {
+    pub start_byte: u64
+    pub end_byte: u64
+    pub query: str
+}
+
+// ============================================================================
+// Internal HTML Tokenizer & Helper Types
+// ============================================================================
+
+priv struct HtmlAttr {
+    name: str
+    value: str
+}
+
+priv enum HtmlToken {
+    Text { text: str }
+    OpenTag { name: str, attrs: Vec<HtmlAttr>, self_closing: bool }
+    CloseTag { name: str }
+}
+
+@derive(Copy)
+priv enum BlockMode {
+    Root
+    Paragraph
+    Heading { level: u8 }
+    Quote
+    ListItem { ordered: bool, index: u64 }
+}
+
+@derive(Copy)
+priv struct ListState {
+    ordered: bool
+    next_index: u64
+    has_open_li: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ColorTagKind {
+    Span
+    Font
+}
+
+priv struct ColorTagEntry {
+    kind: ColorTagKind
+    has_color: bool
+    fg: str
+    bg: str
+}
+
+priv const MAX_SHORTCODE_LEN: u64 = 64u64
+
+// ============================================================================
+// Byte & String Helpers
+// ============================================================================
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_tag_name_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == ':'
+}
+
+priv fn is_shortcode_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '+' || b == '-' || b == '.'
+}
+
+/// Validates a custom emoji shortcode body (allowing internal `.` like `blob.cat`,
+/// while rejecting empty strings, strings longer than `MAX_SHORTCODE_LEN`,
+/// leading/trailing dots, or consecutive `..`).
+priv fn is_valid_shortcode(code: str) -> bool {
+    let n = code.len()
+    if n == 0 || n > MAX_SHORTCODE_LEN {
+        return false
+    }
+    if code.byte(0) == '.' || code.byte(n - 1) == '.' {
+        return false
+    }
+    for i in 0..n {
+        let b = code.byte(i)
+        if !is_shortcode_byte(b) {
+            return false
+        }
+        if b == '.' && i + 1 < n && code.byte(i + 1) == '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_owned(s: str, start: u64, end: u64) -> str {
+    let sub: view str = s[start..end]
+    sub.to_owned()
+}
+
+priv fn starts_with_ignore_ascii_case(s: str, at: u64, needle: str) -> bool {
+    let n = needle.len()
+    if at + n > s.len() {
+        return false
+    }
+    for i in 0..n {
+        if std.text.ascii_lower(s.byte(at + i)) != std.text.ascii_lower(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_safe_url_scheme(url: str) -> bool {
+    starts_with_ignore_ascii_case(url, 0, "https://")
+        || starts_with_ignore_ascii_case(url, 0, "http://")
+        || starts_with_ignore_ascii_case(url, 0, "mailto:")
+        || starts_with_ignore_ascii_case(url, 0, "matrix:")
+        || starts_with_ignore_ascii_case(url, 0, "ftp://")
+        || starts_with_ignore_ascii_case(url, 0, "magnet:")
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(10u8 + (b - 'a'))
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(10u8 + (b - 'A'))
+    }
+    .None
+}
+
+/// Validates a hex color string (`#RGB`, `#RRGGBB`, or `#RRGGBBAA`) from `data-mx-color`
+/// or `data-mx-bg-color`, rejecting any non-hex CSS values.
+priv fn sanitize_hex_color(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if (n != 4 && n != 7 && n != 9) || trimmed.byte(0) != '#' {
+        return ""
+    }
+    for i in 1..n {
+        if hex_val(trimmed.byte(i)).is_none() {
+            return ""
+        }
+    }
+    trimmed
+}
+
+priv fn percent_decode(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '%' && i + 2 < n {
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h * 16u8) + l)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_all_whitespace(s: str) -> bool {
+    for c in s.chars() {
+        if !std.text.is_whitespace(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u32_prefix(s: str) -> Option<u32> {
+    let trimmed: view str = s.trim_view()
+    let n = trimmed.len()
+    if n == 0 {
+        return .None
+    }
+    let end: u64 = 0
+    while end < n && std.text.is_ascii_digit(trimmed.byte(end)) {
+        end += 1
+    }
+    if end == 0 {
+        return .None
+    }
+    let digits: view str = trimmed[0..end]
+    let parsed: Option<u64> = try std.text.parse_u64(digits)
+    if parsed is .Some(v) && v <= 4294967295u64 {
+        return .Some(v.to_u32())
+    }
+    .None
+}
+
+priv fn parse_u64_default(s: str, fallback: u64) -> u64 {
+    let trimmed: view str = s.trim_view()
+    let parsed: Option<u64> = try std.text.parse_u64(trimmed)
+    if parsed is .Some(v) {
+        return v
+    }
+    fallback
+}
+
+// ============================================================================
+// Reply Fallback Stripping
+// ============================================================================
+
+/// Strips Matrix `<mx-reply>...</mx-reply>` HTML reply fallback blocks.
+/// If `<mx-reply>` is unclosed (no matching `</mx-reply>`), only the unclosed opening tag
+/// is stripped so the remaining message content is preserved rather than deleted.
+pub fn strip_reply_fallback_html(html_src: str) -> str {
+    let n = html_src.len()
+    let open_pos: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if html_src.byte(i) == '<' && starts_with_ignore_ascii_case(html_src, i, "<mx-reply") {
+            let after = i + 9
+            if after < n {
+                let next_b = html_src.byte(after)
+                if next_b == '>' || next_b == '/' || is_ascii_ws(next_b) {
+                    open_pos = .Some(i)
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    let .Some(start) = open_pos else {
+        return html_src.clone()
+    }
+
+    // Advance past the opening `<mx-reply ...>` tag.
+    let scan = start + 9
+    while scan < n && html_src.byte(scan) != '>' {
+        scan += 1
+    }
+    if scan >= n {
+        return html_src.clone()
+    }
+    let open_end = scan + 1
+
+    // Find the matching `</mx-reply>` close tag, tracking nested `<mx-reply>` depth.
+    let close_end_opt: Option<u64> = .None
+    let depth: u64 = 1
+    let j = open_end
+    while j < n {
+        if html_src.byte(j) == '<' {
+            if starts_with_ignore_ascii_case(html_src, j, "</mx-reply") {
+                let k = j + 10
+                while k < n && is_ascii_ws(html_src.byte(k)) {
+                    k += 1
+                }
+                if k < n && html_src.byte(k) == '>' {
+                    depth -= 1
+                    if depth == 0 {
+                        close_end_opt = .Some(k + 1)
+                        break
+                    }
+                    j = k + 1
+                    continue
+                }
+            } else if starts_with_ignore_ascii_case(html_src, j, "<mx-reply") {
+                let after = j + 9
+                if after < n {
+                    let nb = html_src.byte(after)
+                    if nb == '>' || nb == '/' || is_ascii_ws(nb) {
+                        let k = after
+                        while k < n && html_src.byte(k) != '>' {
+                            k += 1
+                        }
+                        if k < n {
+                            depth += 1
+                            j = k + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        j += 1
+    }
+
+    // Only skip the inner reply block when a matching `</mx-reply>` actually exists;
+    // otherwise strip only the unclosed opening tag so message text is never lost.
+    let rest_start = match close_end_opt {
+        .Some(end_after_close) => end_after_close
+        .None => open_end
+    }
+
+    let prefix: view str = html_src[0..start]
+    if is_all_whitespace(prefix) {
+        while rest_start < n && (html_src.byte(rest_start) == '\r' || html_src.byte(rest_start) == '\n') {
+            rest_start += 1
+        }
+        return html_src[rest_start..n]
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_str(prefix)
+    out.push_str(html_src[rest_start..n])
+    out.into_str_lossy()
+}
+
+/// Checks whether the first line is a genuine Matrix reply fallback header:
+/// `> <@user:server>...` or `> * <@user:server>...` (for `m.emote` replies).
+priv fn is_matrix_reply_fallback_header(line: str) -> bool {
+    let prefix_len: u64 = if line.starts_with("> <@") {
+        4
+    } else if line.starts_with("> * <@") {
+        6
+    } else {
+        return false
+    }
+    let close = try line.find_from(">", prefix_len)
+    if close is .Ok(gt_pos) {
+        if gt_pos > prefix_len {
+            for i in prefix_len..gt_pos {
+                if is_ascii_ws(line.byte(i)) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Strips genuine Matrix plain-text reply fallback blocks (`> <@user>` or `> * <@user>`
+/// followed by quoted lines and a separating blank line). Never strips ordinary user blockquotes.
+pub fn strip_reply_fallback_body(body: str) -> str {
+    let n = body.len()
+    if n == 0 || body.byte(0) != '>' {
+        return body.clone()
+    }
+
+    let pos: u64 = 0
+    let quote_lines: u64 = 0
+    while pos < n {
+        let line_start = pos
+        while pos < n && body.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line_end = if pos > line_start && body.byte(pos - 1) == '\r' { pos - 1 } else { pos }
+        let line: view str = body[line_start..line_end]
+        if pos < n && body.byte(pos) == '\n' {
+            pos += 1
+        }
+
+        if quote_lines == 0 {
+            if !is_matrix_reply_fallback_header(line) {
+                return body.clone()
+            }
+            quote_lines = 1
+            continue
+        }
+
+        if line.len() > 0 && line.byte(0) == '>' {
+            quote_lines += 1
+            continue
+        }
+
+        // Matrix reply fallback requires a blank line separating quotes from the reply body.
+        if quote_lines > 0 && line.is_empty() && pos < n {
+            return body[pos..n]
+        }
+        return body.clone()
+    }
+
+    body.clone()
+}
+
+// ============================================================================
+// Matrix HTML Parser
+// ============================================================================
+
+priv fn tokenize_html(src: str) -> Vec<HtmlToken> {
+    let tokens: Vec<HtmlToken> = []
+    let n = src.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        if src.byte(pos) != '<' {
+            let start = pos
+            while pos < n && src.byte(pos) != '<' {
+                pos += 1
+            }
+            tokens.push(HtmlToken.Text { text: slice_owned(src, start, pos) })
+            continue
+        }
+
+        // HTML comment `<!-- ... -->`
+        if std.text.matches_at(src, pos, "<!--") {
+            let close = try src.find_from("-->", pos + 4)
+            if close is .Ok(idx) {
+                pos = idx + 3
+            } else {
+                pos = n
+            }
+            continue
+        }
+
+        // Closing tag `</name>`
+        if pos + 1 < n && src.byte(pos + 1) == '/' {
+            pos += 2
+            while pos < n && is_ascii_ws(src.byte(pos)) {
+                pos += 1
+            }
+            let name_start = pos
+            while pos < n && is_tag_name_byte(src.byte(pos)) {
+                pos += 1
+            }
+            let name = std.text.ascii_lower_str(slice_owned(src, name_start, pos))
+            while pos < n && src.byte(pos) != '>' {
+                pos += 1
+            }
+            if pos < n {
+                pos += 1
+            }
+            if !name.is_empty() {
+                tokens.push(HtmlToken.CloseTag { name })
+            }
+            continue
+        }
+
+        // Doctype / declaration / processing instruction (`<!...>` or `<?...>`)
+        if pos + 1 < n && (src.byte(pos + 1) == '!' || src.byte(pos + 1) == '?') {
+            pos += 2
+            while pos < n && src.byte(pos) != '>' {
+                pos += 1
+            }
+            if pos < n {
+                pos += 1
+            }
+            continue
+        }
+
+        // Opening tag `<name attrs...>`
+        if pos + 1 < n && std.text.is_ascii_alpha(src.byte(pos + 1)) {
+            pos += 1
+            let name_start = pos
+            while pos < n && is_tag_name_byte(src.byte(pos)) {
+                pos += 1
+            }
+            let name = std.text.ascii_lower_str(slice_owned(src, name_start, pos))
+            let attrs: Vec<HtmlAttr> = []
+            let self_closing = false
+
+            while pos < n {
+                while pos < n && is_ascii_ws(src.byte(pos)) {
+                    pos += 1
+                }
+                if pos >= n {
+                    break
+                }
+                let b = src.byte(pos)
+                if b == '>' {
+                    pos += 1
+                    break
+                }
+                if b == '/' {
+                    pos += 1
+                    if pos < n && src.byte(pos) == '>' {
+                        self_closing = true
+                        pos += 1
+                        break
+                    }
+                    continue
+                }
+
+                // Read attribute name.
+                let astart = pos
+                while pos < n {
+                    let ab = src.byte(pos)
+                    if is_ascii_ws(ab) || ab == '=' || ab == '>' || ab == '/' {
+                        break
+                    }
+                    pos += 1
+                }
+                if pos == astart {
+                    pos += 1
+                    continue
+                }
+                let aname = std.text.ascii_lower_str(slice_owned(src, astart, pos))
+
+                while pos < n && is_ascii_ws(src.byte(pos)) {
+                    pos += 1
+                }
+
+                let aval = ""
+                if pos < n && src.byte(pos) == '=' {
+                    pos += 1
+                    while pos < n && is_ascii_ws(src.byte(pos)) {
+                        pos += 1
+                    }
+                    if pos < n && (src.byte(pos) == '"' || src.byte(pos) == '\'') {
+                        let quote = src.byte(pos)
+                        pos += 1
+                        let vstart = pos
+                        while pos < n && src.byte(pos) != quote {
+                            pos += 1
+                        }
+                        aval = html.decode_entities_in(slice_owned(src, vstart, pos), .Attribute)
+                        if pos < n && src.byte(pos) == quote {
+                            pos += 1
+                        }
+                    } else {
+                        let vstart = pos
+                        while pos < n {
+                            let vb = src.byte(pos)
+                            if is_ascii_ws(vb) || vb == '>' {
+                                break
+                            }
+                            pos += 1
+                        }
+                        aval = html.decode_entities_in(slice_owned(src, vstart, pos), .Attribute)
+                    }
+                }
+
+                attrs.push(HtmlAttr { name: aname, value: aval })
+            }
+
+            tokens.push(HtmlToken.OpenTag { name, attrs, self_closing })
+            continue
+        }
+
+        // Literal `<` not introducing a tag.
+        tokens.push(HtmlToken.Text { text: "<" })
+        pos += 1
+    }
+
+    tokens
+}
+
+priv fn has_attr(attrs: [HtmlAttr], name: str) -> bool {
+    for a in attrs {
+        if a.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn get_attr(attrs: [HtmlAttr], name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_unsafe_raw_skip_tag(name: str) -> bool {
+    name == "script"
+        || name == "style"
+        || name == "head"
+        || name == "iframe"
+        || name == "object"
+        || name == "applet"
+        || name == "svg"
+        || name == "math"
+        || name == "noscript"
+}
+
+priv fn is_void_html_tag(name: str) -> bool {
+    name == "br"
+        || name == "hr"
+        || name == "img"
+        || name == "meta"
+        || name == "link"
+        || name == "input"
+        || name == "area"
+        || name == "base"
+        || name == "col"
+        || name == "embed"
+        || name == "param"
+        || name == "source"
+        || name == "track"
+        || name == "wbr"
+}
+
+priv fn extract_code_language(attrs: [HtmlAttr]) -> str {
+    let .Some(cls) = get_attr(attrs, "class") else {
+        return ""
+    }
+    let parts = cls.split(" ")
+    for p in parts {
+        let token: view str = p.trim_view()
+        if token.starts_with("language-") && token.len() > 9 {
+            return slice_owned(token, 9, token.len())
+        }
+    }
+    ""
+}
+
+priv fn heading_level_of(name: str) -> Option<u8> {
+    if name == "h1" { return .Some(1u8) }
+    if name == "h2" { return .Some(2u8) }
+    if name == "h3" { return .Some(3u8) }
+    if name == "h4" { return .Some(4u8) }
+    if name == "h5" { return .Some(5u8) }
+    if name == "h6" { return .Some(6u8) }
+    .None
+}
+
+priv fn normalize_html_inline_text(raw: str) -> str {
+    let decoded = html.decode_entities(raw)
+    if !decoded.contains("\n") && !decoded.contains("\r") {
+        return decoded
+    }
+    let n = decoded.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = decoded.byte(i)
+        if b == '\r' {
+            if i + 1 < n && decoded.byte(i + 1) == '\n' {
+                i += 1
+            }
+            out.push_byte(' ')
+        } else if b == '\n' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn inlines_are_whitespace_only(inlines: [RichInline]) -> bool {
+    if inlines.len() == 0 {
+        return true
+    }
+    for item in inlines {
+        match item {
+            RichInline.Text { text } => {
+                if !is_all_whitespace(text) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn push_inline(mut inlines: Vec<RichInline>, move item: RichInline) {
+    // Merge consecutive plain `Text` nodes in place without cloning (amortized O(1)).
+    match move item {
+        RichInline.Text { text: next_t } => {
+            if next_t.is_empty() {
+                return
+            }
+            if !inlines.is_empty() {
+                let last_idx = inlines.len() - 1
+                if inlines[last_idx] is RichInline.Text { .. } {
+                    let prev_res = try inlines.pop()
+                    if prev_res is .Ok(RichInline.Text { text: prev_t }) {
+                        prev_t.push(next_t)
+                        inlines.push(RichInline.Text { text: move prev_t })
+                        return
+                    }
+                }
+            }
+            inlines.push(RichInline.Text { text: move next_t })
+        }
+        other => inlines.push(move other)
+    }
+}
+
+priv fn active_color_entry(color_stack: [ColorTagEntry]) -> Option<u64> {
+    let i = color_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if color_stack[i].has_color {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pop_color_tag(mut color_stack: Vec<ColorTagEntry>, target: ColorTagKind) {
+    let i = color_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if color_stack[i].kind == target {
+            match (try color_stack.remove(i)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            return
+        }
+    }
+}
+
+/// Emits styled HTML text while autolinking bare `http://` / `https://` URLs outside `<code>` and `<a>`.
+priv fn push_styled_text_autolinked(
+    mut inlines: Vec<RichInline>,
+    text: str,
+    bold_depth: u64,
+    italic_depth: u64,
+    strike_depth: u64,
+    underline_depth: u64,
+    sup_depth: u64,
+    sub_depth: u64,
+    code_depth: u64,
+    color_stack: [ColorTagEntry],
+) {
+    if text.is_empty() { return }
+    if code_depth > 0u64 {
+        push_styled_text(
+            mut inlines, text, bold_depth, italic_depth, strike_depth,
+            underline_depth, sup_depth, sub_depth, code_depth, color_stack,
+        )
+        return
+    }
+    let n = text.len()
+    let pos: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while pos < n {
+        let at_boundary = pos == 0u64 || !std.text.is_ascii_alnum(text.byte(pos - 1u64))
+        let is_https = at_boundary && starts_with_ignore_ascii_case(text, pos, "https://")
+        let is_http = at_boundary && !is_https && starts_with_ignore_ascii_case(text, pos, "http://")
+        if is_https || is_http {
+            let scheme_len: u64 = if is_https { 8u64 } else { 7u64 }
+            let end = pos + scheme_len
+            while end < n && is_url_body_byte(text.byte(end)) {
+                end += 1u64
+            }
+            let clean_end = trim_trailing_url_punct(text, pos, end)
+            if clean_end > pos + scheme_len {
+                if pos > seg_start {
+                    push_styled_text(
+                        mut inlines, slice_owned(text, seg_start, pos),
+                        bold_depth, italic_depth, strike_depth, underline_depth,
+                        sup_depth, sub_depth, code_depth, color_stack,
+                    )
+                }
+                let url = slice_owned(text, pos, clean_end)
+                push_inline(mut inlines, RichInline.Link { label: url.clone(), url })
+                pos = clean_end
+                seg_start = clean_end
+                continue
+            }
+        }
+        pos += 1u64
+    }
+    if seg_start < n {
+        let rem = if seg_start == 0u64 { text } else { slice_owned(text, seg_start, n) }
+        push_styled_text(
+            mut inlines, rem, bold_depth, italic_depth, strike_depth,
+            underline_depth, sup_depth, sub_depth, code_depth, color_stack,
+        )
+    }
+}
+
+priv fn push_styled_text(
+    mut inlines: Vec<RichInline>,
+    text: str,
+    bold_depth: u64,
+    italic_depth: u64,
+    strike_depth: u64,
+    underline_depth: u64,
+    sup_depth: u64,
+    sub_depth: u64,
+    code_depth: u64,
+    color_stack: [ColorTagEntry],
+) {
+    if text.is_empty() {
+        return
+    }
+    if code_depth > 0 {
+        push_inline(mut inlines, RichInline.Code { text: text.clone() })
+    } else if strike_depth > 0 {
+        push_inline(mut inlines, RichInline.Strike { text: text.clone() })
+    } else if bold_depth > 0 && italic_depth > 0 {
+        push_inline(mut inlines, RichInline.BoldItalic { text: text.clone() })
+    } else if bold_depth > 0 {
+        push_inline(mut inlines, RichInline.Bold { text: text.clone() })
+    } else if italic_depth > 0 {
+        push_inline(mut inlines, RichInline.Italic { text: text.clone() })
+    } else if underline_depth > 0 {
+        push_inline(mut inlines, RichInline.Underline { text: text.clone() })
+    } else if sup_depth > 0 {
+        push_inline(mut inlines, RichInline.Superscript { text: text.clone() })
+    } else if sub_depth > 0 {
+        push_inline(mut inlines, RichInline.Subscript { text: text.clone() })
+    } else if active_color_entry(color_stack) is .Some(cidx) {
+        let top = color_stack[cidx]
+        push_inline(mut inlines, RichInline.Colored {
+            text: text.clone(),
+            fg: top.fg.clone(),
+            bg: top.bg.clone(),
+        })
+    } else {
+        push_inline(mut inlines, RichInline.Text { text: text.clone() })
+    }
+}
+
+priv fn parse_matrix_to_mention(href: str, label: str) -> Option<RichInline> {
+    let prefix_len: u64 = if starts_with_ignore_ascii_case(href, 0, "https://matrix.to/#/") {
+        20
+    } else if starts_with_ignore_ascii_case(href, 0, "http://matrix.to/#/") {
+        19
+    } else {
+        return .None
+    }
+
+    let raw_tail: view str = href[prefix_len..href.len()]
+    let q_end = match (try raw_tail.find("?")) {
+        .Ok(idx) => idx
+        .Err(_) => raw_tail.len()
+    }
+    let clean_raw: view str = raw_tail[0..q_end]
+    let trimmed_end = if clean_raw.len() > 0 && clean_raw.byte(clean_raw.len() - 1) == '/' {
+        clean_raw.len() - 1
+    } else {
+        clean_raw.len()
+    }
+    let target = percent_decode(clean_raw[0..trimmed_end])
+    if target.is_empty() || target.contains("/") {
+        return .None
+    }
+
+    let first = target.byte(0)
+    if first == '@' {
+        let display = if label.is_empty() { target.clone() } else { label.clone() }
+        return .Some(RichInline.Mention { label: display, target, is_room: false })
+    }
+    if first == '#' || first == '!' {
+        let display = if label.is_empty() { target.clone() } else { label.clone() }
+        return .Some(RichInline.Mention { label: display, target, is_room: true })
+    }
+    .None
+}
+
+priv fn build_link_or_mention(href: str, label: str) -> Option<RichInline> {
+    let trimmed_href = href.trim()
+    let mention = parse_matrix_to_mention(trimmed_href, label)
+    if mention is .Some(m) {
+        return .Some(move m)
+    }
+    if has_safe_url_scheme(trimmed_href) {
+        let display = if label.is_empty() { trimmed_href.clone() } else { label.clone() }
+        return .Some(RichInline.Link { label: display, url: trimmed_href })
+    }
+    // Unsafe URL scheme (e.g. `javascript:`): downgrade to plain label text.
+    if !label.is_empty() {
+        return .Some(RichInline.Text { text: label.clone() })
+    }
+    .None
+}
+
+priv fn parse_img_emote(attrs: [HtmlAttr]) -> Option<RichInline> {
+    let src = (get_attr(attrs, "src") ?? "").trim()
+    if (try matrix.types.parse_mxc(src)).is_err() {
+        return .None
+    }
+    let has_flag = has_attr(attrs, "data-mx-emoticon")
+    let height_attr = get_attr(attrs, "height") ?? ""
+    let height_opt = parse_u32_prefix(height_attr)
+
+    let is_emote = if has_flag {
+        true
+    } else if height_opt is .Some(h) {
+        h > 0u32 && h <= 64u32
+    } else {
+        false
+    }
+    if !is_emote {
+        return .None
+    }
+
+    let height: u32 = match height_opt {
+        .Some(h) if h > 0u32 => std.num.min(h, 64u32)
+        _ => 32u32
+    }
+    let alt = get_attr(attrs, "alt") ?? ""
+    let title = get_attr(attrs, "title") ?? ""
+    let raw_code = if !alt.is_empty() { alt } else { title.clone() }
+    let shortcode = matrix.types.normalize_shortcode(raw_code)
+    .Some(RichInline.CustomEmote {
+        shortcode,
+        mxc_url: src,
+        title,
+        height
+    })
+}
+
+priv fn flush_block(mut blocks: Vec<RichBlock>, mut inlines: Vec<RichInline>, mode: BlockMode) {
+    if inlines_are_whitespace_only(inlines.view_of()) {
+        inlines.clear()
+        return
+    }
+    let moved = std.mem.take(mut inlines)
+    match mode {
+        BlockMode.Root => blocks.push(RichBlock.Paragraph { inlines: moved })
+        BlockMode.Paragraph => blocks.push(RichBlock.Paragraph { inlines: moved })
+        BlockMode.Heading { level } => blocks.push(RichBlock.Heading { level, inlines: moved })
+        BlockMode.Quote => blocks.push(RichBlock.Quote { inlines: moved })
+        BlockMode.ListItem { ordered, index } => blocks.push(RichBlock.ListItem { ordered, index, inlines: moved })
+    }
+}
+
+/// Safely parses Matrix `org.matrix.custom.html` into a sanitized `RichDoc`.
+/// Enforces integer nesting counters for raw skip tags (`<script>`, `<style>`, etc.),
+/// blockquotes, and list items, and caps active HTML nesting depth at 100.
+pub fn parse_matrix_html(formatted_body: str, fallback_body: str) -> RichDoc {
+    if formatted_body.is_empty() {
+        return parse_plain_text(fallback_body)
+    }
+
+    let stripped = strip_reply_fallback_html(formatted_body)
+    if is_all_whitespace(stripped) {
+        if !fallback_body.is_empty() {
+            return parse_plain_text(fallback_body)
+        }
+        return RichDoc { blocks: [], jumbo_emoji: false }
+    }
+
+    let max_nesting_depth: u64 = 100u64
+    let tokens = tokenize_html(stripped)
+    let blocks: Vec<RichBlock> = []
+    let inlines: Vec<RichInline> = []
+    let mode = BlockMode.Root
+    let list_stack: Vec<ListState> = []
+    let quote_depth: u64 = 0u64
+    let list_item_depth: u64 = 0u64
+    let open_p = false
+    let in_inner_p = false
+    let closed_inner_p = false
+
+    let html_depth: u64 = 0u64
+    let skip_tag = ""
+    let skip_depth: u64 = 0u64
+
+    let in_pre = false
+    let pre_lang = ""
+    let pre_buf = std.bytes.Bytes.new()
+
+    let bold_depth: u64 = 0u64
+    let italic_depth: u64 = 0u64
+    let strike_depth: u64 = 0u64
+    let underline_depth: u64 = 0u64
+    let sup_depth: u64 = 0u64
+    let sub_depth: u64 = 0u64
+    let code_depth: u64 = 0u64
+
+    let color_tag_stack: Vec<ColorTagEntry> = []
+
+    let in_link = false
+    let link_href = ""
+    let link_label = std.bytes.Bytes.new()
+
+    let in_spoiler = false
+    let spoiler_reason = ""
+    let spoiler_depth: u64 = 0u64
+    let spoiler_text = std.bytes.Bytes.new()
+
+    for tok in tokens {
+        // Inside unsafe raw skip tags (`<script>`, `<style>`, etc.), track nesting depth
+        // so `<script><script></script>PAYLOAD</script>` drops everything until the outer close.
+        if skip_depth > 0u64 {
+            match tok {
+                HtmlToken.OpenTag { name, attrs: _, self_closing } => {
+                    if name == skip_tag && !self_closing {
+                        skip_depth += 1u64
+                    }
+                }
+                HtmlToken.CloseTag { name } => {
+                    if name == skip_tag {
+                        skip_depth -= 1u64
+                        if skip_depth == 0u64 {
+                            skip_tag = ""
+                        }
+                    }
+                }
+                HtmlToken.Text { .. } => {}
+            }
+            continue
+        }
+
+        // Inside `<pre>...</pre>` code block.
+        if in_pre {
+            match tok {
+                HtmlToken.Text { text } => {
+                    pre_buf.push_str(html.decode_entities(text))
+                }
+                HtmlToken.OpenTag { name, attrs, self_closing: _ } => {
+                    if name == "code" && pre_lang.is_empty() {
+                        pre_lang = extract_code_language(attrs.view_of())
+                    } else if name == "br" {
+                        pre_buf.push_str("\n")
+                    }
+                }
+                HtmlToken.CloseTag { name } => {
+                    if name == "pre" {
+                        let code_str = pre_buf.to_str() ?? ""
+                        blocks.push(RichBlock.CodeBlock { language: pre_lang.clone(), code: code_str })
+                        in_pre = false
+                        pre_lang = ""
+                        pre_buf.clear()
+                        if html_depth > 0u64 {
+                            html_depth -= 1u64
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        match tok {
+            HtmlToken.Text { text } => {
+                if in_spoiler {
+                    spoiler_text.push_str(normalize_html_inline_text(text))
+                    continue
+                }
+                if in_link {
+                    link_label.push_str(normalize_html_inline_text(text))
+                    continue
+                }
+                // Ignore inter-item indentation whitespace directly inside `<ul>`/`<ol>`.
+                if list_stack.len() > 0 && list_item_depth == 0u64 && is_all_whitespace(text) {
+                    continue
+                }
+                // Ignore formatting whitespace inside `<blockquote>` / `<li>` before or after `<p>`.
+                if (quote_depth > 0u64 || list_item_depth > 0u64)
+                    && !in_inner_p
+                    && (inlines.is_empty() || closed_inner_p)
+                    && is_all_whitespace(text)
+                {
+                    continue
+                }
+                // Ignore inter-block whitespace at root when no inline content has started.
+                if mode is BlockMode.Root && inlines.is_empty() && is_all_whitespace(text) {
+                    continue
+                }
+                closed_inner_p = false
+                let decoded = if code_depth > 0u64 {
+                    html.decode_entities(text)
+                } else {
+                    normalize_html_inline_text(text)
+                }
+                push_styled_text_autolinked(
+                    mut inlines,
+                    decoded,
+                    bold_depth,
+                    italic_depth,
+                    strike_depth,
+                    underline_depth,
+                    sup_depth,
+                    sub_depth,
+                    code_depth,
+                    color_tag_stack.view_of(),
+                )
+            }
+
+            HtmlToken.OpenTag { name, attrs, self_closing } => {
+                // Always filter unsafe raw skip tags regardless of nesting depth.
+                // HTML5 raw-text tags (<script>, <style>, <iframe>, etc.) are never self-closing.
+                if is_unsafe_raw_skip_tag(name) {
+                    let allow_self_close = name == "svg" || name == "math"
+                    if !(self_closing && allow_self_close) {
+                        skip_tag = name.clone()
+                        skip_depth = 1u64
+                    }
+                    continue
+                }
+
+                // HTML5 auto-close rules for unclosed `<p>` and sibling `<li>` BEFORE incrementing
+                // `html_depth`, so >100 unclosed `<p>` or `<li>` tags never trip `max_nesting_depth`.
+                if name == "p" {
+                    if quote_depth > 0u64 || list_item_depth > 0u64 {
+                        if in_inner_p {
+                            in_inner_p = false
+                            if html_depth > 0u64 {
+                                html_depth -= 1u64
+                            }
+                        }
+                    } else if open_p {
+                        flush_block(mut blocks, mut inlines, mode)
+                        mode = BlockMode.Root
+                        open_p = false
+                        if html_depth > 0u64 {
+                            html_depth -= 1u64
+                        }
+                    }
+                } else if open_p
+                    && (name == "hr"
+                        || name == "pre"
+                        || heading_level_of(name).is_some()
+                        || name == "blockquote"
+                        || name == "ul"
+                        || name == "ol"
+                        || name == "li")
+                {
+                    flush_block(mut blocks, mut inlines, mode)
+                    mode = BlockMode.Root
+                    open_p = false
+                    if html_depth > 0u64 {
+                        html_depth -= 1u64
+                    }
+                }
+
+                if name == "li" {
+                    let close_prev_li = if list_stack.len() > 0 {
+                        list_stack[list_stack.len() - 1].has_open_li
+                    } else {
+                        list_item_depth > 0u64
+                    }
+                    if close_prev_li {
+                        if in_inner_p {
+                            in_inner_p = false
+                            if html_depth > 0u64 {
+                                html_depth -= 1u64
+                            }
+                        }
+                        flush_block(mut blocks, mut inlines, mode)
+                        mode = BlockMode.Root
+                        if list_stack.len() > 0 {
+                            list_stack[list_stack.len() - 1].has_open_li = false
+                        }
+                        if list_item_depth > 0u64 {
+                            list_item_depth -= 1u64
+                        }
+                        if html_depth > 0u64 {
+                            html_depth -= 1u64
+                        }
+                    }
+                }
+
+                // Cap HTML container/style nesting depth at 100 to prevent deeply nested DoS.
+                if !self_closing && !is_void_html_tag(name) {
+                    html_depth += 1u64
+                    if html_depth > max_nesting_depth {
+                        continue
+                    }
+                }
+
+                if name == "br" {
+                    if in_spoiler {
+                        spoiler_text.push_str("\n")
+                    } else if in_link {
+                        link_label.push_str(" ")
+                    } else {
+                        push_inline(mut inlines, RichInline.LineBreak)
+                    }
+                    continue
+                }
+
+                if name == "hr" {
+                    flush_block(mut blocks, mut inlines, mode)
+                    mode = BlockMode.Root
+                    blocks.push(RichBlock.Divider)
+                    continue
+                }
+
+                if name == "pre" {
+                    if in_spoiler {
+                        // Never leak spoilered code out into an unmasked CodeBlock.
+                        continue
+                    }
+                    flush_block(mut blocks, mut inlines, mode)
+                    mode = BlockMode.Root
+                    if !self_closing {
+                        in_pre = true
+                        pre_lang = extract_code_language(attrs.view_of())
+                        pre_buf.clear()
+                    }
+                    continue
+                }
+
+                if name == "p" {
+                    if quote_depth > 0u64 || list_item_depth > 0u64 {
+                        if !inlines_are_whitespace_only(inlines.view_of()) {
+                            push_inline(mut inlines, RichInline.LineBreak)
+                        }
+                        if !self_closing {
+                            in_inner_p = true
+                        }
+                        closed_inner_p = false
+                    } else {
+                        flush_block(mut blocks, mut inlines, mode)
+                        mode = BlockMode.Paragraph
+                        if !self_closing {
+                            open_p = true
+                        }
+                    }
+                    continue
+                }
+
+                let h_lvl = heading_level_of(name)
+                if h_lvl is .Some(level) {
+                    flush_block(mut blocks, mut inlines, mode)
+                    mode = BlockMode.Heading { level }
+                    continue
+                }
+
+                if name == "blockquote" {
+                    flush_block(mut blocks, mut inlines, mode)
+                    mode = BlockMode.Quote
+                    if !self_closing {
+                        quote_depth += 1u64
+                    }
+                    in_inner_p = false
+                    closed_inner_p = false
+                    continue
+                }
+
+                if name == "ul" {
+                    flush_block(mut blocks, mut inlines, mode)
+                    mode = BlockMode.Root
+                    if !self_closing {
+                        list_stack.push(ListState { ordered: false, next_index: 0u64, has_open_li: false })
+                    }
+                    continue
+                }
+
+                if name == "ol" {
+                    flush_block(mut blocks, mut inlines, mode)
+                    mode = BlockMode.Root
+                    if !self_closing {
+                        let raw_start = match get_attr(attrs.view_of(), "start") {
+                            .Some(s) => parse_u64_default(s, 1u64)
+                            .None => 1u64
+                        }
+                        let start_idx = std.num.min(raw_start, 1_000_000_000u64)
+                        list_stack.push(ListState { ordered: true, next_index: start_idx, has_open_li: false })
+                    }
+                    continue
+                }
+
+                if name == "li" {
+                    flush_block(mut blocks, mut inlines, mode)
+                    let ordered = false
+                    let idx: u64 = 0u64
+                    if list_stack.len() > 0 {
+                        let top_i = list_stack.len() - 1
+                        ordered = list_stack[top_i].ordered
+                        if ordered {
+                            idx = list_stack[top_i].next_index
+                            if list_stack[top_i].next_index < std.u64.MAX {
+                                list_stack[top_i].next_index += 1u64
+                            }
+                        }
+                        if !self_closing {
+                            list_stack[top_i].has_open_li = true
+                        }
+                    }
+                    mode = BlockMode.ListItem { ordered, index: idx }
+                    if !self_closing {
+                        list_item_depth += 1u64
+                    }
+                    in_inner_p = false
+                    closed_inner_p = false
+                    continue
+                }
+
+                if name == "b" || name == "strong" {
+                    if !self_closing {
+                        bold_depth += 1u64
+                    }
+                    continue
+                }
+
+                if name == "i" || name == "em" {
+                    if !self_closing {
+                        italic_depth += 1u64
+                    }
+                    continue
+                }
+
+                if name == "del" || name == "s" || name == "strike" {
+                    if !self_closing {
+                        strike_depth += 1u64
+                    }
+                    continue
+                }
+
+                if name == "u" {
+                    if !self_closing {
+                        underline_depth += 1u64
+                    }
+                    continue
+                }
+
+                if name == "sup" {
+                    if !self_closing {
+                        sup_depth += 1u64
+                    }
+                    continue
+                }
+
+                if name == "sub" {
+                    if !self_closing {
+                        sub_depth += 1u64
+                    }
+                    continue
+                }
+
+                if name == "code" {
+                    if !self_closing {
+                        code_depth += 1u64
+                    }
+                    continue
+                }
+
+                if name == "a" {
+                    if !self_closing {
+                        in_link = true
+                        link_href = get_attr(attrs.view_of(), "href") ?? ""
+                        link_label.clear()
+                    }
+                    continue
+                }
+
+                if name == "span" {
+                    if !self_closing {
+                        if in_spoiler {
+                            spoiler_depth += 1u64
+                        } else if has_attr(attrs.view_of(), "data-mx-spoiler") {
+                            in_spoiler = true
+                            spoiler_depth = 1u64
+                            spoiler_reason = get_attr(attrs.view_of(), "data-mx-spoiler") ?? ""
+                            spoiler_text.clear()
+                        } else {
+                            let fg = sanitize_hex_color(get_attr(attrs.view_of(), "data-mx-color") ?? "")
+                            let bg = sanitize_hex_color(get_attr(attrs.view_of(), "data-mx-bg-color") ?? "")
+                            let has_color = !fg.is_empty() || !bg.is_empty()
+                            color_tag_stack.push(ColorTagEntry { kind: .Span, has_color, fg, bg })
+                        }
+                    }
+                    continue
+                }
+
+                if name == "font" {
+                    if !self_closing {
+                        let raw_fg = get_attr(attrs.view_of(), "data-mx-color")
+                            ?? (get_attr(attrs.view_of(), "color") ?? "")
+                        let fg = sanitize_hex_color(raw_fg)
+                        let bg = sanitize_hex_color(get_attr(attrs.view_of(), "data-mx-bg-color") ?? "")
+                        let has_color = !fg.is_empty() || !bg.is_empty()
+                        color_tag_stack.push(ColorTagEntry { kind: .Font, has_color, fg, bg })
+                    }
+                    continue
+                }
+
+                if name == "img" {
+                    let emote = parse_img_emote(attrs.view_of())
+                    if emote is .Some(em) {
+                        if in_spoiler {
+                            if em is RichInline.CustomEmote { shortcode, .. } {
+                                spoiler_text.push_str(":$shortcode:")
+                            }
+                        } else if in_link {
+                            if em is RichInline.CustomEmote { shortcode, .. } {
+                                link_label.push_str(":$shortcode:")
+                            }
+                        } else {
+                            push_inline(mut inlines, move em)
+                        }
+                    }
+                    continue
+                }
+
+                // Other unknown/unsupported tags are safely unwrapped (attributes ignored).
+            }
+
+            HtmlToken.CloseTag { name } => {
+                if !is_void_html_tag(name) {
+                    let was_deep = html_depth > max_nesting_depth
+                    if html_depth > 0u64 {
+                        html_depth -= 1u64
+                    }
+                    if was_deep {
+                        continue
+                    }
+                }
+
+                if name == "p" {
+                    if quote_depth > 0u64 || list_item_depth > 0u64 {
+                        in_inner_p = false
+                        closed_inner_p = true
+                    } else {
+                        flush_block(mut blocks, mut inlines, mode)
+                        mode = BlockMode.Root
+                        open_p = false
+                    }
+                    continue
+                }
+
+                if heading_level_of(name).is_some() {
+                    flush_block(mut blocks, mut inlines, mode)
+                    mode = BlockMode.Root
+                    continue
+                }
+
+                if name == "blockquote" {
+                    if in_inner_p {
+                        in_inner_p = false
+                        if html_depth > 0u64 {
+                            html_depth -= 1u64
+                        }
+                    }
+                    flush_block(mut blocks, mut inlines, mode)
+                    if quote_depth > 0u64 {
+                        quote_depth -= 1u64
+                    }
+                    mode = if quote_depth > 0u64 { BlockMode.Quote } else { BlockMode.Root }
+                    closed_inner_p = false
+                    continue
+                }
+
+                if name == "li" {
+                    if in_inner_p {
+                        in_inner_p = false
+                        if html_depth > 0u64 {
+                            html_depth -= 1u64
+                        }
+                    }
+                    flush_block(mut blocks, mut inlines, mode)
+                    if list_stack.len() > 0 {
+                        list_stack[list_stack.len() - 1].has_open_li = false
+                    }
+                    if list_item_depth > 0u64 {
+                        list_item_depth -= 1u64
+                    }
+                    mode = BlockMode.Root
+                    closed_inner_p = false
+                    continue
+                }
+
+                if name == "ul" || name == "ol" {
+                    if list_stack.len() > 0 && list_stack[list_stack.len() - 1].has_open_li {
+                        if in_inner_p {
+                            in_inner_p = false
+                            if html_depth > 0u64 {
+                                html_depth -= 1u64
+                            }
+                        }
+                        if list_item_depth > 0u64 {
+                            list_item_depth -= 1u64
+                        }
+                        if html_depth > 0u64 {
+                            html_depth -= 1u64
+                        }
+                    }
+                    flush_block(mut blocks, mut inlines, mode)
+                    mode = BlockMode.Root
+                    if list_stack.len() > 0 {
+                        list_stack.truncate(list_stack.len() - 1)
+                    }
+                    if list_stack.is_empty() {
+                        list_item_depth = 0u64
+                    }
+                    continue
+                }
+
+                if name == "b" || name == "strong" {
+                    if bold_depth > 0u64 { bold_depth -= 1u64 }
+                    continue
+                }
+
+                if name == "i" || name == "em" {
+                    if italic_depth > 0u64 { italic_depth -= 1u64 }
+                    continue
+                }
+
+                if name == "del" || name == "s" || name == "strike" {
+                    if strike_depth > 0u64 { strike_depth -= 1u64 }
+                    continue
+                }
+
+                if name == "u" {
+                    if underline_depth > 0u64 { underline_depth -= 1u64 }
+                    continue
+                }
+
+                if name == "sup" {
+                    if sup_depth > 0u64 { sup_depth -= 1u64 }
+                    continue
+                }
+
+                if name == "sub" {
+                    if sub_depth > 0u64 { sub_depth -= 1u64 }
+                    continue
+                }
+
+                if name == "code" {
+                    if code_depth > 0u64 { code_depth -= 1u64 }
+                    continue
+                }
+
+                if name == "a" && in_link {
+                    let lbl = link_label.to_str() ?? ""
+                    if in_spoiler {
+                        spoiler_text.push_str(lbl)
+                    } else {
+                        let node = build_link_or_mention(link_href, lbl)
+                        if node is .Some(n) {
+                            push_inline(mut inlines, move n)
+                        }
+                    }
+                    in_link = false
+                    link_href = ""
+                    link_label.clear()
+                    continue
+                }
+
+                if name == "span" {
+                    if in_spoiler {
+                        if spoiler_depth > 0u64 {
+                            spoiler_depth -= 1u64
+                        }
+                        if spoiler_depth == 0u64 {
+                            let txt = spoiler_text.to_str() ?? ""
+                            if in_link {
+                                link_label.push_str(txt)
+                            } else {
+                                push_inline(mut inlines, RichInline.Spoiler {
+                                    text: txt,
+                                    reason: spoiler_reason.clone()
+                                })
+                            }
+                            in_spoiler = false
+                            spoiler_reason = ""
+                            spoiler_text.clear()
+                        }
+                    } else {
+                        pop_color_tag(mut color_tag_stack, .Span)
+                    }
+                    continue
+                }
+
+                if name == "font" {
+                    pop_color_tag(mut color_tag_stack, .Font)
+                    continue
+                }
+            }
+        }
+    }
+
+    // Flush any unclosed tags gracefully.
+    if in_pre {
+        let code_str = pre_buf.to_str() ?? ""
+        blocks.push(RichBlock.CodeBlock { language: pre_lang, code: code_str })
+    }
+    if in_spoiler {
+        let txt = spoiler_text.to_str() ?? ""
+        if in_link {
+            link_label.push_str(txt)
+        } else {
+            push_inline(mut inlines, RichInline.Spoiler { text: txt, reason: spoiler_reason })
+        }
+    }
+    if in_link {
+        let lbl = link_label.to_str() ?? ""
+        let node = build_link_or_mention(link_href, lbl)
+        if node is .Some(n) {
+            push_inline(mut inlines, move n)
+        }
+    }
+    flush_block(mut blocks, mut inlines, mode)
+
+    let jumbo = is_jumbo_emoji_only(blocks.view_of())
+    RichDoc { blocks, jumbo_emoji: jumbo }
+}
+
+// ============================================================================
+// Plain Text Parser (Paragraphs, Code Fences, URL Autolinking)
+// ============================================================================
+
+priv fn is_url_body_byte(b: u8) -> bool {
+    b > 32u8 && b != '<' && b != '>' && b != '"'
+}
+
+priv fn trim_trailing_url_punct(s: str, start: u64, raw_end: u64) -> u64 {
+    let end = raw_end
+    while end > start {
+        let last = s.byte(end - 1)
+        if last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' || last == '\'' {
+            end -= 1
+            continue
+        }
+        if last == ')' {
+            // Keep closing `)` if balanced with an opening `(` inside the URL (e.g. Wikipedia links).
+            let opens: u64 = 0
+            let closes: u64 = 0
+            for k in start..end {
+                let kb = s.byte(k)
+                if kb == '(' { opens += 1 }
+                if kb == ')' { closes += 1 }
+            }
+            if closes > opens {
+                end -= 1
+                continue
+            }
+        }
+        if last == ']' {
+            let opens: u64 = 0
+            let closes: u64 = 0
+            for k in start..end {
+                let kb = s.byte(k)
+                if kb == '[' { opens += 1 }
+                if kb == ']' { closes += 1 }
+            }
+            if closes > opens {
+                end -= 1
+                continue
+            }
+        }
+        break
+    }
+    end
+}
+
+priv fn autolink_plain_line(line: str, mut inlines: Vec<RichInline>) {
+    let n = line.len()
+    let pos: u64 = 0
+    let text_start: u64 = 0
+
+    while pos < n {
+        let at_boundary = pos == 0 || !std.text.is_ascii_alnum(line.byte(pos - 1))
+        let is_https = at_boundary && starts_with_ignore_ascii_case(line, pos, "https://")
+        let is_http = at_boundary && !is_https && starts_with_ignore_ascii_case(line, pos, "http://")
+        if is_https || is_http {
+            let scheme_len: u64 = if is_https { 8 } else { 7 }
+            let end = pos + scheme_len
+            while end < n && is_url_body_byte(line.byte(end)) {
+                end += 1
+            }
+            let clean_end = trim_trailing_url_punct(line, pos, end)
+            if clean_end > pos + scheme_len {
+                if pos > text_start {
+                    push_inline(mut inlines, RichInline.Text { text: slice_owned(line, text_start, pos) })
+                }
+                let url = slice_owned(line, pos, clean_end)
+                push_inline(mut inlines, RichInline.Link { label: url.clone(), url })
+                pos = clean_end
+                text_start = clean_end
+                continue
+            }
+        }
+        pos += 1
+    }
+
+    if text_start < n {
+        push_inline(mut inlines, RichInline.Text { text: slice_owned(line, text_start, n) })
+    }
+}
+
+priv fn split_lines_preserve(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let pos: u64 = 0
+    while pos <= n {
+        let start = pos
+        while pos < n && s.byte(pos) != '\n' {
+            pos += 1
+        }
+        let end = if pos > start && s.byte(pos - 1) == '\r' { pos - 1 } else { pos }
+        out.push(slice_owned(s, start, end))
+        if pos >= n {
+            break
+        }
+        pos += 1
+    }
+    out
+}
+
+/// Parses plain-text Matrix message body into paragraphs, fenced code blocks, and autolinked URLs.
+/// Strips genuine Matrix plain-text reply fallbacks (`> <@user>...`) while preserving ordinary quotes.
+pub fn parse_plain_text(body: str) -> RichDoc {
+    let cleaned = strip_reply_fallback_body(body)
+    if is_all_whitespace(cleaned) {
+        return RichDoc { blocks: [], jumbo_emoji: false }
+    }
+
+    let lines = split_lines_preserve(cleaned)
+    let blocks: Vec<RichBlock> = []
+    let para_lines: Vec<str> = []
+
+    let in_fence = false
+    let fence_lang = ""
+    let fence_lines: Vec<str> = []
+
+    for line in lines {
+        if in_fence {
+            let trimmed: view str = line.trim_view()
+            if trimmed.starts_with("```") {
+                let code = std.text.join(fence_lines, "\n")
+                blocks.push(RichBlock.CodeBlock { language: fence_lang.clone(), code })
+                in_fence = false
+                fence_lang = ""
+                fence_lines.clear()
+            } else {
+                fence_lines.push(line.clone())
+            }
+            continue
+        }
+
+        let trimmed: view str = line.trim_view()
+        if trimmed.starts_with("```") {
+            if !para_lines.is_empty() {
+                let inlines: Vec<RichInline> = []
+                for idx in 0..para_lines.len() {
+                    if idx > 0 {
+                        push_inline(mut inlines, RichInline.LineBreak)
+                    }
+                    autolink_plain_line(para_lines[idx], mut inlines)
+                }
+                if !inlines.is_empty() {
+                    blocks.push(RichBlock.Paragraph { inlines })
+                }
+                para_lines.clear()
+            }
+            in_fence = true
+            fence_lang = trimmed[3..trimmed.len()].trim()
+            fence_lines.clear()
+            continue
+        }
+
+        if is_all_whitespace(line) {
+            if !para_lines.is_empty() {
+                let inlines: Vec<RichInline> = []
+                for idx in 0..para_lines.len() {
+                    if idx > 0 {
+                        push_inline(mut inlines, RichInline.LineBreak)
+                    }
+                    autolink_plain_line(para_lines[idx], mut inlines)
+                }
+                if !inlines.is_empty() {
+                    blocks.push(RichBlock.Paragraph { inlines })
+                }
+                para_lines.clear()
+            }
+            continue
+        }
+
+        para_lines.push(line.clone())
+    }
+
+    if in_fence {
+        let code = std.text.join(fence_lines, "\n")
+        blocks.push(RichBlock.CodeBlock { language: fence_lang, code })
+    }
+
+    if !para_lines.is_empty() {
+        let inlines: Vec<RichInline> = []
+        for idx in 0..para_lines.len() {
+            if idx > 0 {
+                push_inline(mut inlines, RichInline.LineBreak)
+            }
+            autolink_plain_line(para_lines[idx], mut inlines)
+        }
+        if !inlines.is_empty() {
+            blocks.push(RichBlock.Paragraph { inlines })
+        }
+    }
+
+    let jumbo = is_jumbo_emoji_only(blocks.view_of())
+    RichDoc { blocks, jumbo_emoji: jumbo }
+}
+
+/// Parses message content using `parse_matrix_html` when `formatted_body` is non-empty,
+/// otherwise falling back to `parse_plain_text`.
+pub fn parse_message_content(body: str, formatted_body: str) -> RichDoc {
+    if !formatted_body.is_empty() {
+        return parse_matrix_html(formatted_body, body)
+    }
+    parse_plain_text(body)
+}
+
+// ============================================================================
+// Single-Line Markdown Preview Stripping (Sidebars & Reply Bars)
+// ============================================================================
+
+priv fn find_link_label_end(s: str, open_bracket: u64) -> Option<u64> {
+    let n = s.len()
+    let depth: u64 = 0
+    let i = open_bracket + 1
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if ch == '\n' || ch == '\r' {
+            return .None
+        }
+        if ch == '[' {
+            depth += 1
+        } else if ch == ']' {
+            if depth == 0 {
+                if i + 1 < n && s.byte(i + 1) == '(' {
+                    return .Some(i)
+                }
+                return .None
+            }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_matching_close_paren(s: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let depth: u64 = 0
+    let i = from
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if ch == '\n' || ch == '\r' {
+            return .None
+        }
+        if ch == '(' {
+            depth += 1
+        } else if ch == ')' {
+            if depth == 0 {
+                return .Some(i)
+            }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_closing_single_underscore(s: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if s.byte(i) == '_' {
+            let next_u = i + 1 < n && s.byte(i + 1) == '_'
+            let prev_u = i > from && s.byte(i - 1) == '_'
+            let next_is_word = i + 1 < n && std.text.is_ascii_alnum(s.byte(i + 1))
+            if !next_u && !prev_u && !next_is_word && i > from && !is_ascii_ws(s.byte(i - 1)) {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_inline_md_into(src: str, mut out: std.bytes.Bytes, depth: u64 = 0u64) {
+    if depth >= 16u64 {
+        out.push_str(src)
+        return
+    }
+    let n = src.len()
+    let pos: u64 = 0
+    let no_bracket_close = false
+    let no_star_close = false
+    let no_under_close = false
+    while pos < n {
+        let b = src.byte(pos)
+
+        // Backslash escape (`\*`, `\_`, `` \` ``, `\[`).
+        if b == '\\' && pos + 1 < n {
+            let next_b = src.byte(pos + 1)
+            if next_b == '*' || next_b == '_' || next_b == '`' || next_b == '~' || next_b == '[' || next_b == ']' || next_b == '\\' {
+                out.push_byte(next_b)
+                pos += 2
+                continue
+            }
+        }
+
+        // Inline code span: strip backtick delimiters, keep inner text verbatim.
+        if b == '`' {
+            let tick_end = pos
+            while tick_end < n && src.byte(tick_end) == '`' {
+                tick_end += 1
+            }
+            let tick_len = tick_end - pos
+            let delim = src[pos..tick_end]
+            let close_opt = find_closing_delim(src, tick_end, delim)
+            if close_opt is .Some(close_idx) && close_idx > tick_end {
+                out.push_str(src[tick_end..close_idx])
+                pos = close_idx + tick_len
+                continue
+            }
+            out.push_str(delim)
+            pos = tick_end
+            continue
+        }
+
+        // Markdown image `![alt](url)` or link `[label](url)` with balanced parentheses.
+        if !no_bracket_close && ((b == '!' && pos + 1 < n && src.byte(pos + 1) == '[') || b == '[') {
+            let bracket_pos = if b == '!' { pos + 1 } else { pos }
+            if find_link_label_end(src, bracket_pos) is .Some(mid) {
+                if find_matching_close_paren(src, mid + 2) is .Some(end_p) {
+                    let label = slice_owned(src, bracket_pos + 1, mid)
+                    strip_inline_md_into(label, mut out, depth + 1u64)
+                    pos = end_p + 1
+                    continue
+                }
+            } else {
+                no_bracket_close = true
+            }
+        }
+
+        // Bold + italic (`***...***` or `___...___`).
+        if std.text.matches_at(src, pos, "***") {
+            if find_closing_delim(src, pos + 3, "***") is .Some(c_idx) && c_idx > pos + 3 {
+                strip_inline_md_into(slice_owned(src, pos + 3, c_idx), mut out, depth + 1u64)
+                pos = c_idx + 3
+                continue
+            }
+        }
+        if std.text.matches_at(src, pos, "___") {
+            let prev_is_word = pos > 0 && std.text.is_ascii_alnum(src.byte(pos - 1))
+            if !prev_is_word {
+                if find_closing_delim(src, pos + 3, "___") is .Some(c_idx) && c_idx > pos + 3 {
+                    strip_inline_md_into(slice_owned(src, pos + 3, c_idx), mut out, depth + 1u64)
+                    pos = c_idx + 3
+                    continue
+                }
+            }
+        }
+
+        // Bold (`**...**` or `__...__`).
+        if std.text.matches_at(src, pos, "**") {
+            if find_closing_delim(src, pos + 2, "**") is .Some(c_idx) && c_idx > pos + 2 {
+                strip_inline_md_into(slice_owned(src, pos + 2, c_idx), mut out, depth + 1u64)
+                pos = c_idx + 2
+                continue
+            }
+        }
+        if std.text.matches_at(src, pos, "__") {
+            let prev_is_word = pos > 0 && std.text.is_ascii_alnum(src.byte(pos - 1))
+            if !prev_is_word {
+                if find_closing_delim(src, pos + 2, "__") is .Some(c_idx) && c_idx > pos + 2 {
+                    strip_inline_md_into(slice_owned(src, pos + 2, c_idx), mut out, depth + 1u64)
+                    pos = c_idx + 2
+                    continue
+                }
+            }
+        }
+
+        // Strikethrough (`~~...~~`).
+        if std.text.matches_at(src, pos, "~~") {
+            if find_closing_delim(src, pos + 2, "~~") is .Some(c_idx) && c_idx > pos + 2 {
+                strip_inline_md_into(slice_owned(src, pos + 2, c_idx), mut out, depth + 1u64)
+                pos = c_idx + 2
+                continue
+            }
+        }
+
+        // Italic (`*...*`).
+        if !no_star_close && b == '*' && pos + 1 < n && src.byte(pos + 1) != '*' && !is_ascii_ws(src.byte(pos + 1)) {
+            if find_closing_single_star(src, pos + 1) is .Some(c_idx) && c_idx > pos + 1 {
+                strip_inline_md_into(slice_owned(src, pos + 1, c_idx), mut out, depth + 1u64)
+                pos = c_idx + 1
+                continue
+            } else {
+                no_star_close = true
+            }
+        }
+
+        // Italic (`_..._` at word boundaries, preserving `snake_case`).
+        if !no_under_close && b == '_' && pos + 1 < n && src.byte(pos + 1) != '_' && !is_ascii_ws(src.byte(pos + 1)) {
+            let prev_is_word = pos > 0 && std.text.is_ascii_alnum(src.byte(pos - 1))
+            if !prev_is_word {
+                if find_closing_single_underscore(src, pos + 1) is .Some(c_idx) && c_idx > pos + 1 {
+                    strip_inline_md_into(slice_owned(src, pos + 1, c_idx), mut out, depth + 1u64)
+                    pos = c_idx + 1
+                    continue
+                } else {
+                    no_under_close = true
+                }
+            }
+        }
+
+        let dec = std.text.decode_char(src, pos)
+        out.push_str(src[pos..pos + dec.len])
+        pos += dec.len
+    }
+}
+
+priv fn strip_line_block_prefix(line: str) -> str {
+    let trimmed: view str = line.trim_view()
+    let n = trimmed.len()
+    if n == 0 {
+        return ""
+    }
+
+    // Strip leading blockquote markers (`> ` / `>`).
+    let pos: u64 = 0
+    while pos < n && trimmed.byte(pos) == '>' {
+        pos += 1
+        while pos < n && (trimmed.byte(pos) == ' ' || trimmed.byte(pos) == '\t') {
+            pos += 1
+        }
+    }
+
+    // Strip ATX heading prefix (`# ` .. `###### `).
+    if pos < n && trimmed.byte(pos) == '#' {
+        let h_end = pos
+        while h_end < n && trimmed.byte(h_end) == '#' && (h_end - pos) < 6 {
+            h_end += 1
+        }
+        if h_end < n && (trimmed.byte(h_end) == ' ' || trimmed.byte(h_end) == '\t') {
+            pos = h_end + 1
+            while pos < n && (trimmed.byte(pos) == ' ' || trimmed.byte(pos) == '\t') {
+                pos += 1
+            }
+        }
+    }
+
+    // Strip unordered list marker (`- `, `* `, `+ `).
+    if pos + 1 < n {
+        let b0 = trimmed.byte(pos)
+        let b1 = trimmed.byte(pos + 1)
+        if (b0 == '-' || b0 == '*' || b0 == '+') && (b1 == ' ' || b1 == '\t') {
+            pos += 2
+            while pos < n && (trimmed.byte(pos) == ' ' || trimmed.byte(pos) == '\t') {
+                pos += 1
+            }
+        }
+    }
+
+    trimmed[pos..n]
+}
+
+/// Strips code fences, inline backticks, Markdown formatting, and Matrix reply fallbacks,
+/// collapsing newlines and consecutive whitespace into a clean single-line preview suitable
+/// for sidebars and reply bars.
+pub fn strip_markdown_preview(body: str) -> str {
+    let cleaned = strip_reply_fallback_body(body)
+    if is_all_whitespace(cleaned) {
+        return ""
+    }
+
+    let lines = split_lines_preserve(cleaned)
+    let raw_out = std.bytes.Bytes.with_capacity(cleaned.len())
+    let in_fence = false
+
+    for line in lines {
+        let trimmed: view str = line.trim_view()
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence
+            continue
+        }
+        if trimmed.is_empty() {
+            continue
+        }
+        if raw_out.len() > 0 {
+            raw_out.push_byte(' ')
+        }
+        if in_fence {
+            raw_out.push_str(trimmed)
+        } else {
+            let unprefixed = strip_line_block_prefix(line)
+            if !unprefixed.is_empty() {
+                strip_inline_md_into(unprefixed, mut raw_out)
+            }
+        }
+    }
+
+    // Collapse all ASCII whitespace/newlines into single spaces and trim ends.
+    let joined = raw_out.into_str_lossy()
+    let collapsed = std.bytes.Bytes.with_capacity(joined.len())
+    let prev_ws = true
+    let n = joined.len()
+    let i: u64 = 0
+    while i < n {
+        let b = joined.byte(i)
+        if is_ascii_ws(b) {
+            if !prev_ws {
+                collapsed.push_byte(' ')
+                prev_ws = true
+            }
+            i += 1
+        } else {
+            let dec = std.text.decode_char(joined, i)
+            collapsed.push_str(joined[i..i + dec.len])
+            prev_ws = false
+            i += dec.len
+        }
+    }
+    let res = collapsed.into_str_lossy()
+    res.trim()
+}
+
+// ============================================================================
+// Jumbo Emoji Detection
+// ============================================================================
+
+priv fn is_emoji_modifier_or_joiner(cp: u32) -> bool {
+    // Variation selectors, ZWJ, skin-tone modifiers, keycap combiner, tag characters.
+    cp == 0xFE0Eu32
+        || cp == 0xFE0Fu32
+        || cp == 0x200Du32
+        || cp == 0x20E3u32
+        || (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
+        || (cp >= 0xE0020u32 && cp <= 0xE007Fu32)
+}
+
+priv fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32
+}
+
+priv fn is_keycap_base(cp: u32) -> bool {
+    (cp >= 0x30u32 && cp <= 0x39u32) || cp == 0x23u32 || cp == 0x2Au32
+}
+
+priv fn is_unicode_emoji_pictograph(cp: u32) -> bool {
+    if cp >= 0x1F000u32 && cp <= 0x1FAFFu32 {
+        return true
+    }
+    if cp >= 0x2600u32 && cp <= 0x27BFu32 {
+        return true
+    }
+    if cp >= 0x2300u32 && cp <= 0x23FFu32 {
+        return true
+    }
+    if cp >= 0x2B00u32 && cp <= 0x2BFFu32 {
+        return true
+    }
+    cp == 0x00A9u32
+        || cp == 0x00AEu32
+        || cp == 0x203Cu32
+        || cp == 0x2049u32
+        || cp == 0x2122u32
+        || cp == 0x2139u32
+        || (cp >= 0x2194u32 && cp <= 0x2199u32)
+        || cp == 0x21A9u32
+        || cp == 0x21AAu32
+        || cp == 0x24C2u32
+        || cp == 0x25AAu32
+        || cp == 0x25ABu32
+        || cp == 0x25B6u32
+        || cp == 0x25C0u32
+        || (cp >= 0x25FBu32 && cp <= 0x25FEu32)
+        || cp == 0x2934u32
+        || cp == 0x2935u32
+        || cp == 0x3030u32
+        || cp == 0x303Du32
+        || cp == 0x3297u32
+        || cp == 0x3299u32
+}
+
+/// Counts emoji clusters in a plain text span, returning `.None` if any non-emoji/non-whitespace
+/// character is encountered.
+priv fn count_emoji_clusters_in_text(text: str) -> Option<u64> {
+    let scalars: Vec<u32> = []
+    let bpos: u64 = 0
+    let blen = text.len()
+    while bpos < blen {
+        let dec = std.text.decode_char(text, bpos)
+        let cp: u32 = dec.c
+        scalars.push(cp)
+        bpos += dec.len
+    }
+    let n = scalars.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    let after_zwj = false
+
+    while i < n {
+        let cp = scalars[i]
+
+        // Whitespace resets ZWJ chaining and is allowed freely between emojis.
+        if cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+            || cp == 0x00A0u32 || cp == 0x200Bu32
+        {
+            after_zwj = false
+            i += 1
+            continue
+        }
+
+        // ZWJ binds the following emoji into the current cluster.
+        if cp == 0x200Du32 {
+            if count == 0 {
+                return .None
+            }
+            after_zwj = true
+            i += 1
+            continue
+        }
+
+        // Modifiers / variation selectors / tags attach to the previous emoji.
+        if is_emoji_modifier_or_joiner(cp) {
+            if count == 0 {
+                return .None
+            }
+            i += 1
+            continue
+        }
+
+        // Keycap sequence: `[0-9#*]` + optional U+FE0F + U+20E3.
+        if is_keycap_base(cp) {
+            if i + 1 < n && scalars[i + 1] == 0x20E3u32 {
+                if !after_zwj { count += 1 }
+                after_zwj = false
+                i += 2
+                continue
+            }
+            if i + 2 < n && scalars[i + 1] == 0xFE0Fu32 && scalars[i + 2] == 0x20E3u32 {
+                if !after_zwj { count += 1 }
+                after_zwj = false
+                i += 3
+                continue
+            }
+            // Bare ASCII digit / `#` / `*` is ordinary text, not emoji.
+            return .None
+        }
+
+        // Regional indicator flag pairs (e.g. two scalars U+1F1E6..U+1F1FF).
+        if is_regional_indicator(cp) {
+            if !after_zwj { count += 1 }
+            after_zwj = false
+            if i + 1 < n && is_regional_indicator(scalars[i + 1]) {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+
+        if is_unicode_emoji_pictograph(cp) {
+            if !after_zwj { count += 1 }
+            after_zwj = false
+            i += 1
+            continue
+        }
+
+        // Ordinary text character disqualifies jumbo emoji rendering.
+        return .None
+    }
+
+    .Some(count)
+}
+
+/// Returns true iff `blocks` is a single paragraph containing 1..=5 custom emotes or Unicode
+/// emoji/pictograph clusters and only whitespace (no ordinary text, links, code, or formatting).
+pub fn is_jumbo_emoji_only(blocks: [RichBlock]) -> bool {
+    if blocks.len() != 1 {
+        return false
+    }
+    let RichBlock.Paragraph { inlines } = blocks[0] else {
+        return false
+    }
+    let count: u64 = 0
+    for item in inlines {
+        match item {
+            RichInline.CustomEmote { .. } => {
+                count += 1
+            }
+            RichInline.Text { text } => {
+                let .Some(c) = count_emoji_clusters_in_text(text) else {
+                    return false
+                }
+                count += c
+            }
+            _ => return false
+        }
+        if count > 5 {
+            return false
+        }
+    }
+    count >= 1 && count <= 5
+}
+
+// ============================================================================
+// Markdown + MSC2545 `:shortcode:` Message Composer
+// ============================================================================
+
+priv fn find_emote_by_shortcode(emotes: [matrix.types.CustomEmote], code: str) -> Option<str> {
+    for e in emotes {
+        if e.usage != .Emoticon && e.usage != .Both {
+            continue
+        }
+        if !e.url.starts_with("mxc://") {
+            continue
+        }
+        let candidate = matrix.types.normalize_shortcode(e.shortcode)
+        if candidate == code {
+            return .Some(e.url.clone())
+        }
+    }
+    .None
+}
+
+priv fn record_used_emote(mut used: Vec<str>, code: str) {
+    if !used.contains(code) {
+        used.push(code.clone())
+    }
+}
+
+priv fn push_emote_img_html(mut out: std.bytes.Bytes, shortcode: str, mxc_url: str) {
+    out.push_str("<img data-mx-emoticon src=\"")
+    html.escape_attr_into(mxc_url, mut out)
+    out.push_str("\" alt=\":")
+    html.escape_attr_into(shortcode, mut out)
+    out.push_str(":\" title=\":")
+    html.escape_attr_into(shortcode, mut out)
+    out.push_str(":\" height=\"32\">")
+}
+
+priv fn find_closing_delim(s: str, from: u64, delim: str) -> Option<u64> {
+    let found = try s.find_from(delim, from)
+    if found is .Ok(idx) {
+        return .Some(idx)
+    }
+    .None
+}
+
+priv fn find_closing_single_star(s: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if s.byte(i) == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if s.byte(i) == '*' {
+            // Skip `**` runs inside `*...*` unless this is a single closing `*`.
+            let next_star = i + 1 < n && s.byte(i + 1) == '*'
+            let prev_star = i > from && s.byte(i - 1) == '*'
+            if !next_star && !prev_star && i > from && !is_ascii_ws(s.byte(i - 1)) {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Renders inline Markdown (`code`, `[label](url)`, `***`, `**`, `*`, `~~`) and `:shortcode:`
+/// emotes into HTML, escaping all raw text with HTML entities.
+priv fn render_inline_md(
+    src: str,
+    emotes: [matrix.types.CustomEmote],
+    allow_links: bool,
+    mut out: std.bytes.Bytes,
+    mut used_emotes: Vec<str>
+) -> bool {
+    let has_html = false
+    let n = src.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        let b = src.byte(pos)
+
+        // 0. Backslash escapes (`\*`, `` \` ``, `\[`, `\]`, `\~`, `\:`, `\\`).
+        if b == '\\' && pos + 1 < n {
+            let next_b = src.byte(pos + 1)
+            if next_b == '*'
+                || next_b == '`'
+                || next_b == '['
+                || next_b == ']'
+                || next_b == '~'
+                || next_b == ':'
+                || next_b == '\\'
+            {
+                html.escape_text_into(src[pos + 1..pos + 2], mut out)
+                has_html = true
+                pos += 2
+                continue
+            }
+        }
+
+        // 1. Inline code span: `` `...` `` (no markdown or `:shortcode:` expansion inside!)
+        if b == '`' {
+            let tick_end = pos
+            while tick_end < n && src.byte(tick_end) == '`' {
+                tick_end += 1
+            }
+            let tick_len = tick_end - pos
+            let delim = src[pos..tick_end]
+            let close_opt = find_closing_delim(src, tick_end, delim)
+            if close_opt is .Some(close_idx) && close_idx > tick_end {
+                let code_inner: view str = src[tick_end..close_idx]
+                out.push_str("<code>")
+                html.escape_text_into(code_inner, mut out)
+                out.push_str("</code>")
+                has_html = true
+                pos = close_idx + tick_len
+                continue
+            }
+            html.escape_text_into(delim, mut out)
+            pos = tick_end
+            continue
+        }
+
+        // 2. Markdown link: `[label](https://...)` with balanced parentheses support.
+        if allow_links && b == '[' {
+            let close_bracket = find_link_label_end(src, pos)
+            if close_bracket is .Some(mid) {
+                let url_start = mid + 2
+                let close_paren = find_matching_close_paren(src, url_start)
+                if close_paren is .Some(end_p) {
+                    let url: view str = src[url_start..end_p].trim_view()
+                    if has_safe_url_scheme(url) {
+                        let label = slice_owned(src, pos + 1, mid)
+                        out.push_str("<a href=\"")
+                        html.escape_attr_into(url, mut out)
+                        out.push_str("\">")
+                        let _ = render_inline_md(label, emotes, false, mut out, mut used_emotes)
+                        out.push_str("</a>")
+                        has_html = true
+                        pos = end_p + 1
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 3. Bold + Italic: `***text***`
+        if std.text.matches_at(src, pos, "***") {
+            let close = find_closing_delim(src, pos + 3, "***")
+            if close is .Some(c_idx) && c_idx > pos + 3 {
+                let inner = slice_owned(src, pos + 3, c_idx)
+                out.push_str("<strong><em>")
+                let _ = render_inline_md(inner, emotes, allow_links, mut out, mut used_emotes)
+                out.push_str("</em></strong>")
+                has_html = true
+                pos = c_idx + 3
+                continue
+            }
+        }
+
+        // 4. Bold: `**text**`
+        if std.text.matches_at(src, pos, "**") {
+            let close = find_closing_delim(src, pos + 2, "**")
+            if close is .Some(c_idx) && c_idx > pos + 2 {
+                let inner = slice_owned(src, pos + 2, c_idx)
+                out.push_str("<strong>")
+                let _ = render_inline_md(inner, emotes, allow_links, mut out, mut used_emotes)
+                out.push_str("</strong>")
+                has_html = true
+                pos = c_idx + 2
+                continue
+            }
+        }
+
+        // 5. Italic: `*text*` (avoid turning `2 * 3 * 4` into italic)
+        if b == '*' && pos + 1 < n && src.byte(pos + 1) != '*' && !is_ascii_ws(src.byte(pos + 1)) {
+            let close = find_closing_single_star(src, pos + 1)
+            if close is .Some(c_idx) && c_idx > pos + 1 {
+                let inner = slice_owned(src, pos + 1, c_idx)
+                out.push_str("<em>")
+                let _ = render_inline_md(inner, emotes, allow_links, mut out, mut used_emotes)
+                out.push_str("</em>")
+                has_html = true
+                pos = c_idx + 1
+                continue
+            }
+        }
+
+        // 6. Strikethrough: `~~text~~`
+        if std.text.matches_at(src, pos, "~~") {
+            let close = find_closing_delim(src, pos + 2, "~~")
+            if close is .Some(c_idx) && c_idx > pos + 2 {
+                let inner = slice_owned(src, pos + 2, c_idx)
+                out.push_str("<del>")
+                let _ = render_inline_md(inner, emotes, allow_links, mut out, mut used_emotes)
+                out.push_str("</del>")
+                has_html = true
+                pos = c_idx + 2
+                continue
+            }
+        }
+
+        // 7. MSC2545 custom emoji `:shortcode:` (allows internal `.` like `:blob.cat:`)
+        if b == ':' && emotes.len() > 0 {
+            let j = pos + 1
+            while j < n && is_shortcode_byte(src.byte(j)) && (j - pos - 1) < MAX_SHORTCODE_LEN {
+                j += 1
+            }
+            if j > pos + 1 && j < n && src.byte(j) == ':' {
+                let code = slice_owned(src, pos + 1, j)
+                if is_valid_shortcode(code) {
+                    let found = find_emote_by_shortcode(emotes, code)
+                    if found is .Some(mxc_url) {
+                        push_emote_img_html(mut out, code, mxc_url)
+                        record_used_emote(mut used_emotes, code)
+                        has_html = true
+                        pos = j + 1
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 8. Plain text run up to the next special character (escaped cleanly).
+        let run_start = pos
+        let dec = std.text.decode_char(src, pos)
+        pos += dec.len
+        while pos < n {
+            let nb = src.byte(pos)
+            if nb == '\\' || nb == '`' || nb == '[' || nb == '*' || nb == '~' || nb == ':' {
+                break
+            }
+            let d2 = std.text.decode_char(src, pos)
+            pos += d2.len
+        }
+        html.escape_text_into(src[run_start..pos], mut out)
+    }
+
+    has_html
+}
+
+@derive(Copy)
+priv enum ComposedBlockKind {
+    Paragraph
+    Quote
+    Code
+}
+
+priv struct RenderedBlock {
+    kind: ComposedBlockKind
+    html: str
+}
+
+/// Converts user Markdown + `:shortcode:` input into a Matrix `body` and `org.matrix.custom.html`.
+pub fn compose_message(input: str, emotes: [matrix.types.CustomEmote]) -> ComposedMessage {
+    if input.is_empty() {
+        return ComposedMessage {
+            body: "",
+            formatted_body: "",
+            has_html: false,
+            used_emotes: []
+        }
+    }
+
+    let lines = split_lines_preserve(input)
+    let blocks: Vec<RenderedBlock> = []
+    let used_emotes: Vec<str> = []
+    let has_html = false
+
+    let i: u64 = 0
+    let num_lines = lines.len()
+
+    while i < num_lines {
+        let line = lines[i]
+        let trimmed: view str = line.trim_view()
+
+        // Blank line separating blocks.
+        if trimmed.is_empty() {
+            i += 1
+            continue
+        }
+
+        // Fenced code block: ```lang ... ```
+        if trimmed.starts_with("```") {
+            let lang = trimmed[3..trimmed.len()].trim()
+            i += 1
+            let code_lines: Vec<str> = []
+            while i < num_lines {
+                let cl = lines[i]
+                if cl.trim_view().starts_with("```") {
+                    i += 1
+                    break
+                }
+                code_lines.push(cl.clone())
+                i += 1
+            }
+            let code_raw = std.text.join(code_lines, "\n")
+            let buf = std.bytes.Bytes.new()
+            if !lang.is_empty() {
+                buf.push_str("<pre><code class=\"language-")
+                html.escape_attr_into(lang, mut buf)
+                buf.push_str("\">")
+            } else {
+                buf.push_str("<pre><code>")
+            }
+            html.escape_text_into(code_raw, mut buf)
+            buf.push_str("</code></pre>")
+            blocks.push(RenderedBlock { kind: .Code, html: buf.into_str_lossy() })
+            has_html = true
+            continue
+        }
+
+        // Blockquote lines: `> ...`
+        if line.byte(0) == '>' {
+            let qbuf = std.bytes.Bytes.new()
+            qbuf.push_str("<blockquote>")
+            let q_count: u64 = 0
+            while i < num_lines && lines[i].len() > 0 && lines[i].byte(0) == '>' {
+                if q_count > 0 {
+                    qbuf.push_str("<br>")
+                }
+                let qline = lines[i]
+                let inner_start: u64 = if qline.len() > 1 && qline.byte(1) == ' ' { 2 } else { 1 }
+                let q_inner: view str = qline[inner_start..qline.len()]
+                let _ = render_inline_md(q_inner, emotes, true, mut qbuf, mut used_emotes)
+                q_count += 1
+                i += 1
+            }
+            qbuf.push_str("</blockquote>")
+            blocks.push(RenderedBlock { kind: .Quote, html: qbuf.into_str_lossy() })
+            has_html = true
+            continue
+        }
+
+        // Paragraph lines until blank line, fence, or blockquote.
+        let pbuf = std.bytes.Bytes.new()
+        let p_count: u64 = 0
+        while i < num_lines {
+            let pline = lines[i]
+            let ptrim: view str = pline.trim_view()
+            if ptrim.is_empty() || ptrim.starts_with("```") || pline.byte(0) == '>' {
+                break
+            }
+            if p_count > 0 {
+                pbuf.push_str("<br>")
+            }
+            if render_inline_md(pline, emotes, true, mut pbuf, mut used_emotes) {
+                has_html = true
+            }
+            p_count += 1
+            i += 1
+        }
+        blocks.push(RenderedBlock { kind: .Paragraph, html: pbuf.into_str_lossy() })
+    }
+
+    if !has_html {
+        return ComposedMessage {
+            body: input.clone(),
+            formatted_body: "",
+            has_html: false,
+            used_emotes
+        }
+    }
+
+    // Wrap paragraphs in `<p>...</p>` when there are multiple blocks; keep a single
+    // paragraph concise (Element-style inline HTML) when it is the sole block.
+    let out = std.bytes.Bytes.new()
+    let wrap_paras = blocks.len() > 1
+    for blk in blocks {
+        match blk.kind {
+            ComposedBlockKind.Paragraph => {
+                if wrap_paras {
+                    out.push_str("<p>")
+                    out.push_str(blk.html)
+                    out.push_str("</p>")
+                } else {
+                    out.push_str(blk.html)
+                }
+            }
+            ComposedBlockKind.Quote => out.push_str(blk.html)
+            ComposedBlockKind.Code => out.push_str(blk.html)
+        }
+    }
+
+    ComposedMessage {
+        body: input.clone(),
+        formatted_body: out.into_str_lossy(),
+        has_html: true,
+        used_emotes
+    }
+}
+
+// ============================================================================
+// Live Composer `:shortcode` Autocomplete
+// ============================================================================
+
+/// Detects an in-progress `:shortcode` query immediately before `caret_byte`.
+/// Requires `:` preceded by start-of-string or ASCII whitespace, 1..=`MAX_SHORTCODE_LEN` (64)
+/// ASCII `[A-Za-z0-9_+.-]` characters (no leading/trailing `.` or `..`), and no closing `:` at the caret.
+pub fn extract_shortcode_query(text: str, caret_byte: u64) -> Option<ShortcodeQuery> {
+    let n = text.len()
+    if caret_byte == 0 || caret_byte > n || !text.is_char_boundary(caret_byte) {
+        return .None
+    }
+    // If a closing `:` already sits at the caret, the shortcode is already closed.
+    if caret_byte < n && text.byte(caret_byte) == ':' {
+        return .None
+    }
+
+    let i = caret_byte
+    while i > 0 && is_shortcode_byte(text.byte(i - 1)) {
+        i -= 1
+    }
+    let query_len = caret_byte - i
+    if query_len < 1 || query_len > MAX_SHORTCODE_LEN {
+        return .None
+    }
+    if i == 0 || text.byte(i - 1) != ':' {
+        return .None
+    }
+    let colon_pos = i - 1
+    if colon_pos > 0 && !is_ascii_ws(text.byte(colon_pos - 1)) {
+        return .None
+    }
+
+    let query = slice_owned(text, i, caret_byte)
+    if !is_valid_shortcode(query) {
+        return .None
+    }
+
+    .Some(ShortcodeQuery {
+        start_byte: colon_pos,
+        end_byte: caret_byte,
+        query
+    })
+}
+
+/// Replaces the byte range described by `q` with `":shortcode: "` and returns
+/// `(new_text, new_caret_byte)`.
+pub fn apply_shortcode_completion(text: str, q: ShortcodeQuery, shortcode: str) -> (str, u64) {
+    let n = text.len()
+    let raw_start = if q.start_byte > n { n } else { q.start_byte }
+    let raw_end = if q.end_byte > n { n } else { q.end_byte }
+    let start = text.floor_char_boundary(raw_start)
+    let end_clamped = if raw_end < start { start } else { raw_end }
+    let end = text.floor_char_boundary(end_clamped)
+
+    let clean = matrix.types.normalize_shortcode(shortcode)
+    let replacement = ":$clean: "
+
+    let out = std.bytes.Bytes.with_capacity(n + replacement.len())
+    out.push_str(text[0..start])
+    out.push_str(replacement)
+    out.push_str(text[end..n])
+
+    let new_caret = start + replacement.len()
+    (out.into_str_lossy(), new_caret)
+}

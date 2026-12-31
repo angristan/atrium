@@ -1,0 +1,1201 @@
+namespace matrix.crypto
+
+// Pure-Blood Olm v1 (m.olm.v1.curve25519-aes-sha2) implementation:
+// - OlmAccount identity keys (Ed25519 + Curve25519), published/unpublished OTK tracking,
+//   signed fallback key generation/upload, and signed /keys/upload JSON
+// - OlmSession 3DH handshake, PreKey (type 0) & Normal (type 1) protobuf-TLV messages,
+//   CSPRNG Double Ratchet send/receive chain advancement, and skipped message keys
+// - Strict Matrix Olm JSON envelope validation
+// - SAS 7-emoji verification key derivation & standard 64-emoji table (Matrix spec §11.12.2.2.3)
+
+priv const OLM_VERSION: u8 = 0x03u8
+priv const OLM_MAC_LEN: u64 = 8u64
+priv const OLM_MAX_SKIP: u64 = 1000u64
+priv const OLM_MAX_RECV_CHAINS: u64 = 5u64
+priv const OLM_MAX_SKIPPED_KEYS: u64 = 1000u64
+
+// ============================================================================
+// Protobuf-TLV Helpers (Shared by Olm & Megolm Wire Formats)
+// ============================================================================
+
+/// Encode an unsigned integer as protobuf LEB128 varint.
+priv fn push_varint(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    loop {
+        let byte = (x & 0x7fu64).to_u8()
+        x = x >> 7u64
+        if x != 0u64 {
+            out.push_byte(byte | 0x80u8)
+        } else {
+            out.push_byte(byte)
+            break
+        }
+    }
+}
+
+/// Decode a protobuf LEB128 varint from `data` starting at `pos`.
+priv fn read_varint(data: [u8], mut pos: u64) -> u64 fails { matrix.types.MatrixError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    for _ in 0u64..10u64 {
+        if pos >= data.len() {
+            fail .Crypto { message: "truncated varint in TLV message" }
+        }
+        let b = data[pos]
+        pos += 1u64
+        if shift == 63u64 && (b & 0x7eu8) != 0u8 {
+            fail .Crypto { message: "varint overflow in TLV message" }
+        }
+        result = result | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u64
+    }
+    fail .Crypto { message: "unterminated varint in TLV message" }
+}
+
+/// Read a length-delimited TLV bytes field from `data` starting at `pos`.
+priv fn read_tlv_bytes(data: [u8], mut pos: u64) -> Vec<u8> fails { matrix.types.MatrixError } {
+    let len = read_varint(data, mut pos)?
+    if len > data.len() - pos {
+        fail .Crypto { message: "truncated bytes field in TLV message" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(data[pos + i])
+    }
+    pos += len
+    out
+}
+
+/// Append a length-delimited TLV bytes field (tag + varint len + bytes).
+priv fn push_tlv_bytes(mut out: std.bytes.Bytes, tag: u8, bytes: [u8]) {
+    out.push_byte(tag)
+    push_varint(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+/// Append a varint TLV field (tag + varint value).
+priv fn push_tlv_varint(mut out: std.bytes.Bytes, tag: u8, val: u64) {
+    out.push_byte(tag)
+    push_varint(mut out, val)
+}
+
+/// Format an Olm one-time / fallback key ID (6-byte big-endian counter as unpadded base64).
+priv fn format_otk_id(id: u64) -> str {
+    let buf: [u8; 6] = [
+        ((id >> 40u64) & 0xffu64).to_u8(),
+        ((id >> 32u64) & 0xffu64).to_u8(),
+        ((id >> 24u64) & 0xffu64).to_u8(),
+        ((id >> 16u64) & 0xffu64).to_u8(),
+        ((id >> 8u64) & 0xffu64).to_u8(),
+        (id & 0xffu64).to_u8(),
+    ]
+    b64_encode_standard(buf)
+}
+
+// ============================================================================
+// OlmAccount (Identity Keys, OTKs, Published Tracking, Fallback Keys)
+// ============================================================================
+
+/// Olm device identity account holding Ed25519 signing keys, Curve25519 identity keys,
+/// one-time keys (with published state tracking), and Curve25519 fallback keys.
+pub struct OlmAccount {
+    pub user_id: str
+    pub device_id: str
+    pub ed25519_seed: [u8; 32]
+    pub ed25519_pub: [u8; 32]
+    pub curve25519_secret: [u8; 32]
+    pub curve25519_pub: [u8; 32]
+    pub one_time_keys: Map<str, [u8; 32]>
+    pub published_otk_ids: Map<str, bool>
+    pub fallback_key_id: Option<str>
+    pub fallback_key_secret: Option<[u8; 32]>
+    pub fallback_key_published: bool
+    pub prev_fallback_key_id: Option<str>
+    pub prev_fallback_key_secret: Option<[u8; 32]>
+    pub next_otk_id: u64
+}
+
+/// Create a new OlmAccount with fresh random Ed25519 and Curve25519 keys.
+pub fn OlmAccount.create(user_id: str, device_id: str) -> OlmAccount needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let ed_seed = random_bytes_32()?
+    let curve_secret = random_bytes_32()?
+    OlmAccount.from_seeds(user_id, device_id, ed_seed, curve_secret)
+}
+
+/// Deterministic OlmAccount constructor from explicit Ed25519 seed and Curve25519 secret.
+pub fn OlmAccount.from_seeds(user_id: str, device_id: str, ed_seed: [u8; 32], curve_secret: [u8; 32]) -> OlmAccount {
+    let ed_pub = std.crypto.ed25519_public(ed_seed)
+    let curve_pub = std.crypto.x25519_public(curve_secret)
+    OlmAccount {
+        user_id: user_id.clone(),
+        device_id: device_id.clone(),
+        ed25519_seed: ed_seed,
+        ed25519_pub: ed_pub,
+        curve25519_secret: curve_secret,
+        curve25519_pub: curve_pub,
+        one_time_keys: Map.new(),
+        published_otk_ids: Map.new(),
+        fallback_key_id: .None,
+        fallback_key_secret: .None,
+        fallback_key_published: false,
+        prev_fallback_key_id: .None,
+        prev_fallback_key_secret: .None,
+        next_otk_id: 1u64,
+    }
+}
+
+/// Unpadded standard base64 representation of the Ed25519 public key.
+pub fn OlmAccount.ed25519_key_b64(acc: OlmAccount) -> str {
+    b64_encode_standard(acc.ed25519_pub)
+}
+
+/// Unpadded standard base64 representation of the Curve25519 identity public key.
+pub fn OlmAccount.curve25519_key_b64(acc: OlmAccount) -> str {
+    b64_encode_standard(acc.curve25519_pub)
+}
+
+/// Insert a deterministic Curve25519 one-time key (marked unpublished).
+pub fn OlmAccount.add_one_time_key(mut acc: OlmAccount, key_id: str, secret: [u8; 32]) {
+    let _ = acc.published_otk_ids.remove(key_id)
+    acc.one_time_keys.insert(key_id.clone(), secret)
+}
+
+/// Generate `count` new random Curve25519 one-time keys and store them as unpublished.
+pub fn OlmAccount.generate_one_time_keys(mut acc: OlmAccount, count: u64) needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    for _ in 0u64..count {
+        let sk = random_bytes_32()?
+        let kid = format_otk_id(acc.next_otk_id)
+        acc.next_otk_id += 1u64
+        acc.one_time_keys.insert(move kid, sk)
+    }
+}
+
+/// Count one-time keys that have not yet been marked as published.
+pub fn OlmAccount.unpublished_one_time_key_count(acc: OlmAccount) -> u64 {
+    let count: u64 = 0u64
+    acc.one_time_keys.for_each { kid, _ =>
+        if !acc.published_otk_ids.contains(kid) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Mark all currently generated one-time keys and fallback key as published to the homeserver.
+/// Published keys remain retained in the account so inbound PreKey messages can decrypt.
+pub fn OlmAccount.mark_keys_as_published(mut acc: OlmAccount) {
+    let ids: Vec<str> = []
+    acc.one_time_keys.for_each { kid, _ =>
+        if !acc.published_otk_ids.contains(kid) {
+            ids.push(kid.clone())
+        }
+    }
+    for kid in ids {
+        acc.published_otk_ids.insert(kid.clone(), true)
+    }
+    if acc.fallback_key_id.is_some() {
+        acc.fallback_key_published = true
+    }
+}
+
+/// Generate a new Curve25519 fallback key (rotating any existing fallback key into
+/// `prev_fallback_key_*` so in-flight PreKey messages remain decryptable).
+pub fn OlmAccount.generate_fallback_key(mut acc: OlmAccount) needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let sk = random_bytes_32()?
+    let kid = format_otk_id(acc.next_otk_id)
+    acc.next_otk_id += 1u64
+    acc.set_fallback_key(kid, sk)
+}
+
+/// Install an explicit Curve25519 fallback key (marks it unpublished and retains previous fallback key).
+pub fn OlmAccount.set_fallback_key(mut acc: OlmAccount, key_id: str, secret: [u8; 32]) {
+    acc.prev_fallback_key_id = acc.fallback_key_id.clone()
+    acc.prev_fallback_key_secret = acc.fallback_key_secret
+    acc.fallback_key_id = .Some(key_id.clone())
+    acc.fallback_key_secret = .Some(secret)
+    acc.fallback_key_published = false
+}
+
+/// Write a single signed fallback key entry into an open JSON object writer.
+priv fn write_signed_fallback_key_entry(
+    acc: OlmAccount,
+    kid: str,
+    sk: [u8; 32],
+    mut w: std.json.Writer,
+) fails { matrix.types.MatrixError } {
+    let ed_key_name = "ed25519:${acc.device_id}"
+    let pk = std.crypto.x25519_public(sk)
+    let pk_b64 = b64_encode_standard(pk)
+
+    let fw = std.json.Writer.new()
+    fw.begin_object()
+    fw.field_bool("fallback", true)
+    fw.field_str("key", pk_b64)
+    fw.end_object()
+    let unsigned_fb = fw.finish()
+    let fb_sig = sign_json_object(unsigned_fb, acc.ed25519_seed)?
+
+    let full_kid = "signed_curve25519:$kid"
+    w.key(full_kid)
+    w.begin_object()
+    w.field_bool("fallback", true)
+    w.field_str("key", pk_b64)
+    w.key("signatures")
+    w.begin_object()
+    w.key(acc.user_id)
+    w.begin_object()
+    w.field_str(ed_key_name, fb_sig)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+}
+
+/// Build the signed `fallback_keys` JSON object for `/_matrix/client/v3/keys/upload`.
+/// Returns `"{}"` if no fallback key has been generated.
+pub fn OlmAccount.fallback_key_json(acc: OlmAccount) -> str fails { matrix.types.MatrixError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if acc.fallback_key_id is .Some(kid) {
+        if acc.fallback_key_secret is .Some(sk) {
+            write_signed_fallback_key_entry(acc, kid, sk, mut w)?
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Build the signed Matrix `/_matrix/client/v3/keys/upload` JSON payload containing:
+/// - signed `device_keys`
+/// - unpublished signed `curve25519` `one_time_keys`
+/// - unpublished signed `fallback_keys` (when a fallback key is pending publication)
+pub fn OlmAccount.build_keys_upload_json(acc: OlmAccount) -> str fails { matrix.types.MatrixError } {
+    let curve_key_name = "curve25519:${acc.device_id}"
+    let ed_key_name = "ed25519:${acc.device_id}"
+    let curve_b64 = acc.curve25519_key_b64()
+    let ed_b64 = acc.ed25519_key_b64()
+
+    // Build unsigned device_keys object and sign it.
+    let dw = std.json.Writer.new()
+    dw.begin_object()
+    dw.key("algorithms")
+    dw.begin_array()
+    dw.str("m.olm.v1.curve25519-aes-sha2")
+    dw.str("m.megolm.v1.aes-sha2")
+    dw.end_array()
+    dw.field_str("device_id", acc.device_id)
+    dw.key("keys")
+    dw.begin_object()
+    dw.field_str(curve_key_name, curve_b64)
+    dw.field_str(ed_key_name, ed_b64)
+    dw.end_object()
+    dw.field_str("user_id", acc.user_id)
+    dw.end_object()
+    let unsigned_dk = dw.finish()
+    let dk_sig = sign_json_object(unsigned_dk, acc.ed25519_seed)?
+
+    // Assemble full upload body.
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    w.key("device_keys")
+    w.begin_object()
+    w.key("algorithms")
+    w.begin_array()
+    w.str("m.olm.v1.curve25519-aes-sha2")
+    w.str("m.megolm.v1.aes-sha2")
+    w.end_array()
+    w.field_str("device_id", acc.device_id)
+    w.key("keys")
+    w.begin_object()
+    w.field_str(curve_key_name, curve_b64)
+    w.field_str(ed_key_name, ed_b64)
+    w.end_object()
+    w.key("signatures")
+    w.begin_object()
+    w.key(acc.user_id)
+    w.begin_object()
+    w.field_str(ed_key_name, dk_sig)
+    w.end_object()
+    w.end_object()
+    w.field_str("user_id", acc.user_id)
+    w.end_object()
+
+    w.key("one_time_keys")
+    w.begin_object()
+    acc.one_time_keys.for_each { kid, sk =>
+        if acc.published_otk_ids.contains(kid) {
+            return
+        }
+        let pk = std.crypto.x25519_public(sk)
+        let pk_b64 = b64_encode_standard(pk)
+        let ow = std.json.Writer.new()
+        ow.begin_object()
+        ow.field_str("key", pk_b64)
+        ow.end_object()
+        let unsigned_otk = ow.finish()
+        let otk_sig = sign_json_object(unsigned_otk, acc.ed25519_seed)?
+
+        let full_kid = "signed_curve25519:$kid"
+        w.key(full_kid)
+        w.begin_object()
+        w.field_str("key", pk_b64)
+        w.key("signatures")
+        w.begin_object()
+        w.key(acc.user_id)
+        w.begin_object()
+        w.field_str(ed_key_name, otk_sig)
+        w.end_object()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+
+    if !acc.fallback_key_published {
+        if acc.fallback_key_id is .Some(fb_kid) {
+            if acc.fallback_key_secret is .Some(fb_sk) {
+                w.key("fallback_keys")
+                w.begin_object()
+                write_signed_fallback_key_entry(acc, fb_kid, fb_sk, mut w)?
+                w.end_object()
+            }
+        }
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// OlmSession (3DH + CSPRNG Double Ratchet)
+// ============================================================================
+
+/// One receiving chain in an Olm Double Ratchet session.
+pub struct OlmRecvChain {
+    pub ratchet_key: [u8; 32]
+    pub chain_key: [u8; 32]
+    pub chain_index: u32
+}
+
+/// Olm v1 Double Ratchet session state.
+pub struct OlmSession {
+    pub root_key: [u8; 32]
+    pub send_ratchet_secret: [u8; 32]
+    pub send_ratchet_pub: [u8; 32]
+    pub send_chain_key: [u8; 32]
+    pub send_chain_index: u32
+    pub has_send_chain: bool
+    pub recv_chains: Vec<OlmRecvChain>
+    pub skipped_keys: Map<str, [u8; 32]>
+    pub skipped_order: Vec<(str, u32)>
+    pub received_message: bool
+    pub local_identity_pub: [u8; 32]
+    pub peer_identity_pub: [u8; 32]
+    pub peer_otk_pub: [u8; 32]
+    pub base_key_pub: [u8; 32]
+}
+
+/// Derive Olm message keys `(aes_key, mac_key, aes_iv)` via shared HKDF-SHA256 helper.
+priv fn olm_derive_message_keys(message_key: [u8; 32]) -> ([u8; 32], [u8; 32], [u8; 16]) fails { matrix.types.MatrixError } {
+    let zero_salt: [u8; 32] = [0u8; 32]
+    hkdf_sha256_80(zero_salt, message_key, "OLM_KEYS")?
+}
+
+/// Advance an Olm symmetric chain key once:
+/// message_key = HMAC-SHA256(chain_key, 0x01)
+/// next_chain_key = HMAC-SHA256(chain_key, 0x02)
+priv fn olm_chain_step(chain_key: [u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let msg_in: [u8; 1] = [0x01u8]
+    let next_in: [u8; 1] = [0x02u8]
+    let msg_key = std.crypto.hmac_sha256(chain_key, msg_in)
+    let next_ck = std.crypto.hmac_sha256(chain_key, next_in)
+    (msg_key, next_ck)
+}
+
+/// Build the lookup key for a skipped message key from base64 ratchet key and index.
+priv fn skipped_key_id_from_b64(rk_b64: str, idx: u32) -> str {
+    "$rk_b64|${idx.to_u64()}"
+}
+
+/// Build the lookup key for a skipped message key.
+priv fn skipped_key_id(ratchet_pub: [u8; 32], idx: u32) -> str {
+    skipped_key_id_from_b64(b64_encode_standard(ratchet_pub), idx)
+}
+
+priv struct ParsedNormalMsg {
+    ratchet_key: [u8; 32]
+    chain_index: u32
+    ciphertext: Vec<u8>
+    mac_input_len: u64
+    mac_tag: [u8; 8]
+}
+
+/// Parse an Olm v1 Normal message (0x03 || TLV || 8-byte MAC).
+priv fn parse_normal_message(raw: [u8]) -> ParsedNormalMsg fails { matrix.types.MatrixError } {
+    if raw.len() < 1u64 + OLM_MAC_LEN {
+        fail .Crypto { message: "Olm normal message too short" }
+    }
+    if raw[0] != OLM_VERSION {
+        fail .Crypto { message: "unsupported Olm message version" }
+    }
+    let body_end = raw.len() - OLM_MAC_LEN
+    let mac_tag: [u8; 8] = [0u8; 8]
+    for i in 0u64..OLM_MAC_LEN {
+        mac_tag[i] = raw[body_end + i]
+    }
+    let body = raw[0u64..body_end]
+    let pos: u64 = 1u64
+    let has_rk = false
+    let has_idx = false
+    let has_ct = false
+    let rk: [u8; 32] = [0u8; 32]
+    let idx: u32 = 0u32
+    let ct: Vec<u8> = []
+    while pos < body.len() {
+        let tag = body[pos]
+        pos += 1u64
+        if tag == 0x0au8 {
+            let b = read_tlv_bytes(body, mut pos)?
+            rk = slice_to_32(b.view_of())?
+            has_rk = true
+        } else if tag == 0x10u8 {
+            let v = read_varint(body, mut pos)?
+            if v > 0xffff_ffffu64 {
+                fail .Crypto { message: "Olm chain index overflow" }
+            }
+            idx = v.to_u32()
+            has_idx = true
+        } else if tag == 0x22u8 {
+            ct = read_tlv_bytes(body, mut pos)?
+            has_ct = true
+        } else {
+            let wire_type = tag & 0x07u8
+            if wire_type == 0u8 {
+                let _ = read_varint(body, mut pos)?
+            } else if wire_type == 2u8 {
+                let _ = read_tlv_bytes(body, mut pos)?
+            } else {
+                fail .Crypto { message: "unknown TLV wire type in Olm normal message" }
+            }
+        }
+    }
+    if !has_rk || !has_idx || !has_ct {
+        fail .Crypto { message: "missing required TLV fields in Olm normal message" }
+    }
+    ParsedNormalMsg {
+        ratchet_key: rk,
+        chain_index: idx,
+        ciphertext: move ct,
+        mac_input_len: body_end,
+        mac_tag: mac_tag,
+    }
+}
+
+priv struct ParsedPreKeyMsg {
+    one_time_key: [u8; 32]
+    base_key: [u8; 32]
+    has_identity_key: bool
+    identity_key: [u8; 32]
+    inner_message: Vec<u8>
+}
+
+/// Parse an Olm v1 PreKey message (0x03 || TLV: 0x0a OTK, 0x12 base_key, 0x1a identity_key, 0x22 inner).
+priv fn parse_prekey_message(raw: [u8]) -> ParsedPreKeyMsg fails { matrix.types.MatrixError } {
+    if raw.len() < 2u64 {
+        fail .Crypto { message: "Olm PreKey message too short" }
+    }
+    if raw[0] != OLM_VERSION {
+        fail .Crypto { message: "unsupported Olm PreKey version" }
+    }
+    let pos: u64 = 1u64
+    let has_otk = false
+    let has_base = false
+    let has_id = false
+    let has_inner = false
+    let otk: [u8; 32] = [0u8; 32]
+    let base: [u8; 32] = [0u8; 32]
+    let id_key: [u8; 32] = [0u8; 32]
+    let inner: Vec<u8> = []
+    while pos < raw.len() {
+        let tag = raw[pos]
+        pos += 1u64
+        if tag == 0x0au8 {
+            let b = read_tlv_bytes(raw, mut pos)?
+            otk = slice_to_32(b.view_of())?
+            has_otk = true
+        } else if tag == 0x12u8 {
+            let b = read_tlv_bytes(raw, mut pos)?
+            base = slice_to_32(b.view_of())?
+            has_base = true
+        } else if tag == 0x1au8 {
+            let b = read_tlv_bytes(raw, mut pos)?
+            id_key = slice_to_32(b.view_of())?
+            has_id = true
+        } else if tag == 0x22u8 {
+            inner = read_tlv_bytes(raw, mut pos)?
+            has_inner = true
+        } else {
+            let wire_type = tag & 0x07u8
+            if wire_type == 0u8 {
+                let _ = read_varint(raw, mut pos)?
+            } else if wire_type == 2u8 {
+                let _ = read_tlv_bytes(raw, mut pos)?
+            } else {
+                fail .Crypto { message: "unknown TLV wire type in Olm PreKey message" }
+            }
+        }
+    }
+    if !has_otk || !has_base || !has_inner {
+        fail .Crypto { message: "missing required TLV fields in Olm PreKey message" }
+    }
+    ParsedPreKeyMsg {
+        one_time_key: otk,
+        base_key: base,
+        has_identity_key: has_id,
+        identity_key: id_key,
+        inner_message: move inner,
+    }
+}
+
+/// Verify the 8-byte truncated HMAC-SHA256 and decrypt an Olm Normal message with `message_key`.
+priv fn verify_and_decrypt_normal(raw: [u8], parsed: ParsedNormalMsg, message_key: [u8; 32]) -> Vec<u8> fails { matrix.types.MatrixError } {
+    let (aes_key, mac_key, aes_iv) = olm_derive_message_keys(message_key)?
+    let mac_input = raw[0u64..parsed.mac_input_len]
+    let full_mac = std.crypto.hmac_sha256(mac_key, mac_input)
+    let trunc_mac: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        trunc_mac[i] = full_mac[i]
+    }
+    if !std.crypto.ct_eq(trunc_mac, parsed.mac_tag) {
+        fail .Crypto { message: "Olm MAC verification failed" }
+    }
+    aes256_cbc_decrypt_pkcs7(aes_key, aes_iv, parsed.ciphertext.view_of())?
+}
+
+priv struct PendingSkipped {
+    rk_b64: str
+    idx: u32
+    id: str
+    key: [u8; 32]
+}
+
+/// Insert newly skipped message keys into `sess.skipped_keys` maintaining FIFO eviction
+/// order in `sess.skipped_order` bounded by `OLM_MAX_SKIPPED_KEYS`.
+priv fn OlmSession.record_skipped_keys(mut sess: OlmSession, pending: Vec<PendingSkipped>) {
+    if pending.is_empty() {
+        return
+    }
+    for entry in pending {
+        if !sess.skipped_keys.contains(entry.id) {
+            sess.skipped_keys.insert(entry.id.clone(), entry.key)
+            sess.skipped_order.push((entry.rk_b64.clone(), entry.idx))
+        }
+    }
+    if sess.skipped_keys.len() > OLM_MAX_SKIPPED_KEYS || sess.skipped_order.len() > OLM_MAX_SKIPPED_KEYS {
+        let kept: Vec<(str, u32)> = Vec.with_capacity(OLM_MAX_SKIPPED_KEYS)
+        for i in 0u64..sess.skipped_order.len() {
+            let (rk_b64, idx) = sess.skipped_order[i]
+            let id = skipped_key_id_from_b64(rk_b64, idx)
+            if !sess.skipped_keys.contains(id) {
+                continue
+            }
+            if sess.skipped_keys.len() > OLM_MAX_SKIPPED_KEYS {
+                let _ = sess.skipped_keys.remove(id)
+            } else {
+                kept.push((rk_b64.clone(), idx))
+            }
+        }
+        sess.skipped_order = move kept
+    }
+}
+
+/// Advance a copy of `(chain_key, chain_index)` to `target_index`, returning
+/// `(message_key, next_chain_key, pending_skipped_keys)`.
+priv fn advance_recv_chain_to(
+    chain_key: [u8; 32],
+    start_index: u32,
+    target_index: u32,
+    ratchet_key: [u8; 32],
+) -> ([u8; 32], [u8; 32], Vec<PendingSkipped>) fails { matrix.types.MatrixError } {
+    if target_index < start_index {
+        fail .Crypto { message: "Olm message index already consumed" }
+    }
+    let gap = (target_index - start_index).to_u64()
+    if gap > OLM_MAX_SKIP {
+        fail .Crypto { message: "Olm message skipped too many chain indices" }
+    }
+    let ck = chain_key
+    let cur = start_index
+    let rk_b64 = b64_encode_standard(ratchet_key)
+    let skipped: Vec<PendingSkipped> = []
+    while cur < target_index {
+        let (mk, next_ck) = olm_chain_step(ck)
+        skipped.push(PendingSkipped {
+            rk_b64: rk_b64.clone(),
+            idx: cur,
+            id: skipped_key_id_from_b64(rk_b64, cur),
+            key: mk,
+        })
+        ck = next_ck
+        cur += 1u32
+    }
+    let (target_mk, next_ck) = olm_chain_step(ck)
+    (target_mk, next_ck, move skipped)
+}
+
+/// Create an outbound Olm v1 session with a fresh CSPRNG ephemeral key.
+pub fn OlmSession.create_outbound_random(
+    acc: OlmAccount,
+    peer_curve25519: [u8; 32],
+    peer_otk: [u8; 32],
+) -> OlmSession needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let eph = random_bytes_32()?
+    OlmSession.create_outbound(acc, peer_curve25519, peer_otk, eph)?
+}
+
+/// Create an outbound Olm v1 session via 3DH:
+/// S = ECDH(I_A, O_B) || ECDH(E_A, I_B) || ECDH(E_A, O_B)
+/// (root_key, send_chain_key) = HKDF-SHA256(salt=0x00*32, ikm=S, info="OLM_ROOT", len=64)
+pub fn OlmSession.create_outbound(
+    acc: OlmAccount,
+    peer_curve25519: [u8; 32],
+    peer_otk: [u8; 32],
+    ephemeral_secret: [u8; 32],
+) -> OlmSession fails { matrix.types.MatrixError } {
+    let dh1 = std.crypto.x25519_shared(acc.curve25519_secret, peer_otk) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .Crypto { message: "invalid peer one-time key (low order point)" }
+    }
+    let dh2 = std.crypto.x25519_shared(ephemeral_secret, peer_curve25519) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .Crypto { message: "invalid peer identity key (low order point)" }
+    }
+    let dh3 = std.crypto.x25519_shared(ephemeral_secret, peer_otk) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .Crypto { message: "invalid peer one-time key (low order point)" }
+    }
+    let secret: [u8; 96] = [0u8; 96]
+    for i in 0u64..32u64 {
+        secret[i] = dh1[i]
+        secret[32u64 + i] = dh2[i]
+        secret[64u64 + i] = dh3[i]
+    }
+    let zero_salt: [u8; 32] = [0u8; 32]
+    let (root_key, chain_key) = hkdf_sha256_64(zero_salt, secret, "OLM_ROOT")?
+    let eph_pub = std.crypto.x25519_public(ephemeral_secret)
+
+    OlmSession {
+        root_key: root_key,
+        send_ratchet_secret: ephemeral_secret,
+        send_ratchet_pub: eph_pub,
+        send_chain_key: chain_key,
+        send_chain_index: 0u32,
+        has_send_chain: true,
+        recv_chains: [],
+        skipped_keys: Map.new(),
+        skipped_order: [],
+        received_message: false,
+        local_identity_pub: acc.curve25519_pub,
+        peer_identity_pub: peer_curve25519,
+        peer_otk_pub: peer_otk,
+        base_key_pub: eph_pub,
+    }
+}
+
+/// Create an inbound Olm v1 session from a PreKey message (msg_type = 0).
+/// Parses the PreKey TLV, locates the matching one-time key (or fallback key) in `acc`,
+/// computes 3DH, verifies MAC and decrypts the inner Normal message.
+/// One-time keys are consumed on success; fallback keys remain reusable per Matrix spec.
+pub fn OlmSession.create_inbound(
+    mut acc: OlmAccount,
+    sender_curve25519: [u8; 32],
+    prekey_b64: str,
+) -> (OlmSession, Vec<u8>) fails { matrix.types.MatrixError } {
+    let raw = b64_decode_standard(prekey_b64)?
+    let pk_msg = parse_prekey_message(raw.view_of())?
+    if pk_msg.has_identity_key {
+        if !std.crypto.ct_eq(pk_msg.identity_key, sender_curve25519) {
+            fail .Crypto { message: "Olm PreKey identity_key does not match sender key" }
+        }
+    }
+
+    // Locate matching one-time key first; fall back to current/previous fallback key.
+    let matched_otk_id: Option<str> = .None
+    let matched_sk: [u8; 32] = [0u8; 32]
+    let found_key = false
+    acc.one_time_keys.for_each { kid, sk =>
+        let pk = std.crypto.x25519_public(sk)
+        if std.crypto.ct_eq(pk, pk_msg.one_time_key) {
+            matched_otk_id = .Some(kid.clone())
+            matched_sk = sk
+            found_key = true
+        }
+    }
+    if !found_key {
+        if acc.fallback_key_secret is .Some(fb_sk) {
+            let fb_pk = std.crypto.x25519_public(fb_sk)
+            if std.crypto.ct_eq(fb_pk, pk_msg.one_time_key) {
+                matched_sk = fb_sk
+                found_key = true
+            }
+        }
+    }
+    if !found_key {
+        if acc.prev_fallback_key_secret is .Some(pfb_sk) {
+            let pfb_pk = std.crypto.x25519_public(pfb_sk)
+            if std.crypto.ct_eq(pfb_pk, pk_msg.one_time_key) {
+                matched_sk = pfb_sk
+                found_key = true
+            }
+        }
+    }
+    if !found_key {
+        fail .Crypto { message: "matching one-time or fallback key not found in OlmAccount" }
+    }
+
+    // Compute 3DH shared secret matching Alice's S = ECDH(I_A, O_B) || ECDH(E_A, I_B) || ECDH(E_A, O_B).
+    let dh1 = std.crypto.x25519_shared(matched_sk, sender_curve25519) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .Crypto { message: "invalid sender identity key" }
+    }
+    let dh2 = std.crypto.x25519_shared(acc.curve25519_secret, pk_msg.base_key) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .Crypto { message: "invalid sender base key" }
+    }
+    let dh3 = std.crypto.x25519_shared(matched_sk, pk_msg.base_key) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .Crypto { message: "invalid sender base key" }
+    }
+    let secret: [u8; 96] = [0u8; 96]
+    for i in 0u64..32u64 {
+        secret[i] = dh1[i]
+        secret[32u64 + i] = dh2[i]
+        secret[64u64 + i] = dh3[i]
+    }
+    let zero_salt: [u8; 32] = [0u8; 32]
+    let (root_key, init_recv_ck) = hkdf_sha256_64(zero_salt, secret, "OLM_ROOT")?
+
+    // Parse and decrypt inner Normal message.
+    let inner_bytes = pk_msg.inner_message
+    let parsed = parse_normal_message(inner_bytes.view_of())?
+    if parsed.chain_index == 0xffff_ffffu32 {
+        fail .Crypto { message: "Olm chain index exhausted" }
+    }
+    // Validate peer's initial ratchet key is not a low-order Curve25519 point.
+    let _ = std.crypto.x25519_shared(acc.curve25519_secret, parsed.ratchet_key) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .Crypto { message: "invalid sender ratchet key" }
+    }
+    let (msg_key, next_ck, pending_skipped) = advance_recv_chain_to(
+        init_recv_ck,
+        0u32,
+        parsed.chain_index,
+        parsed.ratchet_key,
+    )?
+    let plain = verify_and_decrypt_normal(inner_bytes.view_of(), parsed, msg_key)?
+
+    // Decryption succeeded: consume one-time key (fallback keys stay reusable).
+    if matched_otk_id is .Some(otk_id) {
+        let _ = acc.one_time_keys.remove(otk_id)
+        let _ = acc.published_otk_ids.remove(otk_id)
+    }
+    let recv_chains: Vec<OlmRecvChain> = [
+        OlmRecvChain {
+            ratchet_key: parsed.ratchet_key,
+            chain_key: next_ck,
+            chain_index: parsed.chain_index + 1u32,
+        },
+    ]
+    let sess = OlmSession {
+        root_key: root_key,
+        send_ratchet_secret: [0u8; 32],
+        send_ratchet_pub: [0u8; 32],
+        send_chain_key: [0u8; 32],
+        send_chain_index: 0u32,
+        has_send_chain: false,
+        recv_chains: move recv_chains,
+        skipped_keys: Map.new(),
+        skipped_order: [],
+        received_message: true,
+        local_identity_pub: acc.curve25519_pub,
+        peer_identity_pub: sender_curve25519,
+        peer_otk_pub: pk_msg.one_time_key,
+        base_key_pub: pk_msg.base_key,
+    }
+    sess.record_skipped_keys(pending_skipped)
+    (move sess, move plain)
+}
+
+/// Perform a sending DH ratchet step using `new_secret` against the most recent peer ratchet key.
+priv fn OlmSession.ratchet_send_chain(mut sess: OlmSession, new_secret: [u8; 32]) fails { matrix.types.MatrixError } {
+    if sess.recv_chains.is_empty() {
+        fail .Crypto { message: "cannot DH-ratchet without an active receiving chain" }
+    }
+    let peer_rk = sess.recv_chains[0].ratchet_key
+    let dh = std.crypto.x25519_shared(new_secret, peer_rk) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .Crypto { message: "invalid peer ratchet key (low order point)" }
+    }
+    let (new_root, new_ck) = hkdf_sha256_64(sess.root_key, dh, "OLM_RATCHET")?
+    let new_pub = std.crypto.x25519_public(new_secret)
+    sess.root_key = new_root
+    sess.send_ratchet_secret = new_secret
+    sess.send_ratchet_pub = new_pub
+    sess.send_chain_key = new_ck
+    sess.send_chain_index = 0u32
+    sess.has_send_chain = true
+}
+
+/// Encrypt using the session's active sending chain (assumes `has_send_chain == true`).
+priv fn OlmSession.encrypt_with_active_chain(mut sess: OlmSession, plain: [u8]) -> (u8, str) fails { matrix.types.MatrixError } {
+    if sess.send_chain_index == 0xffff_ffffu32 {
+        fail .Crypto { message: "Olm sending chain index exhausted" }
+    }
+    let (msg_key, next_ck) = olm_chain_step(sess.send_chain_key)
+    let (aes_key, mac_key, aes_iv) = olm_derive_message_keys(msg_key)?
+    let cur_index = sess.send_chain_index
+    sess.send_chain_key = next_ck
+    sess.send_chain_index += 1u32
+
+    let ct = aes256_cbc_encrypt_pkcs7(aes_key, aes_iv, plain)
+
+    // Encode Normal message: 0x03 || TLV(0x0a rk, 0x10 idx, 0x22 ct) || 8-byte MAC.
+    let normal = std.bytes.Bytes.with_capacity(64u64 + ct.len())
+    normal.push_byte(OLM_VERSION)
+    push_tlv_bytes(mut normal, 0x0au8, sess.send_ratchet_pub)
+    push_tlv_varint(mut normal, 0x10u8, cur_index.to_u64())
+    push_tlv_bytes(mut normal, 0x22u8, ct.view_of())
+    let full_mac = std.crypto.hmac_sha256(mac_key, normal.view_of())
+    for i in 0u64..OLM_MAC_LEN {
+        normal.push_byte(full_mac[i])
+    }
+
+    if !sess.received_message {
+        // Wrap in PreKey TLV message (type 0).
+        let prekey = std.bytes.Bytes.with_capacity(128u64 + normal.len())
+        prekey.push_byte(OLM_VERSION)
+        push_tlv_bytes(mut prekey, 0x0au8, sess.peer_otk_pub)
+        push_tlv_bytes(mut prekey, 0x12u8, sess.base_key_pub)
+        push_tlv_bytes(mut prekey, 0x1au8, sess.local_identity_pub)
+        push_tlv_bytes(mut prekey, 0x22u8, normal.view_of())
+        let b64 = b64_encode_standard(prekey.view_of())
+        return (0u8, move b64)
+    }
+    let b64 = b64_encode_standard(normal.view_of())
+    (1u8, move b64)
+}
+
+/// Encrypt a plaintext payload under an Olm v1 Double Ratchet session.
+/// Generates a fresh CSPRNG Curve25519 DH ratchet key via `std.sys.Random` on each
+/// sending turn to guarantee Post-Compromise Security.
+/// Returns `(msg_type, base64_ciphertext)` where `msg_type == 0` for PreKey
+/// (before receiving any reply) and `msg_type == 1` for Normal messages.
+pub fn OlmSession.encrypt(mut sess: OlmSession, plain: [u8]) -> (u8, str) needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    if !sess.has_send_chain {
+        let new_secret = random_bytes_32()?
+        sess.ratchet_send_chain(new_secret)?
+    }
+    sess.encrypt_with_active_chain(plain)?
+}
+
+/// Deterministic Olm encryption helper for test vectors: uses `ratchet_secret` if a DH
+/// ratchet step is required. Production code MUST use `OlmSession.encrypt`.
+pub fn OlmSession.encrypt_with_ratchet_key(
+    mut sess: OlmSession,
+    plain: [u8],
+    ratchet_secret: [u8; 32],
+) -> (u8, str) fails { matrix.types.MatrixError } {
+    if !sess.has_send_chain {
+        sess.ratchet_send_chain(ratchet_secret)?
+    }
+    sess.encrypt_with_active_chain(plain)?
+}
+
+/// Decrypt an Olm v1 message (`msg_type == 0` PreKey or `msg_type == 1` Normal).
+/// Supports Double Ratchet DH advancement, out-of-order skipped message keys,
+/// and leaves session state untouched if MAC or padding verification fails.
+pub fn OlmSession.decrypt(mut sess: OlmSession, msg_type: u8, ciphertext_b64: str) -> Vec<u8> fails { matrix.types.MatrixError } {
+    let raw = b64_decode_standard(ciphertext_b64)?
+    let normal_bytes: Vec<u8> = if msg_type == 0u8 {
+        let pk = parse_prekey_message(raw.view_of())?
+        if pk.has_identity_key && !std.crypto.ct_eq(pk.identity_key, sess.peer_identity_pub) {
+            fail .Crypto { message: "Olm PreKey identity_key does not match session peer" }
+        }
+        move pk.inner_message
+    } else if msg_type == 1u8 {
+        move raw
+    } else {
+        fail .Crypto { message: "unknown Olm message type" }
+    }
+
+    let parsed = parse_normal_message(normal_bytes.view_of())?
+
+    // 1. Check skipped message keys first (handles arbitrarily late out-of-order messages).
+    let sk_id = skipped_key_id(parsed.ratchet_key, parsed.chain_index)
+    if sess.skipped_keys.get_view(sk_id) is .Some(mk_view) {
+        let mk: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            mk[i] = mk_view[i]
+        }
+        let plain = verify_and_decrypt_normal(normal_bytes.view_of(), parsed, mk)?
+        let _ = sess.skipped_keys.remove(sk_id)
+        return plain
+    }
+
+    if parsed.chain_index == 0xffff_ffffu32 {
+        fail .Crypto { message: "Olm chain index exhausted" }
+    }
+
+    // 2. Check existing receiving chains for a matching ratchet key.
+    let found_idx: Option<u64> = .None
+    for i in 0u64..sess.recv_chains.len() {
+        if std.crypto.ct_eq(sess.recv_chains[i].ratchet_key, parsed.ratchet_key) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if found_idx is .Some(ci) {
+        let chain_ck = sess.recv_chains[ci].chain_key
+        let chain_idx = sess.recv_chains[ci].chain_index
+        let chain_rk = sess.recv_chains[ci].ratchet_key
+        let (msg_key, next_ck, pending) = advance_recv_chain_to(
+            chain_ck,
+            chain_idx,
+            parsed.chain_index,
+            parsed.ratchet_key,
+        )?
+        let plain = verify_and_decrypt_normal(normal_bytes.view_of(), parsed, msg_key)?
+        // Commit state updates only after MAC and decryption succeed.
+        sess.recv_chains[ci] = OlmRecvChain {
+            ratchet_key: chain_rk,
+            chain_key: next_ck,
+            chain_index: parsed.chain_index + 1u32,
+        }
+        sess.record_skipped_keys(pending)
+        sess.received_message = true
+        return plain
+    }
+
+    // 3. New peer ratchet key: perform a receiving DH ratchet step.
+    if !sess.has_send_chain {
+        fail .Crypto { message: "cannot DH-ratchet without active sending ratchet key" }
+    }
+    let dh = std.crypto.x25519_shared(sess.send_ratchet_secret, parsed.ratchet_key) catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .Crypto { message: "invalid peer ratchet key (low order point)" }
+    }
+    let (new_root, new_recv_ck) = hkdf_sha256_64(sess.root_key, dh, "OLM_RATCHET")?
+    let (msg_key, next_ck, pending) = advance_recv_chain_to(
+        new_recv_ck,
+        0u32,
+        parsed.chain_index,
+        parsed.ratchet_key,
+    )?
+    let plain = verify_and_decrypt_normal(normal_bytes.view_of(), parsed, msg_key)?
+
+    // Commit DH ratchet state only after MAC and decryption succeed.
+    sess.root_key = new_root
+    sess.has_send_chain = false
+    sess.received_message = true
+    let new_chains: Vec<OlmRecvChain> = [
+        OlmRecvChain {
+            ratchet_key: parsed.ratchet_key,
+            chain_key: next_ck,
+            chain_index: parsed.chain_index + 1u32,
+        },
+    ]
+    let keep = if sess.recv_chains.len() < OLM_MAX_RECV_CHAINS - 1u64 {
+        sess.recv_chains.len()
+    } else {
+        OLM_MAX_RECV_CHAINS - 1u64
+    }
+    for i in 0u64..keep {
+        new_chains.push(sess.recv_chains[i].clone())
+    }
+    sess.recv_chains = move new_chains
+    sess.record_skipped_keys(pending)
+    plain
+}
+
+// ============================================================================
+// Strict Matrix Olm Envelope Validation
+// ============================================================================
+
+/// Validated Matrix Olm decrypted JSON envelope.
+pub struct OlmEnvelope {
+    pub sender: str
+    pub sender_ed25519: str
+    pub recipient: str
+    pub recipient_ed25519: str
+    pub event_type: str
+    pub content_json: str
+}
+
+/// Strictly validate a decrypted Matrix Olm JSON envelope per Matrix Spec §11.12.1.4:
+/// - `sender` MUST be present, non-empty, and equal `expected_sender`
+/// - `recipient` MUST be present, non-empty, and equal `expected_recipient`
+/// - `recipient_keys.ed25519` MUST be present, non-empty, and equal `expected_recipient_ed25519`
+/// - `keys.ed25519` MUST be present and non-empty
+/// - `type` MUST be present and non-empty, and `content` MUST be present
+pub fn validate_olm_envelope(
+    plaintext_bytes: [u8],
+    expected_sender: str,
+    expected_recipient: str,
+    expected_recipient_ed25519: str,
+) -> OlmEnvelope fails { matrix.types.MatrixError } {
+    if expected_sender.is_empty() || expected_recipient.is_empty() || expected_recipient_ed25519.is_empty() {
+        fail .Crypto { message: "expected Olm envelope identity fields must be non-empty" }
+    }
+    let cur = std.json.Cursor.new(plaintext_bytes)
+
+    let sender = try { cur.field("sender")?.as_str()? } catch {
+        std.json.Bad { .. } => fail .Crypto { message: "Olm envelope missing required sender field" }
+    }
+    if sender.is_empty() || sender != expected_sender {
+        fail .Crypto { message: "Olm envelope sender mismatch" }
+    }
+
+    let recipient = try { cur.field("recipient")?.as_str()? } catch {
+        std.json.Bad { .. } => fail .Crypto { message: "Olm envelope missing required recipient field" }
+    }
+    if recipient.is_empty() || recipient != expected_recipient {
+        fail .Crypto { message: "Olm envelope recipient mismatch" }
+    }
+
+    let recipient_ed = try { cur.field("recipient_keys")?.field("ed25519")?.as_str()? } catch {
+        std.json.Bad { .. } => fail .Crypto { message: "Olm envelope missing required recipient_keys.ed25519" }
+    }
+    if recipient_ed.is_empty() || recipient_ed != expected_recipient_ed25519 {
+        fail .Crypto { message: "Olm envelope recipient_keys.ed25519 mismatch" }
+    }
+
+    let sender_ed = try { cur.field("keys")?.field("ed25519")?.as_str()? } catch {
+        std.json.Bad { .. } => fail .Crypto { message: "Olm envelope missing required keys.ed25519" }
+    }
+    if sender_ed.is_empty() {
+        fail .Crypto { message: "Olm envelope keys.ed25519 is empty" }
+    }
+
+    let event_type = try { cur.field("type")?.as_str()? } catch {
+        std.json.Bad { .. } => fail .Crypto { message: "Olm envelope missing required type field" }
+    }
+    if event_type.is_empty() {
+        fail .Crypto { message: "Olm envelope type is empty" }
+    }
+
+    let content_raw = try { cur.field("content")?.raw()? } catch {
+        std.json.Bad { .. } => fail .Crypto { message: "Olm envelope missing required content field" }
+    }
+    let content_json = std.text.from_utf8_slice(content_raw) catch {
+        std.Malformed => fail .Crypto { message: "Olm envelope content is not valid UTF-8" }
+    }
+
+    OlmEnvelope {
+        sender: move sender,
+        sender_ed25519: move sender_ed,
+        recipient: move recipient,
+        recipient_ed25519: move recipient_ed,
+        event_type: move event_type,
+        content_json: move content_json,
+    }
+}
+
+// ============================================================================
+// SAS Emoji Verification (Matrix Spec §11.12.2.2.3)
+// ============================================================================
+
+/// Derive 7 SAS emoji indices (each in `0..64`) from a shared secret and info string
+/// using HKDF-SHA256 per Matrix Spec §11.12.2.2.3 (`hkdf-hmac-sha256.v2`):
+/// extracts PRK with zero salt, expands 6 bytes (48 bits), and splits the first 42 bits
+/// into seven 6-bit big-endian indices.
+pub fn sas_emojis_from_shared_secret(shared_secret: [u8], info: str) -> Vec<u8> {
+    // RFC 5869 §2.2-2.3: with L = 6 <= HashLen (32), OKM = HMAC-SHA256(PRK, info || 0x01)[0..6].
+    let zero_salt: [u8; 32] = [0u8; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zero_salt, shared_secret)
+    let expand_in = std.bytes.Bytes.with_capacity(info.len() + 1u64)
+    expand_in.push_str(info)
+    expand_in.push_byte(0x01u8)
+    let t1 = std.crypto.hmac_sha256(prk, expand_in.view_of())
+
+    let b0 = t1[0]
+    let b1 = t1[1]
+    let b2 = t1[2]
+    let b3 = t1[3]
+    let b4 = t1[4]
+    let b5 = t1[5]
+
+    let out: Vec<u8> = Vec.with_capacity(7u64)
+    out.push((b0 >> 2u8) & 0x3fu8)
+    out.push(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8))
+    out.push(((b1 & 0x0fu8) << 2u8) | (b2 >> 6u8))
+    out.push(b2 & 0x3fu8)
+    out.push((b3 >> 2u8) & 0x3fu8)
+    out.push(((b3 & 0x03u8) << 4u8) | (b4 >> 4u8))
+    out.push(((b4 & 0x0fu8) << 2u8) | (b5 >> 6u8))
+    out
+}
+
+/// Return the `(emoji, description)` pair for a Matrix SAS emoji index `0..64`
+/// per Matrix Spec §11.12.2.2.3. Out-of-range indices return `("?", "Unknown")`.
+pub fn sas_emoji_label(idx: u8) -> (str, str) {
+    match idx {
+        0u8 => ("🐶", "Dog")
+        1u8 => ("🐱", "Cat")
+        2u8 => ("🦁", "Lion")
+        3u8 => ("🐎", "Horse")
+        4u8 => ("🦄", "Unicorn")
+        5u8 => ("🐷", "Pig")
+        6u8 => ("🐘", "Elephant")
+        7u8 => ("🐇", "Rabbit")
+        8u8 => ("🐼", "Panda")
+        9u8 => ("🐓", "Rooster")
+        10u8 => ("🐧", "Penguin")
+        11u8 => ("🐢", "Turtle")
+        12u8 => ("🐟", "Fish")
+        13u8 => ("🐙", "Octopus")
+        14u8 => ("🦋", "Butterfly")
+        15u8 => ("🌷", "Flower")
+        16u8 => ("🌳", "Tree")
+        17u8 => ("🌵", "Cactus")
+        18u8 => ("🍄", "Mushroom")
+        19u8 => ("🌏", "Globe")
+        20u8 => ("🌙", "Moon")
+        21u8 => ("☁️", "Cloud")
+        22u8 => ("🔥", "Fire")
+        23u8 => ("🍌", "Banana")
+        24u8 => ("🍎", "Apple")
+        25u8 => ("🍓", "Strawberry")
+        26u8 => ("🌽", "Corn")
+        27u8 => ("🍕", "Pizza")
+        28u8 => ("🎂", "Cake")
+        29u8 => ("❤️", "Heart")
+        30u8 => ("😀", "Smiley")
+        31u8 => ("🤖", "Robot")
+        32u8 => ("🎩", "Hat")
+        33u8 => ("👓", "Glasses")
+        34u8 => ("🔧", "Spanner")
+        35u8 => ("🎅", "Santa")
+        36u8 => ("👍", "Thumbs Up")
+        37u8 => ("☂️", "Umbrella")
+        38u8 => ("⌛", "Hourglass")
+        39u8 => ("⏰", "Clock")
+        40u8 => ("🎁", "Gift")
+        41u8 => ("💡", "Light Bulb")
+        42u8 => ("📕", "Book")
+        43u8 => ("✏️", "Pencil")
+        44u8 => ("📎", "Paperclip")
+        45u8 => ("✂️", "Scissors")
+        46u8 => ("🔒", "Lock")
+        47u8 => ("🔑", "Key")
+        48u8 => ("🔨", "Hammer")
+        49u8 => ("☎️", "Telephone")
+        50u8 => ("🏁", "Flag")
+        51u8 => ("🚂", "Train")
+        52u8 => ("🚲", "Bicycle")
+        53u8 => ("✈️", "Aeroplane")
+        54u8 => ("🚀", "Rocket")
+        55u8 => ("🏆", "Trophy")
+        56u8 => ("⚽", "Ball")
+        57u8 => ("🎸", "Guitar")
+        58u8 => ("🎺", "Trumpet")
+        59u8 => ("🔔", "Bell")
+        60u8 => ("⚓", "Anchor")
+        61u8 => ("🎧", "Headphones")
+        62u8 => ("📁", "Folder")
+        63u8 => ("📌", "Pin")
+        _ => ("?", "Unknown")
+    }
+}

@@ -1,0 +1,758 @@
+namespace matrix.store
+
+/// Priority-ordered MSC2545 (`im.ponies.*`) custom emoji and sticker registry.
+/// Resolution order for a room:
+/// 1. Active room packs (`im.ponies.room_emotes`)
+/// 2. Personal user pack (`im.ponies.user_emotes`)
+/// 3. Subscribed room packs (`im.ponies.emote_rooms`, matched by exact `(room_id, state_key)`)
+pub struct EmoteRegistry {
+    pub user_pack: Option<matrix.types.EmotePack> = .None
+    /// Room packs keyed by exact `room_pack_key(room_id, state_key)` (`room_id + "|" + state_key`).
+    /// Never normalizes empty `state_key` `""` to `"default"`.
+    pub room_packs: Map<str, matrix.types.EmotePack> = Map.new()
+    priv room_pack_keys: Map<str, Vec<str>> = Map.new()
+    /// Exact `(room_id, state_key)` subscriptions parsed from `im.ponies.emote_rooms`.
+    pub subscribed_packs: Vec<(str, str)> = []
+    /// Optional room-wide wildcard subscriptions added via `set_subscribed_rooms`.
+    pub subscribed_rooms: Vec<str> = []
+    pub recent_shortcodes: Vec<str> = []
+    /// Monotonic counter incremented on every pack or subscription mutation so incremental SQLite
+    /// saves skip re-serializing all emote packs when nothing in the registry changed.
+    pub mutation_rev: u64 = 0u64
+}
+
+/// Construct an empty custom emoji/sticker registry.
+pub fn EmoteRegistry.new() -> EmoteRegistry {
+    EmoteRegistry {}
+}
+
+/// Build the exact composite registry key for a room emote pack without normalizing `state_key`.
+pub fn room_pack_key(room_id: str, state_key: str) -> str {
+    "${room_id}|${state_key}"
+}
+
+/// Set or replace the user's personal MSC2545 emoji pack (`im.ponies.user_emotes`).
+pub fn EmoteRegistry.set_user_pack(mut reg: EmoteRegistry, move pack: matrix.types.EmotePack) {
+    let p = move pack
+    p.is_user_pack = true
+    p.room_id = ""
+    if p.id.is_empty() {
+        p.id = "user"
+    }
+    if p.display_name.is_empty() {
+        p.display_name = "My Emoji Pack"
+    }
+    reg.user_pack = .Some(move p)
+    reg.mutation_rev += 1u64
+}
+
+/// Insert or update a room's MSC2545 emoji pack (`im.ponies.room_emotes`),
+/// keyed by exact `(room_id, pack.id)` so `""` and `"default"` remain distinct.
+pub fn EmoteRegistry.upsert_room_pack(mut reg: EmoteRegistry, room_id: str, move pack: matrix.types.EmotePack) {
+    let p = move pack
+    p.is_user_pack = false
+    if p.room_id.is_empty() {
+        p.room_id = room_id.clone()
+    }
+    let state_key = p.id.clone()
+    let key = room_pack_key(room_id, state_key)
+    reg.room_packs.insert(key, move p)
+
+    if reg.room_pack_keys.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = reg.room_pack_keys.values_view_mut()
+        if !vals[slot].contains(state_key) {
+            vals[slot].push(state_key)
+        }
+    } else {
+        let keys: Vec<str> = [state_key]
+        reg.room_pack_keys.insert(room_id.clone(), move keys)
+    }
+    reg.mutation_rev += 1u64
+}
+
+/// Remove a room's MSC2545 emoji pack identified by exact `(room_id, state_key)`.
+pub fn EmoteRegistry.remove_room_pack(mut reg: EmoteRegistry, room_id: str, state_key: str) {
+    let key = room_pack_key(room_id, state_key)
+    let _ = reg.room_packs.remove(key)
+
+    let remove_room_entry = false
+    if reg.room_pack_keys.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = reg.room_pack_keys.values_view_mut()
+        vals[slot].retain { sk => sk != state_key }
+        if vals[slot].is_empty() {
+            remove_room_entry = true
+        }
+    }
+    if remove_room_entry {
+        let _ = reg.room_pack_keys.remove(room_id)
+    }
+    reg.mutation_rev += 1u64
+}
+
+/// Remove all MSC2545 emoji packs belonging to `room_id` (e.g. when leaving a room).
+pub fn EmoteRegistry.remove_all_room_packs(mut reg: EmoteRegistry, room_id: str) {
+    if room_id.is_empty() {
+        return
+    }
+    let removed_any = false
+    if reg.room_pack_keys.remove(room_id) is .Some(skeys) {
+        for i in 0u64..skeys.len() {
+            let key = room_pack_key(room_id, skeys[i])
+            if reg.room_packs.remove(key).is_some() {
+                removed_any = true
+            }
+        }
+    }
+    let prefix = "${room_id}|"
+    let stale_keys: Vec<str> = []
+    let rkeys = reg.room_packs.keys_view()
+    for i in 0u64..rkeys.len() {
+        if rkeys[i].starts_with(prefix) {
+            stale_keys.push(rkeys[i].clone())
+        }
+    }
+    for i in 0u64..stale_keys.len() {
+        if reg.room_packs.remove(stale_keys[i]).is_some() {
+            removed_any = true
+        }
+    }
+    if removed_any {
+        reg.mutation_rev += 1u64
+    }
+}
+
+/// Apply an `im.ponies.room_emotes` state event content JSON for `(room_id, state_key)`.
+/// Empty content (`{}` with no images and no pack metadata) deletes the pack from the registry.
+pub fn EmoteRegistry.apply_room_pack_json(
+    mut reg: EmoteRegistry,
+    room_id: str,
+    state_key: str,
+    raw_content: str,
+) {
+    if raw_content.trim().is_empty() {
+        reg.remove_room_pack(room_id, state_key)
+        return
+    }
+    let parsed = try matrix.types.parse_emote_pack_json(state_key, room_id, false, raw_content)
+    if parsed is .Ok(pack) {
+        if pack.emotes.is_empty() && !raw_pack_has_metadata(raw_content) {
+            reg.remove_room_pack(room_id, state_key)
+        } else {
+            reg.upsert_room_pack(room_id, move pack)
+        }
+    }
+}
+
+/// Apply an `im.ponies.user_emotes` account data JSON.
+/// Empty content (`{}`) clears the personal user pack.
+pub fn EmoteRegistry.apply_user_pack_json(mut reg: EmoteRegistry, raw_content: str) {
+    if raw_content.trim().is_empty() {
+        if reg.user_pack.is_some() {
+            reg.user_pack = .None
+            reg.mutation_rev += 1u64
+        }
+        return
+    }
+    let parsed = try matrix.types.parse_emote_pack_json("user", "", true, raw_content)
+    if parsed is .Ok(pack) {
+        if pack.emotes.is_empty() && !raw_pack_has_metadata(raw_content) {
+            if reg.user_pack.is_some() {
+                reg.user_pack = .None
+                reg.mutation_rev += 1u64
+            }
+        } else {
+            reg.set_user_pack(move pack)
+        }
+    }
+}
+
+/// Apply an `im.ponies.emote_rooms` account data JSON, preserving exact `(room_id, state_key)` pairs.
+pub fn EmoteRegistry.apply_emote_rooms_json(mut reg: EmoteRegistry, raw_content: str) {
+    if raw_content.trim().is_empty() {
+        if !reg.subscribed_packs.is_empty() || !reg.subscribed_rooms.is_empty() {
+            reg.subscribed_packs = []
+            reg.subscribed_rooms = []
+            reg.mutation_rev += 1u64
+        }
+        return
+    }
+    let parsed = try matrix.types.parse_emote_rooms_json(raw_content)
+    if parsed is .Ok(rooms) {
+        reg.set_subscribed_packs(move rooms)
+    }
+}
+
+/// Replace the ordered exact `(room_id, state_key)` subscriptions from `im.ponies.emote_rooms`.
+pub fn EmoteRegistry.set_subscribed_packs(mut reg: EmoteRegistry, move rooms: Vec<(str, Vec<str>)>) {
+    let exact: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..rooms.len() {
+        let rid = rooms[i].0
+        if rid.is_empty() {
+            continue
+        }
+        let state_keys = rooms[i].1
+        for j in 0u64..state_keys.len() {
+            let sk = state_keys[j]
+            let pk = room_pack_key(rid, sk)
+            if !seen.contains(pk) {
+                seen.insert(pk)
+                exact.push((rid.clone(), sk.clone()))
+            }
+        }
+    }
+    reg.subscribed_packs = move exact
+    reg.subscribed_rooms = []
+    reg.mutation_rev += 1u64
+}
+
+/// Replace the ordered list of room-wide subscribed emote room IDs, deduplicated.
+pub fn EmoteRegistry.set_subscribed_rooms(mut reg: EmoteRegistry, move rooms: Vec<str>) {
+    let deduped: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for rid in rooms {
+        if !rid.is_empty() && !seen.contains(rid) {
+            seen.insert(rid.clone())
+            deduped.push(rid.clone())
+        }
+    }
+    reg.subscribed_rooms = move deduped
+    reg.mutation_rev += 1u64
+}
+
+/// Record a shortcode as recently used, moving it to the front of `recent_shortcodes`.
+pub fn EmoteRegistry.record_recent(mut reg: EmoteRegistry, shortcode: str) {
+    let clean = matrix.types.normalize_shortcode(shortcode)
+    if clean.is_empty() {
+        return
+    }
+    let next: Vec<str> = []
+    next.push(clean.clone())
+    for existing in reg.recent_shortcodes {
+        if existing != clean && next.len() < 64u64 {
+            next.push(existing.clone())
+        }
+    }
+    reg.recent_shortcodes = move next
+    reg.mutation_rev += 1u64
+}
+
+/// Visit all packs visible in `active_room_id` without cloning, in strict priority order:
+/// active room packs -> personal user pack -> exact subscribed packs -> wildcard subscribed rooms.
+/// Stops early when `visit` returns `false`.
+pub fn EmoteRegistry.for_each_priority_pack(
+    reg: EmoteRegistry,
+    active_room_id: str,
+    visit: matrix.types.EmotePack -> bool,
+) {
+    visit_priority_packs(reg, active_room_id, visit)
+}
+
+/// Count all packs visible in `active_room_id` without cloning pack contents.
+pub fn EmoteRegistry.available_pack_count(reg: EmoteRegistry, active_room_id: str) -> u64 {
+    let count: u64 = 0u64
+    visit_priority_packs(reg, active_room_id) { _ =>
+        count += 1u64
+        true
+    }
+    count
+}
+
+/// Count enabled emotes matching `usage` across all visible packs without cloning `CustomEmote`s.
+pub fn EmoteRegistry.available_emote_count(
+    reg: EmoteRegistry,
+    active_room_id: str,
+    usage: matrix.types.EmoteUsage,
+) -> u64 {
+    if usage == .None {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    visit_priority_packs(reg, active_room_id) { pack =>
+        for i in 0u64..pack.emotes.len() {
+            if usage_matches(pack.emotes[i].usage, usage) {
+                count += 1u64
+            }
+        }
+        true
+    }
+    count
+}
+
+/// Return all packs visible in `active_room_id`, in strict priority order:
+/// active room packs -> personal user pack -> exact subscribed packs -> wildcard subscribed rooms.
+pub fn EmoteRegistry.available_packs(reg: EmoteRegistry, active_room_id: str) -> Vec<matrix.types.EmotePack> {
+    let out: Vec<matrix.types.EmotePack> = []
+    visit_priority_packs(reg, active_room_id) { pack =>
+        out.push(pack.clone())
+        true
+    }
+    out
+}
+
+/// Return deduplicated enabled emotes available in `active_room_id` matching `usage`.
+/// Priority: active room wins over personal user pack wins over subscribed packs.
+/// Disabled (`EmoteUsage.None`) emotes are never returned.
+pub fn EmoteRegistry.all_emotes_for_room(
+    reg: EmoteRegistry,
+    active_room_id: str,
+    usage: matrix.types.EmoteUsage,
+) -> Vec<matrix.types.CustomEmote> {
+    let out: Vec<matrix.types.CustomEmote> = []
+    if usage == .None {
+        return out
+    }
+    let seen_codes: Set<str> = Set.new()
+    visit_priority_packs(reg, active_room_id) { pack =>
+        collect_matching_emotes(pack, usage, mut seen_codes, mut out)
+        true
+    }
+    out
+}
+
+/// Find the highest-priority enabled custom emote with `shortcode` (with or without `:colons:`)
+/// matching `usage` in `active_room_id` without cloning packs.
+pub fn EmoteRegistry.find_by_shortcode_with_usage(
+    reg: EmoteRegistry,
+    active_room_id: str,
+    shortcode: str,
+    usage: matrix.types.EmoteUsage,
+) -> Option<matrix.types.CustomEmote> {
+    let clean = matrix.types.normalize_shortcode(shortcode)
+    if clean.is_empty() {
+        return .None
+    }
+    let found: Option<matrix.types.CustomEmote> = .None
+    visit_priority_packs(reg, active_room_id) { pack =>
+        if scan_pack_by_shortcode(pack, clean, usage) is .Some(hit) {
+            found = .Some(move hit)
+            false
+        } else {
+            true
+        }
+    }
+    found
+}
+
+/// Find the highest-priority enabled custom emote with `shortcode` (with or without `:colons:`)
+/// in `active_room_id` without cloning packs. Skips `EmoteUsage.None` emotes.
+pub fn EmoteRegistry.find_by_shortcode(
+    reg: EmoteRegistry,
+    active_room_id: str,
+    shortcode: str,
+) -> Option<matrix.types.CustomEmote> {
+    reg.find_by_shortcode_with_usage(active_room_id, shortcode, .Both)
+}
+
+/// Find the highest-priority enabled custom emote with `mxc_url` in `active_room_id`
+/// without deep-cloning every pack. Skips `EmoteUsage.None` emotes.
+pub fn EmoteRegistry.find_by_mxc(
+    reg: EmoteRegistry,
+    active_room_id: str,
+    mxc_url: str,
+) -> Option<matrix.types.CustomEmote> {
+    if mxc_url.is_empty() {
+        return .None
+    }
+    let found: Option<matrix.types.CustomEmote> = .None
+    visit_priority_packs(reg, active_room_id) { pack =>
+        if scan_pack_by_mxc(pack, mxc_url) is .Some(hit) {
+            found = .Some(move hit)
+            false
+        } else {
+            true
+        }
+    }
+    found
+}
+
+priv struct ScoredEmote {
+    emote: matrix.types.CustomEmote
+    idx: u64
+    score: i64
+    sc_len: u64
+}
+
+priv fn score_beats(score: i64, sc_len: u64, idx: u64, other: ScoredEmote) -> bool {
+    if score != other.score { return score > other.score }
+    if sc_len != other.sc_len { return sc_len < other.sc_len }
+    idx < other.idx
+}
+
+/// Inserts a winning candidate into `top` (maintained sorted best-first, bounded to `limit` when > 0).
+priv fn push_scored_emote(
+    mut top: Vec<ScoredEmote>,
+    limit: u64,
+    em: matrix.types.CustomEmote,
+    pack: matrix.types.EmotePack,
+    idx: u64,
+    score: i64,
+    sc_len: u64,
+) {
+    if limit > 0u64 && top.len() >= limit {
+        let worst = top[top.len() - 1u64]
+        if !score_beats(score, sc_len, idx, worst) {
+            return
+        }
+    }
+    let item = ScoredEmote {
+        emote: hydrate_emote(em, pack)
+        idx: idx
+        score: score
+        sc_len: sc_len
+    }
+    if limit == 0u64 {
+        top.push(move item)
+        return
+    }
+    let pos = top.len()
+    while pos > 0u64 && score_beats(score, sc_len, idx, top[pos - 1u64]) {
+        pos -= 1u64
+    }
+    if pos < limit {
+        if top.len() < limit {
+            top.push(move item)
+            let k = top.len() - 1u64
+            while k > pos {
+                let prev = std.mem.replace(mut top[k - 1u64], top[k].clone())
+                let _ = std.mem.replace(mut top[k], move prev)
+                k -= 1u64
+            }
+        } else {
+            let k = limit - 1u64
+            while k > pos {
+                let prev = top[k - 1u64].clone()
+                let _ = std.mem.replace(mut top[k], move prev)
+                k -= 1u64
+            }
+            let _ = std.mem.replace(mut top[pos], move item)
+        }
+    }
+}
+
+/// Fuzzy-search available enabled custom emojis/stickers using `pkg/fuzzy` scoring
+/// combined with exact-match, prefix, and recency boosts.
+/// Traverses packs in place without cloning non-winning emotes.
+pub fn EmoteRegistry.search(
+    reg: EmoteRegistry,
+    active_room_id: str,
+    query: str,
+    usage: matrix.types.EmoteUsage,
+    limit: u64,
+) -> Vec<matrix.types.CustomEmote> {
+    let out: Vec<matrix.types.CustomEmote> = []
+    if usage == .None {
+        return out
+    }
+    let recent_boost: Map<str, i64> = Map.new()
+    for i in 0u64..reg.recent_shortcodes.len() {
+        let boost = 300i64 - (i.to_i64() * 5i64)
+        if boost > 0i64 {
+            recent_boost.insert(reg.recent_shortcodes[i].clone(), boost)
+        }
+    }
+
+    let q_clean = matrix.types.normalize_shortcode(query.trim())
+    let seen_codes: Set<str> = Set.new()
+    let top: Vec<ScoredEmote> = []
+    let ordinal: u64 = 0u64
+
+    if q_clean.is_empty() {
+        visit_priority_packs(reg, active_room_id) { pack =>
+            for i in 0u64..pack.emotes.len() {
+                let em = pack.emotes[i]
+                if !usage_matches(em.usage, usage) { continue }
+                if seen_codes.contains(em.shortcode) { continue }
+                seen_codes.insert(em.shortcode.clone())
+                let idx = ordinal
+                ordinal += 1u64
+                let rb = recent_boost.lookup_str(em.shortcode) ?? 0i64
+                push_scored_emote(mut top, limit, em, pack, idx, rb, 0u64)
+            }
+            true
+        }
+    } else {
+        let matcher = fuzzy.Matcher.new(.Insensitive)
+        let q_bytes = std.bytes.of_str(q_clean)
+        let q_lower = std.text.ascii_lower_str(q_clean)
+
+        visit_priority_packs(reg, active_room_id) { pack =>
+            for i in 0u64..pack.emotes.len() {
+                let em = pack.emotes[i]
+                if !usage_matches(em.usage, usage) { continue }
+                if seen_codes.contains(em.shortcode) { continue }
+                seen_codes.insert(em.shortcode.clone())
+                let idx = ordinal
+                ordinal += 1u64
+
+                let sc_bytes = std.bytes.of_str(em.shortcode)
+                let sc_score = matcher.score_only(q_bytes.view_of(), sc_bytes.view_of())
+
+                let body_score: Option<i64> = if !em.body.is_empty() {
+                    let body_bytes = std.bytes.of_str(em.body)
+                    matcher.score_only(q_bytes.view_of(), body_bytes.view_of())
+                } else {
+                    .None
+                }
+
+                let base_opt: Option<i64> = match (sc_score, body_score) {
+                    (.Some(a), .Some(b)) => {
+                        let adj_b = b - 40i64
+                        .Some(if a >= adj_b { a } else { adj_b })
+                    }
+                    (.Some(a), .None) => .Some(a)
+                    (.None, .Some(b)) => .Some(b - 40i64)
+                    (.None, .None) => .None
+                }
+
+                if base_opt is .Some(base) {
+                    let total = base
+                    let sc_lower = std.text.ascii_lower_str(em.shortcode)
+                    if sc_lower == q_lower {
+                        total += 2000i64
+                    } else if sc_lower.starts_with(q_lower) {
+                        total += 500i64
+                    }
+                    let rb = recent_boost.lookup_str(em.shortcode) ?? 0i64
+                    total += rb
+                    push_scored_emote(mut top, limit, em, pack, idx, total, em.shortcode.len())
+                }
+            }
+            true
+        }
+    }
+
+    if limit == 0u64 {
+        top.sort_by { a, b =>
+            if a.score > b.score {
+                .Less
+            } else if a.score < b.score {
+                .Greater
+            } else if a.sc_len < b.sc_len {
+                .Less
+            } else if a.sc_len > b.sc_len {
+                .Greater
+            } else if a.idx < b.idx {
+                .Less
+            } else if a.idx > b.idx {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+
+    for item in move top {
+        out.push(move item.emote)
+    }
+    out
+}
+
+/// Add or replace an emote in the user's personal emoji pack ("Steal / Add to my emoji pack").
+/// Creates a default personal pack if none exists yet, and returns the updated pack.
+pub fn EmoteRegistry.add_emote_to_user_pack(
+    mut reg: EmoteRegistry,
+    move emote: matrix.types.CustomEmote,
+) -> matrix.types.EmotePack {
+    let pack = match move reg.user_pack {
+        .Some(p) => move p
+        .None => matrix.types.EmotePack {
+            id: "user"
+            display_name: "My Emoji Pack"
+            is_user_pack: true
+            room_id: ""
+            emotes: []
+        }
+    }
+
+    let item = move emote
+    item.shortcode = matrix.types.normalize_shortcode(item.shortcode)
+    item.pack_id = pack.id.clone()
+    item.pack_name = pack.display_name.clone()
+    item.source_room_id = ""
+
+    if !item.shortcode.is_empty() {
+        let replaced: Option<u64> = .None
+        for i in 0u64..pack.emotes.len() {
+            if matrix.types.normalize_shortcode(pack.emotes[i].shortcode) == item.shortcode {
+                replaced = .Some(i)
+                break
+            }
+        }
+        if replaced is .Some(idx) {
+            let _ = std.mem.replace(mut pack.emotes[idx], move item)
+        } else {
+            pack.emotes.push(move item)
+        }
+    }
+
+    let snapshot = pack.clone()
+    reg.user_pack = .Some(move pack)
+    reg.mutation_rev += 1u64
+    snapshot
+}
+
+// --- Private helpers ---
+
+/// Shared priority-ordered pack traversal:
+/// active room packs -> personal user pack -> exact subscribed packs -> wildcard subscribed rooms.
+/// Deduplicates room packs by exact `(room_id, state_key)` and stops early when `visit` returns `false`.
+priv fn visit_priority_packs(
+    reg: EmoteRegistry,
+    active_room_id: str,
+    visit: matrix.types.EmotePack -> bool,
+) {
+    let seen_keys: Set<str> = Set.new()
+
+    if !active_room_id.is_empty() {
+        if reg.room_pack_keys.get_view_str(active_room_id) is .Some(skeys) {
+            for i in 0u64..skeys.len() {
+                let key = room_pack_key(active_room_id, skeys[i])
+                if !seen_keys.contains(key) {
+                    if reg.room_packs.get_view_str(key) is .Some(p) {
+                        seen_keys.insert(key)
+                        if !visit(p) {
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if reg.user_pack is .Some(up) {
+        if !visit(up) {
+            return
+        }
+    }
+
+    for i in 0u64..reg.subscribed_packs.len() {
+        let rid = reg.subscribed_packs[i].0
+        let sk = reg.subscribed_packs[i].1
+        let key = room_pack_key(rid, sk)
+        if !seen_keys.contains(key) {
+            if reg.room_packs.get_view_str(key) is .Some(p) {
+                seen_keys.insert(key)
+                if !visit(p) {
+                    return
+                }
+            }
+        }
+    }
+
+    for rid in reg.subscribed_rooms {
+        if reg.room_pack_keys.get_view_str(rid) is .Some(skeys) {
+            for i in 0u64..skeys.len() {
+                let key = room_pack_key(rid, skeys[i])
+                if !seen_keys.contains(key) {
+                    if reg.room_packs.get_view_str(key) is .Some(p) {
+                        seen_keys.insert(key)
+                        if !visit(p) {
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn raw_pack_has_metadata(raw_content: str) -> bool {
+    let bytes = std.bytes.of_str(raw_content)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let pack_opt = (try root.opt_field("pack")).ok() ?? .None
+    if pack_opt is .Some(pc) {
+        if (try pc.kind()) is .Ok(.Object) {
+            let dn = (try pc.str_or("display_name", "")).ok() ?? ""
+            let av = (try pc.str_or("avatar_url", "")).ok() ?? ""
+            let att = (try pc.str_or("attribution", "")).ok() ?? ""
+            if !dn.is_empty() || !av.is_empty() || !att.is_empty() {
+                return true
+            }
+            let usage_opt = (try pc.opt_field("usage")).ok() ?? .None
+            if usage_opt is .Some(uc) {
+                if (try uc.kind()) is .Ok(.Array) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn usage_matches(emote_usage: matrix.types.EmoteUsage, filter: matrix.types.EmoteUsage) -> bool {
+    if emote_usage == .None || filter == .None {
+        return false
+    }
+    match filter {
+        .None => false
+        .Both => true
+        .Emoticon => emote_usage == .Emoticon || emote_usage == .Both
+        .Sticker => emote_usage == .Sticker || emote_usage == .Both
+    }
+}
+
+priv fn hydrate_emote(em: matrix.types.CustomEmote, pack: matrix.types.EmotePack) -> matrix.types.CustomEmote {
+    let out = em.clone()
+    if out.pack_id.is_empty() && !pack.id.is_empty() {
+        out.pack_id = pack.id.clone()
+    }
+    if out.pack_name.is_empty() {
+        out.pack_name = pack.display_name.clone()
+    }
+    if out.source_room_id.is_empty() && !pack.room_id.is_empty() {
+        out.source_room_id = pack.room_id.clone()
+    }
+    out
+}
+
+priv fn collect_matching_emotes(
+    pack: matrix.types.EmotePack,
+    usage: matrix.types.EmoteUsage,
+    mut seen_codes: Set<str>,
+    mut out: Vec<matrix.types.CustomEmote>,
+) {
+    for i in 0u64..pack.emotes.len() {
+        let em = pack.emotes[i]
+        if !usage_matches(em.usage, usage) {
+            continue
+        }
+        if !seen_codes.contains(em.shortcode) {
+            seen_codes.insert(em.shortcode.clone())
+            out.push(hydrate_emote(em, pack))
+        }
+    }
+}
+
+priv fn scan_pack_by_shortcode(
+    pack: matrix.types.EmotePack,
+    target: str,
+    usage: matrix.types.EmoteUsage,
+) -> Option<matrix.types.CustomEmote> {
+    for i in 0u64..pack.emotes.len() {
+        let em = pack.emotes[i]
+        if !usage_matches(em.usage, usage) {
+            continue
+        }
+        if em.shortcode == target || matrix.types.normalize_shortcode(em.shortcode) == target {
+            return .Some(hydrate_emote(em, pack))
+        }
+    }
+    .None
+}
+
+priv fn scan_pack_by_mxc(
+    pack: matrix.types.EmotePack,
+    mxc_url: str,
+) -> Option<matrix.types.CustomEmote> {
+    for i in 0u64..pack.emotes.len() {
+        let em = pack.emotes[i]
+        if em.usage == .None {
+            continue
+        }
+        if em.url == mxc_url {
+            return .Some(hydrate_emote(em, pack))
+        }
+    }
+    .None
+}

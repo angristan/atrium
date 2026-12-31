@@ -1,0 +1,3984 @@
+namespace matrix.store
+
+/// Sidebar groups organized for a Matrix desktop/TUI client.
+pub struct SidebarSections {
+    pub spaces: Vec<matrix.types.RoomSummary> = []
+    pub invites: Vec<matrix.types.RoomSummary> = []
+    pub favourites: Vec<matrix.types.RoomSummary> = []
+    pub directs: Vec<matrix.types.RoomSummary> = []
+    pub rooms: Vec<matrix.types.RoomSummary> = []
+    pub low_priority: Vec<matrix.types.RoomSummary> = []
+    pub total_unread: u64 = 0u64
+    pub total_highlights: u64 = 0u64
+}
+
+/// Stored read receipt entry with MSC3771 thread scope and timestamp for monotonic updates.
+@derive(Eq, Show)
+pub struct ReceiptEntry {
+    pub event_id: str
+    pub user_id: str
+    pub receipt_type: str = "m.read"
+    pub thread_id: str = ""
+    pub ts: i64 = 0i64
+}
+
+/// A single local full-text search hit across decrypted room timelines (including thread replies).
+@derive(Eq, Show)
+pub struct LocalSearchHit {
+    pub room_id: str
+    pub room_name: str
+    pub event_id: str
+    pub sender: str
+    pub sender_name: str
+    pub body: str
+    pub origin_server_ts: i64 = 0i64
+    pub thread_root_id: str = ""
+}
+
+/// Cross-room active thread summary for Slack-style "All Threads" catch-up views.
+@derive(Eq, Show)
+pub struct ActiveThreadEntry {
+    pub room_id: str
+    pub room_name: str
+    pub root_event_id: str
+    pub root_sender: str
+    pub root_sender_name: str
+    pub root_sender_avatar: str = ""
+    pub root_body: str = ""
+    pub root_ts: i64 = 0i64
+    pub reply_count: u64 = 0u64
+    pub latest_sender: str = ""
+    pub latest_body: str = ""
+    pub latest_ts: i64 = 0i64
+    pub participated: bool = false
+    pub unread: bool = false
+    pub participant_ids: Vec<str> = []
+}
+
+/// Cached per-room `m.room.power_levels` snapshot (`users_default` and per-user overrides).
+@derive(Eq, Show)
+pub struct RoomPowerLevels {
+    pub users_default: i64 = 0i64
+    pub users: Map<str, i64> = Map.new()
+}
+
+/// In-memory Matrix client state store with incremental `/sync` reduction,
+/// timeline aggregation, Space tree organization, and incremental SQLite WAL persistence.
+pub struct MatrixStore {
+    pub me_user_id: str = ""
+    pub next_batch: str = ""
+    pub rooms: Map<str, matrix.types.RoomSummary> = Map.new()
+    pub timelines: Map<str, Vec<matrix.types.TimelineEvent>> = Map.new()
+    pub members: Map<str, Map<str, matrix.types.RoomMember>> = Map.new()
+    /// Per-room cached `m.room.power_levels` applied to both existing and late-arriving members.
+    pub power_levels: Map<str, RoomPowerLevels> = Map.new()
+    /// Rooms whose back-pagination reached the beginning of history (`page.end == ""`).
+    pub reached_room_start: Set<str> = Set.new()
+    pub direct_room_ids: Set<str> = Set.new()
+    pub ignored_users: Set<str> = Set.new()
+    pub account_data: Map<str, str> = Map.new()
+    pub emotes: EmoteRegistry = EmoteRegistry.new()
+    pub presence: Map<str, matrix.types.PresenceEvent> = Map.new()
+    /// Per-room receipts keyed by `receipt_key(user_id, thread_id, receipt_type)`.
+    pub receipts: Map<str, Map<str, ReceiptEntry>> = Map.new()
+    priv event_indices: Map<str, Map<str, u64>> = Map.new()
+    priv txn_indices: Map<str, Map<str, u64>> = Map.new()
+    priv dirty_rooms: Set<str> = Set.new()
+    priv dirty_timeline_replaced: Set<str> = Set.new()
+    priv dirty_events: Map<str, Set<str>> = Map.new()
+    priv removed_rooms: Set<str> = Set.new()
+    priv dirty_account_data: bool = false
+    priv dirty_ignored: bool = false
+    priv dirty_presence: bool = false
+    priv persisted_emotes_rev: u64 = 0u64
+    priv has_persisted: bool = false
+}
+
+/// Marks `room_id` dirty so the next `save_incremental_to_sqlite` persists its updated summary.
+pub fn MatrixStore.mark_room_dirty_for_save(mut s: MatrixStore, room_id: str) {
+    mark_room_dirty(mut s, room_id)
+}
+
+/// Construct an empty `MatrixStore` for `me_user_id`.
+pub fn MatrixStore.new(me_user_id: str) -> MatrixStore {
+    MatrixStore {
+        me_user_id: me_user_id.clone()
+    }
+}
+
+/// Return true if `user_id` is present in the user's `m.ignored_user_list` account data.
+pub fn MatrixStore.is_user_ignored(s: MatrixStore, user_id: str) -> bool {
+    s.ignored_users.contains(user_id)
+}
+
+/// Replace the ignored user set, mark `ignored_users` dirty for SQLite persistence,
+/// and refresh room previews and typing filters.
+pub fn MatrixStore.set_ignored_users(mut s: MatrixStore, move users: Set<str>) {
+    s.ignored_users = move users
+    s.dirty_ignored = true
+    let rids: Vec<str> = []
+    let keys = s.rooms.keys_view()
+    for i in 0u64..keys.len() {
+        rids.push(keys[i].clone())
+    }
+    for rid in rids {
+        if s.rooms.index_of_str_opt(rid) is .Some(slot) {
+            let raw_t = s.rooms.values_view()[slot].typing_users.clone()
+            if !raw_t.is_empty() {
+                let filtered = filter_typing_users(s.me_user_id, s.ignored_users, raw_t.view_of())
+                let vals = s.rooms.values_view_mut()
+                vals[slot].typing_users = move filtered
+            }
+        }
+        recompute_last_message(mut s, rid)
+        mark_room_dirty(mut s, rid)
+    }
+}
+
+/// O(1) lookup of an event's index within `s.timelines[room_id]`.
+pub fn MatrixStore.find_event_index(s: MatrixStore, room_id: str, event_id: str) -> Option<u64> {
+    if event_id.is_empty() {
+        return .None
+    }
+    if s.event_indices.get_view_str(room_id) is .Some(imap) {
+        return imap.lookup_str(event_id)
+    }
+    .None
+}
+
+/// Look up a user's stored receipt for `(room_id, user_id, thread_id, receipt_type)`.
+pub fn MatrixStore.receipt_for_type(
+    s: MatrixStore,
+    room_id: str,
+    user_id: str,
+    thread_id: str,
+    receipt_type: str,
+) -> Option<ReceiptEntry> {
+    let key = receipt_key(user_id, thread_id, receipt_type)
+    if s.receipts.get_view_str(room_id) is .Some(rmap) {
+        if rmap.get_view_str(key) is .Some(entry) {
+            return .Some(entry.to_owned())
+        }
+    }
+    .None
+}
+
+/// Look up a user's stored receipt for `(room_id, user_id, thread_id)`.
+/// Pass `thread_id = ""` (or `"main"`) for unthreaded receipts or `"$root_id"` for MSC3771 thread receipts.
+/// Returns the newer of `"m.read"` and `"m.read.private"` (preferring `"m.read"` on ties).
+pub fn MatrixStore.receipt_for(
+    s: MatrixStore,
+    room_id: str,
+    user_id: str,
+    thread_id: str,
+) -> Option<ReceiptEntry> {
+    let pub_rc = s.receipt_for_type(room_id, user_id, thread_id, "m.read")
+    let priv_rc = s.receipt_for_type(room_id, user_id, thread_id, "m.read.private")
+    match (pub_rc, priv_rc) {
+        (.Some(a), .Some(b)) => if b.ts > a.ts { .Some(move b) } else { .Some(move a) }
+        (.Some(a), .None) => .Some(move a)
+        (.None, .Some(b)) => .Some(move b)
+        (.None, .None) => .None
+    }
+}
+
+/// Calculate a room's display name per Matrix Client-Server Spec §11.1.3 without mutating `RoomSummary.name`:
+/// `m.room.name` -> `m.room.canonical_alias` -> `m.heroes` (resolved via member display names,
+/// formatting `"A and B"`, `"A, B, and N others"`) -> other joined/invited members -> `"Empty room"`.
+pub fn room_display_name(s: MatrixStore, room_id: str) -> str {
+    let room_opt = s.rooms.get_view_str(room_id)
+    let .Some(r) = room_opt else {
+        return "Empty room"
+    }
+
+    if !r.name.is_empty() {
+        return r.name.clone()
+    }
+    if !r.canonical_alias.is_empty() {
+        return r.canonical_alias.clone()
+    }
+
+    let summary_total = sat_add_u64(r.joined_member_count, r.invited_member_count)
+    let other_count = if summary_total > 0u64 {
+        if summary_total > 1u64 { summary_total - 1u64 } else { 0u64 }
+    } else {
+        count_other_active_members(s, room_id)
+    }
+
+    let hero_uids: Vec<str> = []
+    for uid in r.heroes {
+        if !uid.is_empty() && uid != s.me_user_id && !hero_uids.contains(uid) {
+            hero_uids.push(uid.clone())
+        }
+    }
+
+    if hero_uids.is_empty() {
+        hero_uids = collect_other_active_member_ids(s, room_id)
+    }
+
+    if hero_uids.is_empty() {
+        return "Empty room"
+    }
+
+    let names = resolve_disambiguated_names(s, room_id, hero_uids.view_of())
+    let remaining = if other_count > names.len() {
+        other_count - names.len()
+    } else {
+        0u64
+    }
+    format_hero_names(names.view_of(), remaining)
+}
+
+/// Calculate a room's effective avatar MXC URL without mutating `RoomSummary.avatar_url`:
+/// returns `m.room.avatar` if set, otherwise falls back to the peer member's avatar for DMs / 1:1 rooms.
+pub fn room_avatar_url(s: MatrixStore, room_id: str) -> str {
+    let room_opt = s.rooms.get_view_str(room_id)
+    let .Some(r) = room_opt else {
+        return ""
+    }
+
+    if !r.avatar_url.is_empty() {
+        return r.avatar_url.clone()
+    }
+    if r.kind == .Space {
+        return ""
+    }
+
+    let hero_uids: Vec<str> = []
+    for uid in r.heroes {
+        if !uid.is_empty() && uid != s.me_user_id && !hero_uids.contains(uid) {
+            hero_uids.push(uid.clone())
+        }
+    }
+    if hero_uids.len() == 1u64 {
+        return resolve_member_avatar(s, room_id, hero_uids[0u64])
+    }
+
+    if r.kind == .Direct || count_other_active_members(s, room_id) == 1u64 {
+        if !hero_uids.is_empty() {
+            return resolve_member_avatar(s, room_id, hero_uids[0u64])
+        }
+        let others = collect_other_active_member_ids(s, room_id)
+        if !others.is_empty() {
+            return resolve_member_avatar(s, room_id, others[0u64])
+        }
+    }
+
+    ""
+}
+
+/// Reduce an incremental `/_matrix/client/v3/sync` response into the store.
+pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncResponse) {
+    if !resp.next_batch.is_empty() {
+        s.next_batch = resp.next_batch.clone()
+    }
+
+    for ad in resp.account_data {
+        apply_global_account_data(mut s, ad.event_type, ad.content_json)
+    }
+
+    for pe in resp.presence_events {
+        s.presence.insert(pe.sender.clone(), pe.clone())
+        s.dirty_presence = true
+        propagate_presence(mut s, pe)
+    }
+
+    for jr in resp.joined_rooms {
+        ensure_room(mut s, jr.room_id, "join")
+        mark_room_dirty(mut s, jr.room_id)
+
+        // When timeline.limited == true, reset reached_room_start and truncate the stale cached
+        // server timeline (when non-empty) while preserving pending/failed local echoes.
+        if jr.timeline_limited {
+            let _ = s.reached_room_start.remove(jr.room_id)
+            if !jr.timeline_events.is_empty() {
+                clear_room_timeline_keep_local_echoes(mut s, jr.room_id)
+            }
+        }
+
+        if !jr.prev_batch.is_empty() {
+            if s.rooms.index_of_str_opt(jr.room_id) is .Some(slot) {
+                let vals = s.rooms.values_view_mut()
+                if jr.timeline_limited || (vals[slot].prev_batch.is_empty() && !s.reached_room_start.contains(jr.room_id)) {
+                    vals[slot].prev_batch = jr.prev_batch.clone()
+                }
+            }
+        }
+
+        // Apply room summary hero/member counts from sync summary.
+        if s.rooms.index_of_str_opt(jr.room_id) is .Some(slot) {
+            let vals = s.rooms.values_view_mut()
+            if !jr.heroes.is_empty() {
+                vals[slot].heroes = jr.heroes.clone()
+            }
+            if jr.joined_member_count is .Some(jc) {
+                vals[slot].joined_member_count = jc
+            }
+            if jr.invited_member_count is .Some(ic) {
+                vals[slot].invited_member_count = ic
+            }
+        }
+
+        // Two passes so `m.room.power_levels` always applies after `m.room.member`.
+        for ev in jr.state_events {
+            if ev.event_type != "m.room.power_levels" {
+                apply_state_event(mut s, jr.room_id, ev)
+            }
+        }
+        for ev in jr.state_events {
+            if ev.event_type == "m.room.power_levels" {
+                apply_state_event(mut s, jr.room_id, ev)
+            }
+        }
+
+        for ev in jr.timeline_events {
+            if ev.state_key.is_some() {
+                apply_state_event(mut s, jr.room_id, ev)
+            }
+            merge_timeline_event(mut s, jr.room_id, ev)
+        }
+
+        for ad in jr.account_data {
+            apply_room_account_data(mut s, jr.room_id, ad.event_type, ad.content_json)
+        }
+
+        if s.rooms.index_of_str_opt(jr.room_id) is .Some(slot) {
+            // Filter out self (`me_user_id`), ignored users, blanks, and duplicates at the
+            // store boundary so no caller can ever display the current user's own typing indicator.
+            let filtered_typing = if jr.has_typing {
+                filter_typing_users(s.me_user_id, s.ignored_users, jr.typing_users.view_of())
+            } else {
+                []
+            }
+            let vals = s.rooms.values_view_mut()
+            vals[slot].membership = "join"
+            // Only overwrite typing/unread counts when explicitly present in this sync slice.
+            if jr.has_typing {
+                vals[slot].typing_users = move filtered_typing
+            }
+            if jr.has_unread_counts {
+                vals[slot].unread_count = jr.unread_count
+                vals[slot].highlight_count = jr.highlight_count
+            }
+        }
+
+        for rc in jr.receipts {
+            if rc.receipt_type == "m.read" || rc.receipt_type == "m.read.private" || rc.receipt_type.is_empty() {
+                record_receipt(mut s, jr.room_id, rc)
+            }
+        }
+
+        finalize_room_summary(mut s, jr.room_id)
+    }
+
+    for ir in resp.invited_rooms {
+        ensure_room(mut s, ir.room_id, "invite")
+        mark_room_dirty(mut s, ir.room_id)
+        for ev in ir.stripped_state {
+            if ev.event_type != "m.room.power_levels" {
+                apply_state_event(mut s, ir.room_id, ev)
+            }
+        }
+        for ev in ir.stripped_state {
+            if ev.event_type == "m.room.power_levels" {
+                apply_state_event(mut s, ir.room_id, ev)
+            }
+        }
+        finalize_room_summary(mut s, ir.room_id)
+    }
+
+    for rid in resp.knocked_room_ids {
+        ensure_room(mut s, rid, "knock")
+        mark_room_dirty(mut s, rid)
+    }
+
+    for rid in resp.left_room_ids {
+        let _ = s.rooms.remove(rid)
+        let _ = s.timelines.remove(rid)
+        let _ = s.members.remove(rid)
+        let _ = s.receipts.remove(rid)
+        let _ = s.power_levels.remove(rid)
+        let _ = s.reached_room_start.remove(rid)
+        let _ = s.event_indices.remove(rid)
+        let _ = s.txn_indices.remove(rid)
+        let _ = s.dirty_rooms.remove(rid)
+        let _ = s.dirty_timeline_replaced.remove(rid)
+        let _ = s.dirty_events.remove(rid)
+        s.emotes.remove_all_room_packs(rid)
+        s.removed_rooms.insert(rid.clone())
+    }
+}
+
+/// Filters raw `m.typing` user IDs at the store boundary, removing the current user
+/// (`me_user_id`), ignored users, empty strings, and duplicates.
+priv fn filter_typing_users(me_user_id: str, ignored: Set<str>, raw: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in raw {
+        if u.is_empty() || u == me_user_id || ignored.contains(u) { continue }
+        let dup = for existing in out {
+            if existing == u { break true }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(u.clone())
+        }
+    }
+    out
+}
+
+/// Apply `m.room.member` state events fetched via `GET /rooms/{roomId}/members` into `room_id`.
+pub fn MatrixStore.apply_member_events(
+    mut s: MatrixStore,
+    room_id: str,
+    events: [matrix.types.TimelineEvent],
+) {
+    let applied = false
+    for ev in events {
+        if ev.event_type == "m.room.member" {
+            apply_state_event(mut s, room_id, ev)
+            applied = true
+        }
+    }
+    if applied {
+        mark_room_dirty(mut s, room_id)
+    }
+}
+
+/// Append a pending local-echo event to a room's timeline for optimistic UI rendering.
+pub fn MatrixStore.add_local_echo(mut s: MatrixStore, move ev: matrix.types.TimelineEvent) {
+    let item = move ev
+    item.is_local_echo = true
+    item.send_failed = false
+    let room_id = item.room_id.clone()
+    let ev_id = item.event_id.clone()
+    let txn_id = item.txn_id.clone()
+
+    let is_last_msg = is_last_message_candidate(item) && !s.ignored_users.contains(item.sender)
+    let ts = item.origin_server_ts
+    let sender = item.sender.clone()
+    let body = last_message_preview_body(item)
+
+    let inserted_idx = 0u64
+    if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.timelines.values_view_mut()
+        inserted_idx = vals[slot].len()
+        vals[slot].push(move item)
+    } else {
+        let list: Vec<matrix.types.TimelineEvent> = []
+        list.push(move item)
+        s.timelines.insert(room_id.clone(), move list)
+    }
+
+    index_event_id(mut s, room_id, ev_id, inserted_idx)
+    index_txn_id(mut s, room_id, txn_id, inserted_idx)
+    mark_room_dirty(mut s, room_id)
+    mark_event_dirty(mut s, room_id, ev_id)
+
+    if is_last_msg {
+        update_last_message(mut s, room_id, sender, body, ts)
+    }
+}
+
+/// Mark a pending local-echo event (matched by `room_id` and `txn_id`) as failed to send.
+pub fn MatrixStore.mark_local_echo_failed(mut s: MatrixStore, room_id: str, txn_id: str) {
+    if txn_id.is_empty() {
+        return
+    }
+    let idx_opt: Option<u64> = if s.txn_indices.get_view_str(room_id) is .Some(tmap) {
+        tmap.lookup_str(txn_id)
+    } else {
+        .None
+    }
+
+    let failed_eid = ""
+    if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.timelines.values_view_mut()
+        if idx_opt is .Some(idx) {
+            if idx < vals[slot].len() && vals[slot][idx].txn_id == txn_id && vals[slot][idx].is_local_echo {
+                vals[slot][idx].send_failed = true
+                failed_eid = vals[slot][idx].event_id.clone()
+            }
+        }
+        if failed_eid.is_empty() {
+            for i in 0u64..vals[slot].len() {
+                if vals[slot][i].txn_id == txn_id && vals[slot][i].is_local_echo {
+                    vals[slot][i].send_failed = true
+                    failed_eid = vals[slot][i].event_id.clone()
+                }
+            }
+        }
+    }
+    if !failed_eid.is_empty() {
+        mark_room_dirty(mut s, room_id)
+        mark_event_dirty(mut s, room_id, failed_eid)
+    }
+}
+
+/// Confirm a pending local-echo event once the homeserver returns its canonical `real_event_id`.
+/// Replaces the synthetic `event_id`, clears `is_local_echo` and `send_failed`, updates indices,
+/// and marks the room/event dirty for SQLite persistence. Returns `true` if the local echo was found.
+pub fn MatrixStore.confirm_local_echo(
+    mut s: MatrixStore,
+    room_id: str,
+    txn_id: str,
+    real_event_id: str,
+) -> bool {
+    if txn_id.is_empty() || real_event_id.is_empty() {
+        return false
+    }
+
+    let echo_idx: Option<u64> = .None
+    if s.txn_indices.get_view_str(room_id) is .Some(tmap) {
+        if tmap.lookup_str(txn_id) is .Some(idx) {
+            if s.timelines.get_view_str(room_id) is .Some(list) {
+                if idx < list.len() && list[idx].txn_id == txn_id && list[idx].is_local_echo {
+                    echo_idx = .Some(idx)
+                }
+            }
+        }
+    }
+    if echo_idx.is_none() {
+        if s.timelines.get_view_str(room_id) is .Some(list) {
+            for i in 0u64..list.len() {
+                if list[i].txn_id == txn_id && list[i].is_local_echo {
+                    echo_idx = .Some(i)
+                    break
+                }
+            }
+        }
+    }
+
+    let .Some(idx) = echo_idx else {
+        return false
+    }
+
+    // If /sync already inserted the server event separately without matching txn_id,
+    // drop the redundant local echo so the timeline never contains duplicate event_ids.
+    if s.find_event_index(room_id, real_event_id) is .Some(existing_idx) {
+        if existing_idx != idx {
+            if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
+                let vals = s.timelines.values_view_mut()
+                if idx < vals[slot].len() {
+                    match (try vals[slot].remove(idx)) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+            }
+            rebuild_room_event_index(mut s, room_id)
+            mark_room_dirty(mut s, room_id)
+            let _ = s.dirty_timeline_replaced.insert(room_id.clone())
+            return true
+        }
+    }
+
+    let old_eid = ""
+    if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.timelines.values_view_mut()
+        if idx < vals[slot].len() {
+            old_eid = vals[slot][idx].event_id.clone()
+            vals[slot][idx].event_id = real_event_id.clone()
+            vals[slot][idx].is_local_echo = false
+            vals[slot][idx].send_failed = false
+        }
+        // Rewrite any pending local echoes that referenced the temporary local event_id.
+        if !old_eid.is_empty() && old_eid != real_event_id {
+            for j in 0u64..vals[slot].len() {
+                if vals[slot][j].is_local_echo {
+                    if vals[slot][j].redacts == old_eid {
+                        vals[slot][j].redacts = real_event_id.clone()
+                    }
+                    if vals[slot][j].relation.event_id == old_eid {
+                        vals[slot][j].relation.event_id = real_event_id.clone()
+                    }
+                    if vals[slot][j].relation.reply_to_event_id == old_eid {
+                        vals[slot][j].relation.reply_to_event_id = real_event_id.clone()
+                    }
+                }
+            }
+        }
+    }
+
+    if !old_eid.is_empty() && old_eid != real_event_id {
+        unindex_event_id(mut s, room_id, old_eid)
+        let _ = s.dirty_timeline_replaced.insert(room_id.clone())
+    }
+    unindex_txn_id(mut s, room_id, txn_id)
+    index_event_id(mut s, room_id, real_event_id, idx)
+    mark_room_dirty(mut s, room_id)
+    mark_event_dirty(mut s, room_id, real_event_id)
+    true
+}
+
+/// Remove a pending or failed local-echo event by `(room_id, txn_id)` (e.g. rolling back a failed reaction/redaction).
+/// Returns `true` if a matching local echo was removed.
+pub fn MatrixStore.remove_local_echo(mut s: MatrixStore, room_id: str, txn_id: str) -> bool {
+    if room_id.is_empty() || txn_id.is_empty() {
+        return false
+    }
+    let echo_idx: Option<u64> = .None
+    if s.txn_indices.get_view_str(room_id) is .Some(tmap) {
+        if tmap.lookup_str(txn_id) is .Some(idx) {
+            if s.timelines.get_view_str(room_id) is .Some(list) {
+                if idx < list.len() && list[idx].txn_id == txn_id && list[idx].is_local_echo {
+                    echo_idx = .Some(idx)
+                }
+            }
+        }
+    }
+    if echo_idx.is_none() {
+        if s.timelines.get_view_str(room_id) is .Some(list) {
+            for i in 0u64..list.len() {
+                if list[i].txn_id == txn_id && list[i].is_local_echo {
+                    echo_idx = .Some(i)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(idx) = echo_idx else {
+        return false
+    }
+    if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.timelines.values_view_mut()
+        if idx < vals[slot].len() {
+            match (try vals[slot].remove(idx)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    rebuild_room_event_index(mut s, room_id)
+    recompute_last_message(mut s, room_id)
+    mark_room_dirty(mut s, room_id)
+    s.dirty_timeline_replaced.insert(room_id.clone())
+    true
+}
+
+/// Prepend an older `/messages` (`dir=b`) history page to a room's timeline, deduplicating by `event_id`.
+/// Always reverses `page.chunk` (Matrix `dir=b` is reverse-chronological), backfills lazy-loaded
+/// `page.state` member profiles without clobbering current state, and marks `reached_room_start`
+/// when `page.end` is empty (start of room reached).
+pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: matrix.types.MessagesPage) {
+    // Backfill lazy-loaded member profiles (and empty-only name/avatar) from `page.state`
+    // without ever clobbering newer current room state.
+    for ev in page.state {
+        apply_history_state_event(mut s, room_id, ev)
+    }
+
+    let existing_ids: Set<str> = Set.new()
+    if s.event_indices.get_view_str(room_id) is .Some(imap) {
+        let keys = imap.keys_view()
+        for i in 0u64..keys.len() {
+            existing_ids.insert(keys[i].clone())
+        }
+    } else if s.timelines.get_view_str(room_id) is .Some(cur) {
+        for ev in cur {
+            if !ev.event_id.is_empty() {
+                existing_ids.insert(ev.event_id.clone())
+            }
+        }
+    }
+
+    // Matrix `dir=b` chunks are always reverse-chronological (newest first); always reverse them.
+    let prefix: Vec<matrix.types.TimelineEvent> = []
+    let n = page.chunk.len()
+    for i in 0u64..n {
+        let idx = n - 1u64 - i
+        let ev = page.chunk[idx]
+        if !ev.event_id.is_empty() && existing_ids.contains(ev.event_id) {
+            continue
+        }
+        if !ev.event_id.is_empty() {
+            existing_ids.insert(ev.event_id.clone())
+        }
+        let cloned = ev.clone()
+        cloned.room_id = room_id.clone()
+        prefix.push(move cloned)
+    }
+
+    if s.timelines.contains_str(room_id) {
+        let existing = s.timelines.take_or(room_id, [])
+        prefix.append_move(move existing)
+        s.timelines.insert(room_id.clone(), move prefix)
+    } else {
+        s.timelines.insert(room_id.clone(), move prefix)
+    }
+
+    rebuild_room_event_index(mut s, room_id)
+
+    // Always assign `page.end` so an empty `page.end` clears `prev_batch` at room start,
+    // and track `reached_room_start` so subsequent non-limited syncs do not overwrite it.
+    if page.end.is_empty() {
+        let _ = s.reached_room_start.insert(room_id.clone())
+    } else {
+        let _ = s.reached_room_start.remove(room_id)
+    }
+    if s.rooms.index_of_str_opt(room_id) is .Some(rslot) {
+        let vals = s.rooms.values_view_mut()
+        vals[rslot].prev_batch = page.end.clone()
+    }
+
+    if s.rooms.get_view_str(room_id) is .Some(r) {
+        if r.last_message_ts == 0i64 {
+            recompute_last_message(mut s, room_id)
+        }
+    }
+
+    mark_room_dirty(mut s, room_id)
+    let _ = s.dirty_timeline_replaced.insert(room_id.clone())
+}
+
+/// Merge backfilled events (e.g. from `GET /rooms/{id}/relations/{root}/m.thread`) into
+/// `room_id`'s timeline deduplicated by `event_id` and ordered by `origin_server_ts`, without
+/// altering `prev_batch`. Returns the number of newly inserted events.
+pub fn MatrixStore.merge_room_events(
+    mut s: MatrixStore,
+    room_id: str,
+    events: [matrix.types.TimelineEvent],
+) -> u64 {
+    if events.is_empty() { return 0u64 }
+    let existing_ids: Set<str> = Set.new()
+    if s.event_indices.get_view_str(room_id) is .Some(imap) {
+        let keys = imap.keys_view()
+        for i in 0u64..keys.len() {
+            existing_ids.insert(keys[i].clone())
+        }
+    } else if s.timelines.get_view_str(room_id) is .Some(cur) {
+        for ev in cur {
+            if !ev.event_id.is_empty() { existing_ids.insert(ev.event_id.clone()) }
+        }
+    }
+
+    let to_add: Vec<matrix.types.TimelineEvent> = []
+    // Process in reverse order because Matrix /relations returns newest-first by default.
+    let n = events.len()
+    for i in 0u64..n {
+        let ev = events[n - 1u64 - i]
+        if !ev.event_id.is_empty() && existing_ids.contains(ev.event_id) { continue }
+        if !ev.event_id.is_empty() { existing_ids.insert(ev.event_id.clone()) }
+        let cloned = ev.clone()
+        cloned.room_id = room_id.clone()
+        to_add.push(move cloned)
+    }
+    if to_add.is_empty() { return 0u64 }
+    let added = to_add.len()
+
+    let merged = s.timelines.take_or(room_id, [])
+    let needs_sort = false
+    for ev in move to_add {
+        if !merged.is_empty() && ev.origin_server_ts < merged[merged.len() - 1u64].origin_server_ts {
+            needs_sort = true
+        }
+        merged.push(move ev)
+    }
+    if needs_sort {
+        let tagged: Vec<(i64, u64, matrix.types.TimelineEvent)> = Vec.with_capacity(merged.len())
+        let old = std.mem.replace(mut merged, [])
+        let ord: u64 = 0u64
+        for item in move old {
+            tagged.push((item.origin_server_ts, ord, move item))
+            ord += 1u64
+        }
+        tagged.sort_by { a, b =>
+            if a.0 < b.0 { .Less }
+            else if a.0 > b.0 { .Greater }
+            else if a.1 < b.1 { .Less }
+            else if a.1 > b.1 { .Greater }
+            else { .Equal }
+        }
+        for (_, _, item) in move tagged {
+            merged.push(move item)
+        }
+    }
+    s.timelines.insert(room_id.clone(), move merged)
+    rebuild_room_event_index(mut s, room_id)
+    mark_room_dirty(mut s, room_id)
+    let _ = s.dirty_timeline_replaced.insert(room_id.clone())
+    added
+}
+
+/// Optimistically record a local read receipt (`m.read` or `m.read.private`, threaded or main).
+pub fn MatrixStore.record_receipt(
+    mut s: MatrixStore,
+    room_id: str,
+    event_id: str,
+    user_id: str,
+    receipt_type: str,
+    thread_id: str,
+    ts: i64,
+) {
+    if room_id.is_empty() || event_id.is_empty() || user_id.is_empty() { return }
+    let rc = matrix.types.ReceiptUpdate {
+        event_id: event_id.clone()
+        user_id: user_id.clone()
+        receipt_type: if receipt_type.is_empty() { "m.read" } else { receipt_type.clone() }
+        thread_id: thread_id.clone()
+        ts: ts
+    }
+    record_receipt(mut s, room_id, rc)
+    mark_room_dirty(mut s, room_id)
+}
+
+/// Build display-ready aggregated messages for the main room timeline.
+/// Filters out messages from senders in `s.ignored_users`.
+pub fn MatrixStore.aggregated_timeline(s: MatrixStore, room_id: str) -> Vec<matrix.types.AggregatedMessage> {
+    let events_opt = s.timelines.get_view_str(room_id)
+    let .Some(events) = events_opt else { return [] }
+    let out = Vec.with_capacity<matrix.types.AggregatedMessage>(events.len())
+
+    let agg = build_aggregation_state(s, room_id, events.view_of())
+    let profile_cache: Map<str, (str, str)> = Map.new()
+
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if is_hidden_from_main_timeline(ev) || s.ignored_users.contains(ev.sender) {
+            continue
+        }
+        out.push(build_aggregated_message(s, room_id, events.view_of(), agg, ev, mut profile_cache))
+    }
+
+    out
+}
+
+/// Build the display-ready timeline for a single MSC3440 thread:
+/// the root message followed by all replies in that thread, with edits/reactions/redactions applied.
+/// Filters out messages from senders in `s.ignored_users`.
+pub fn MatrixStore.thread_timeline(
+    s: MatrixStore,
+    room_id: str,
+    root_event_id: str,
+) -> Vec<matrix.types.AggregatedMessage> {
+    let out: Vec<matrix.types.AggregatedMessage> = []
+    let events_opt = s.timelines.get_view_str(room_id)
+    let .Some(events) = events_opt else { return out }
+
+    let agg = build_aggregation_state(s, room_id, events.view_of())
+    let profile_cache: Map<str, (str, str)> = Map.new()
+
+    if agg.by_id.lookup_str(root_event_id) is .Some(root_idx) {
+        let root_ev = events[root_idx]
+        if !s.ignored_users.contains(root_ev.sender) {
+            out.push(build_aggregated_message(s, room_id, events.view_of(), agg, root_ev, mut profile_cache))
+        }
+    }
+
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if ev.relation.kind == .Thread && ev.relation.event_id == root_event_id {
+            if !s.ignored_users.contains(ev.sender) {
+                out.push(build_aggregated_message(s, room_id, events.view_of(), agg, ev, mut profile_cache))
+            }
+        }
+    }
+
+    out
+}
+
+/// Return active members of `room_id`, sorted by `power_level` desc, then `display_name` asc.
+pub fn MatrixStore.room_members(s: MatrixStore, room_id: str) -> Vec<matrix.types.RoomMember> {
+    let out: Vec<matrix.types.RoomMember> = []
+    let members_opt = s.members.get_view_str(room_id)
+    let .Some(room_map) = members_opt else { return out }
+
+    let vals = room_map.values_view()
+    for i in 0u64..vals.len() {
+        let m = vals[i]
+        if m.membership == "leave" || m.membership == "ban" {
+            continue
+        }
+        out.push(m.clone())
+    }
+
+    out.sort_by { a, b =>
+        if a.power_level > b.power_level {
+            .Less
+        } else if a.power_level < b.power_level {
+            .Greater
+        } else {
+            let name_a = std.text.ascii_lower_str(if a.display_name.is_empty() { a.user_id } else { a.display_name })
+            let name_b = std.text.ascii_lower_str(if b.display_name.is_empty() { b.user_id } else { b.display_name })
+            let cmp_n = std.text.cmp(name_a, name_b)
+            if cmp_n != .Equal {
+                cmp_n
+            } else {
+                std.text.cmp(a.user_id, b.user_id)
+            }
+        }
+    }
+
+    out
+}
+
+/// Organize rooms into sidebar sections, optionally filtered to a Space subtree (`active_space_id`).
+pub fn MatrixStore.organize_sidebar(s: MatrixStore, active_space_id: Option<str>) -> SidebarSections {
+    let sec = SidebarSections {}
+    let allowed: Set<str> = Set.new()
+    let filter_by_space = false
+
+    if active_space_id is .Some(space_id) {
+        if !space_id.is_empty() {
+            filter_by_space = true
+            collect_space_descendants(s, space_id, mut allowed)
+        }
+    }
+
+    let vals = s.rooms.values_view()
+    for i in 0u64..vals.len() {
+        let r = vals[i]
+        if r.membership == "leave" || r.membership == "ban" || r.membership == "knock" {
+            continue
+        }
+
+        if r.kind == .Space {
+            if r.membership == "invite" {
+                if !filter_by_space || allowed.contains(r.room_id) {
+                    sec.invites.push(r.clone())
+                }
+            } else {
+                sec.spaces.push(r.clone())
+            }
+            continue
+        }
+
+        if filter_by_space && !allowed.contains(r.room_id) {
+            continue
+        }
+
+        sec.total_unread = sat_add_u64(sec.total_unread, r.unread_count)
+        sec.total_highlights = sat_add_u64(sec.total_highlights, r.highlight_count)
+
+        if r.membership == "invite" {
+            sec.invites.push(r.clone())
+        } else if r.is_favourite {
+            sec.favourites.push(r.clone())
+        } else if r.is_low_priority {
+            sec.low_priority.push(r.clone())
+        } else if r.kind == .Direct {
+            sec.directs.push(r.clone())
+        } else {
+            sec.rooms.push(r.clone())
+        }
+    }
+
+    sort_room_summaries_desc(s, mut sec.spaces)
+    sort_room_summaries_desc(s, mut sec.invites)
+    sort_tagged_room_summaries(s, mut sec.favourites)
+    sort_room_summaries_desc(s, mut sec.directs)
+    sort_room_summaries_desc(s, mut sec.rooms)
+    sort_tagged_room_summaries(s, mut sec.low_priority)
+
+    sec
+}
+
+@derive(Copy)
+priv struct ScoredRoomIdx {
+    idx: u64
+    score: i64
+    ts: i64
+}
+
+/// Fuzzy-search rooms by display name, canonical alias, topic, or room ID (for Cmd+K Quick Switcher).
+pub fn MatrixStore.search_rooms(s: MatrixStore, query: str, limit: u64) -> Vec<matrix.types.RoomSummary> {
+    let candidates: Vec<matrix.types.RoomSummary> = []
+    let vals = s.rooms.values_view()
+    for i in 0u64..vals.len() {
+        let r = vals[i]
+        if r.membership == "leave" || r.membership == "ban" {
+            continue
+        }
+        candidates.push(r.clone())
+    }
+
+    let q = query.trim()
+    if q.is_empty() {
+        sort_room_summaries_desc(s, mut candidates)
+        let cap = if limit == 0u64 || limit > candidates.len() { candidates.len() } else { limit }
+        let out: Vec<matrix.types.RoomSummary> = []
+        for i in 0u64..cap {
+            out.push(candidates[i].clone())
+        }
+        return out
+    }
+
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let q_bytes = std.bytes.of_str(q)
+    let q_lower = std.text.ascii_lower_str(q)
+    let scored: Vec<ScoredRoomIdx> = []
+
+    for i in 0u64..candidates.len() {
+        let r = candidates[i]
+        let best: Option<i64> = .None
+        let dname = room_display_name(s, r.room_id)
+
+        if !dname.is_empty() {
+            let nb = std.bytes.of_str(dname)
+            if matcher.score_only(q_bytes.view_of(), nb.view_of()) is .Some(sc) {
+                let total = sc + 200i64
+                let nl = std.text.ascii_lower_str(dname)
+                if nl == q_lower {
+                    total += 2000i64
+                } else if nl.starts_with(q_lower) {
+                    total += 500i64
+                }
+                best = .Some(total)
+            }
+        }
+
+        if !r.canonical_alias.is_empty() {
+            let ab = std.bytes.of_str(r.canonical_alias)
+            if matcher.score_only(q_bytes.view_of(), ab.view_of()) is .Some(sc) {
+                best = max_opt_i64(best, sc + 100i64)
+            }
+        }
+
+        if !r.topic.is_empty() {
+            let tb = std.bytes.of_str(r.topic)
+            if matcher.score_only(q_bytes.view_of(), tb.view_of()) is .Some(sc) {
+                best = max_opt_i64(best, sc - 50i64)
+            }
+        }
+
+        let rb = std.bytes.of_str(r.room_id)
+        if matcher.score_only(q_bytes.view_of(), rb.view_of()) is .Some(sc) {
+            best = max_opt_i64(best, sc - 100i64)
+        }
+
+        if best is .Some(score) {
+            scored.push(ScoredRoomIdx {
+                idx: i
+                score: score
+                ts: r.last_message_ts
+            })
+        }
+    }
+
+    scored.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.ts > b.ts {
+            .Less
+        } else if a.ts < b.ts {
+            .Greater
+        } else if a.idx < b.idx {
+            .Less
+        } else if a.idx > b.idx {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let out: Vec<matrix.types.RoomSummary> = []
+    let cap = if limit == 0u64 || limit > scored.len() { scored.len() } else { limit }
+    for i in 0u64..cap {
+        out.push(candidates[scored[i].idx].clone())
+    }
+    out
+}
+
+/// Search decrypted timeline events across all joined rooms (or one specific room when
+/// `room_id_filter` is `.Some`), including thread replies, sorted newest-first.
+/// Applies edits and skips redacted, failed, and ignored-sender events.
+pub fn MatrixStore.search_local_events(
+    s: MatrixStore,
+    query: str,
+    room_id_filter: Option<str>,
+    limit: u64,
+) -> Vec<LocalSearchHit> {
+    let q_trim = query.trim()
+    if q_trim.is_empty() {
+        return []
+    }
+    let q_lower = std.text.ascii_lower_str(q_trim)
+    let hits: Vec<LocalSearchHit> = []
+
+    let room_ids: Vec<str> = []
+    if room_id_filter is .Some(rid) {
+        if !rid.is_empty() {
+            room_ids.push(rid.clone())
+        }
+    } else {
+        let keys = s.rooms.keys_view()
+        for i in 0u64..keys.len() {
+            let rid = keys[i]
+            if s.rooms.get_view_str(rid) is .Some(rm) {
+                if rm.membership == "join" && rm.kind != .Space {
+                    room_ids.push(rid.clone())
+                }
+            }
+        }
+    }
+
+    for rid in room_ids {
+        let events_opt = s.timelines.get_view_str(rid)
+        let .Some(events) = events_opt else { continue }
+        if events.is_empty() { continue }
+
+        let agg = build_aggregation_state(s, rid, events.view_of())
+        let rname = room_display_name(s, rid)
+
+        for i in 0u64..events.len() {
+            let ev = events[i]
+            if ev.send_failed || s.ignored_users.contains(ev.sender) {
+                continue
+            }
+            if ev.event_type != "m.room.message" && ev.event_type != "m.sticker" {
+                continue
+            }
+            if ev.relation.kind == .Replace || ev.relation.kind == .Annotation {
+                continue
+            }
+            if ev.msgtype == .Redacted || (!ev.event_id.is_empty() && agg.redacted_ids.contains(ev.event_id)) {
+                continue
+            }
+            if ev.is_encrypted && !ev.decrypted_ok {
+                continue
+            }
+
+            let eff_body = match agg.edits.get_view_str(ev.event_id) {
+                .Some(ed) => ed.body.clone()
+                .None => if !ev.bundled_edit_body.is_empty() {
+                    ev.bundled_edit_body.clone()
+                } else {
+                    ev.body.clone()
+                }
+            }
+            if eff_body.is_empty() {
+                continue
+            }
+
+            let sender_name = resolve_member_name(s, rid, ev.sender)
+            let body_lower = std.text.ascii_lower_str(eff_body)
+            let sender_lower = std.text.ascii_lower_str(sender_name)
+            if body_lower.contains(q_lower) || sender_lower.contains(q_lower) {
+                let thread_root = if ev.relation.kind == .Thread {
+                    ev.relation.event_id.clone()
+                } else {
+                    ""
+                }
+                hits.push(LocalSearchHit {
+                    room_id: rid.clone()
+                    room_name: rname.clone()
+                    event_id: ev.event_id.clone()
+                    sender: ev.sender.clone()
+                    sender_name: move sender_name
+                    body: move eff_body
+                    origin_server_ts: ev.origin_server_ts
+                    thread_root_id: move thread_root
+                })
+            }
+        }
+    }
+
+    hits.sort_by { a, b =>
+        if a.origin_server_ts > b.origin_server_ts {
+            .Less
+        } else if a.origin_server_ts < b.origin_server_ts {
+            .Greater
+        } else {
+            std.text.cmp(b.event_id, a.event_id)
+        }
+    }
+
+    if limit > 0u64 && hits.len() > limit {
+        let trimmed: Vec<LocalSearchHit> = []
+        for i in 0u64..limit {
+            trimmed.push(hits[i].clone())
+        }
+        return trimmed
+    }
+    hits
+}
+
+/// Collect active MSC3440 threads across all joined rooms, sorted by `latest_ts` descending,
+/// for Slack-style "All Threads" catch-up views.
+pub fn MatrixStore.all_active_threads(s: MatrixStore, limit: u64) -> Vec<ActiveThreadEntry> {
+    let out: Vec<ActiveThreadEntry> = []
+    let keys = s.rooms.keys_view()
+    for r_i in 0u64..keys.len() {
+        let rid = keys[r_i]
+        let rm_opt = s.rooms.get_view_str(rid)
+        let .Some(rm) = rm_opt else { continue }
+        if rm.membership != "join" || rm.kind == .Space {
+            continue
+        }
+        let events_opt = s.timelines.get_view_str(rid)
+        let .Some(events) = events_opt else { continue }
+        if events.is_empty() { continue }
+
+        let agg = build_aggregation_state(s, rid, events.view_of())
+        let t_keys = agg.threads.keys_view()
+        if t_keys.is_empty() { continue }
+        let rname = room_display_name(s, rid)
+
+        for t_i in 0u64..t_keys.len() {
+            let root_id = t_keys[t_i]
+            let .Some(tsum) = agg.threads.get_view_str(root_id) else { continue }
+
+            let root_sender = ""
+            let root_sender_name = ""
+            let root_sender_avatar = ""
+            let root_body = ""
+            let root_ts = 0i64
+            let participated = tsum.participated
+
+            if agg.by_id.lookup_str(root_id) is .Some(root_idx) {
+                let rev = events[root_idx]
+                root_sender = rev.sender.clone()
+                root_sender_name = resolve_member_name(s, rid, rev.sender)
+                root_sender_avatar = resolve_member_avatar(s, rid, rev.sender)
+                root_ts = rev.origin_server_ts
+                if rev.sender == s.me_user_id {
+                    participated = true
+                }
+                if agg.redacted_ids.contains(rev.event_id) || rev.msgtype == .Redacted {
+                    root_body = "[Redacted]"
+                } else if agg.edits.get_view_str(rev.event_id) is .Some(ed) {
+                    root_body = ed.body.clone()
+                } else if !rev.bundled_edit_body.is_empty() {
+                    root_body = rev.bundled_edit_body.clone()
+                } else {
+                    root_body = rev.body.clone()
+                }
+            }
+
+            let is_unread = if tsum.latest_other_ts > 0i64
+                && !tsum.latest_other_event_id.is_empty()
+                && tsum.latest_ts <= tsum.latest_other_ts
+            {
+                let rc = s.receipt_for(rid, s.me_user_id, root_id)
+                match rc {
+                    .Some(r) => if r.event_id == tsum.latest_other_event_id {
+                        false
+                    } else if r.ts > 0i64 {
+                        tsum.latest_other_ts > r.ts
+                    } else {
+                        true
+                    }
+                    .None => true
+                }
+            } else {
+                false
+            }
+
+            out.push(ActiveThreadEntry {
+                room_id: rid.clone()
+                room_name: rname.clone()
+                root_event_id: root_id.clone()
+                root_sender: move root_sender
+                root_sender_name: move root_sender_name
+                root_sender_avatar: move root_sender_avatar
+                root_body: move root_body
+                root_ts: root_ts
+                reply_count: tsum.reply_count
+                latest_sender: tsum.latest_sender.clone()
+                latest_body: tsum.latest_body.clone()
+                latest_ts: tsum.latest_ts
+                participated: participated
+                unread: is_unread
+                participant_ids: tsum.participant_ids.clone()
+            })
+        }
+    }
+
+    out.sort_by { a, b =>
+        if a.latest_ts > b.latest_ts {
+            .Less
+        } else if a.latest_ts < b.latest_ts {
+            .Greater
+        } else {
+            std.text.cmp(b.root_event_id, a.root_event_id)
+        }
+    }
+
+    if limit > 0u64 && out.len() > limit {
+        let trimmed: Vec<ActiveThreadEntry> = []
+        for i in 0u64..limit {
+            trimmed.push(out[i].clone())
+        }
+        return trimmed
+    }
+    out
+}
+
+// ============================================================================
+// SQLite Persistence (`bsqlite`) — WAL + Normalized Schema v2 + Incremental Upserts
+// ============================================================================
+
+/// Persist the `MatrixStore` to a SQLite database at `db_path` using WAL mode,
+/// normalized v2 tables, and transactional `INSERT OR REPLACE` upserts (pruning only removed rows).
+pub fn save_to_sqlite(s: MatrixStore, db_path: str) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let db = bsqlite.Database.open_rw(db_path) catch { e =>
+        fail matrix.types.MatrixError.Store {
+            message: "sqlite open_rw failed: ${bsqlite.error_text(e)}"
+        }
+    }
+
+    let res = try save_inside_db(mut db, s, true)
+    db.close()
+
+    match move res {
+        .Ok(_) => {}
+        .Err(e) => fail matrix.types.MatrixError.Store {
+            message: "sqlite save failed: ${bsqlite.error_text(e)}"
+        }
+    }
+}
+
+/// Incrementally persist only dirty rooms/events and removed rooms to SQLite WAL at `db_path`,
+/// clearing dirty tracking flags upon successful commit. Automatically performs a full initial
+/// upsert if the database has not yet been initialized to schema v2.
+pub fn save_incremental_to_sqlite(mut s: MatrixStore, db_path: str) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let db = bsqlite.Database.open_rw(db_path) catch { e =>
+        fail matrix.types.MatrixError.Store {
+            message: "sqlite open_rw failed: ${bsqlite.error_text(e)}"
+        }
+    }
+
+    let res = try save_inside_db(mut db, s, !s.has_persisted)
+    db.close()
+
+    match move res {
+        .Ok(_) => {
+            s.dirty_rooms = Set.new()
+            s.dirty_timeline_replaced = Set.new()
+            s.dirty_events = Map.new()
+            s.removed_rooms = Set.new()
+            s.dirty_account_data = false
+            s.dirty_ignored = false
+            s.dirty_presence = false
+            s.persisted_emotes_rev = s.emotes.mutation_rev
+            s.has_persisted = true
+        }
+        .Err(e) => fail matrix.types.MatrixError.Store {
+            message: "sqlite incremental save failed: ${bsqlite.error_text(e)}"
+        }
+    }
+}
+
+/// Reload a `MatrixStore` snapshot from a SQLite database file at `db_path`.
+pub fn load_from_sqlite(
+    db_path: str,
+    me_user_id: str,
+) -> MatrixStore needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let db = bsqlite.Database.open(db_path) catch { e =>
+        fail matrix.types.MatrixError.Store {
+            message: "sqlite open failed: ${bsqlite.error_text(e)}"
+        }
+    }
+
+    let bt_res = try db.exec("PRAGMA busy_timeout = 5000")
+    if bt_res is .Err(e) {
+        db.close()
+        fail matrix.types.MatrixError.Store {
+            message: "sqlite busy_timeout failed: ${bsqlite.error_text(e)}"
+        }
+    }
+
+    let res = try load_from_sqlite_in_tx(mut db, me_user_id)
+    db.close()
+
+    match move res {
+        .Ok((_, .Some(store))) => move store
+        .Ok((ver, .None)) => fail matrix.types.MatrixError.Store {
+            message: "unsupported sqlite schema user_version: ${ver} (expected 2)"
+        }
+        .Err(e) => fail matrix.types.MatrixError.Store {
+            message: "sqlite load failed: ${bsqlite.error_text(e)}"
+        }
+    }
+}
+
+priv fn load_from_sqlite_in_tx(
+    mut db: bsqlite.Database,
+    me_user_id: str,
+) -> (i64, Option<MatrixStore>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction { d =>
+        let uv_rows = d.query("PRAGMA user_version")?
+        let schema_ver = if uv_rows.len() > 0u64 { col_i64(uv_rows, 0u64, 0u64) } else { 0i64 }
+        if schema_ver != 2i64 {
+            (schema_ver, Option<MatrixStore>.None)
+        } else {
+            let loaded = load_inside_db(mut d, me_user_id)?
+            (schema_ver, Option<MatrixStore>.Some(move loaded))
+        }
+    }?
+}
+
+priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if needs_migration {
+        let _ = d.exec("DROP TABLE IF EXISTS events")?
+        let _ = d.exec("DROP TABLE IF EXISTS rooms")?
+        let _ = d.exec("DROP TABLE IF EXISTS meta")?
+        let _ = d.exec("DROP TABLE IF EXISTS timeline_events")?
+        let _ = d.exec("DROP TABLE IF EXISTS members")?
+        let _ = d.exec("DROP TABLE IF EXISTS power_levels")?
+        let _ = d.exec("DROP TABLE IF EXISTS account_data")?
+        let _ = d.exec("DROP TABLE IF EXISTS receipts")?
+        let _ = d.exec("DROP TABLE IF EXISTS presence")?
+        let _ = d.exec("DROP TABLE IF EXISTS emote_packs")?
+        let _ = d.exec("DROP TABLE IF EXISTS ignored_users")?
+    }
+    let _ = d.exec(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )?
+    let _ = d.exec(
+        "CREATE TABLE IF NOT EXISTS rooms (room_id TEXT PRIMARY KEY, name TEXT NOT NULL, canonical_alias TEXT NOT NULL, topic TEXT NOT NULL, avatar_url TEXT NOT NULL, kind TEXT NOT NULL, membership TEXT NOT NULL, is_encrypted INTEGER NOT NULL, is_favourite INTEGER NOT NULL, is_low_priority INTEGER NOT NULL, unread_count INTEGER NOT NULL, highlight_count INTEGER NOT NULL, last_message_sender TEXT NOT NULL, last_message_body TEXT NOT NULL, last_message_ts INTEGER NOT NULL, parent_spaces_json TEXT NOT NULL, child_rooms_json TEXT NOT NULL, typing_users_json TEXT NOT NULL, member_count INTEGER NOT NULL, joined_member_count INTEGER NOT NULL, invited_member_count INTEGER NOT NULL, heroes_json TEXT NOT NULL, tombstone_body TEXT NOT NULL, tombstone_replacement TEXT NOT NULL, fully_read_event_id TEXT NOT NULL, marked_unread INTEGER NOT NULL, tag_order REAL NOT NULL, pinned_event_ids_json TEXT NOT NULL, prev_batch TEXT NOT NULL)"
+    )?
+    let _ = d.exec(
+        "CREATE TABLE IF NOT EXISTS timeline_events (room_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, sender TEXT NOT NULL, event_type TEXT NOT NULL, state_key TEXT, origin_server_ts INTEGER NOT NULL, txn_id TEXT NOT NULL, msgtype TEXT NOT NULL, body TEXT NOT NULL, formatted_body TEXT NOT NULL, media_url TEXT NOT NULL, media_info_json TEXT NOT NULL, encrypted_file_json TEXT NOT NULL, relation_kind TEXT NOT NULL, relation_event_id TEXT NOT NULL, relation_key TEXT NOT NULL, relation_falling_back INTEGER NOT NULL, relation_reply_to TEXT NOT NULL, redacts TEXT NOT NULL, is_encrypted INTEGER NOT NULL, decrypted_ok INTEGER NOT NULL, is_local_echo INTEGER NOT NULL, send_failed INTEGER NOT NULL, bundled_edit_body TEXT NOT NULL, bundled_edit_formatted TEXT NOT NULL, bundled_thread_count INTEGER NOT NULL, raw_content TEXT NOT NULL, PRIMARY KEY (room_id, event_id))"
+    )?
+    let _ = d.exec(
+        "CREATE INDEX IF NOT EXISTS idx_timeline_room_seq ON timeline_events(room_id, seq)"
+    )?
+    let _ = d.exec(
+        "CREATE TABLE IF NOT EXISTS members (room_id TEXT NOT NULL, user_id TEXT NOT NULL, display_name TEXT NOT NULL, avatar_url TEXT NOT NULL, membership TEXT NOT NULL, power_level INTEGER NOT NULL, presence TEXT NOT NULL, status_msg TEXT NOT NULL, PRIMARY KEY (room_id, user_id))"
+    )?
+    let _ = d.exec(
+        "CREATE TABLE IF NOT EXISTS power_levels (room_id TEXT PRIMARY KEY, users_default INTEGER NOT NULL, users_json TEXT NOT NULL)"
+    )?
+    let _ = d.exec(
+        "CREATE TABLE IF NOT EXISTS account_data (event_type TEXT PRIMARY KEY, content_json TEXT NOT NULL)"
+    )?
+    let _ = d.exec(
+        "CREATE TABLE IF NOT EXISTS receipts (room_id TEXT NOT NULL, user_id TEXT NOT NULL, thread_id TEXT NOT NULL, event_id TEXT NOT NULL, receipt_type TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (room_id, user_id, thread_id, receipt_type))"
+    )?
+    let _ = d.exec(
+        "CREATE TABLE IF NOT EXISTS presence (sender TEXT PRIMARY KEY, presence TEXT NOT NULL, status_msg TEXT NOT NULL, last_active_ago INTEGER NOT NULL, currently_active INTEGER NOT NULL)"
+    )?
+    let _ = d.exec(
+        "CREATE TABLE IF NOT EXISTS emote_packs (pack_key TEXT PRIMARY KEY, room_id TEXT NOT NULL, state_key TEXT NOT NULL, is_user_pack INTEGER NOT NULL, content_json TEXT NOT NULL)"
+    )?
+    let _ = d.exec(
+        "CREATE TABLE IF NOT EXISTS ignored_users (user_id TEXT PRIMARY KEY)"
+    )?
+    if needs_migration {
+        let _ = d.exec("PRAGMA user_version = 2")?
+    }
+}
+
+priv fn save_inside_db(
+    mut db: bsqlite.Database,
+    s: MatrixStore,
+    force_full: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA busy_timeout = 5000")?
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+
+    db.transaction { d =>
+        let uv_rows = d.query("PRAGMA user_version")?
+        let prev_ver = if uv_rows.len() > 0u64 { col_i64(uv_rows, 0u64, 0u64) } else { 0i64 }
+        let migrated = prev_ver < 2i64
+        ensure_v2_schema_in_tx(mut d, migrated)?
+        let full = force_full || migrated
+        // 1. Small scalar/list metadata upserts.
+        upsert_meta(mut d, "me_user_id", s.me_user_id)?
+        upsert_meta(mut d, "next_batch", s.next_batch)?
+
+        let direct_list: Vec<str> = []
+        let direct_items = s.direct_room_ids.items_view()
+        for i in 0u64..direct_items.len() {
+            direct_list.push(direct_items[i].clone())
+        }
+        upsert_meta(mut d, "direct_room_ids", std.json.encode(direct_list))?
+        let reached_list: Vec<str> = []
+        let reached_items = s.reached_room_start.items_view()
+        for i in 0u64..reached_items.len() {
+            reached_list.push(reached_items[i].clone())
+        }
+        upsert_meta(mut d, "reached_room_start", std.json.encode(reached_list))?
+        upsert_meta(mut d, "recent_shortcodes", std.json.encode(s.emotes.recent_shortcodes))?
+        upsert_meta(mut d, "subscribed_rooms", std.json.encode(s.emotes.subscribed_rooms))?
+        upsert_meta(mut d, "subscribed_packs", encode_subscribed_packs_meta(s.emotes.subscribed_packs.view_of()))?
+
+        // 2. Account data upserts + prune removed types (only when modified or full save).
+        if full || s.dirty_account_data {
+            let ad_keys = s.account_data.keys_view()
+            for i in 0u64..ad_keys.len() {
+                let etype = ad_keys[i]
+                if s.account_data.get_view_str(etype) is .Some(cjson) {
+                    let params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(etype),
+                        bsqlite.OwnedVal.text(cjson),
+                    ]
+                    let _ = d.exec_params(
+                        "INSERT OR REPLACE INTO account_data (event_type, content_json) VALUES (?, ?)",
+                        params.view_of(),
+                    )?
+                }
+            }
+            let db_ad = d.query("SELECT event_type FROM account_data")?
+            for r in 0u64..db_ad.len() {
+                let et = col_str(db_ad, r, 0u64)
+                if !s.account_data.contains_str(et) {
+                    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(et)]
+                    let _ = d.exec_params("DELETE FROM account_data WHERE event_type = ?", p.view_of())?
+                }
+            }
+        }
+
+        // 3. Dedicated `ignored_users` table upserts + prune removed (only when modified or full save).
+        if full || s.dirty_ignored {
+            let ign_items = s.ignored_users.items_view()
+            for i in 0u64..ign_items.len() {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ign_items[i])]
+                let _ = d.exec_params("INSERT OR REPLACE INTO ignored_users (user_id) VALUES (?)", p.view_of())?
+            }
+            let db_ign = d.query("SELECT user_id FROM ignored_users")?
+            for r in 0u64..db_ign.len() {
+                let uid = col_str(db_ign, r, 0u64)
+                if !s.ignored_users.contains(uid) {
+                    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(uid)]
+                    let _ = d.exec_params("DELETE FROM ignored_users WHERE user_id = ?", p.view_of())?
+                }
+            }
+        }
+
+        // 4. Dedicated `presence` table upserts + prune removed (only when modified or full save).
+        if full || s.dirty_presence {
+            let pres_vals = s.presence.values_view()
+            for i in 0u64..pres_vals.len() {
+                let pe = pres_vals[i]
+                let params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(pe.sender),
+                    bsqlite.OwnedVal.text(pe.presence),
+                    bsqlite.OwnedVal.text(pe.status_msg),
+                    bsqlite.OwnedVal.Int(clamp_u64_to_i64(pe.last_active_ago)),
+                    bsqlite.OwnedVal.bool(pe.currently_active),
+                ]
+                let _ = d.exec_params(
+                    "INSERT OR REPLACE INTO presence (sender, presence, status_msg, last_active_ago, currently_active) VALUES (?, ?, ?, ?, ?)",
+                    params.view_of(),
+                )?
+            }
+            let db_pres = d.query("SELECT sender FROM presence")?
+            for r in 0u64..db_pres.len() {
+                let snd = col_str(db_pres, r, 0u64)
+                if !s.presence.contains_str(snd) {
+                    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(snd)]
+                    let _ = d.exec_params("DELETE FROM presence WHERE sender = ?", p.view_of())?
+                }
+            }
+        }
+
+        // 5. Dedicated `emote_packs` table upserts + prune removed (skipped when emote registry is unchanged).
+        if full || s.emotes.mutation_rev != s.persisted_emotes_rev {
+            let live_pack_keys: Set<str> = Set.new()
+            if s.emotes.user_pack is .Some(up) {
+                live_pack_keys.insert("__user__")
+                let p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text("__user__"),
+                    bsqlite.OwnedVal.text(""),
+                    bsqlite.OwnedVal.text(up.id),
+                    bsqlite.OwnedVal.bool(true),
+                    bsqlite.OwnedVal.text(matrix.types.encode_emote_pack_json(up)),
+                ]
+                let _ = d.exec_params(
+                    "INSERT OR REPLACE INTO emote_packs (pack_key, room_id, state_key, is_user_pack, content_json) VALUES (?, ?, ?, ?, ?)",
+                    p.view_of(),
+                )?
+            }
+            let rp_keys = s.emotes.room_packs.keys_view()
+            for i in 0u64..rp_keys.len() {
+                let pk = rp_keys[i]
+                if s.emotes.room_packs.get_view_str(pk) is .Some(pack) {
+                    live_pack_keys.insert(pk.clone())
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(pk),
+                        bsqlite.OwnedVal.text(pack.room_id),
+                        bsqlite.OwnedVal.text(pack.id),
+                        bsqlite.OwnedVal.bool(false),
+                        bsqlite.OwnedVal.text(matrix.types.encode_emote_pack_json(pack)),
+                    ]
+                    let _ = d.exec_params(
+                        "INSERT OR REPLACE INTO emote_packs (pack_key, room_id, state_key, is_user_pack, content_json) VALUES (?, ?, ?, ?, ?)",
+                        p.view_of(),
+                    )?
+                }
+            }
+            let db_ep = d.query("SELECT pack_key FROM emote_packs")?
+            for r in 0u64..db_ep.len() {
+                let pk = col_str(db_ep, r, 0u64)
+                if !live_pack_keys.contains(pk) {
+                    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pk)]
+                    let _ = d.exec_params("DELETE FROM emote_packs WHERE pack_key = ?", p.view_of())?
+                }
+            }
+        }
+
+        // 6. Delete removed rooms only.
+        if full {
+            let db_rooms = d.query("SELECT room_id FROM rooms")?
+            for r in 0u64..db_rooms.len() {
+                let rid = col_str(db_rooms, r, 0u64)
+                if !s.rooms.contains_str(rid) {
+                    delete_room_rows(mut d, rid)?
+                }
+            }
+        } else {
+            let rem = s.removed_rooms.items_view()
+            for i in 0u64..rem.len() {
+                let rid = rem[i]
+                if !s.rooms.contains_str(rid) {
+                    delete_room_rows(mut d, rid)?
+                }
+            }
+        }
+
+        // 7. Upsert rooms, members, receipts, and timeline_events (all rooms on full save, only dirty rooms on incremental).
+        let target_rooms: Vec<str> = []
+        if full {
+            let rkeys = s.rooms.keys_view()
+            for i in 0u64..rkeys.len() {
+                target_rooms.push(rkeys[i].clone())
+            }
+        } else {
+            let drooms = s.dirty_rooms.items_view()
+            for i in 0u64..drooms.len() {
+                if s.rooms.contains_str(drooms[i]) {
+                    target_rooms.push(drooms[i].clone())
+                }
+            }
+        }
+
+        for i in 0u64..target_rooms.len() {
+            let rid = target_rooms[i]
+            if s.rooms.get_view_str(rid) is .Some(r) {
+                upsert_room_row(mut d, r)?
+            }
+            sync_room_members_rows(mut d, s, rid)?
+            sync_room_power_levels_row(mut d, s, rid)?
+            sync_room_receipts_rows(mut d, s, rid)?
+
+            let replace_tl = full || s.dirty_timeline_replaced.contains(rid)
+            sync_room_timeline_rows(mut d, s, rid, replace_tl)?
+        }
+    }?
+}
+
+priv fn delete_room_rows(mut d: bsqlite.Database, room_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(room_id)]
+    let _ = d.exec_params("DELETE FROM rooms WHERE room_id = ?", p.view_of())?
+    let _ = d.exec_params("DELETE FROM timeline_events WHERE room_id = ?", p.view_of())?
+    let _ = d.exec_params("DELETE FROM members WHERE room_id = ?", p.view_of())?
+    let _ = d.exec_params("DELETE FROM power_levels WHERE room_id = ?", p.view_of())?
+    let _ = d.exec_params("DELETE FROM receipts WHERE room_id = ?", p.view_of())?
+}
+
+priv fn upsert_room_row(mut d: bsqlite.Database, r: matrix.types.RoomSummary) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(r.room_id),
+        bsqlite.OwnedVal.text(r.name),
+        bsqlite.OwnedVal.text(r.canonical_alias),
+        bsqlite.OwnedVal.text(r.topic),
+        bsqlite.OwnedVal.text(r.avatar_url),
+        bsqlite.OwnedVal.text(room_kind_to_str(r.kind)),
+        bsqlite.OwnedVal.text(r.membership),
+        bsqlite.OwnedVal.bool(r.is_encrypted),
+        bsqlite.OwnedVal.bool(r.is_favourite),
+        bsqlite.OwnedVal.bool(r.is_low_priority),
+        bsqlite.OwnedVal.Int(clamp_u64_to_i64(r.unread_count)),
+        bsqlite.OwnedVal.Int(clamp_u64_to_i64(r.highlight_count)),
+        bsqlite.OwnedVal.text(r.last_message_sender),
+        bsqlite.OwnedVal.text(r.last_message_body),
+        bsqlite.OwnedVal.Int(r.last_message_ts),
+        bsqlite.OwnedVal.text(std.json.encode(r.parent_spaces)),
+        bsqlite.OwnedVal.text(std.json.encode(r.child_rooms)),
+        // `m.typing` is strictly ephemeral; never persist stale typing indicators to SQLite.
+        bsqlite.OwnedVal.text("[]"),
+        bsqlite.OwnedVal.Int(clamp_u64_to_i64(r.member_count)),
+        bsqlite.OwnedVal.Int(clamp_u64_to_i64(r.joined_member_count)),
+        bsqlite.OwnedVal.Int(clamp_u64_to_i64(r.invited_member_count)),
+        bsqlite.OwnedVal.text(std.json.encode(r.heroes)),
+        bsqlite.OwnedVal.text(r.tombstone_body),
+        bsqlite.OwnedVal.text(r.tombstone_replacement),
+        bsqlite.OwnedVal.text(r.fully_read_event_id),
+        bsqlite.OwnedVal.bool(r.marked_unread),
+        bsqlite.OwnedVal.Real(r.tag_order),
+        bsqlite.OwnedVal.text(std.json.encode(r.pinned_event_ids)),
+        bsqlite.OwnedVal.text(r.prev_batch),
+    ]
+    let _ = d.exec_params(
+        "INSERT OR REPLACE INTO rooms (room_id, name, canonical_alias, topic, avatar_url, kind, membership, is_encrypted, is_favourite, is_low_priority, unread_count, highlight_count, last_message_sender, last_message_body, last_message_ts, parent_spaces_json, child_rooms_json, typing_users_json, member_count, joined_member_count, invited_member_count, heroes_json, tombstone_body, tombstone_replacement, fully_read_event_id, marked_unread, tag_order, pinned_event_ids_json, prev_batch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+priv fn upsert_timeline_event_row(
+    mut d: bsqlite.Database,
+    room_id: str,
+    seq: u64,
+    ev: matrix.types.TimelineEvent,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db_eid = persisted_event_id(ev, seq)
+    let sk_val = match ev.state_key {
+        .Some(sk) => bsqlite.OwnedVal.text(sk)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let enc_json = match ev.encrypted_file {
+        .Some(ef) => std.json.encode(ef)
+        .None => ""
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(room_id),
+        bsqlite.OwnedVal.text(db_eid),
+        bsqlite.OwnedVal.Int(clamp_u64_to_i64(seq)),
+        bsqlite.OwnedVal.text(ev.sender),
+        bsqlite.OwnedVal.text(ev.event_type),
+        sk_val,
+        bsqlite.OwnedVal.Int(ev.origin_server_ts),
+        bsqlite.OwnedVal.text(ev.txn_id),
+        bsqlite.OwnedVal.text(ev.msgtype.as_str()),
+        bsqlite.OwnedVal.text(ev.body),
+        bsqlite.OwnedVal.text(ev.formatted_body),
+        bsqlite.OwnedVal.text(ev.media_url),
+        bsqlite.OwnedVal.text(std.json.encode(ev.media_info)),
+        bsqlite.OwnedVal.text(enc_json),
+        bsqlite.OwnedVal.text(relation_kind_to_str(ev.relation.kind)),
+        bsqlite.OwnedVal.text(ev.relation.event_id),
+        bsqlite.OwnedVal.text(ev.relation.key),
+        bsqlite.OwnedVal.bool(ev.relation.is_falling_back),
+        bsqlite.OwnedVal.text(ev.relation.reply_to_event_id),
+        bsqlite.OwnedVal.text(ev.redacts),
+        bsqlite.OwnedVal.bool(ev.is_encrypted),
+        bsqlite.OwnedVal.bool(ev.decrypted_ok),
+        bsqlite.OwnedVal.bool(ev.is_local_echo),
+        bsqlite.OwnedVal.bool(ev.send_failed),
+        bsqlite.OwnedVal.text(ev.bundled_edit_body),
+        bsqlite.OwnedVal.text(ev.bundled_edit_formatted),
+        bsqlite.OwnedVal.Int(clamp_u64_to_i64(ev.bundled_thread_count)),
+        bsqlite.OwnedVal.text(ev.raw_content),
+    ]
+    let _ = d.exec_params(
+        "INSERT OR REPLACE INTO timeline_events (room_id, event_id, seq, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+priv fn sync_room_timeline_rows(
+    mut d: bsqlite.Database,
+    s: MatrixStore,
+    room_id: str,
+    full_room: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let evs_opt = s.timelines.get_view_str(room_id)
+    let .Some(evs) = evs_opt else {
+        if full_room {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(room_id)]
+            let _ = d.exec_params("DELETE FROM timeline_events WHERE room_id = ?", p.view_of())?
+        }
+        return
+    }
+
+    if full_room {
+        let live_eids: Set<str> = Set.new()
+        for seq in 0u64..evs.len() {
+            let ev = evs[seq]
+            live_eids.insert(persisted_event_id(ev, seq))
+            upsert_timeline_event_row(mut d, room_id, seq, ev)?
+        }
+        let qp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(room_id)]
+        let db_evs = d.query_params("SELECT event_id FROM timeline_events WHERE room_id = ?", qp.view_of())?
+        for r in 0u64..db_evs.len() {
+            let eid = col_str(db_evs, r, 0u64)
+            if !live_eids.contains(eid) {
+                let dp: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(room_id),
+                    bsqlite.OwnedVal.text(eid),
+                ]
+                let _ = d.exec_params(
+                    "DELETE FROM timeline_events WHERE room_id = ? AND event_id = ?",
+                    dp.view_of(),
+                )?
+            }
+        }
+    } else if s.dirty_events.get_view_str(room_id) is .Some(dirty_set) {
+        let dirty_ids = dirty_set.items_view()
+        for i in 0u64..dirty_ids.len() {
+            let eid = dirty_ids[i]
+            if s.find_event_index(room_id, eid) is .Some(seq) {
+                if seq < evs.len() {
+                    upsert_timeline_event_row(mut d, room_id, seq, evs[seq])?
+                }
+            }
+        }
+    }
+}
+
+priv fn sync_room_members_rows(
+    mut d: bsqlite.Database,
+    s: MatrixStore,
+    room_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.members.get_view_str(room_id) is .Some(rmap) {
+        let mvals = rmap.values_view()
+        for j in 0u64..mvals.len() {
+            let m = mvals[j]
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(room_id),
+                bsqlite.OwnedVal.text(m.user_id),
+                bsqlite.OwnedVal.text(m.display_name),
+                bsqlite.OwnedVal.text(m.avatar_url),
+                bsqlite.OwnedVal.text(m.membership),
+                bsqlite.OwnedVal.Int(m.power_level),
+                bsqlite.OwnedVal.text(m.presence),
+                bsqlite.OwnedVal.text(m.status_msg),
+            ]
+            let _ = d.exec_params(
+                "INSERT OR REPLACE INTO members (room_id, user_id, display_name, avatar_url, membership, power_level, presence, status_msg) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params.view_of(),
+            )?
+        }
+        let qp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(room_id)]
+        let db_mems = d.query_params("SELECT user_id FROM members WHERE room_id = ?", qp.view_of())?
+        for r in 0u64..db_mems.len() {
+            let uid = col_str(db_mems, r, 0u64)
+            if !rmap.contains_str(uid) {
+                let dp: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(room_id),
+                    bsqlite.OwnedVal.text(uid),
+                ]
+                let _ = d.exec_params("DELETE FROM members WHERE room_id = ? AND user_id = ?", dp.view_of())?
+            }
+        }
+    }
+}
+
+priv fn sync_room_power_levels_row(
+    mut d: bsqlite.Database,
+    s: MatrixStore,
+    room_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.power_levels.get_view_str(room_id) is .Some(pls) {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(room_id),
+            bsqlite.OwnedVal.Int(pls.users_default),
+            bsqlite.OwnedVal.text(encode_power_level_users_json(pls.users)),
+        ]
+        let _ = d.exec_params(
+            "INSERT OR REPLACE INTO power_levels (room_id, users_default, users_json) VALUES (?, ?, ?)",
+            params.view_of(),
+        )?
+    }
+}
+
+priv fn sync_room_receipts_rows(
+    mut d: bsqlite.Database,
+    s: MatrixStore,
+    room_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.receipts.get_view_str(room_id) is .Some(rmap) {
+        let rvals = rmap.values_view()
+        for j in 0u64..rvals.len() {
+            let rc = rvals[j]
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(room_id),
+                bsqlite.OwnedVal.text(rc.user_id),
+                bsqlite.OwnedVal.text(rc.thread_id),
+                bsqlite.OwnedVal.text(rc.event_id),
+                bsqlite.OwnedVal.text(rc.receipt_type),
+                bsqlite.OwnedVal.Int(rc.ts),
+            ]
+            let _ = d.exec_params(
+                "INSERT OR REPLACE INTO receipts (room_id, user_id, thread_id, event_id, receipt_type, ts) VALUES (?, ?, ?, ?, ?, ?)",
+                params.view_of(),
+            )?
+        }
+    }
+}
+
+priv fn load_inside_db(
+    mut db: bsqlite.Database,
+    me_user_id: str,
+) -> MatrixStore needs { std.sys.Fs } fails { bsqlite.Error } {
+    let s = MatrixStore.new(me_user_id)
+
+    let meta_map: Map<str, str> = Map.new()
+    let meta_rows = db.query("SELECT key, value FROM meta")?
+    for r in 0u64..meta_rows.len() {
+        meta_map.insert(col_str(meta_rows, r, 0u64), col_str(meta_rows, r, 1u64))
+    }
+
+    if s.me_user_id.is_empty() {
+        if meta_map.get_view_str("me_user_id") is .Some(uid) {
+            s.me_user_id = uid.to_owned()
+        }
+    }
+    if meta_map.get_view_str("next_batch") is .Some(nb) {
+        s.next_batch = nb.to_owned()
+    }
+
+    let ad_rows = db.query("SELECT event_type, content_json FROM account_data")?
+    for r in 0u64..ad_rows.len() {
+        apply_global_account_data(mut s, col_str(ad_rows, r, 0u64), col_str(ad_rows, r, 1u64))
+    }
+
+    if meta_map.get_view_str("direct_room_ids") is .Some(dj) {
+        if (try std.json.decode<Vec<str>>(dj)) is .Ok(dids) {
+            for rid in dids {
+                s.direct_room_ids.insert(rid.clone())
+            }
+        }
+    }
+    if meta_map.get_view_str("reached_room_start") is .Some(rrj) {
+        if (try std.json.decode<Vec<str>>(rrj)) is .Ok(rrids) {
+            for rid in rrids {
+                s.reached_room_start.insert(rid.clone())
+            }
+        }
+    }
+    if meta_map.get_view_str("recent_shortcodes") is .Some(rj) {
+        if (try std.json.decode<Vec<str>>(rj)) is .Ok(recents) {
+            s.emotes.recent_shortcodes = move recents
+        }
+    }
+    if meta_map.get_view_str("subscribed_packs") is .Some(spj) {
+        decode_subscribed_packs_meta(mut s.emotes, spj)
+    }
+    if meta_map.get_view_str("subscribed_rooms") is .Some(sj) {
+        if (try std.json.decode<Vec<str>>(sj)) is .Ok(subs) {
+            if !subs.is_empty() {
+                s.emotes.set_subscribed_rooms(move subs)
+            }
+        }
+    }
+
+    // Load dedicated `ignored_users` table.
+    let ign_rows = db.query("SELECT user_id FROM ignored_users")?
+    for r in 0u64..ign_rows.len() {
+        let uid = col_str(ign_rows, r, 0u64)
+        if !uid.is_empty() {
+            s.ignored_users.insert(uid)
+        }
+    }
+
+    // Load dedicated `presence` table.
+    let pres_rows = db.query("SELECT sender, presence, status_msg, last_active_ago, currently_active FROM presence")?
+    for r in 0u64..pres_rows.len() {
+        let snd = col_str(pres_rows, r, 0u64)
+        if !snd.is_empty() {
+            let pe = matrix.types.PresenceEvent {
+                sender: snd.clone()
+                presence: col_str(pres_rows, r, 1u64)
+                status_msg: col_str(pres_rows, r, 2u64)
+                last_active_ago: col_u64(pres_rows, r, 3u64)
+                currently_active: col_bool(pres_rows, r, 4u64)
+            }
+            s.presence.insert(snd, move pe)
+        }
+    }
+
+    // Load dedicated `emote_packs` table (authoritative, including manually added user emotes).
+    // Reset user_pack first so a removed user pack isn't revived from stale `account_data`.
+    s.emotes.user_pack = .None
+    let ep_rows = db.query("SELECT room_id, state_key, is_user_pack, content_json FROM emote_packs")?
+    for r in 0u64..ep_rows.len() {
+        let rid = col_str(ep_rows, r, 0u64)
+        let sk = col_str(ep_rows, r, 1u64)
+        let is_user = col_bool(ep_rows, r, 2u64)
+        let cjson = col_str(ep_rows, r, 3u64)
+        if is_user {
+            let parsed = try matrix.types.parse_emote_pack_json(sk, "", true, cjson)
+            if parsed is .Ok(pack) {
+                s.emotes.set_user_pack(move pack)
+            }
+        } else if !rid.is_empty() {
+            s.emotes.apply_room_pack_json(rid, sk, cjson)
+        }
+    }
+
+    let room_rows = db.query(
+        "SELECT room_id, name, canonical_alias, topic, avatar_url, kind, membership, is_encrypted, is_favourite, is_low_priority, unread_count, highlight_count, last_message_sender, last_message_body, last_message_ts, parent_spaces_json, child_rooms_json, typing_users_json, member_count, joined_member_count, invited_member_count, heroes_json, tombstone_body, tombstone_replacement, fully_read_event_id, marked_unread, tag_order, pinned_event_ids_json, prev_batch FROM rooms"
+    )?
+    for r in 0u64..room_rows.len() {
+        let rid = col_str(room_rows, r, 0u64)
+        let ps = (try std.json.decode<Vec<str>>(col_str(room_rows, r, 15u64))).ok() ?? []
+        let cr = (try std.json.decode<Vec<str>>(col_str(room_rows, r, 16u64))).ok() ?? []
+        // `m.typing` is strictly ephemeral; start with an empty list on cold reload.
+        let tu: Vec<str> = []
+        let hr = (try std.json.decode<Vec<str>>(col_str(room_rows, r, 21u64))).ok() ?? []
+        let pe = (try std.json.decode<Vec<str>>(col_str(room_rows, r, 27u64))).ok() ?? []
+        let summary = matrix.types.RoomSummary {
+            room_id: rid.clone()
+            name: col_str(room_rows, r, 1u64)
+            canonical_alias: col_str(room_rows, r, 2u64)
+            topic: col_str(room_rows, r, 3u64)
+            avatar_url: col_str(room_rows, r, 4u64)
+            kind: str_to_room_kind(col_str(room_rows, r, 5u64))
+            membership: col_str(room_rows, r, 6u64)
+            is_encrypted: col_bool(room_rows, r, 7u64)
+            is_favourite: col_bool(room_rows, r, 8u64)
+            is_low_priority: col_bool(room_rows, r, 9u64)
+            unread_count: col_u64(room_rows, r, 10u64)
+            highlight_count: col_u64(room_rows, r, 11u64)
+            last_message_sender: col_str(room_rows, r, 12u64)
+            last_message_body: col_str(room_rows, r, 13u64)
+            last_message_ts: col_i64(room_rows, r, 14u64)
+            parent_spaces: move ps
+            child_rooms: move cr
+            typing_users: move tu
+            member_count: col_u64(room_rows, r, 18u64)
+            joined_member_count: col_u64(room_rows, r, 19u64)
+            invited_member_count: col_u64(room_rows, r, 20u64)
+            heroes: move hr
+            tombstone_body: col_str(room_rows, r, 22u64)
+            tombstone_replacement: col_str(room_rows, r, 23u64)
+            fully_read_event_id: col_str(room_rows, r, 24u64)
+            marked_unread: col_bool(room_rows, r, 25u64)
+            tag_order: col_f64(room_rows, r, 26u64, 0.5)
+            pinned_event_ids: move pe
+            prev_batch: col_str(room_rows, r, 28u64)
+        }
+        s.rooms.insert(rid, move summary)
+    }
+
+    let ev_rows = db.query(
+        "SELECT room_id, event_id, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content FROM timeline_events ORDER BY room_id, seq ASC"
+    )?
+    for r in 0u64..ev_rows.len() {
+        let rid = col_str(ev_rows, r, 0u64)
+        let mi = (try std.json.decode<matrix.types.MediaInfo>(col_str(ev_rows, r, 11u64))).ok() ?? matrix.types.MediaInfo {}
+        let ef_json = col_str(ev_rows, r, 12u64)
+        let ef: Option<matrix.types.EncryptedFile> = if ef_json.is_empty() {
+            .None
+        } else {
+            (try std.json.decode<matrix.types.EncryptedFile>(ef_json)).ok()
+        }
+        let ev = matrix.types.TimelineEvent {
+            event_id: col_str(ev_rows, r, 1u64)
+            room_id: rid.clone()
+            sender: col_str(ev_rows, r, 2u64)
+            event_type: col_str(ev_rows, r, 3u64)
+            state_key: col_opt_str(ev_rows, r, 4u64)
+            origin_server_ts: col_i64(ev_rows, r, 5u64)
+            txn_id: col_str(ev_rows, r, 6u64)
+            msgtype: matrix.types.MsgType.from_str(col_str(ev_rows, r, 7u64))
+            body: col_str(ev_rows, r, 8u64)
+            formatted_body: col_str(ev_rows, r, 9u64)
+            media_url: col_str(ev_rows, r, 10u64)
+            media_info: move mi
+            encrypted_file: move ef
+            relation: matrix.types.EventRelation {
+                kind: str_to_relation_kind(col_str(ev_rows, r, 13u64))
+                event_id: col_str(ev_rows, r, 14u64)
+                key: col_str(ev_rows, r, 15u64)
+                is_falling_back: col_bool(ev_rows, r, 16u64)
+                reply_to_event_id: col_str(ev_rows, r, 17u64)
+            }
+            redacts: col_str(ev_rows, r, 18u64)
+            is_encrypted: col_bool(ev_rows, r, 19u64)
+            decrypted_ok: col_bool(ev_rows, r, 20u64)
+            is_local_echo: col_bool(ev_rows, r, 21u64)
+            send_failed: col_bool(ev_rows, r, 22u64)
+            bundled_edit_body: col_str(ev_rows, r, 23u64)
+            bundled_edit_formatted: col_str(ev_rows, r, 24u64)
+            bundled_thread_count: col_u64(ev_rows, r, 25u64)
+            raw_content: col_str(ev_rows, r, 26u64)
+        }
+        s.timelines.push_entry(rid, move ev)
+    }
+
+    let mem_rows = db.query(
+        "SELECT room_id, user_id, display_name, avatar_url, membership, power_level, presence, status_msg FROM members"
+    )?
+    for r in 0u64..mem_rows.len() {
+        let rid = col_str(mem_rows, r, 0u64)
+        let uid = col_str(mem_rows, r, 1u64)
+        let member = matrix.types.RoomMember {
+            user_id: uid.clone()
+            display_name: col_str(mem_rows, r, 2u64)
+            avatar_url: col_str(mem_rows, r, 3u64)
+            membership: col_str(mem_rows, r, 4u64)
+            power_level: col_i64(mem_rows, r, 5u64)
+            presence: col_str(mem_rows, r, 6u64)
+            status_msg: col_str(mem_rows, r, 7u64)
+        }
+        let rmap = s.members.take_or(rid, Map.new())
+        rmap.insert(uid, move member)
+        s.members.insert(rid, move rmap)
+    }
+
+    // Load per-room `power_levels` table.
+    let pl_rows = db.query("SELECT room_id, users_default, users_json FROM power_levels")?
+    for r in 0u64..pl_rows.len() {
+        let rid = col_str(pl_rows, r, 0u64)
+        if !rid.is_empty() {
+            let users_default = col_i64(pl_rows, r, 1u64)
+            let users_map = decode_power_level_users_json(col_str(pl_rows, r, 2u64), users_default)
+            s.power_levels.insert(rid, RoomPowerLevels {
+                users_default: users_default
+                users: move users_map
+            })
+        }
+    }
+
+    // Load dedicated `receipts` table.
+    let rc_rows = db.query(
+        "SELECT room_id, user_id, thread_id, event_id, receipt_type, ts FROM receipts"
+    )?
+    for r in 0u64..rc_rows.len() {
+        let rid = col_str(rc_rows, r, 0u64)
+        let uid = col_str(rc_rows, r, 1u64)
+        let tid = normalize_receipt_thread_id(col_str(rc_rows, r, 2u64))
+        let eid = col_str(rc_rows, r, 3u64)
+        let rtype = col_str(rc_rows, r, 4u64)
+        let ts = col_i64(rc_rows, r, 5u64)
+        if !rid.is_empty() && !uid.is_empty() && !eid.is_empty() {
+            let key = receipt_key(uid, tid, rtype)
+            let rmap = s.receipts.take_or(rid, Map.new())
+            rmap.insert(key, ReceiptEntry {
+                event_id: eid
+                user_id: uid
+                receipt_type: rtype
+                thread_id: tid
+                ts: ts
+            })
+            s.receipts.insert(rid, move rmap)
+        }
+    }
+
+    rebuild_all_event_indices(mut s)
+    s.dirty_rooms = Set.new()
+    s.dirty_timeline_replaced = Set.new()
+    s.dirty_events = Map.new()
+    s.removed_rooms = Set.new()
+    s.dirty_account_data = false
+    s.dirty_ignored = false
+    s.dirty_presence = false
+    s.persisted_emotes_rev = s.emotes.mutation_rev
+    s.has_persisted = true
+
+    s
+}
+
+// ============================================================================
+// Private Sync Reduction & Index Helpers
+// ============================================================================
+
+priv fn clamp_u64_to_i64(v: u64) -> i64 {
+    if v > 9223372036854775807u64 {
+        9223372036854775807i64
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn normalize_receipt_thread_id(thread_id: str) -> str {
+    if thread_id == "main" { "" } else { thread_id.clone() }
+}
+
+priv fn normalize_reaction_key(key: str) -> str {
+    if key.starts_with("mxc://") || key.is_empty() {
+        return key.clone()
+    }
+    // Strip Unicode Variation Selector-16 (U+FE0F = 0xEF 0xB8 0x8F) so `❤️` and `❤`
+    // aggregate into a single reaction group.
+    let n = key.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        if i + 2u64 < n && key.byte(i) == 0xEFu8 && key.byte(i + 1u64) == 0xB8u8 && key.byte(i + 2u64) == 0x8Fu8 {
+            i += 3u64
+        } else {
+            out.push_byte(key.byte(i))
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn receipt_key(user_id: str, thread_id: str, receipt_type: str) -> str {
+    let rtype = if receipt_type.is_empty() { "m.read" } else { receipt_type }
+    let norm_tid = normalize_receipt_thread_id(thread_id)
+    "${user_id}|${norm_tid}|${rtype}"
+}
+
+priv fn persisted_event_id(ev: matrix.types.TimelineEvent, seq: u64) -> str {
+    if !ev.event_id.is_empty() {
+        ev.event_id.clone()
+    } else if !ev.txn_id.is_empty() {
+        "~local:${ev.txn_id}"
+    } else {
+        "~seq:${seq}"
+    }
+}
+
+priv fn mark_room_dirty(mut s: MatrixStore, room_id: str) {
+    if !room_id.is_empty() {
+        s.dirty_rooms.insert(room_id.clone())
+        let _ = s.removed_rooms.remove(room_id)
+    }
+}
+
+priv fn mark_event_dirty(mut s: MatrixStore, room_id: str, event_id: str) {
+    if room_id.is_empty() || event_id.is_empty() {
+        return
+    }
+    let set = s.dirty_events.take_or(room_id, Set.new())
+    let _ = set.insert(event_id.clone())
+    s.dirty_events.insert(room_id.clone(), move set)
+}
+
+priv fn index_event_id(mut s: MatrixStore, room_id: str, event_id: str, idx: u64) {
+    if event_id.is_empty() {
+        return
+    }
+    let m = s.event_indices.take_or(room_id, Map.new())
+    m.insert(event_id.clone(), idx)
+    s.event_indices.insert(room_id.clone(), move m)
+}
+
+priv fn unindex_event_id(mut s: MatrixStore, room_id: str, event_id: str) {
+    if event_id.is_empty() || !s.event_indices.contains_str(room_id) {
+        return
+    }
+    let m = s.event_indices.take_or(room_id, Map.new())
+    let _ = m.remove(event_id)
+    s.event_indices.insert(room_id.clone(), move m)
+}
+
+priv fn index_txn_id(mut s: MatrixStore, room_id: str, txn_id: str, idx: u64) {
+    if txn_id.is_empty() {
+        return
+    }
+    let m = s.txn_indices.take_or(room_id, Map.new())
+    m.insert(txn_id.clone(), idx)
+    s.txn_indices.insert(room_id.clone(), move m)
+}
+
+priv fn unindex_txn_id(mut s: MatrixStore, room_id: str, txn_id: str) {
+    if txn_id.is_empty() || !s.txn_indices.contains_str(room_id) {
+        return
+    }
+    let m = s.txn_indices.take_or(room_id, Map.new())
+    let _ = m.remove(txn_id)
+    if !m.is_empty() {
+        s.txn_indices.insert(room_id.clone(), move m)
+    }
+}
+
+priv fn rebuild_room_event_index(mut s: MatrixStore, room_id: str) {
+    let eidx: Map<str, u64> = Map.new()
+    let tidx: Map<str, u64> = Map.new()
+    if s.timelines.get_view_str(room_id) is .Some(evs) {
+        for i in 0u64..evs.len() {
+            let ev = evs[i]
+            if !ev.event_id.is_empty() {
+                eidx.insert(ev.event_id.clone(), i)
+            }
+            if ev.is_local_echo && !ev.txn_id.is_empty() {
+                tidx.insert(ev.txn_id.clone(), i)
+            }
+        }
+    }
+    s.event_indices.insert(room_id.clone(), move eidx)
+    if tidx.is_empty() {
+        let _ = s.txn_indices.remove(room_id)
+    } else {
+        s.txn_indices.insert(room_id.clone(), move tidx)
+    }
+}
+
+priv fn rebuild_all_event_indices(mut s: MatrixStore) {
+    s.event_indices = Map.new()
+    s.txn_indices = Map.new()
+    let rids: Vec<str> = []
+    let keys = s.timelines.keys_view()
+    for i in 0u64..keys.len() {
+        rids.push(keys[i].clone())
+    }
+    for rid in rids {
+        rebuild_room_event_index(mut s, rid)
+    }
+}
+
+priv fn clear_room_timeline_keep_local_echoes(mut s: MatrixStore, room_id: str) {
+    let kept: Vec<matrix.types.TimelineEvent> = []
+    if s.timelines.get_view_str(room_id) is .Some(evs) {
+        for i in 0u64..evs.len() {
+            if evs[i].is_local_echo {
+                kept.push(evs[i].clone())
+            }
+        }
+    }
+    if kept.is_empty() {
+        let _ = s.timelines.remove(room_id)
+    } else {
+        s.timelines.insert(room_id.clone(), move kept)
+    }
+    rebuild_room_event_index(mut s, room_id)
+    let _ = s.dirty_events.remove(room_id)
+    s.dirty_timeline_replaced.insert(room_id.clone())
+    if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.rooms.values_view_mut()
+        vals[slot].last_message_sender = ""
+        vals[slot].last_message_body = ""
+        vals[slot].last_message_ts = 0i64
+    }
+}
+
+priv fn apply_global_account_data(mut s: MatrixStore, event_type: str, content_json: str) {
+    s.account_data.insert(event_type.clone(), content_json.clone())
+    s.dirty_account_data = true
+
+    if event_type == "m.direct" {
+        let parsed = parse_m_direct_json(content_json)
+        s.direct_room_ids = move parsed
+        let dirty_rids: Vec<str> = []
+        let vals = s.rooms.values_view_mut()
+        for i in 0u64..vals.len() {
+            if vals[i].kind != .Space {
+                let next_kind: matrix.types.RoomKind = if s.direct_room_ids.contains(vals[i].room_id) {
+                    .Direct
+                } else {
+                    .Room
+                }
+                if vals[i].kind != next_kind {
+                    vals[i].kind = next_kind
+                    dirty_rids.push(vals[i].room_id.clone())
+                }
+            }
+        }
+        for rid in dirty_rids {
+            mark_room_dirty(mut s, rid)
+        }
+    } else if event_type == "m.ignored_user_list" {
+        s.ignored_users = parse_ignored_user_list_json(content_json)
+        s.dirty_ignored = true
+        let rids: Vec<str> = []
+        let keys = s.rooms.keys_view()
+        for i in 0u64..keys.len() {
+            rids.push(keys[i].clone())
+        }
+        for rid in rids {
+            if s.rooms.index_of_str_opt(rid) is .Some(slot) {
+                let raw_t = s.rooms.values_view()[slot].typing_users.clone()
+                if !raw_t.is_empty() {
+                    let filtered = filter_typing_users(s.me_user_id, s.ignored_users, raw_t.view_of())
+                    let vals = s.rooms.values_view_mut()
+                    vals[slot].typing_users = move filtered
+                }
+            }
+            recompute_last_message(mut s, rid)
+            mark_room_dirty(mut s, rid)
+        }
+    } else if event_type == "im.ponies.user_emotes" {
+        s.emotes.apply_user_pack_json(content_json)
+    } else if event_type == "im.ponies.emote_rooms" {
+        s.emotes.apply_emote_rooms_json(content_json)
+    }
+}
+
+priv fn apply_room_account_data(mut s: MatrixStore, room_id: str, event_type: str, content_json: str) {
+    if event_type == "m.tag" {
+        apply_room_tags(mut s, room_id, content_json)
+    } else if event_type == "m.fully_read" {
+        let eid = json_str_field(content_json, "event_id", "")
+        if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+            let vals = s.rooms.values_view_mut()
+            vals[slot].fully_read_event_id = eid
+        }
+    } else if event_type == "m.marked_unread" || event_type == "com.famedly.marked_unread" {
+        let unread = json_bool_field(content_json, "unread", false)
+        if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+            let vals = s.rooms.values_view_mut()
+            vals[slot].marked_unread = unread
+        }
+    }
+}
+
+priv fn propagate_presence(mut s: MatrixStore, pe: matrix.types.PresenceEvent) {
+    let dirty_rids: Vec<str> = []
+    let rids = s.members.keys_view()
+    for i in 0u64..rids.len() {
+        let rid = rids[i]
+        if s.members.get_view_str(rid) is .Some(rmap) {
+            if rmap.contains_str(pe.sender) {
+                dirty_rids.push(rid.clone())
+            }
+        }
+    }
+    let mem_vals = s.members.values_view_mut()
+    for i in 0u64..mem_vals.len() {
+        if mem_vals[i].index_of_str_opt(pe.sender) is .Some(mslot) {
+            let mlist = mem_vals[i].values_view_mut()
+            mlist[mslot].presence = pe.presence.clone()
+            mlist[mslot].status_msg = pe.status_msg.clone()
+        }
+    }
+    for rid in dirty_rids {
+        mark_room_dirty(mut s, rid)
+    }
+}
+
+priv fn ensure_room(mut s: MatrixStore, room_id: str, membership: str) {
+    if !s.rooms.contains_str(room_id) {
+        let kind: matrix.types.RoomKind = if s.direct_room_ids.contains(room_id) {
+            .Direct
+        } else {
+            .Room
+        }
+        s.rooms.insert(room_id.clone(), matrix.types.RoomSummary {
+            room_id: room_id.clone()
+            kind: kind
+            membership: membership.clone()
+        })
+    } else if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.rooms.values_view_mut()
+        vals[slot].membership = membership.clone()
+        if vals[slot].kind != .Space && s.direct_room_ids.contains(room_id) {
+            vals[slot].kind = .Direct
+        }
+    }
+}
+
+/// Apply historical lazy-loaded state events from `/messages` `page.state`.
+/// ONLY backfills `m.room.member` profiles (plus empty-only room name/avatar fallbacks) so
+/// back-pagination NEVER overwrites current topic, power_levels, pinned_events, tombstone,
+/// space children/parents, or room_emotes already received via `/sync`.
+priv fn apply_history_state_event(mut s: MatrixStore, room_id: str, ev: matrix.types.TimelineEvent) {
+    if ev.event_type == "m.room.member" {
+        let target = match ev.state_key {
+            .Some(sk) => if sk.is_empty() { ev.sender.clone() } else { sk.clone() }
+            .None => ev.sender.clone()
+        }
+        let already_exists = false
+        if s.members.get_view_str(room_id) is .Some(rmap) {
+            already_exists = rmap.contains_str(target)
+        }
+        if !already_exists {
+            apply_state_event(mut s, room_id, ev)
+        } else {
+            let dn = json_str_field(ev.raw_content, "displayname", "")
+            let av = json_str_field(ev.raw_content, "avatar_url", "")
+            if s.members.index_of_str_opt(room_id) is .Some(slot) {
+                let vals = s.members.values_view_mut()
+                if vals[slot].index_of_str_opt(target) is .Some(mslot) {
+                    let mvals = vals[slot].values_view_mut()
+                    if mvals[mslot].display_name.is_empty() && !dn.is_empty() {
+                        mvals[mslot].display_name = dn
+                    }
+                    if mvals[mslot].avatar_url.is_empty() && !av.is_empty() {
+                        mvals[mslot].avatar_url = av
+                    }
+                }
+            }
+        }
+    } else if ev.event_type == "m.room.name" {
+        if s.rooms.get_view_str(room_id) is .Some(r) {
+            if r.name.is_empty() {
+                apply_state_event(mut s, room_id, ev)
+            }
+        }
+    } else if ev.event_type == "m.room.avatar" {
+        if s.rooms.get_view_str(room_id) is .Some(r) {
+            if r.avatar_url.is_empty() {
+                apply_state_event(mut s, room_id, ev)
+            }
+        }
+    }
+}
+
+priv fn apply_state_event(mut s: MatrixStore, room_id: str, ev: matrix.types.TimelineEvent) {
+    if ev.event_type == "m.room.create" {
+        let rtype = json_str_field(ev.raw_content, "type", "")
+        if rtype == "m.space" {
+            if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+                let vals = s.rooms.values_view_mut()
+                vals[slot].kind = .Space
+            }
+        }
+    } else if ev.event_type == "m.room.name" {
+        let name = json_str_field(ev.raw_content, "name", ev.body)
+        if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+            let vals = s.rooms.values_view_mut()
+            vals[slot].name = name
+        }
+    } else if ev.event_type == "m.room.topic" {
+        let topic = json_str_field(ev.raw_content, "topic", ev.body)
+        if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+            let vals = s.rooms.values_view_mut()
+            vals[slot].topic = topic
+        }
+    } else if ev.event_type == "m.room.avatar" {
+        let url = json_str_field(ev.raw_content, "url", ev.media_url)
+        if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+            let vals = s.rooms.values_view_mut()
+            vals[slot].avatar_url = url
+        }
+    } else if ev.event_type == "m.room.canonical_alias" {
+        let alias = json_str_field(ev.raw_content, "alias", ev.body)
+        if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+            let vals = s.rooms.values_view_mut()
+            vals[slot].canonical_alias = alias
+        }
+    } else if ev.event_type == "m.room.tombstone" {
+        let body = json_str_field(ev.raw_content, "body", ev.body)
+        let replacement = json_str_field(ev.raw_content, "replacement_room", "")
+        if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+            let vals = s.rooms.values_view_mut()
+            vals[slot].tombstone_body = body
+            vals[slot].tombstone_replacement = replacement
+        }
+    } else if ev.event_type == "m.room.encryption" {
+        let algo = json_str_field(ev.raw_content, "algorithm", "")
+        if !algo.is_empty() || ev.raw_content.trim().is_empty() {
+            if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+                let vals = s.rooms.values_view_mut()
+                vals[slot].is_encrypted = true
+            }
+        }
+    } else if ev.event_type == "m.room.member" {
+        let target = match ev.state_key {
+            .Some(sk) => if sk.is_empty() { ev.sender.clone() } else { sk.clone() }
+            .None => ev.sender.clone()
+        }
+        let membership = json_str_field(ev.raw_content, "membership", "join")
+        let display_name = json_str_field(ev.raw_content, "displayname", "")
+        let avatar_url = json_str_field(ev.raw_content, "avatar_url", "")
+        let is_direct = json_bool_field(ev.raw_content, "is_direct", false)
+
+        if is_direct {
+            s.direct_room_ids.insert(room_id.clone())
+            if s.rooms.index_of_str_opt(room_id) is .Some(rslot) {
+                let rvals = s.rooms.values_view_mut()
+                if rvals[rslot].kind != .Space {
+                    rvals[rslot].kind = .Direct
+                }
+            }
+        }
+
+        let prev_pl = 0i64
+        let prev_presence = "offline"
+        let prev_status = ""
+        if s.presence.get_view_str(target) is .Some(pe) {
+            prev_presence = pe.presence.clone()
+            prev_status = pe.status_msg.clone()
+        }
+        if s.members.get_view_str(room_id) is .Some(rmap) {
+            if rmap.get_view_str(target) is .Some(old) {
+                prev_pl = old.power_level
+                if prev_presence == "offline" && !old.presence.is_empty() {
+                    prev_presence = old.presence.clone()
+                    prev_status = old.status_msg.clone()
+                }
+            }
+        }
+        // Apply persisted room power levels so members arriving via lazy-load or timeline
+        // immediately inherit their configured power level (or `users_default`).
+        if s.power_levels.get_view_str(room_id) is .Some(pls) {
+            prev_pl = pls.users.lookup_str(target) ?? pls.users_default
+        }
+
+        let member = matrix.types.RoomMember {
+            user_id: target.clone()
+            display_name: display_name
+            avatar_url: avatar_url
+            membership: membership
+            power_level: prev_pl
+            presence: prev_presence
+            status_msg: prev_status
+        }
+
+        let rmap = s.members.take_or(room_id, Map.new())
+        rmap.insert(target, move member)
+        s.members.insert(room_id.clone(), move rmap)
+    } else if ev.event_type == "m.room.power_levels" {
+        apply_power_levels(mut s, room_id, ev.raw_content)
+    } else if ev.event_type == "m.room.pinned_events" {
+        let pinned = json_str_array_field(ev.raw_content, "pinned")
+        if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+            let vals = s.rooms.values_view_mut()
+            vals[slot].pinned_event_ids = move pinned
+        }
+    } else if ev.event_type == "m.space.child" {
+        if ev.state_key is .Some(child_id) {
+            if !child_id.is_empty() {
+                let via = json_str_array_field(ev.raw_content, "via")
+                if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+                    let vals = s.rooms.values_view_mut()
+                    if via.is_empty() {
+                        remove_str_from_vec(mut vals[slot].child_rooms, child_id)
+                    } else {
+                        push_unique_str(mut vals[slot].child_rooms, child_id)
+                    }
+                }
+            }
+        }
+    } else if ev.event_type == "m.space.parent" {
+        if ev.state_key is .Some(parent_id) {
+            if !parent_id.is_empty() {
+                let via = json_str_array_field(ev.raw_content, "via")
+                if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+                    let vals = s.rooms.values_view_mut()
+                    if via.is_empty() {
+                        remove_str_from_vec(mut vals[slot].parent_spaces, parent_id)
+                    } else {
+                        push_unique_str(mut vals[slot].parent_spaces, parent_id)
+                    }
+                }
+            }
+        }
+    } else if ev.event_type == "im.ponies.room_emotes" {
+        let state_key = match ev.state_key {
+            .Some(sk) => sk.clone()
+            .None => ""
+        }
+        s.emotes.apply_room_pack_json(room_id, state_key, ev.raw_content)
+    }
+}
+
+priv fn apply_power_levels(mut s: MatrixStore, room_id: str, raw_content: str) {
+    if raw_content.trim().is_empty() {
+        return
+    }
+    let bytes = std.bytes.of_str(raw_content)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !((try root.kind()) is .Ok(.Object)) {
+        return
+    }
+    let default_pl = (try root.i64_or("users_default", 0i64)).ok() ?? 0i64
+    let user_pls: Map<str, i64> = Map.new()
+    let users_opt = (try root.opt_field("users")).ok() ?? .None
+    if users_opt is .Some(uc) {
+        if (try uc.kind()) is .Ok(.Object) {
+            let cur = uc
+            loop {
+                let fld_res = try cur.next_field()
+                match fld_res {
+                    .Ok(.Some(fld)) => {
+                        let uid = (try fld.key_str()).ok() ?? ""
+                        let pl = (try fld.value.as_i64()).ok() ?? default_pl
+                        if !uid.is_empty() {
+                            user_pls.insert(uid, pl)
+                        }
+                    }
+                    _ => break
+                }
+            }
+        }
+    }
+
+    if s.members.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.members.values_view_mut()
+        let mvals = vals[slot].values_view_mut()
+        for i in 0u64..mvals.len() {
+            mvals[i].power_level = user_pls.lookup_str(mvals[i].user_id) ?? default_pl
+        }
+    }
+
+    s.power_levels.insert(room_id.clone(), RoomPowerLevels {
+        users_default: default_pl
+        users: move user_pls
+    })
+}
+
+priv fn apply_room_tags(mut s: MatrixStore, room_id: str, content_json: str) {
+    let fav = false
+    let low = false
+    let fav_order: Option<f64> = .None
+    let low_order: Option<f64> = .None
+
+    if !content_json.trim().is_empty() {
+        let bytes = std.bytes.of_str(content_json)
+        let root = std.json.Cursor.new(bytes.view_of())
+        let tags_opt = (try root.opt_field("tags")).ok() ?? .None
+        if tags_opt is .Some(tc) {
+            if (try tc.kind()) is .Ok(.Object) {
+                let cur = tc
+                loop {
+                    let fld_res = try cur.next_field()
+                    match fld_res {
+                        .Ok(.Some(fld)) => {
+                            let tag = (try fld.key_str()).ok() ?? ""
+                            let order_opt: Option<f64> = if (try fld.value.kind()) is .Ok(.Object) {
+                                (try fld.value.opt_f64("order")).ok() ?? .None
+                            } else {
+                                .None
+                            }
+                            if tag == "m.favourite" {
+                                fav = true
+                                fav_order = order_opt
+                            } else if tag == "m.lowpriority" {
+                                low = true
+                                low_order = order_opt
+                            }
+                        }
+                        _ => break
+                    }
+                }
+            }
+        }
+    }
+
+    let order = if fav {
+        fav_order ?? 0.5
+    } else if low {
+        low_order ?? 0.5
+    } else {
+        0.5
+    }
+
+    if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.rooms.values_view_mut()
+        vals[slot].is_favourite = fav
+        vals[slot].is_low_priority = low
+        vals[slot].tag_order = order
+    }
+}
+
+priv fn clear_redacted_event_fields(mut ev: matrix.types.TimelineEvent) {
+    ev.msgtype = .Redacted
+    ev.body = ""
+    ev.formatted_body = ""
+    ev.media_url = ""
+    ev.media_info = matrix.types.MediaInfo {}
+    ev.encrypted_file = .None
+    ev.raw_content = ""
+    ev.bundled_edit_body = ""
+    ev.bundled_edit_formatted = ""
+}
+
+priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.TimelineEvent) {
+    let item = ev.clone()
+    item.room_id = room_id.clone()
+    item.is_local_echo = false
+    item.send_failed = false
+
+    let is_redaction = item.event_type == "m.room.redaction"
+    let redact_target = if is_redaction {
+        if !item.redacts.is_empty() {
+            item.redacts.clone()
+        } else {
+            json_str_field(item.raw_content, "redacts", "")
+        }
+    } else {
+        ""
+    }
+
+    if item.msgtype == .Redacted && !is_redaction {
+        clear_redacted_event_fields(mut item)
+    }
+
+    let ev_id = item.event_id.clone()
+    let txn_id = item.txn_id.clone()
+    let is_replace = item.relation.kind == .Replace && !item.relation.event_id.is_empty()
+    let replace_target = if is_replace { item.relation.event_id.clone() } else { "" }
+    let is_last_msg = is_last_message_candidate(item) && !s.ignored_users.contains(item.sender)
+    let ts = item.origin_server_ts
+    let sender = item.sender.clone()
+    let body = last_message_preview_body(item)
+
+    let replace_idx: Option<u64> = .None
+    let replaced_local_echo_eid = ""
+
+    if !txn_id.is_empty() {
+        if s.txn_indices.get_view_str(room_id) is .Some(tmap) {
+            if tmap.lookup_str(txn_id) is .Some(idx) {
+                if s.timelines.get_view_str(room_id) is .Some(list) {
+                    if idx < list.len() && list[idx].is_local_echo && list[idx].txn_id == txn_id {
+                        replace_idx = .Some(idx)
+                        replaced_local_echo_eid = list[idx].event_id.clone()
+                    }
+                }
+            }
+        }
+    }
+
+    if replace_idx.is_none() && !ev_id.is_empty() {
+        replace_idx = s.find_event_index(room_id, ev_id)
+    } else if replace_idx is .Some(echo_i) && !ev_id.is_empty() {
+        // If another slot already has `ev_id` (e.g. from /messages before /sync echoed txn_id),
+        // remove the redundant local echo and update the canonical slot so no duplicate remains.
+        if s.find_event_index(room_id, ev_id) is .Some(existing_i) && existing_i != echo_i {
+            if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
+                let vals = s.timelines.values_view_mut()
+                if echo_i < vals[slot].len() {
+                    match (try vals[slot].remove(echo_i)) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+            }
+            rebuild_room_event_index(mut s, room_id)
+            s.dirty_timeline_replaced.insert(room_id.clone())
+            replace_idx = s.find_event_index(room_id, ev_id)
+            replaced_local_echo_eid = ""
+        }
+    }
+
+    let final_idx = 0u64
+    if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.timelines.values_view_mut()
+        if replace_idx is .Some(idx) {
+            final_idx = idx
+            let _ = std.mem.replace(mut vals[slot][idx], move item)
+        } else {
+            final_idx = vals[slot].len()
+            vals[slot].push(move item)
+        }
+    } else {
+        let list: Vec<matrix.types.TimelineEvent> = []
+        list.push(move item)
+        s.timelines.insert(room_id.clone(), move list)
+    }
+
+    if !replaced_local_echo_eid.is_empty() && replaced_local_echo_eid != ev_id {
+        unindex_event_id(mut s, room_id, replaced_local_echo_eid)
+        unindex_txn_id(mut s, room_id, txn_id)
+        // Local-echo event_id changed to server event_id; prune stale local row on SQLite save.
+        s.dirty_timeline_replaced.insert(room_id.clone())
+    } else if !txn_id.is_empty() {
+        unindex_txn_id(mut s, room_id, txn_id)
+    }
+
+    index_event_id(mut s, room_id, ev_id, final_idx)
+    mark_event_dirty(mut s, room_id, ev_id)
+
+    if is_redaction {
+        if !redact_target.is_empty() {
+            if s.find_event_index(room_id, redact_target) is .Some(tidx) {
+                if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
+                    let vals = s.timelines.values_view_mut()
+                    if tidx < vals[slot].len() {
+                        clear_redacted_event_fields(mut vals[slot][tidx])
+                        mark_event_dirty(mut s, room_id, redact_target)
+                    }
+                }
+            }
+        }
+        recompute_last_message(mut s, room_id)
+    } else if is_replace {
+        if s.find_event_index(room_id, replace_target).is_some() {
+            recompute_last_message(mut s, room_id)
+        }
+    } else if is_last_msg {
+        update_last_message(mut s, room_id, sender, body, ts)
+    }
+}
+
+priv fn is_last_message_candidate(ev: matrix.types.TimelineEvent) -> bool {
+    if ev.msgtype == .Redacted || ev.send_failed {
+        return false
+    }
+    if ev.relation.kind == .Replace || ev.relation.kind == .Annotation {
+        return false
+    }
+    ev.event_type == "m.room.message"
+        || ev.event_type == "m.sticker"
+        || ev.event_type == "m.room.encrypted"
+}
+
+priv fn last_message_preview_body(ev: matrix.types.TimelineEvent) -> str {
+    if !ev.bundled_edit_body.is_empty() {
+        ev.bundled_edit_body.clone()
+    } else if !ev.body.is_empty() {
+        ev.body.clone()
+    } else if ev.is_encrypted {
+        "[Encrypted message]"
+    } else if ev.event_type == "m.sticker" || ev.msgtype == .Sticker {
+        "[Sticker]"
+    } else {
+        ""
+    }
+}
+
+priv fn update_last_message(mut s: MatrixStore, room_id: str, sender: str, body: str, ts: i64) {
+    let display_sender = resolve_member_name(s, room_id, sender)
+    if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.rooms.values_view_mut()
+        if ts >= vals[slot].last_message_ts {
+            vals[slot].last_message_ts = ts
+            vals[slot].last_message_sender = display_sender
+            vals[slot].last_message_body = body.clone()
+        }
+    }
+}
+
+priv fn recompute_last_message(mut s: MatrixStore, room_id: str) {
+    let best_ts = 0i64
+    let best_sender = ""
+    let best_body = ""
+    let best_eid = ""
+    let best_type = ""
+    let best_is_state = false
+    let found = false
+
+    if s.timelines.get_view_str(room_id) is .Some(evs) {
+        let redacted_ids: Set<str> = Set.new()
+        for i in 0u64..evs.len() {
+            let ev = evs[i]
+            if ev.send_failed {
+                continue
+            }
+            if ev.event_type == "m.room.redaction" {
+                let target = if !ev.redacts.is_empty() {
+                    ev.redacts.clone()
+                } else {
+                    json_str_field(ev.raw_content, "redacts", "")
+                }
+                if !target.is_empty() {
+                    redacted_ids.insert(target)
+                }
+            } else if ev.msgtype == .Redacted && !ev.event_id.is_empty() {
+                redacted_ids.insert(ev.event_id.clone())
+            }
+        }
+
+        for i in 0u64..evs.len() {
+            let ev = evs[i]
+            if !is_last_message_candidate(ev) || s.ignored_users.contains(ev.sender) {
+                continue
+            }
+            if !ev.event_id.is_empty() && redacted_ids.contains(ev.event_id) {
+                continue
+            }
+            if !found || ev.origin_server_ts >= best_ts {
+                found = true
+                best_ts = ev.origin_server_ts
+                best_sender = ev.sender.clone()
+                best_body = last_message_preview_body(ev)
+                best_eid = ev.event_id.clone()
+                best_type = ev.event_type.clone()
+                best_is_state = ev.state_key.is_some()
+            }
+        }
+
+        // Apply the latest valid `m.replace` edit targeting the latest message (CS spec §13.2.1.6).
+        if found && !best_eid.is_empty() && !best_is_state {
+            let has_edit = false
+            let best_edit_ts = 0i64
+            let edited_body = ""
+            for i in 0u64..evs.len() {
+                let ev = evs[i]
+                if ev.send_failed || ev.relation.kind != .Replace || ev.relation.event_id != best_eid {
+                    continue
+                }
+                if !ev.event_id.is_empty() && redacted_ids.contains(ev.event_id) {
+                    continue
+                }
+                if s.ignored_users.contains(ev.sender) {
+                    continue
+                }
+                if ev.sender != best_sender || ev.event_type != best_type {
+                    continue
+                }
+                if !has_edit || ev.origin_server_ts >= best_edit_ts {
+                    let (nb, _, _) = extract_edit_content(ev)
+                    has_edit = true
+                    best_edit_ts = ev.origin_server_ts
+                    edited_body = move nb
+                }
+            }
+            if has_edit {
+                best_body = edited_body
+            }
+        }
+    }
+
+    let display_sender = if found { resolve_member_name(s, room_id, best_sender) } else { "" }
+    if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.rooms.values_view_mut()
+        vals[slot].last_message_ts = if found { best_ts } else { 0i64 }
+        vals[slot].last_message_sender = display_sender
+        vals[slot].last_message_body = if found { best_body } else { "" }
+    }
+}
+
+/// Record a read receipt with MSC3771 thread scope, receipt type separation, and timestamp monotonicity.
+/// Never regresses a user's receipt in a given `(thread_id, receipt_type)` scope to an older timestamp.
+priv fn record_receipt(mut s: MatrixStore, room_id: str, rc: matrix.types.ReceiptUpdate) {
+    if rc.user_id.is_empty() || rc.event_id.is_empty() {
+        return
+    }
+    let rtype = if rc.receipt_type.is_empty() { "m.read" } else { rc.receipt_type.clone() }
+    let norm_tid = normalize_receipt_thread_id(rc.thread_id)
+    let key = receipt_key(rc.user_id, norm_tid, rtype)
+    if s.receipts.get_view_str(room_id) is .Some(rmap) {
+        if rmap.get_view_str(key) is .Some(existing) {
+            if rc.ts > 0i64 && existing.ts > 0i64 && rc.ts < existing.ts {
+                return
+            }
+        }
+    }
+
+    let entry = ReceiptEntry {
+        event_id: rc.event_id.clone()
+        user_id: rc.user_id.clone()
+        receipt_type: rtype
+        thread_id: norm_tid
+        ts: rc.ts
+    }
+    let rmap = s.receipts.take_or(room_id, Map.new())
+    rmap.insert(key, move entry)
+    s.receipts.insert(room_id.clone(), move rmap)
+}
+
+/// Update room member counts without overwriting `RoomSummary.name` or `RoomSummary.avatar_url`.
+priv fn finalize_room_summary(mut s: MatrixStore, room_id: str) {
+    let local_joined = 0u64
+    if s.members.get_view_str(room_id) is .Some(rmap) {
+        let mvals = rmap.values_view()
+        for i in 0u64..mvals.len() {
+            if mvals[i].membership == "join" {
+                local_joined += 1u64
+            }
+        }
+    }
+
+    if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+        let vals = s.rooms.values_view_mut()
+        vals[slot].member_count = if vals[slot].joined_member_count > 0u64 {
+            vals[slot].joined_member_count
+        } else {
+            local_joined
+        }
+    }
+}
+
+priv fn count_other_active_members(s: MatrixStore, room_id: str) -> u64 {
+    let count = 0u64
+    if s.members.get_view_str(room_id) is .Some(rmap) {
+        let mvals = rmap.values_view()
+        for i in 0u64..mvals.len() {
+            let m = mvals[i]
+            if m.user_id != s.me_user_id && (m.membership == "join" || m.membership == "invite") {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn collect_other_active_member_ids(s: MatrixStore, room_id: str) -> Vec<str> {
+    let uids: Vec<str> = []
+    if s.members.get_view_str(room_id) is .Some(rmap) {
+        let mvals = rmap.values_view()
+        for i in 0u64..mvals.len() {
+            let m = mvals[i]
+            if m.user_id != s.me_user_id && (m.membership == "join" || m.membership == "invite") {
+                uids.push(m.user_id.clone())
+            }
+        }
+    }
+    uids.sort_by { a, b => std.text.cmp(a, b) }
+    uids
+}
+
+priv fn resolve_disambiguated_names(s: MatrixStore, room_id: str, uids: [str]) -> Vec<str> {
+    let raw_names: Vec<str> = []
+    let counts: Map<str, u64> = Map.new()
+    for i in 0u64..uids.len() {
+        let name = resolve_member_name(s, room_id, uids[i])
+        let c = counts.lookup_str(name) ?? 0u64
+        counts.insert(name.clone(), c + 1u64)
+        raw_names.push(move name)
+    }
+
+    let out: Vec<str> = []
+    for i in 0u64..uids.len() {
+        let name = raw_names[i]
+        let c = counts.lookup_str(name) ?? 1u64
+        if c > 1u64 && name != uids[i] {
+            out.push("${name} (${uids[i]})")
+        } else {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn format_hero_names(names: [str], remaining: u64) -> str {
+    let n = names.len()
+    if n == 0u64 {
+        return "Empty room"
+    }
+    if n == 1u64 {
+        if remaining == 0u64 {
+            return names[0u64].clone()
+        }
+        let suffix = if remaining == 1u64 { "other" } else { "others" }
+        return "${names[0u64]} and ${remaining} ${suffix}"
+    }
+    if n == 2u64 && remaining == 0u64 {
+        return "${names[0u64]} and ${names[1u64]}"
+    }
+
+    let b = std.bytes.Bytes.new()
+    if remaining > 0u64 {
+        for i in 0u64..n {
+            if i > 0u64 {
+                b.push_str(", ")
+            }
+            b.push_str(names[i])
+        }
+        b.push_str(", and ")
+        b.push_u64(remaining)
+        b.push_str(if remaining == 1u64 { " other" } else { " others" })
+    } else {
+        for i in 0u64..(n - 1u64) {
+            if i > 0u64 {
+                b.push_str(", ")
+            }
+            b.push_str(names[i])
+        }
+        b.push_str(", and ")
+        b.push_str(names[n - 1u64])
+    }
+    (try b.to_str()).ok() ?? "Empty room"
+}
+
+priv fn resolve_member_name(s: MatrixStore, room_id: str, user_id: str) -> str {
+    if s.members.get_view_str(room_id) is .Some(rmap) {
+        if rmap.get_view_str(user_id) is .Some(m) {
+            if !m.display_name.is_empty() {
+                return m.display_name.clone()
+            }
+        }
+    }
+    // Fallback across other rooms when `/sync` lazy_load_members omitted this sender in `room_id`.
+    for rmap in s.members.values_view() {
+        if rmap.get_view_str(user_id) is .Some(m) {
+            if !m.display_name.is_empty() {
+                return m.display_name.clone()
+            }
+        }
+    }
+    user_id.clone()
+}
+
+priv fn resolve_member_avatar(s: MatrixStore, room_id: str, user_id: str) -> str {
+    if s.members.get_view_str(room_id) is .Some(rmap) {
+        if rmap.get_view_str(user_id) is .Some(m) {
+            if !m.avatar_url.is_empty() {
+                return m.avatar_url.clone()
+            }
+        }
+    }
+    // Fallback across other rooms when `/sync` lazy_load_members omitted this sender in `room_id`.
+    for rmap in s.members.values_view() {
+        if rmap.get_view_str(user_id) is .Some(m) {
+            if !m.avatar_url.is_empty() {
+                return m.avatar_url.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Cached `(display_name, avatar_url)` resolution per unique sender during timeline aggregation.
+priv fn resolve_member_profile_cached(
+    s: MatrixStore,
+    room_id: str,
+    user_id: str,
+    mut cache: Map<str, (str, str)>,
+) -> (str, str) {
+    if cache.get_view_str(user_id) is .Some(pair) {
+        return (pair.0.clone(), pair.1.clone())
+    }
+    let name = resolve_member_name(s, room_id, user_id)
+    let avatar = resolve_member_avatar(s, room_id, user_id)
+    cache.insert(user_id.clone(), (name.clone(), avatar.clone()))
+    (move name, move avatar)
+}
+
+// ============================================================================
+// Private Timeline Aggregation Helpers
+// ============================================================================
+
+priv struct EditRecord {
+    body: str
+    formatted_body: str
+    msgtype: Option<matrix.types.MsgType> = .None
+    ts: i64
+}
+
+priv struct AggregationState {
+    by_id: Map<str, u64>
+    redacted_ids: Set<str>
+    edits: Map<str, EditRecord>
+    reactions: Map<str, Vec<matrix.types.ReactionGroup>>
+    threads: Map<str, matrix.types.ThreadSummary>
+    read_by: Map<str, Vec<str>>
+}
+
+priv fn is_hidden_from_main_timeline(ev: matrix.types.TimelineEvent) -> bool {
+    ev.relation.kind == .Replace
+        || ev.relation.kind == .Annotation
+        || ev.relation.kind == .Thread
+        || ev.event_type == "m.reaction"
+        || ev.event_type == "m.room.redaction"
+}
+
+priv fn extract_edit_content(ev: matrix.types.TimelineEvent) -> (str, str, Option<matrix.types.MsgType>) {
+    if !ev.raw_content.trim().is_empty() {
+        let bytes = std.bytes.of_str(ev.raw_content)
+        let root = std.json.Cursor.new(bytes.view_of())
+        let nc_opt = (try root.opt_field("m.new_content")).ok() ?? .None
+        if nc_opt is .Some(nc) {
+            if (try nc.kind()) is .Ok(.Object) {
+                let has_body = ((try nc.opt_field("body")).ok() ?? .None).is_some()
+                let nb = (try nc.str_or("body", "")).ok() ?? ""
+                let nf = (try nc.str_or("formatted_body", "")).ok() ?? ""
+                let nmt_str = (try nc.str_or("msgtype", "")).ok() ?? ""
+                let nmt: Option<matrix.types.MsgType> = if !nmt_str.is_empty() {
+                    .Some(matrix.types.MsgType.from_str(nmt_str))
+                } else {
+                    .None
+                }
+                if has_body || !nf.is_empty() || nmt.is_some() {
+                    return (nb, nf, nmt)
+                }
+            }
+        }
+    }
+    let fallback_mt: Option<matrix.types.MsgType> = match ev.msgtype {
+        .State => .None
+        .Redacted => .None
+        _ => .Some(ev.msgtype.clone())
+    }
+    (ev.body.clone(), ev.formatted_body.clone(), fallback_mt)
+}
+
+priv fn build_aggregation_state(
+    s: MatrixStore,
+    room_id: str,
+    events: [matrix.types.TimelineEvent],
+) -> AggregationState {
+    let by_id: Map<str, u64> = Map.new()
+    let redacted_ids: Set<str> = Set.new()
+
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if !ev.event_id.is_empty() {
+            by_id.insert(ev.event_id.clone(), i)
+        }
+        if ev.send_failed {
+            continue
+        }
+        if ev.event_type == "m.room.redaction" {
+            let target = if !ev.redacts.is_empty() {
+                ev.redacts.clone()
+            } else {
+                json_str_field(ev.raw_content, "redacts", "")
+            }
+            if !target.is_empty() {
+                redacted_ids.insert(target)
+            }
+        } else if ev.msgtype == .Redacted && !ev.event_id.is_empty() {
+            redacted_ids.insert(ev.event_id.clone())
+        }
+    }
+
+    let edits: Map<str, EditRecord> = Map.new()
+    let reactions: Map<str, Vec<matrix.types.ReactionGroup>> = Map.new()
+    let mxc_shortcode_cache: Map<str, str> = Map.new()
+
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if ev.send_failed {
+            continue
+        }
+        if !ev.event_id.is_empty() && redacted_ids.contains(ev.event_id) {
+            continue
+        }
+        if s.ignored_users.contains(ev.sender) {
+            continue
+        }
+
+        if ev.relation.kind == .Replace && !ev.relation.event_id.is_empty() {
+            let target_id = ev.relation.event_id
+            // Matrix CS spec §13.2.1.6 validation:
+            // 1. Target must exist and not be a state event.
+            // 2. Same sender.
+            // 3. Same event type.
+            // 4. Target must NOT itself be an m.replace edit.
+            let valid = match by_id.lookup_str(target_id) {
+                .Some(tidx) => {
+                    let target = events[tidx]
+                    target.sender == ev.sender
+                        && target.event_type == ev.event_type
+                        && target.relation.kind != .Replace
+                        && target.state_key.is_none()
+                }
+                .None => false
+            }
+            if valid {
+                let keep = match edits.get_view_str(target_id) {
+                    .Some(prev) => ev.origin_server_ts >= prev.ts
+                    .None => true
+                }
+                if keep {
+                    let (new_body, new_fmt, new_mt) = extract_edit_content(ev)
+                    edits.insert(target_id.clone(), EditRecord {
+                        body: new_body
+                        formatted_body: new_fmt
+                        msgtype: new_mt
+                        ts: ev.origin_server_ts
+                    })
+                }
+            }
+        } else if (ev.event_type == "m.reaction" || ev.relation.kind == .Annotation)
+            && !ev.relation.event_id.is_empty()
+            && !ev.relation.key.is_empty()
+        {
+            let target_id = ev.relation.event_id
+            let key = normalize_reaction_key(ev.relation.key)
+            let is_mxc = key.starts_with("mxc://")
+            let shortcode = if is_mxc {
+                match mxc_shortcode_cache.lookup_str(key) {
+                    .Some(cached_sc) => cached_sc
+                    .None => {
+                        let resolved = match s.emotes.find_by_mxc(room_id, key) {
+                            .Some(em) => em.shortcode
+                            .None => ""
+                        }
+                        mxc_shortcode_cache.insert(key.clone(), resolved.clone())
+                        move resolved
+                    }
+                }
+            } else {
+                ""
+            }
+            let is_me = ev.sender == s.me_user_id
+
+            if reactions.index_of_str_opt(target_id) is .Some(slot) {
+                let vals = reactions.values_view_mut()
+                let found_idx: Option<u64> = .None
+                for j in 0u64..vals[slot].len() {
+                    if vals[slot][j].key == key {
+                        found_idx = .Some(j)
+                        break
+                    }
+                }
+                if found_idx is .Some(gidx) {
+                    if !vals[slot][gidx].senders.contains(ev.sender) {
+                        vals[slot][gidx].senders.push(ev.sender.clone())
+                        vals[slot][gidx].count += 1u64
+                        if is_me {
+                            vals[slot][gidx].me_reacted = true
+                            vals[slot][gidx].my_event_id = ev.event_id.clone()
+                        }
+                    }
+                } else {
+                    let senders: Vec<str> = [ev.sender.clone()]
+                    vals[slot].push(matrix.types.ReactionGroup {
+                        key: key.clone()
+                        is_custom_mxc: is_mxc
+                        shortcode: shortcode
+                        count: 1u64
+                        senders: move senders
+                        me_reacted: is_me
+                        my_event_id: if is_me { ev.event_id.clone() } else { "" }
+                    })
+                }
+            } else {
+                let senders: Vec<str> = [ev.sender.clone()]
+                let groups: Vec<matrix.types.ReactionGroup> = [matrix.types.ReactionGroup {
+                    key: key.clone()
+                    is_custom_mxc: is_mxc
+                    shortcode: shortcode
+                    count: 1u64
+                    senders: move senders
+                    me_reacted: is_me
+                    my_event_id: if is_me { ev.event_id.clone() } else { "" }
+                }]
+                reactions.insert(target_id.clone(), move groups)
+            }
+        }
+    }
+
+    let threads: Map<str, matrix.types.ThreadSummary> = Map.new()
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if ev.send_failed || ev.relation.kind != .Thread || ev.relation.event_id.is_empty() {
+            continue
+        }
+        if !ev.event_id.is_empty() && redacted_ids.contains(ev.event_id) {
+            continue
+        }
+        if s.ignored_users.contains(ev.sender) {
+            continue
+        }
+        let root_id = ev.relation.event_id
+        let is_me = ev.sender == s.me_user_id
+        let is_other_confirmed = !is_me && !ev.is_local_echo && !ev.event_id.is_empty()
+
+        if threads.index_of_str_opt(root_id) is .Some(slot) {
+            let vals = threads.values_view_mut()
+            vals[slot].reply_count += 1u64
+            if ev.origin_server_ts >= vals[slot].latest_ts {
+                let eff_body = match edits.get_view_str(ev.event_id) {
+                    .Some(ed) => ed.body.clone()
+                    .None => if !ev.bundled_edit_body.is_empty() {
+                        ev.bundled_edit_body.clone()
+                    } else {
+                        ev.body.clone()
+                    }
+                }
+                vals[slot].latest_ts = ev.origin_server_ts
+                vals[slot].latest_sender = resolve_member_name(s, room_id, ev.sender)
+                vals[slot].latest_body = move eff_body
+            }
+            if is_me {
+                vals[slot].participated = true
+            }
+            if is_other_confirmed && ev.origin_server_ts >= vals[slot].latest_other_ts {
+                vals[slot].latest_other_ts = ev.origin_server_ts
+                vals[slot].latest_other_event_id = ev.event_id.clone()
+            }
+            if vals[slot].participant_ids.len() < 4u64 && !vals[slot].participant_ids.contains(ev.sender) {
+                vals[slot].participant_ids.push(ev.sender.clone())
+            }
+        } else {
+            let eff_body = match edits.get_view_str(ev.event_id) {
+                .Some(ed) => ed.body.clone()
+                .None => if !ev.bundled_edit_body.is_empty() {
+                    ev.bundled_edit_body.clone()
+                } else {
+                    ev.body.clone()
+                }
+            }
+            let sender_name = resolve_member_name(s, room_id, ev.sender)
+            threads.insert(root_id.clone(), matrix.types.ThreadSummary {
+                root_event_id: root_id.clone()
+                reply_count: 1u64
+                latest_sender: move sender_name
+                latest_body: move eff_body
+                latest_ts: ev.origin_server_ts
+                participated: is_me
+                latest_other_event_id: if is_other_confirmed { ev.event_id.clone() } else { "" }
+                latest_other_ts: if is_other_confirmed { ev.origin_server_ts } else { 0i64 }
+                participant_ids: [ev.sender.clone()]
+            })
+        }
+    }
+
+    let read_by: Map<str, Vec<str>> = Map.new()
+    if s.receipts.get_view_str(room_id) is .Some(rmap) {
+        let entries = rmap.values_view()
+        for i in 0u64..entries.len() {
+            let entry = entries[i]
+            // Exclude private read receipts (`m.read.private`) and receipts for events outside
+            // the currently loaded timeline window so thousands of archived receipts don't allocate.
+            if entry.receipt_type == "m.read.private" || !by_id.contains_str(entry.event_id) {
+                continue
+            }
+            if read_by.index_of_str_opt(entry.event_id) is .Some(slot) {
+                let vals = read_by.values_view_mut()
+                if !vals[slot].contains(entry.user_id) {
+                    vals[slot].push(entry.user_id.clone())
+                }
+            } else {
+                let list: Vec<str> = [entry.user_id.clone()]
+                read_by.insert(entry.event_id.clone(), move list)
+            }
+        }
+    }
+
+    AggregationState {
+        by_id: move by_id
+        redacted_ids: move redacted_ids
+        edits: move edits
+        reactions: move reactions
+        threads: move threads
+        read_by: move read_by
+    }
+}
+
+priv fn build_aggregated_message(
+    s: MatrixStore,
+    room_id: str,
+    events: [matrix.types.TimelineEvent],
+    agg: AggregationState,
+    ev: matrix.types.TimelineEvent,
+    mut profile_cache: Map<str, (str, str)>,
+) -> matrix.types.AggregatedMessage {
+    let out_ev = ev.clone()
+    let is_redacted = (!ev.event_id.is_empty() && agg.redacted_ids.contains(ev.event_id))
+        || ev.msgtype == .Redacted
+
+    let edited = false
+    let edited_ts = 0i64
+
+    if is_redacted {
+        clear_redacted_event_fields(mut out_ev)
+    } else if agg.edits.get_view_str(ev.event_id) is .Some(ed) {
+        edited = true
+        edited_ts = ed.ts
+        out_ev.body = ed.body.clone()
+        out_ev.formatted_body = ed.formatted_body.clone()
+        if ed.msgtype is .Some(mt) {
+            out_ev.msgtype = mt.clone()
+        }
+    } else if !ev.bundled_edit_body.is_empty() || !ev.bundled_edit_formatted.is_empty() {
+        edited = true
+        if !ev.bundled_edit_body.is_empty() {
+            out_ev.body = ev.bundled_edit_body.clone()
+        }
+        // Always overwrite formatted_body so a plain-text bundled edit clears stale HTML.
+        out_ev.formatted_body = ev.bundled_edit_formatted.clone()
+    }
+
+    let rx: Vec<matrix.types.ReactionGroup> = if is_redacted {
+        []
+    } else {
+        match agg.reactions.get_view_str(ev.event_id) {
+            .Some(list) => list.to_owned()
+            .None => []
+        }
+    }
+
+    let th: Option<matrix.types.ThreadSummary> = match agg.threads.get_view_str(ev.event_id) {
+        .Some(tsum) => {
+            let owned = tsum.to_owned()
+            if ev.bundled_thread_count > owned.reply_count {
+                owned.reply_count = ev.bundled_thread_count
+            }
+            .Some(move owned)
+        }
+        .None => if ev.bundled_thread_count > 0u64 {
+            .Some(matrix.types.ThreadSummary {
+                root_event_id: ev.event_id.clone()
+                reply_count: ev.bundled_thread_count
+            })
+        } else {
+            .None
+        }
+    }
+
+    let reply_target = if ev.relation.kind == .Reply {
+        if !ev.relation.reply_to_event_id.is_empty() {
+            ev.relation.reply_to_event_id.clone()
+        } else {
+            ev.relation.event_id.clone()
+        }
+    } else if !ev.relation.reply_to_event_id.is_empty() && !ev.relation.is_falling_back {
+        ev.relation.reply_to_event_id.clone()
+    } else {
+        ""
+    }
+
+    let reply_sender = ""
+    let reply_body = ""
+    if !reply_target.is_empty() {
+        if agg.by_id.lookup_str(reply_target) is .Some(tidx) {
+            let tev = events[tidx]
+            let (rs_name, _) = resolve_member_profile_cached(s, room_id, tev.sender, mut profile_cache)
+            reply_sender = move rs_name
+            if agg.redacted_ids.contains(tev.event_id) || tev.msgtype == .Redacted {
+                reply_body = "[Redacted]"
+            } else if agg.edits.get_view_str(tev.event_id) is .Some(ted) {
+                reply_body = ted.body.clone()
+            } else if !tev.bundled_edit_body.is_empty() {
+                reply_body = tev.bundled_edit_body.clone()
+            } else {
+                reply_body = tev.body.clone()
+            }
+        }
+    }
+
+    let rb: Vec<str> = match agg.read_by.get_view_str(ev.event_id) {
+        .Some(list) => list.to_owned()
+        .None => []
+    }
+
+    let (sender_name, sender_avatar) = resolve_member_profile_cached(s, room_id, ev.sender, mut profile_cache)
+
+    matrix.types.AggregatedMessage {
+        event: move out_ev
+        sender_name: move sender_name
+        sender_avatar: move sender_avatar
+        edited: edited
+        edited_ts: edited_ts
+        redacted: is_redacted
+        reactions: move rx
+        thread: move th
+        reply_preview_sender: reply_sender
+        reply_preview_body: reply_body
+        read_by: move rb
+    }
+}
+
+// ============================================================================
+// Private Space, Sorting & Codec Helpers
+// ============================================================================
+
+priv fn collect_space_descendants(s: MatrixStore, root_space_id: str, mut out: Set<str>) {
+    let queue: Vec<str> = [root_space_id.clone()]
+    let visited_spaces: Set<str> = Set.new()
+    visited_spaces.insert(root_space_id.clone())
+
+    let head = 0u64
+    while head < queue.len() {
+        let cur_space = queue[head].clone()
+        head += 1u64
+
+        if s.rooms.get_view_str(cur_space) is .Some(sp) {
+            for cid in sp.child_rooms {
+                out.insert(cid.clone())
+                if s.rooms.get_view_str(cid) is .Some(child_room) {
+                    if child_room.kind == .Space && !visited_spaces.contains(cid) {
+                        visited_spaces.insert(cid.clone())
+                        queue.push(cid.clone())
+                    }
+                }
+            }
+        }
+
+        let rvals = s.rooms.values_view()
+        for i in 0u64..rvals.len() {
+            let candidate = rvals[i]
+            if candidate.parent_spaces.contains(cur_space) {
+                out.insert(candidate.room_id.clone())
+                if candidate.kind == .Space && !visited_spaces.contains(candidate.room_id) {
+                    visited_spaces.insert(candidate.room_id.clone())
+                    queue.push(candidate.room_id.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn sort_room_summaries_desc(s: MatrixStore, mut list: Vec<matrix.types.RoomSummary>) {
+    list.sort_by { a, b =>
+        if a.last_message_ts > b.last_message_ts {
+            .Less
+        } else if a.last_message_ts < b.last_message_ts {
+            .Greater
+        } else {
+            let na = std.text.ascii_lower_str(room_display_name(s, a.room_id))
+            let nb = std.text.ascii_lower_str(room_display_name(s, b.room_id))
+            let c = std.text.cmp(na, nb)
+            if c != .Equal {
+                c
+            } else {
+                std.text.cmp(a.room_id, b.room_id)
+            }
+        }
+    }
+}
+
+priv fn sort_tagged_room_summaries(s: MatrixStore, mut list: Vec<matrix.types.RoomSummary>) {
+    list.sort_by { a, b =>
+        if a.tag_order < b.tag_order {
+            .Less
+        } else if a.tag_order > b.tag_order {
+            .Greater
+        } else if a.last_message_ts > b.last_message_ts {
+            .Less
+        } else if a.last_message_ts < b.last_message_ts {
+            .Greater
+        } else {
+            let na = std.text.ascii_lower_str(room_display_name(s, a.room_id))
+            let nb = std.text.ascii_lower_str(room_display_name(s, b.room_id))
+            let c = std.text.cmp(na, nb)
+            if c != .Equal {
+                c
+            } else {
+                std.text.cmp(a.room_id, b.room_id)
+            }
+        }
+    }
+}
+
+priv fn max_opt_i64(cur: Option<i64>, v: i64) -> Option<i64> {
+    match cur {
+        .Some(old) => .Some(if v > old { v } else { old })
+        .None => .Some(v)
+    }
+}
+
+priv fn push_unique_str(mut v: Vec<str>, item: str) {
+    if !v.contains(item) {
+        v.push(item.clone())
+    }
+}
+
+priv fn remove_str_from_vec(mut v: Vec<str>, target: str) {
+    v.retain { x => x != target }
+}
+
+priv fn json_str_field(json: str, key: str, fallback: str) -> str {
+    if json.trim().is_empty() {
+        return fallback.clone()
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    (try root.str_or(key, fallback)).ok() ?? fallback.clone()
+}
+
+priv fn json_bool_field(json: str, key: str, fallback: bool) -> bool {
+    if json.trim().is_empty() {
+        return fallback
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    (try root.bool_or(key, fallback)).ok() ?? fallback
+}
+
+priv fn json_str_array_field(json: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if json.trim().is_empty() {
+        return out
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt = (try root.opt_field(key)).ok() ?? .None
+    if arr_opt is .Some(ac) {
+        if (try ac.kind()) is .Ok(.Array) {
+            let cur = ac
+            loop {
+                let elem_res = try cur.next_elem()
+                match elem_res {
+                    .Ok(.Some(item)) => {
+                        let s = (try item.as_str()).ok() ?? ""
+                        if !s.is_empty() {
+                            out.push(s)
+                        }
+                    }
+                    _ => break
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_m_direct_json(json: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if json.trim().is_empty() {
+        return out
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !((try root.kind()) is .Ok(.Object)) {
+        return out
+    }
+    let cur = root
+    loop {
+        let fld_res = try cur.next_field()
+        match fld_res {
+            .Ok(.Some(fld)) => {
+                let vc = fld.value
+                if (try vc.kind()) is .Ok(.Array) {
+                    let ac = vc
+                    loop {
+                        let elem_res = try ac.next_elem()
+                        match elem_res {
+                            .Ok(.Some(item)) => {
+                                let rid = (try item.as_str()).ok() ?? ""
+                                if !rid.is_empty() {
+                                    let _ = out.insert(rid)
+                                }
+                            }
+                            _ => break
+                        }
+                    }
+                }
+            }
+            _ => break
+        }
+    }
+    out
+}
+
+priv fn parse_ignored_user_list_json(json: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if json.trim().is_empty() {
+        return out
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let users_opt = (try root.opt_field("ignored_users")).ok() ?? .None
+    if users_opt is .Some(uc) {
+        if (try uc.kind()) is .Ok(.Object) {
+            let cur = uc
+            loop {
+                let fld_res = try cur.next_field()
+                match fld_res {
+                    .Ok(.Some(fld)) => {
+                        let uid = (try fld.key_str()).ok() ?? ""
+                        if !uid.is_empty() {
+                            let _ = out.insert(uid)
+                        }
+                    }
+                    _ => break
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn encode_power_level_users_json(users: Map<str, i64>) -> str {
+    let w = std.json.Writer.new()
+    w.object { obj =>
+        let keys = users.keys_view()
+        for i in 0u64..keys.len() {
+            let uid = keys[i]
+            if users.lookup_str(uid) is .Some(pl) {
+                obj.field_i64(uid, pl)
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn decode_power_level_users_json(json: str, default_pl: i64) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    if json.trim().is_empty() {
+        return out
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !((try root.kind()) is .Ok(.Object)) {
+        return out
+    }
+    let cur = root
+    loop {
+        let fld_res = try cur.next_field()
+        match fld_res {
+            .Ok(.Some(fld)) => {
+                let uid = (try fld.key_str()).ok() ?? ""
+                let pl = (try fld.value.as_i64()).ok() ?? default_pl
+                if !uid.is_empty() {
+                    out.insert(uid, pl)
+                }
+            }
+            _ => break
+        }
+    }
+    out
+}
+
+priv fn encode_subscribed_packs_meta(packs: [(str, str)]) -> str {
+    let w = std.json.Writer.new()
+    w.array { arr =>
+        for i in 0u64..packs.len() {
+            arr.object { obj =>
+                obj.field_str("room_id", packs[i].0)
+                obj.field_str("state_key", packs[i].1)
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn decode_subscribed_packs_meta(mut reg: EmoteRegistry, json: str) {
+    if json.trim().is_empty() {
+        return
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !((try root.kind()) is .Ok(.Array)) {
+        return
+    }
+    let out: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    let cur = root
+    loop {
+        let elem_res = try cur.next_elem()
+        match elem_res {
+            .Ok(.Some(item)) => {
+                if (try item.kind()) is .Ok(.Object) {
+                    let rid = (try item.str_or("room_id", "")).ok() ?? ""
+                    let sk = (try item.str_or("state_key", "")).ok() ?? ""
+                    if !rid.is_empty() {
+                        let pk = room_pack_key(rid, sk)
+                        if !seen.contains(pk) {
+                            seen.insert(pk)
+                            out.push((rid, sk))
+                        }
+                    }
+                }
+            }
+            _ => break
+        }
+    }
+    reg.subscribed_packs = move out
+}
+
+priv fn upsert_meta(mut d: bsqlite.Database, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(value),
+    ]
+    let _ = d.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params.view_of())?
+}
+
+priv fn col_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn col_opt_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rs.cell(row, col) {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+        .None => .None
+    }
+}
+
+priv fn col_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0i64
+        .None => 0i64
+    }
+}
+
+priv fn col_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let n = col_i64(rs, row, col)
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+priv fn col_f64(rs: bsqlite.RowSet, row: u64, col: u64, fallback: f64) -> f64 {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_f64() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn col_bool(rs: bsqlite.RowSet, row: u64, col: u64) -> bool {
+    col_i64(rs, row, col) != 0i64
+}
+
+priv fn room_kind_to_str(k: matrix.types.RoomKind) -> str {
+    match k {
+        .Room => "room"
+        .Direct => "direct"
+        .Space => "space"
+    }
+}
+
+priv fn str_to_room_kind(s: str) -> matrix.types.RoomKind {
+    if s == "direct" { .Direct } else if s == "space" { .Space } else { .Room }
+}
+
+priv fn relation_kind_to_str(k: matrix.types.RelationKind) -> str {
+    match k {
+        .None => "none"
+        .Replace => "replace"
+        .Annotation => "annotation"
+        .Thread => "thread"
+        .Reply => "reply"
+    }
+}
+
+priv fn str_to_relation_kind(s: str) -> matrix.types.RelationKind {
+    if s == "replace" { .Replace }
+    else if s == "annotation" { .Annotation }
+    else if s == "thread" { .Thread }
+    else if s == "reply" { .Reply }
+    else { .None }
+}
