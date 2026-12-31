@@ -1,0 +1,115 @@
+namespace matrix.crypto
+
+test "QR replays across sync batches preserve deadlines and require in-person confirmation" {
+    provide { std.sys.Random.Fixed } {
+        let (a, b) = qr_pair()?
+        let local = QrHistory.new()
+        let remote = QrHistory.new()
+        let (show, request) = QrVerification.request(a, .Show, mut local, SAS_NOW)?
+        let .Some(scan) = QrVerification.incoming(b, .Scan, mut remote, qr_delivery(request), SAS_NOW)? else {
+            assert false; return
+        }
+        let deadline = show.deadline_ms()
+        let ready = scan.step(b, .Approve, SAS_NOW)
+        let event = qr_delivery(ready[0])
+        assert show.step(a, .Receive(event.clone()), SAS_NOW).is_empty()
+        event.content_json = canonical_json(event.content_json)?
+        assert show.step(a, .Receive(event.clone()), SAS_NOW + 1).is_empty()
+        let .Some(bytes) = show.display(a, SAS_NOW + 2) else { assert false; return }
+        let start = scan.step(b, .Scan(move bytes), SAS_NOW + 2)
+        let started = qr_delivery(start[0])
+        let done = matrix.types.ToDeviceEvent {
+            sender: b.local.user_id.clone(), event_type: "m.key.verification.done"
+            content_json: "{\"transaction_id\":${std.json.encode(show.transaction_id())}}"
+        }
+        assert show.step(a, .Receive(started.clone()), SAS_NOW + 3).is_empty()
+        assert show.step(a, .Receive(done.clone()), SAS_NOW + 4).is_empty()
+        let batch = [event, started, done]
+        for replay in move batch {
+            assert show.step(a, .Receive(move replay), deadline - 1).is_empty()
+            assert show.phase() is .ConfirmScan && show.verified_device(a).is_none()
+            assert show.deadline_ms() == deadline && show.display(a, deadline - 1).is_none()
+        }
+        let reply = show.step(a, .ConfirmInPerson, deadline - 1)
+        assert reply.len() == 1 && reply[0].event_type == "m.key.verification.done"
+        assert show.verified_device(a).is_some()
+        assert show.step(a, .ConfirmInPerson, deadline - 1).is_empty()
+    }
+}
+
+test "QR conflicting ready and early done replays cancel without verifying" {
+    provide { std.sys.Random.Fixed } {
+        let (a, b) = qr_pair()?
+        for ready in [true, false] {
+            let (show, scan) = qr_begin(a, b, .Show)?
+            let txn = std.json.encode(show.transaction_id())
+            let event = matrix.types.ToDeviceEvent {
+                sender: b.local.user_id.clone(), event_type: "m.key.verification.ready"
+                content_json: "{\"transaction_id\":$txn,\"from_device\":\"B\",\"methods\":[\"m.sas.v1\"]}"
+            }
+            if !ready {
+                let .Some(bytes) = show.display(a, SAS_NOW) else { assert false; return }
+                let start = scan.step(b, .Scan(move bytes), SAS_NOW)
+                assert show.step(a, .Receive(qr_delivery(start[0])), SAS_NOW).is_empty()
+                event.event_type = "m.key.verification.done"
+                event.content_json = "{\"transaction_id\":$txn}"
+                assert show.step(a, .Receive(event.clone()), SAS_NOW).is_empty()
+                event.content_json = "{\"transaction_id\":$txn,\"extra\":true}"
+            }
+            let out = show.step(a, .Receive(move event), SAS_NOW)
+            assert out.len() == 1 && out[0].event_type == "m.key.verification.cancel"
+            assert show.phase() is .Cancelled { code: "m.unexpected_message" } && show.verified_device(a).is_none()
+        }
+    }
+}
+
+test "QR remote cancellations expose only known Matrix codes and never echo the reason" {
+    provide { std.sys.Random.Fixed } {
+        let (a, b) = qr_pair()?
+        for code in ["m.accepted", "m.user", "m.timeout", "m.key_mismatch", "m.unknown_method", "example.org.private"] {
+            let (show, _) = qr_begin(a, b, .Show)?
+            let event = matrix.types.ToDeviceEvent {
+                sender: b.local.user_id.clone(), event_type: "m.key.verification.cancel"
+                content_json: std.json.encode(SasCancel {
+                    code: code.clone(), reason: "untrusted", transaction_id: show.transaction_id()
+                })
+            }
+            assert show.step(a, .Receive(move event), SAS_NOW).is_empty()
+            let expected = if code == "example.org.private" { "unknown" } else { code.clone() }
+            assert show.phase() is .Cancelled { code: actual } && actual == expected
+        }
+    }
+}
+
+priv layer QrRandomFailure: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let _ = n
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+test "QR failed secret generation leaves the invitation usable; capacity differs from replay" {
+    let (a, b) = qr_pair()?
+    let history = QrHistory.new()
+    let event = matrix.types.ToDeviceEvent {
+        sender: a.local.user_id.clone(), event_type: "m.key.verification.request"
+        content_json: r#"{"transaction_id":"txn","from_device":"A","methods":["m.qr_code.scan.v1","m.reciprocate.v1"],"timestamp":1000000}"#
+    }
+    provide { QrRandomFailure } {
+        assert (try QrVerification.incoming(b, .Show, mut history, event, SAS_NOW)) is .Err(.RandomFailed)
+        assert history.seen.is_empty()
+    }
+    provide { std.sys.Random.Fixed } {
+        let .Some(invite) = QrVerification.incoming(b, .Show, mut history, event, SAS_NOW + 599999)? else {
+            assert false; return
+        }
+        assert invite.step(b, .Tick, SAS_NOW + 600000).is_empty()
+        assert invite.phase() is .Cancelled { code: "m.timeout" }
+        for i in 0..1023 { history.seen.insert("other$i", SAS_NOW) }
+        assert (try QrVerification.incoming(b, .Show, mut history, event, SAS_NOW + 599999)) is .Err(.RepeatedTransaction)
+        event.content_json = event.content_json.replace("txn", "fresh")
+        assert (try QrVerification.incoming(b, .Show, mut history, event, SAS_NOW + 599999)) is .Err(.HistoryFull)
+        event.content_json = event.content_json.replace("1000000", "2200000")
+        assert QrVerification.incoming(b, .Show, mut history, event, SAS_NOW + 1200000)?.is_some()
+    }
+}

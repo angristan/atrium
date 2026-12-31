@@ -40,15 +40,14 @@ pub struct QrHistory {
 
 pub fn QrHistory.new() -> QrHistory { QrHistory {} }
 
-priv fn QrHistory.reserve(mut history: QrHistory, txn: str, now: u64) -> bool {
+priv fn QrHistory.check_available(mut history: QrHistory, txn: str, now: u64) fails { QrError } {
     let expired: Vec<str> = []
     for id in history.seen.keys_view() {
         if sas_elapsed(now, history.seen.lookup(id) ?? now, 1200000) { expired.push(id.clone()) }
     }
     for id in expired { let _ = history.seen.remove(id) }
-    if history.seen.len() >= 1024 || history.seen.contains(txn) { return false }
-    history.seen.insert(txn.clone(), now)
-    true
+    if history.seen.contains(txn) { fail .RepeatedTransaction }
+    if history.seen.len() >= 1024 { fail .HistoryFull }
 }
 
 pub struct QrVerification {
@@ -59,7 +58,7 @@ pub struct QrVerification {
     priv created: u64
     priv phase: QrPhase
     priv secret: [u8; 32]
-    priv peer_done: bool = false
+    priv received: Map<str, [u8; 32]> = Map.new()
 }
 
 pub fn QrVerification.phase(s: QrVerification) -> QrPhase { s.phase.clone() }
@@ -95,8 +94,9 @@ priv fn QrVerification.message(s: QrVerification, kind: str, move content: str) 
 priv fn qr_session(
     ctx: QrContext, role: QrRole, mut history: QrHistory, txn: str, timestamp: u64, now: u64, move phase: QrPhase,
 ) -> QrVerification needs { std.sys.Random } fails { QrError } {
-    if !history.reserve(txn, now) { fail .RepeatedTransaction }
+    history.check_available(txn, now)?
     let secret = if role == .Show { random_bytes_32() catch { _ => fail .RandomFailed } } else { [0u8; 32] }
+    history.seen.insert(txn.clone(), now)
     QrVerification { context: ctx.clone(), role, txn: txn.clone(), timestamp, created: now, phase, secret }
 }
 
@@ -172,6 +172,7 @@ priv struct QrStart {
 
 priv fn QrVerification.finish(mut s: QrVerification, move phase: QrPhase) {
     std.mem.volatile_zero(mut s.secret)
+    s.received.clear()
     s.phase = move phase
 }
 
@@ -205,6 +206,16 @@ priv fn QrVerification.scan(mut s: QrVerification, bytes: [u8]) -> Vec<SasMessag
     }))]
 }
 
+// Never expose a server-supplied reason or extension code as UI text.
+priv fn qr_cancel_code(code: str) -> str {
+    match code {
+        "m.user" | "m.timeout" | "m.unknown_transaction" | "m.unknown_method" | "m.unexpected_message"
+        | "m.key_mismatch" | "m.user_mismatch" | "m.invalid_message" | "m.accepted"
+        | "m.mismatched_commitment" | "m.mismatched_sas" => code.clone()
+        _ => "unknown"
+    }
+}
+
 priv fn QrVerification.receive(mut s: QrVerification, e: matrix.types.ToDeviceEvent) -> Vec<SasMessage> {
     if e.sender != s.context.peer.user_id || !e.event_type.starts_with("m.key.verification.")
         || !(qr_event(e.content_json) ?? false) { return [] }
@@ -212,11 +223,21 @@ priv fn QrVerification.receive(mut s: QrVerification, e: matrix.types.ToDeviceEv
     if (c.str_or("transaction_id", "") ?? "") != s.txn { return [] }
     if (try c.get_field("from_device")) is .Ok(.Some(id))
         && (id.as_str() ?? "") != s.context.peer.device_id { return s.cancel("m.user_mismatch") }
+    // /sync can replay an accepted event after we have changed phases.
+    // Fingerprint canonical content so we never retain the start secret.
+    if e.event_type != "m.key.verification.cancel" {
+        let .Ok(content) = try canonical_json(e.content_json) else { return s.cancel("m.invalid_message") }
+        let digest = std.crypto.sha256(std.bytes.of_str(content))
+        if s.received.lookup(e.event_type) is .Some(prior) {
+            if std.crypto.ct_eq(prior, digest) { return [] }
+            return s.cancel("m.unexpected_message")
+        }
+        s.received.insert(e.event_type.clone(), digest)
+    }
     match e.event_type {
         "m.key.verification.cancel" => {
-            if (try std.json.decode<SasCancel>(e.content_json)).is_ok() {
-                // Don't reflect an untrusted reason/code into UI or logs.
-                s.finish(.Cancelled { code: "m.user" })
+            if (try std.json.decode<SasCancel>(e.content_json)) is .Ok(cancel) {
+                s.finish(.Cancelled { code: qr_cancel_code(cancel.code) })
             }
             []
         }
@@ -234,10 +255,7 @@ priv fn QrVerification.receive(mut s: QrVerification, e: matrix.types.ToDeviceEv
             s.phase = .ConfirmScan
             []
         }
-        "m.key.verification.done" if s.phase is .ConfirmScan && !s.peer_done => {
-            s.peer_done = true
-            []
-        }
+        "m.key.verification.done" if s.phase is .ConfirmScan => []
         "m.key.verification.done" if s.phase is .WaitingDone => {
             s.finish(.Verified)
             if s.role == .Scan { return [s.done()] }
@@ -255,8 +273,13 @@ pub fn QrVerification.step(
     mut s: QrVerification, current: QrContext, move action: QrAction, now: u64,
 ) -> Vec<SasMessage> {
     if s.phase is .Verified || s.phase is .Cancelled { .. } { return [] }
+    if now < s.created || now >= s.deadline_ms() {
+        // Dismiss an unanswered prompt locally. Another device may already
+        // have accepted the same request.
+        if s.phase is .Invited { s.finish(.Cancelled { code: "m.timeout" }); return [] }
+        return s.cancel("m.timeout")
+    }
     if current != s.context { return s.cancel("m.key_mismatch") }
-    if now < s.created || now >= s.deadline_ms() { return s.cancel("m.timeout") }
     match move action {
         .Tick => []
         .Receive(e) => s.receive(e)
@@ -272,7 +295,7 @@ pub fn QrVerification.step(
             s.scan(bytes.view_of())
         }
         .ConfirmInPerson if s.phase is .ConfirmScan => {
-            if s.peer_done { s.finish(.Verified) } else { s.phase = .WaitingDone }
+            if s.received.contains("m.key.verification.done") { s.finish(.Verified) } else { s.phase = .WaitingDone }
             [s.done()]
         }
         _ => []
