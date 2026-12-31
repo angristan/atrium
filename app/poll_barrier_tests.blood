@@ -1,0 +1,140 @@
+namespace atrium.worker
+
+priv fn timeout_vote(close: bool = false) needs { http.ClientStubCtrl } {
+    stub_send_state()
+    let kind = if close { matrix.poll.END } else { matrix.poll.RESPONSE }
+    http.ClientStubCtrl.on_error(.Put, .Exact { path: "/_matrix/client/v3/rooms/room/send/${kind}/txn" },
+        .Timeout { phase: .Header })
+}
+
+test "a queued unrelated sync cannot release a timed out vote before a fresh sync sees closure" {
+    provide { std.sys.Host, tls.Disabled, http.Client.Stub(.empty()) } {
+        let st = open_poll_worker()
+        st.has_initial_sync = true
+        st.sync_in_flight_gen = .Some(7)
+        timeout_vote()
+        let gate = new_login_gate()
+        let cache = matrix.store.ProtectedWriter.new()
+        let input = std.sync.Channel.unbounded<WorkerInput>()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let requests = std.sync.Channel.unbounded<SyncReq>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let req_tx = requests.sink()
+        defer {
+            release_login_gate(move gate); cache.close(); input.release()
+            tx.release(); pulse.release(); req_tx.release()
+            events.release(); wake.release(); requests.release()
+        }
+        let unrelated = matrix.types.JoinedRoomSync { room_id: "other", timeline_events: [
+            matrix.types.TimelineEvent { room_id: "other", sender: "@bob:srv", event_id: "$$msg", event_type: "m.room.message", body: "hello" }
+        ] }
+        // The actor drains interactive commands before a completed long poll.
+        let batch: Vec<WorkerInput> = [
+            .SyncDone(SyncDone { session_gen: 7, was_manual: false, is_initial: false, outcome: .Ok {
+                resp: matrix.types.SyncResponse { next_batch: "stale", joined_rooms: [unrelated.clone()] }, filter_id: ""
+            } })
+            .Cmd(poll_vote(false))
+        ]
+        drain_priority_inputs(gate, mut st, mut cache, input, tx, pulse, mut batch)
+        assert events.try_recv() is .Ok(.SendFailed { transient: true, .. })
+        assert events.try_recv().is_err() && st.store.next_batch == "before"
+        maybe_launch_sync(mut st, req_tx)
+        let .Ok(req) = requests.try_recv() else { assert false; return }
+        assert req.since == "before" && req.was_manual && req.timeout_ms == 0
+        let end = matrix.types.TimelineEvent {
+            room_id: "room", event_id: "$$end", sender: "@alice:srv", event_type: matrix.poll.END
+            relation: matrix.types.EventRelation { kind: .Reference, event_id: "$$q" }
+            raw_content: matrix.poll.end("$$q"), origin_server_ts: 10
+        }
+        let resp = matrix.types.SyncResponse { next_batch: "after", joined_rooms: [
+            unrelated, matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [end] }
+        ] }
+        assert finish_poll(mut st, .Ok { resp, filter_id: "" })[0] is .SyncOk { .. }
+        assert st.store.find_event_index("other", "$$msg").is_some()
+        assert dispatch_stubbed(mut st, poll_vote(false))[0] is .SendFailed { transient: false, .. }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "an early poll close retry waits through an older sync and failed catch-up while another room sends" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = open_poll_worker()
+        st.sync_in_flight_gen = .Some(7)
+        timeout_vote(true)
+        assert dispatch_stubbed(mut st, poll_vote(true))[0] is .SendFailed { transient: true, .. }
+        assert dispatch_stubbed(mut st, .ManualSync).is_empty()
+        assert finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "stale" }, filter_id: "" }).is_empty()
+        assert st.store.next_batch == "before" && st.force_sync_now
+        st.sync_in_flight_gen = .Some(7)
+        assert finish_poll(mut st, .Err { message: "offline", retry_after_ms: 10 })[0] is .SyncErr { .. }
+        assert dispatch_stubbed(mut st, poll_vote(true)).is_empty()
+        assert dispatch_stubbed(mut st, held_send("later")).is_empty()
+        assert http.ClientStubCtrl.request_count() == 2
+        st.store.rooms.insert("other", matrix.types.RoomSummary { room_id: "other", membership: "join" })
+        stub_send_state(false, "other")
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/other/send/m.room.message/now", 200, r#"{"event_id":"$now"}"#)
+        let sent = dispatch_stubbed(mut st, .SendComposed {
+            room_id: "other", txn_id: "now", encrypted: false, mode: .Normal,
+            content_json: matrix.api.message_content("now")
+            composed: matrix.format.ComposedMessage { body: "now", formatted_body: "" }
+        })
+        assert sent[0] is .SendConfirmed { txn_id: "now", .. }
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/m.room.message/later", 200, r#"{"event_id":"$later"}"#)
+        st.sync_in_flight_gen = .Some(7)
+        let redaction = matrix.types.TimelineEvent {
+            room_id: "room", event_id: "$$r", sender: "@alice:srv", event_type: "m.room.redaction", redacts: "$$q"
+        }
+        let resp = matrix.types.SyncResponse { next_batch: "after", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [redaction] }
+        ] }
+        let out = finish_poll(mut st, .Ok { resp, filter_id: "" })
+        assert out[0] is .SyncOk { .. } && out[1] is .SendFailed { txn_id: "txn", transient: false, .. }
+        assert out[2] is .SendConfirmed { txn_id: "later", .. } && http.ClientStubCtrl.request_count() == 6
+    }
+}
+
+test "a superseded sync still renews credentials and the catch-up receipt cancels an ambiguous vote" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = open_poll_worker()
+        st.sync_in_flight_gen = .Some(7)
+        timeout_vote()
+        assert dispatch_stubbed(mut st, poll_vote(false))[0] is .SendFailed { transient: true, .. }
+        assert dispatch_stubbed(mut st, poll_vote(false)).is_empty()
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"second"}"#)
+        let ready = finish_poll(mut st, .UnknownToken { soft_logout: false })
+        let .RefreshReady { serial, .. } = ready[0] else { assert false; return }
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial }).is_empty()
+        assert http.ClientStubCtrl.request_count() == 3 && st.after_refresh.len() == 1
+        st.sync_in_flight_gen = .Some(7)
+        let receipt = matrix.types.TimelineEvent {
+            room_id: "room", event_id: "$$vote", sender: "@alice:srv", event_type: matrix.poll.RESPONSE
+            txn_id: "txn", relation: matrix.types.EventRelation { kind: .Reference, event_id: "$$q" }
+            raw_content: matrix.poll.response("$$q", ["1"])
+        }
+        let resp = matrix.types.SyncResponse { next_batch: "after", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [receipt] }
+        ] }
+        let out = finish_poll(mut st, .Ok { resp, filter_id: "" })
+        assert out[1] is .SendConfirmed { txn_id: "txn", event_id: "$$vote", .. }
+        assert http.ClientStubCtrl.request_count() == 3 && st.after_refresh.is_empty()
+    }
+}
+
+test "a timed out vote state check needs a fresh sync even when the catch-up is empty" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = open_poll_worker()
+        http.ClientStubCtrl.on_error(.Get, .Exact { path: "/_matrix/client/v3/rooms/room/state" }, .Timeout { phase: .Total })
+        assert dispatch_stubbed(mut st, poll_vote(false))[0] is .SendFailed { transient: true, .. }
+        http.ClientStubCtrl.clear_routes()
+        stub_send_state()
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/${matrix.poll.RESPONSE}/txn", 200, r#"{"event_id":"$sent"}"#)
+        assert dispatch_stubbed(mut st, poll_vote(false)).is_empty()
+        assert http.ClientStubCtrl.request_count() == 1
+        st.sync_in_flight_gen = .Some(7)
+        let out = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "after" }, filter_id: "" })
+        assert out[out.len() - 1] is .SendConfirmed { txn_id: "txn", .. }
+        assert http.ClientStubCtrl.request_count() == 3 && st.after_refresh.is_empty()
+    }
+}
