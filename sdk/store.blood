@@ -304,8 +304,28 @@ pub fn room_avatar_url(s: MatrixStore, room_id: str) -> str {
     ""
 }
 
+/// An online update may omit currently_active. Only explicit false or leaving
+/// online ends the server's active interval (Matrix v1.20, Last active ago).
+pub fn MatrixStore.apply_presence(mut s: MatrixStore, move pe: matrix.types.PresenceEvent, now_ms: i64 = 0i64) {
+    pe.observed_ms = now_ms
+    if pe.presence != "online" {
+        pe.currently_active = false
+    } else if pe.inherit_activity && s.presence.get_view_str(pe.sender) is .Some(old) {
+        pe.currently_active = old.presence == "online" && old.currently_active
+    }
+    pe.inherit_activity = false
+    if pe.last_active_ago == matrix.types.UNKNOWN_AGE && !pe.currently_active
+        && s.presence.get_view_str(pe.sender) is .Some(old) && !old.currently_active {
+        pe.last_active_ago = old.last_active_ago
+        pe.observed_ms = old.observed_ms
+    }
+    propagate_presence(mut s, pe)
+    s.dirty_presence = true
+    s.presence.insert(pe.sender.clone(), move pe)
+}
+
 /// Reduce an incremental `/_matrix/client/v3/sync` response into the store.
-pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncResponse) {
+pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncResponse, now_ms: i64 = 0i64) {
     if !resp.next_batch.is_empty() {
         s.next_batch = resp.next_batch.clone()
     }
@@ -315,9 +335,7 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
     }
 
     for pe in resp.presence_events {
-        s.presence.insert(pe.sender.clone(), pe.clone())
-        s.dirty_presence = true
-        propagate_presence(mut s, pe)
+        s.apply_presence(pe.clone(), now_ms)
     }
 
     for jr in resp.joined_rooms {
@@ -1597,6 +1615,9 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
     let _ = d.exec(
         "CREATE TABLE IF NOT EXISTS presence (sender TEXT PRIMARY KEY, presence TEXT NOT NULL, status_msg TEXT NOT NULL, last_active_ago INTEGER NOT NULL, currently_active INTEGER NOT NULL)"
     )?
+    if !has_cache_column(mut d, "presence", "observed_ms")? {
+        let _ = d.exec("ALTER TABLE presence ADD COLUMN observed_ms INTEGER NOT NULL DEFAULT 0")?
+    }
     let _ = d.exec(
         "CREATE TABLE IF NOT EXISTS emote_packs (pack_key TEXT PRIMARY KEY, room_id TEXT NOT NULL, state_key TEXT NOT NULL, is_user_pack INTEGER NOT NULL, content_json TEXT NOT NULL)"
     )?
@@ -1702,11 +1723,12 @@ priv fn save_inside_db(
                     bsqlite.OwnedVal.text(pe.sender),
                     bsqlite.OwnedVal.text(pe.presence),
                     bsqlite.OwnedVal.text(pe.status_msg),
-                    bsqlite.OwnedVal.Int(clamp_u64_to_i64(pe.last_active_ago)),
+                    bsqlite.OwnedVal.Int(if pe.last_active_ago == matrix.types.UNKNOWN_AGE { -1i64 } else { clamp_u64_to_i64(pe.last_active_ago) }),
                     bsqlite.OwnedVal.bool(pe.currently_active),
+                    bsqlite.OwnedVal.Int(pe.observed_ms),
                 ]
                 let _ = d.exec_params(
-                    "INSERT OR REPLACE INTO presence (sender, presence, status_msg, last_active_ago, currently_active) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT OR REPLACE INTO presence (sender, presence, status_msg, last_active_ago, currently_active, observed_ms) VALUES (?, ?, ?, ?, ?, ?)",
                     params.view_of(),
                 )?
             }
@@ -2144,7 +2166,8 @@ priv fn load_inside_db(
     }
 
     // Load dedicated `presence` table.
-    let pres_rows = db.query("SELECT sender, presence, status_msg, last_active_ago, currently_active FROM presence")?
+    let observed = if has_cache_column(mut db, "presence", "observed_ms")? { "observed_ms" } else { "0" }
+    let pres_rows = db.query("SELECT sender, presence, status_msg, last_active_ago, currently_active, ${observed} FROM presence")?
     for r in 0u64..pres_rows.len() {
         let snd = col_str(pres_rows, r, 0u64)
         if !snd.is_empty() {
@@ -2152,7 +2175,8 @@ priv fn load_inside_db(
                 sender: snd.clone()
                 presence: col_str(pres_rows, r, 1u64)
                 status_msg: col_str(pres_rows, r, 2u64)
-                last_active_ago: col_u64(pres_rows, r, 3u64)
+                last_active_ago: if col_i64(pres_rows, r, 3u64) < 0i64 { matrix.types.UNKNOWN_AGE } else { col_u64(pres_rows, r, 3u64) }
+                observed_ms: col_i64(pres_rows, r, 5u64)
                 currently_active: col_bool(pres_rows, r, 4u64)
             }
             s.presence.insert(snd, move pe)
@@ -2841,7 +2865,7 @@ priv fn apply_state_event(mut s: MatrixStore, room_id: str, ev: matrix.types.Tim
         if s.members.get_view_str(room_id) is .Some(rmap) {
             if rmap.get_view_str(target) is .Some(old) {
                 prev_pl = old.power_level
-                if prev_presence == "offline" && !old.presence.is_empty() {
+                if !s.presence.contains_str(target) && !old.presence.is_empty() {
                     prev_presence = old.presence.clone()
                     prev_status = old.status_msg.clone()
                 }
