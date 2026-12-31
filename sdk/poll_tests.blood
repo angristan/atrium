@@ -1,0 +1,99 @@
+namespace matrix.poll
+
+priv fn root_event(disclosed: bool) -> matrix.types.TimelineEvent {
+    let content = start("Tea \"time\"?", ["Yes", "No", "Later"], disclosed, 2) ?? ""
+    matrix.types.TimelineEvent {
+        event_id: "$$poll", room_id: "!r", sender: "@a", event_type: START, raw_content: content
+    }
+}
+
+priv fn reply(id: str, user: str, ts: i64, answers: Vec<str>, close: bool = false) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: id.clone(), room_id: "!r", sender: user.clone(), origin_server_ts: ts
+        event_type: if close { END } else { RESPONSE }
+        relation: matrix.types.EventRelation { kind: .Reference, event_id: "$$poll" }
+        raw_content: if close { end("$$poll") } else { response("$$poll", answers) }
+    }
+}
+
+test "MSC3381 deployed poll content and m.reference survive the event parser" {
+    let root = root_event(true)
+    assert decode(root.raw_content) is .Some(p) && p.question == "Tea \"time\"?" && p.disclosed && p.limit == 2
+    let raw = r#"{"type":"org.matrix.msc3381.poll.response","event_id":"$r","sender":"@u","content":{"m.relates_to":{"event_id":"$poll","rel_type":"m.reference"},"org.matrix.msc3381.poll.response":{"answers":["2"]}}}"#
+    let ev = matrix.types.parse_timeline_event_str("!r", raw)?
+    assert ev.relation.kind == .Reference
+    assert aggregate(root, [ev], "@u", Set.new(), matrix.store.RoomPowerLevels {}) is .Some(p)
+        && p.mine == ["2"] && p.answers[1].count == 1
+    assert decode(root.raw_content.replace("\"id\":\"2\"", "\"id\":\"1\"")).is_none()
+    assert start("?", ["One"], true).is_none()
+    assert decode(root.raw_content.replace(DISCLOSED, "unknown")) is .Some(p) && !p.visible()
+}
+
+test "latest poll response wins even when spoiled; redactions restore previous selections" {
+    let votes: Vec<matrix.types.TimelineEvent> = [
+        reply("d", "@b", 9, ["bad"]), reply("b", "@b", 2, ["1", "3", "bad"]),
+        reply("c", "@c", 1, ["2", "2"]), reply("c", "@c", 1, ["1"]),
+        reply("e", "@ignored", 3, ["3"])
+    ]
+    let ignored: Set<str> = Set.new()
+    let _ = ignored.insert("@ignored")
+    let levels = matrix.store.RoomPowerLevels {}
+    assert aggregate(root_event(true), votes, "@b", ignored, levels) is .Some(p)
+        && p.voters == 1 && p.mine.is_empty() && p.answers[1].count == 1
+    votes.push(matrix.types.TimelineEvent { event_id: "r", room_id: "!r", sender: "@a", event_type: "m.room.redaction", redacts: "d" })
+    assert aggregate(root_event(true), votes, "@b", ignored, levels) is .Some(p)
+        && p.voters == 2 && p.mine == ["1", "3"] && p.answers[2].count == 1
+}
+
+test "undisclosed polls use earliest authorized end and include votes at the cutoff" {
+    let levels = matrix.store.RoomPowerLevels { redact: 75 }
+    levels.users.insert("@mod", 75)
+    levels.users.insert("@b", 50)
+    let rows: Vec<matrix.types.TimelineEvent> = [reply("a", "@b", 3, ["2"]), reply("b", "@b", 1, [], true), reply("c", "@b", 4, ["3"])]
+    assert aggregate(root_event(false), rows, "@b", Set.new(), levels) is .Some(p)
+        && !p.visible() && p.voters == 0 && p.mine == ["3"] && p.answers[2].count == 0
+    rows.push(reply("e", "@a", 9, [], true))
+    rows.push(reply("f", "@mod", 3, [], true))
+    assert aggregate(root_event(false), rows, "@b", Set.new(), levels) is .Some(p)
+        && p.closed && p.voters == 1 && p.answers[1].count == 1
+}
+
+test "poll references and custom moderation thresholds persist through both SQLite stores" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("poll-cache-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        for secure in [true, false] {
+            let path = std.path.join(dir.path(), "store-$secure.sqlite")
+            let s = matrix.store.MatrixStore.new("@mod")
+            let pl = matrix.types.TimelineEvent {
+                event_id: "pl", room_id: "!r", sender: "@a", event_type: "m.room.power_levels", state_key: .Some("")
+                raw_content: r#"{"users":{"@mod":40},"redact":35,"events":{"org.matrix.msc3381.poll.start":45}}"#
+            }
+            s.apply_sync(matrix.types.SyncResponse { next_batch: "1", joined_rooms: [
+                matrix.types.JoinedRoomSync {
+                    room_id: "!r", state_events: [pl]
+                    timeline_events: [root_event(false), reply("v", "@b", 2, ["3"]), reply("e", "@mod", 3, [], true)]
+                }
+            ] })
+            if secure { matrix.store.save_protected_sqlite(mut s, path, key)? } else { matrix.store.save_to_sqlite(s, path)? }
+            let loaded = if secure { matrix.store.load_protected_sqlite(path, "@mod", key)? }
+                else { matrix.store.load_from_sqlite(path, "@mod")? }
+            assert loaded.poll("!r", "$$poll") is .Some(p) && p.closed && p.answers[2].count == 1
+            assert loaded.may_end_poll("!r", "@a") && !loaded.may_send_poll("!r", START)
+            assert loaded.aggregated_timeline("!r").len() == 1
+        }
+    }
+}
+
+test "redacted ends reopen a poll and ignored authors or deleted starts hide it" {
+    let events: Vec<matrix.types.TimelineEvent> = [reply("e", "@a", 9, [], true)]
+    let ignored: Set<str> = Set.new()
+    let levels = matrix.store.RoomPowerLevels {}
+    events.push(matrix.types.TimelineEvent { event_id: "r", room_id: "!r", sender: "@a", event_type: "m.room.redaction", redacts: "e" })
+    assert aggregate(root_event(false), events, "@me", ignored, levels) is .Some(p) && !p.visible()
+    let _ = ignored.insert("@a")
+    assert aggregate(root_event(true), events, "@me", ignored, levels).is_none()
+    events[1].redacts = "$$poll"
+    assert aggregate(root_event(true), events, "@me", Set.new(), levels).is_none()
+}

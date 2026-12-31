@@ -61,6 +61,11 @@ pub struct ActiveThreadEntry {
 /// Cached per-room `m.room.power_levels` snapshot (`users_default` and per-user overrides).
 @derive(std.Json, Eq, Show)
 pub struct RoomPowerLevels {
+    // A pre-poll cache has no verified redaction threshold. Fresh power
+    // events supply the protocol default (50) when the key is absent.
+    pub redact: i64 = std.i64.MAX
+    pub events_default: i64 = 0
+    pub events: Map<str, i64> = Map.new()
     pub creators_v12: Vec<str> = []
     pub notifications: Map<str, i64> = Map.new()
     pub notify_room: i64 = 50i64
@@ -1747,6 +1752,11 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
     if !has_cache_column(mut d, "power_levels", "notify_room")? {
         let _ = d.exec("ALTER TABLE power_levels ADD COLUMN notify_room INTEGER NOT NULL DEFAULT 50")?
     }
+    if !has_cache_column(mut d, "power_levels", "redact")? {
+        let _ = d.exec("ALTER TABLE power_levels ADD COLUMN redact INTEGER NOT NULL DEFAULT 9223372036854775807")?
+        let _ = d.exec("ALTER TABLE power_levels ADD COLUMN events_default INTEGER NOT NULL DEFAULT 0")?
+        let _ = d.exec("ALTER TABLE power_levels ADD COLUMN events_json TEXT NOT NULL DEFAULT '{}'")?
+    }
     if !has_cache_column(mut d, "power_levels", "notifications_json")? {
         let _ = d.exec("ALTER TABLE power_levels ADD COLUMN notifications_json TEXT NOT NULL DEFAULT '{}'")?
     }
@@ -2212,9 +2222,12 @@ priv fn sync_room_power_levels_row(
             bsqlite.OwnedVal.Int(pls.notify_room),
             bsqlite.OwnedVal.text(std.json.encode(pls.creators_v12)),
             bsqlite.OwnedVal.text(encode_power_level_users_json(pls.notifications)),
+            bsqlite.OwnedVal.Int(pls.redact),
+            bsqlite.OwnedVal.Int(pls.events_default),
+            bsqlite.OwnedVal.text(encode_power_level_users_json(pls.events)),
         ]
         let _ = d.exec_params(
-            "INSERT OR REPLACE INTO power_levels (room_id, users_default, users_json, notify_room, creators_v12, notifications_json) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO power_levels (room_id, users_default, users_json, notify_room, creators_v12, notifications_json, redact, events_default, events_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params.view_of(),
         )?
     }
@@ -2490,7 +2503,8 @@ priv fn load_inside_db(
     let level_column = if has_cache_column(mut db, "power_levels", "notify_room")? { "notify_room" } else { "50" }
     let creator_column = if has_cache_column(mut db, "power_levels", "creators_v12")? { "creators_v12" } else { "'[]'" }
     let permissions = if has_cache_column(mut db, "power_levels", "notifications_json")? { "notifications_json" } else { "'{}'" }
-    let pl_rows = db.query("SELECT room_id, users_default, users_json, ${level_column}, ${creator_column}, ${permissions} FROM power_levels")?
+    let thresholds = if has_cache_column(mut db, "power_levels", "redact")? { "redact, events_default, events_json" } else { "9223372036854775807, 0, '{}'" }
+    let pl_rows = db.query("SELECT room_id, users_default, users_json, ${level_column}, ${creator_column}, ${permissions}, ${thresholds} FROM power_levels")?
     for r in 0u64..pl_rows.len() {
         let rid = col_str(pl_rows, r, 0u64)
         if !rid.is_empty() {
@@ -2501,6 +2515,9 @@ priv fn load_inside_db(
                 notify_room: col_i64(pl_rows, r, 3u64)
                 creators_v12: (try std.json.decode<Vec<str>>(col_str(pl_rows, r, 4u64))).ok() ?? []
                 notifications: decode_power_level_users_json(col_str(pl_rows, r, 5u64), std.i64.MAX)
+                redact: col_i64(pl_rows, r, 6u64)
+                events_default: col_i64(pl_rows, r, 7u64)
+                events: decode_power_level_users_json(col_str(pl_rows, r, 8u64), std.i64.MAX)
                 users: move users_map
             })
         }
@@ -3083,7 +3100,7 @@ priv fn apply_power_levels(mut s: MatrixStore, room_id: str, raw_content: str) {
     let partial = room.policy.version.is_empty() && room.policy.create_id.is_empty()
     let version = if partial { "10" } else { room.policy.version }
     let levels = matrix.power.parse(raw_content, version) ?? matrix.power.Levels {
-        notify_room: std.i64.MAX
+        notify_room: std.i64.MAX, redact: std.i64.MAX, events_default: std.i64.MAX
     }
     let _ = s.dirty_members.insert(room_id.clone())
     if s.members.index_of_str_opt(room_id) is .Some(slot) {
@@ -3099,6 +3116,7 @@ priv fn apply_power_levels(mut s: MatrixStore, room_id: str, raw_content: str) {
         .None => []
     }
     s.power_levels.insert(room_id.clone(), RoomPowerLevels {
+        redact: levels.redact, events_default: levels.events_default, events: move levels.events
         creators_v12: move creators
         users_default: levels.users_default
         notify_room: levels.notify_room
@@ -3480,6 +3498,7 @@ priv fn is_last_message_candidate(ev: matrix.types.TimelineEvent) -> bool {
         return false
     }
     ev.event_type == "m.room.message"
+        || ev.event_type == matrix.poll.START
         || ev.event_type == "m.sticker"
         || ev.event_type == "m.room.encrypted"
 }
@@ -3836,6 +3855,7 @@ priv fn is_hidden_from_main_timeline(ev: matrix.types.TimelineEvent) -> bool {
     ev.relation.kind == .Replace
         || ev.relation.kind == .Annotation
         || ev.relation.kind == .Thread
+        || ev.event_type == matrix.poll.RESPONSE || ev.event_type == matrix.poll.END
         || ev.event_type == "m.reaction"
         || ev.event_type == "m.room.redaction"
 }
@@ -4555,6 +4575,7 @@ priv fn relation_kind_to_str(k: matrix.types.RelationKind) -> str {
     match k {
         .None => "none"
         .Replace => "replace"
+        .Reference => "reference"
         .Annotation => "annotation"
         .Thread => "thread"
         .Reply => "reply"
@@ -4563,6 +4584,7 @@ priv fn relation_kind_to_str(k: matrix.types.RelationKind) -> str {
 
 priv fn str_to_relation_kind(s: str) -> matrix.types.RelationKind {
     if s == "replace" { .Replace }
+    else if s == "reference" { .Reference }
     else if s == "annotation" { .Annotation }
     else if s == "thread" { .Thread }
     else if s == "reply" { .Reply }

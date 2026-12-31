@@ -1,0 +1,175 @@
+namespace matrix.poll
+
+// Matrix v1.20 has no stable poll event type. MSC3381's deployed schema
+// differs from its proposed extensible-event schema, including the text keys.
+// https://github.com/matrix-org/matrix-spec-proposals/blob/main/proposals/3381-polls.md#unstable-prefix
+pub const START: str = "org.matrix.msc3381.poll.start"
+pub const RESPONSE: str = "org.matrix.msc3381.poll.response"
+pub const END: str = "org.matrix.msc3381.poll.end"
+priv const TEXT: str = "org.matrix.msc1767.text"
+priv const DISCLOSED: str = "org.matrix.msc3381.poll.disclosed"
+
+@derive(Eq, Show)
+pub struct Answer {
+    pub id: str
+    pub text: str
+    pub count: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Poll {
+    pub question: str
+    pub answers: Vec<Answer> = []
+    pub disclosed: bool = false
+    pub limit: u64 = 1
+    pub closed: bool = false
+    pub pending: bool = false
+    pub mine: Vec<str> = []
+    pub voters: u64 = 0
+}
+
+pub fn Poll.visible(p: Poll) -> bool { p.disclosed || p.closed }
+
+pub fn start(question: str, labels: [str], disclosed: bool, limit: u64 = 1) -> Option<str> {
+    if question.trim().is_empty() || labels.len() < 2 || labels.len() > 20 || limit < 1 || limit > labels.len() {
+        return .None
+    }
+    let kind = if disclosed { DISCLOSED } else { "org.matrix.msc3381.poll.undisclosed" }
+    let fallback = question.clone()
+    let answers: Vec<str> = []
+    for i in 0u64..labels.len() {
+        let label = labels[i].trim()
+        if label.is_empty() { return .None }
+        fallback.push("\n${i + 1}. ${label}")
+        answers.push("{\"id\":\"${i + 1}\",\"${TEXT}\":${std.json.encode(label)}}")
+    }
+    let choices = std.text.join(answers, ",")
+    let q = std.json.encode(question)
+    let block = "{\"kind\":\"${kind}\",\"max_selections\":${limit},\"question\":{\"${TEXT}\":${q}},\"answers\":[${choices}]}"
+    .Some("{\"${TEXT}\":${std.json.encode(fallback)},\"${START}\":${block}}")
+}
+
+priv fn reference(id: str) -> str {
+    "{\"rel_type\":\"m.reference\",\"event_id\":${std.json.encode(id)}}"
+}
+
+pub fn response(id: str, answers: Vec<str>) -> str {
+    "{\"m.relates_to\":${reference(id)},\"${RESPONSE}\":{\"answers\":${std.json.encode(answers)}}}"
+}
+
+pub fn end(id: str) -> str {
+    "{\"m.relates_to\":${reference(id)},\"${END}\":{},\"${TEXT}\":\"The poll has ended.\"}"
+}
+
+pub fn decode(raw: str) -> Option<Poll> {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Ok(block) = try c.field(START) else { return .None }
+    let question = (try { block.field("question")?.field(TEXT)?.as_str()? }).ok() ?? ""
+    let limit = block.opt_field("max_selections") ?? .None
+    let max = if limit is .Some(n) { n.as_u64() ?? 0u64 } else { 1u64 }
+    if max == 0 || question.trim().is_empty() { return .None }
+    let .Ok(items) = try block.field("answers") else { return .None }
+    let answers: Vec<Answer> = []
+    while answers.len() < 20 {
+        let .Ok(next) = try items.next_elem() else { return .None }
+        let .Some(item) = next else { break }
+        let id = item.str_or("id", "") ?? ""
+        let text = item.str_or(TEXT, "") ?? ""
+        if id.is_empty() || text.trim().is_empty() { return .None }
+        for a in answers { if a.id == id { return .None } }
+        answers.push(Answer { id, text })
+    }
+    if answers.is_empty() { return .None }
+    .Some(Poll {
+        question, answers, limit: max
+        disclosed: (block.str_or("kind", "") ?? "") == DISCLOSED
+    })
+}
+
+// A spoiled vote supersedes the user's previous selection. Truncate first,
+// then reject unknown ids and count a repeated answer only once.
+priv fn selections(p: Poll, raw: str) -> Vec<str> {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Ok(items) = (try { c.field(RESPONSE)?.field("answers")? }) else { return [] }
+    let ids: Vec<str> = []
+    for _i in 0u64..p.limit {
+        let .Ok(next) = try items.next_elem() else { return [] }
+        let .Some(item) = next else { break }
+        let .Ok(id) = try item.as_str() else { return [] }
+        let known = for a in p.answers { if a.id == id { break true } } else { false }
+        if !known { return [] }
+        if !ids.contains(id) { ids.push(move id) }
+    }
+    ids
+}
+
+priv fn valid_end(raw: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    (try { c.field(END)?.kind()? }) is .Ok(.Object)
+}
+
+pub fn can_end(author: str, sender: str, levels: matrix.store.RoomPowerLevels) -> bool {
+    !sender.is_empty() && (sender == author || levels.creators_v12.contains(sender)
+        || (levels.users.lookup_str(sender) ?? levels.users_default) >= levels.redact)
+}
+
+/// Compute from room history without trusting sender-provided counts. Only
+/// return the viewer's own choices while an undisclosed poll is open.
+pub fn aggregate(
+    root: matrix.types.TimelineEvent, events: [matrix.types.TimelineEvent], me: str,
+    ignored: Set<str>, levels: matrix.store.RoomPowerLevels,
+) -> Option<Poll> {
+    if root.event_type != START || root.msgtype == .Redacted || root.event_id.is_empty() || root.sender.is_empty()
+        || ignored.contains_str(root.sender) || root.state_key.is_some() || root.relation.kind == .Replace { return .None }
+    let .Some(p) = decode(root.raw_content) else { return .None }
+    let removed: Set<str> = Set.new()
+    for ev in events {
+        if ev.room_id != root.room_id || ev.send_failed { continue }
+        if ev.event_type == "m.room.redaction" && !ev.redacts.is_empty() {
+            let _ = removed.insert(ev.redacts.clone())
+        }
+        if ev.msgtype == .Redacted { let _ = removed.insert(ev.event_id.clone()) }
+    }
+    if removed.contains_str(root.event_id) { return .None }
+    let cutoff = std.i64.MAX
+    let seen: Set<str> = Set.new()
+    let votes: Vec<u64> = []
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if ev.room_id != root.room_id || ev.relation.kind != .Reference || ev.relation.event_id != root.event_id
+            || ev.event_id.is_empty() || ev.sender.is_empty() || ev.send_failed || ev.state_key.is_some()
+            || removed.contains_str(ev.event_id) || ignored.contains_str(ev.sender) || !seen.insert(ev.event_id.clone()) { continue }
+        if ev.event_type == END && can_end(root.sender, ev.sender, levels) && valid_end(ev.raw_content) {
+            if ev.is_local_echo { p.pending = true } else {
+                p.closed = true
+                cutoff = std.num.min(cutoff, ev.origin_server_ts)
+            }
+        } else if ev.event_type == RESPONSE {
+            if ev.is_local_echo { p.pending = true }
+            votes.push(i)
+        }
+    }
+    let latest: Map<str, u64> = Map.new()
+    for i in votes {
+        let ev = events[i]
+        if ev.origin_server_ts > cutoff || (ev.is_local_echo && p.closed) { continue }
+        if latest.lookup_str(ev.sender) is .Some(j) {
+            let prev = events[j]
+            if prev.is_local_echo && !ev.is_local_echo { continue }
+            if prev.is_local_echo == ev.is_local_echo && (prev.origin_server_ts > ev.origin_server_ts
+                || (prev.origin_server_ts == ev.origin_server_ts && prev.event_id >= ev.event_id)) { continue }
+        }
+        latest.insert(ev.sender.clone(), i)
+    }
+    for i in latest.values_view() {
+        let ev = events[i]
+        if !p.visible() && ev.sender != me { continue }
+        let ids = selections(p, ev.raw_content)
+        if p.visible() && !ids.is_empty() {
+            p.voters += 1
+            for a in mut p.answers { if ids.contains(a.id) { a.count += 1 } }
+        }
+        if ev.sender == me { p.mine = move ids }
+    }
+    .Some(move p)
+}
