@@ -363,3 +363,62 @@ test "a vote arriving after refresh waits through a superseded sync and rejects 
         assert http.ClientStubCtrl.request_count() == 0 && st.after_refresh.is_empty()
     }
 }
+
+test "poll catch-up rechecks the room of a later held send even after a clean sync" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = open_poll_worker()
+        st.store.rooms.insert("other", matrix.types.RoomSummary { room_id: "other", membership: "join" })
+        st.pending_refresh = st.session.clone()
+        assert dispatch_stubbed(mut st, poll_vote(false)).is_empty()
+        assert dispatch_stubbed(mut st, .SendComposed {
+            room_id: "other", txn_id: "later", encrypted: false, mode: .Normal,
+            content_json: matrix.api.message_content("queued")
+            composed: matrix.format.ComposedMessage { body: "queued", formatted_body: "" }
+        }).is_empty()
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 }).is_empty()
+        assert st.after_refresh.len() == 2 && http.ClientStubCtrl.request_count() == 0
+        stub_send_state()
+        stub_send_state(true, "other")
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/${matrix.poll.RESPONSE}/txn", 200, r#"{"event_id":"$vote"}"#)
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/other/send/m.room.message/later", 200, r#"{"event_id":"$unexpected"}"#)
+        st.sync_in_flight_gen = .Some(7)
+        let events = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "after" }, filter_id: "" })
+        assert events[events.len() - 2] is .SendConfirmed { txn_id: "txn", .. }
+        assert events[events.len() - 1] is .SendFailed { txn_id: "later", transient: false, .. }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[2].url.ends_with("/other/state")
+    }
+}
+
+test "poll catch-up cannot reorder an incoming device request and cancellation" {
+    provide {
+        http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs,
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet
+    } {
+        let st = open_poll_worker()
+        st.crypto = .Some(matrix.crypto.CryptoMachine.new(compare_account("A", 10)))
+        let path = "/_matrix/client/v3/rooms/room/send/${matrix.poll.RESPONSE}/txn"
+        stub_send_state()
+        reject_put(path)
+        assert dispatch_stubbed(mut st, poll_vote(false)).is_empty()
+        assert st.rejected_put.is_some() && st.refresh_required
+        let inbound = compare_inbound("incoming", compare_now())
+        assert !compare_deliver(mut st, inbound.clone())
+        let a = compare_record(compare_account("A", 10))?
+        let b = compare_record(compare_account("B", 20))?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200, compare_query_fixture(a, b))
+        stub_send_state()
+        http.ClientStubCtrl.on_put(path, 200, r#"{"event_id":"$vote"}"#)
+        st.pending_refresh = st.session.clone()
+        let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        assert st.rejected_put.is_some()
+        inbound.event_type = "m.key.verification.cancel"
+        inbound.content_json = r#"{"transaction_id":"incoming","code":"m.user","reason":"Cancelled"}"#
+        st.sync_in_flight_gen = .Some(7)
+        let resp = matrix.types.SyncResponse { next_batch: "after", to_device_events: [inbound] }
+        let _ = finish_poll(mut st, .Ok { resp, filter_id: "" })
+        assert st.comparisons.live.is_none() && st.comparisons.waiting.is_empty()
+        assert st.comparisons.panel.phase is .Some(.Cancelled { code: "m.user" })
+    }
+}
