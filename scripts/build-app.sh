@@ -6,7 +6,7 @@ APP_DIR="${ROOT_DIR}/Atrium.app"
 BIN_PATH="${APP_DIR}/Contents/MacOS/atrium"
 RES_DIR="${APP_DIR}/Contents/Resources"
 
-export PATH="$PATH:$HOME/.blood/bin"
+export MACOSX_DEPLOYMENT_TARGET=15.0
 cd "$ROOT_DIR"
 
 echo "Building Atrium native Metal binary (release)..."
@@ -45,7 +45,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>15.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>

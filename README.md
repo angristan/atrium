@@ -96,7 +96,7 @@ atrium/
 
 - macOS 15+ on Apple Silicon (arm64)
 - Clang 16+ (Xcode Command Line Tools)
-- [Blood](https://github.com/anomalyco/blood) `0.0.25`
+- [Blood](https://github.com/anomalyco/blood) `0.0.28`
 
 ### Commands
 
