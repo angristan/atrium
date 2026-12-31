@@ -1,0 +1,224 @@
+namespace atrium
+
+@derive(Eq, Show)
+pub enum ProfileAction {
+    Show
+    Edit(str)
+    Open(str)
+    Submit
+}
+
+pub struct ProfileWindows {
+    pub current: DesktopProfile = DesktopProfile.default()
+    pub names: Vec<str> = []
+    pub draft: str = ""
+    pub error: str = ""
+    generation: u64 = 0
+    refresh: bool = false
+    pending: Option<str> = .None
+}
+
+pub fn DesktopProfile.name(p: DesktopProfile) -> str {
+    if p.is_default() { "default" } else { p.label.clone() }
+}
+
+priv fn profile_target(name: str) -> Option<DesktopProfile> {
+    if name == "default" { return .Some(DesktopProfile.default()) }
+    named_profile(name)
+}
+
+priv fn profile_error(p: ProfileWindows, name: str) -> str {
+    if name.is_empty() { return "Enter a local profile name." }
+    if name.len() > 32 { return "Use at most 32 characters." }
+    if name == p.current.name() { return "This profile is already open in this window." }
+    if profile_target(name).is_none() { return "Start with a–z. Use only lowercase letters, digits and hyphens." }
+    ""
+}
+
+priv fn profiles_available(s: AppState) -> bool {
+    s.signout is .Idle && s.pending_final_save.is_none() && !s.login_op.is_busy()
+}
+
+priv fn profile_action(mut s: AppState, move action: ProfileAction, now: u64) {
+    if !profiles_available(s) { return }
+    if action is .Show {
+        if !(s.modal is .None | .Settings) { return }
+        if s.picker_open { close_picker(mut s, now) }
+        s.context_menu = .None
+        let current = s.profiles.current.clone()
+        s.profiles = ProfileWindows { current, generation: s.session_gen, refresh: true }
+        s.modal = .Profiles
+        s.pending_focus = .ProfileName
+        atrium.theme.trigger_modal_pop(mut s, now)
+        return
+    }
+    if !(s.modal is .Profiles) || s.profiles.generation != s.session_gen || s.profiles.pending.is_some() { return }
+    let name = match move action {
+        .Show => return
+        .Edit(text) => {
+            s.profiles.error = if text.is_empty() { "" } else { profile_error(s.profiles, text) }
+            s.profiles.draft = move text
+            return
+        }
+        .Open(label) => {
+            if !s.profiles.names.contains(label) { return }
+            move label
+        }
+        .Submit => s.profiles.draft.clone()
+    }
+    s.profiles.error = profile_error(s.profiles, name)
+    if s.profiles.error.is_empty() && !s.profiles.refresh {
+        s.profiles.pending = .Some(move name)
+    }
+}
+
+// Read only local directory names. No account databases or keyring queries.
+priv fn profile_names(root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Ok(entries) = move (try std.sys.Fs.list(root)) else { return .None }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !entry.name.starts_with("profile-") { continue }
+        let name = entry.name[8..entry.name.len()].clone()
+        let .Some(p) = named_profile(name) else { continue }
+        if (try std.sys.Fs.lstat(p.directory(root))) is .Ok(info) && info.kind is .Dir {
+            names.push(move name)
+        }
+    }
+    names.sort()
+    let all: Vec<str> = ["default"]
+    for name in move names { all.push(move name) }
+    .Some(move all)
+}
+
+priv fn profile_command(program: str, target: DesktopProfile) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--login")
+    if !target.is_default() {
+        std.sys.arg(mut cmd, "--profile")
+        std.sys.arg(mut cmd, target.label)
+    }
+    move cmd
+}
+
+priv struct DesktopBinary {
+    path: str
+    dev: u64
+    inode: u64
+}
+
+priv fn desktop_binary() -> Option<DesktopBinary> needs { std.sys.Fs, std.sys.Process } {
+    // Linux resolves this kernel link at exec, even after an on-disk upgrade.
+    // On macOS pin the absolute executable identity observed at startup.
+    let path = match std.os.target() {
+        .Linux => return .Some(DesktopBinary { path: "/proc/self/exe", dev: 0, inode: 0 })
+        .MacOs => std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .None }
+        _ => return .None
+    }
+    if !path.starts_with("/") { return .None }
+    let .Ok(info) = try std.sys.Fs.stat(path) else { return .None }
+    if !(info.kind is .File) { return .None }
+    .Some(DesktopBinary { path, dev: info.dev, inode: info.inode })
+}
+
+// IoChild.detach releases the pipes, but POSIX still requires a wait for
+// each exited child. Only reap the PIDs we launched, never other host jobs.
+priv struct ProfileHost {
+    binary: Option<DesktopBinary> = .None
+    children: Vec<i32> = []
+}
+
+priv fn reap_profiles(mut host: ProfileHost) needs { std.sys.ProcSys } {
+    if host.children.is_empty() { return }
+    host.children.retain(|pid| {
+        let status = std.sys.SpawnStatus { value: 0 }
+        match try std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) {
+            .Ok(result) => result == 0
+            .Err(err) => err.code != std.os.ECHILD
+        }
+    })
+}
+
+priv fn start_profile(mut host: ProfileHost, target: DesktopProfile) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(original) = host.binary else { return false }
+    let .Some(current) = desktop_binary() else { return false }
+    if current.path != original.path || current.dev != original.dev || current.inode != original.inode { return false }
+    let cmd = profile_command(current.path, target)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false
+    }
+    let .Ok(child) = move (try std.sys.spawn_io(cmd, options)) else { return false }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(pid) => {
+            if pid == 0 || pid > 2147483647 { return false }
+            host.children.push(pid.to_i32())
+            true
+        }
+        .Err(err) => {
+            let std.sys.IoDetachError { child: failed, .. } = move err
+            std.sys.IoChild.abort(move failed)
+            false
+        }
+    }
+}
+
+priv fn profile_socket(dir: str) -> str {
+    std.path.join(dir, if std.os.target() is .MacOs { ".focus" } else { ".matrix.sock" })
+}
+
+priv fn profile_signal(profile: DesktopProfile) -> str { "atrium-focus-v1:${profile.name()}" }
+
+priv fn open_profile(
+    root: str, p: ProfileWindows, target: DesktopProfile, mut host: ProfileHost,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let dir = target.directory(root)
+    if p.names.contains(target.name()) {
+        let .Ok(info) = try std.sys.Fs.lstat(dir) else { return "Profile unavailable. Reopen the profile list." }
+        if !(info.kind is .Dir) { return "Profile unavailable. Reopen the profile list." }
+    } else {
+        if target.is_default() || (try std.sys.Fs.create_dir_mode(dir, 0o700)).is_err() {
+            return "Cannot create this profile. Check the name and folder permissions."
+        }
+    }
+    // Never open a second writer. The child takes the same lock again at startup.
+    let lock = std.path.join(dir, ".desktop.lock")
+    if (try std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, || -> bool { true })).is_err() {
+        return match forward_request(profile_socket(dir), profile_signal(target), 400) {
+            1 => ""
+            2 => "Already open. Use your desktop’s window switcher to focus it."
+            _ => "Cannot reach this window. Check if it is still opening."
+        }
+    }
+    if !start_profile(mut host, target) { return "Could not launch Atrium. Restart the app and try again." }
+    ""
+}
+
+priv fn handle_profiles(mut s: AppState, current: DesktopProfile, mut host: ProfileHost) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if !(s.modal is .Profiles) || (!s.profiles.refresh && s.profiles.pending.is_none()) { return false }
+    let refresh = std.mem.replace(mut s.profiles.refresh, false)
+    let pending = s.profiles.pending.take()
+    if !profiles_available(s) || s.profiles.generation != s.session_gen || s.profiles.current.name() != current.name() {
+        s.modal = .None
+        return true
+    }
+    let .Some(root) = atrium.platform.app_dir(.State, DesktopProfile.default()) else {
+        s.profiles.error = "Cannot access the Atrium data folder."
+        return true
+    }
+    if refresh {
+        let .Some(names) = move profile_names(root) else {
+            s.profiles.error = "Cannot list local profiles. Check folder permissions."
+            return true
+        }
+        s.profiles.names = move names
+        return true
+    }
+    let .Some(name) = move pending else { return false }
+    let .Some(target) = profile_target(name) else { return false }
+    if current.name() == name || s.profiles.names.is_empty() { return false }
+    s.profiles.error = open_profile(root, s.profiles, target, mut host)
+    if s.profiles.error.is_empty() {
+        let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    }
+    true
+}

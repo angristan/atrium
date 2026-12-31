@@ -470,3 +470,94 @@ int32_t atrium_linux_notify(uint32_t op, const uint8_t *key, uint64_t key_len,
     return op == 4 ? 0 : UNSUPPORTED;
 #endif
 }
+
+// Blood 0.0.28 treats set_visible(true) as a no-op on a mapped X11
+// window. Request activation of our own top-level through the WM. On a
+// bare X server (no WM), raise it and set focus directly.
+#if defined(UI_LINUX_HAS_SHELL) && UI_LINUX_HAS_SHELL && __has_include(<xcb/xcb.h>)
+#include <xcb/xcb.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static xcb_atom_t window_atom(xcb_connection_t *c, const char *name) {
+    xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(
+        c, xcb_intern_atom(c, 1, (uint16_t)strlen(name), name), NULL);
+    xcb_atom_t atom = r ? r->atom : XCB_ATOM_NONE;
+    free(r);
+    return atom;
+}
+
+static int own_window(xcb_connection_t *c, xcb_window_t w, xcb_atom_t pid_atom) {
+    xcb_get_property_reply_t *r = xcb_get_property_reply(c,
+        xcb_get_property(c, 0, w, pid_atom, XCB_ATOM_CARDINAL, 0, 1), NULL);
+    int own = r && r->format == 32 && r->value_len == 1 &&
+        *(uint32_t *)xcb_get_property_value(r) == (uint32_t)getpid();
+    free(r);
+    return own;
+}
+
+int32_t atrium_focus_x11(void) {
+    int screen = 0;
+    xcb_connection_t *c = xcb_connect(NULL, &screen);
+    if (!c) return 0;
+    int sent = 0;
+    if (xcb_connection_has_error(c)) goto done;
+    xcb_screen_iterator_t screens = xcb_setup_roots_iterator(xcb_get_setup(c));
+    while (screens.rem && screen-- > 0) xcb_screen_next(&screens);
+    if (!screens.rem) goto done;
+    xcb_window_t root = screens.data->root;
+    xcb_atom_t pid = window_atom(c, "_NET_WM_PID");
+    if (!pid) goto done;
+    xcb_atom_t clients = window_atom(c, "_NET_CLIENT_LIST");
+    xcb_atom_t active = window_atom(c, "_NET_ACTIVE_WINDOW");
+    xcb_get_property_reply_t *list = clients ? xcb_get_property_reply(c,
+        xcb_get_property(c, 0, root, clients, XCB_ATOM_WINDOW, 0, 4096), NULL) : NULL;
+    xcb_query_tree_reply_t *tree = NULL;
+    xcb_window_t *windows = NULL;
+    int count = 0;
+    if (list && list->format == 32 && active) {
+        windows = xcb_get_property_value(list);
+        count = (int)list->value_len;
+    } else {
+        xcb_get_window_attributes_reply_t *attrs = xcb_get_window_attributes_reply(
+            c, xcb_get_window_attributes(c, root), NULL);
+        int bare = attrs && !(attrs->all_event_masks & XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT);
+        free(attrs);
+        if (bare) tree = xcb_query_tree_reply(c, xcb_query_tree(c, root), NULL);
+        if (tree) {
+            windows = xcb_query_tree_children(tree);
+            count = xcb_query_tree_children_length(tree);
+        }
+    }
+    for (int i = count - 1; i >= 0; --i) {
+        xcb_window_t w = windows[i];
+        if (!own_window(c, w, pid)) continue;
+        if (tree) {
+            uint32_t above = XCB_STACK_MODE_ABOVE;
+            xcb_configure_window(c, w, XCB_CONFIG_WINDOW_STACK_MODE, &above);
+            xcb_set_input_focus(c, XCB_INPUT_FOCUS_PARENT, w, XCB_CURRENT_TIME);
+        } else {
+            xcb_client_message_event_t event = {
+                .response_type = XCB_CLIENT_MESSAGE, .format = 32, .window = w, .type = active,
+                .data.data32 = { 1, XCB_CURRENT_TIME, 0, 0, 0 }
+            };
+            xcb_send_event(c, 0, root, XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT |
+                XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY, (const char *)&event);
+        }
+        // Complete a round trip before closing this short-lived connection.
+        // On a bare server the focus change must already have taken effect.
+        xcb_get_input_focus_reply_t *focus = xcb_get_input_focus_reply(
+            c, xcb_get_input_focus(c), NULL);
+        sent = focus && (!tree || focus->focus == w);
+        free(focus);
+        break;
+    }
+    free(tree);
+    free(list);
+done:
+    xcb_disconnect(c);
+    return sent;
+}
+#else
+int32_t atrium_focus_x11(void) { return 0; }
+#endif

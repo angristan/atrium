@@ -303,11 +303,15 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, .Quit)
     v.key(.Char { ch: 108u32 }, ui.Mods { cmd: true, shift: true }, .ToggleTheme)
     if s.zoom_available { zoom_keys(mut v) }
+    v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true, shift: true }, .Profiles(.Show))
 
     let root_st = v.style(ui.Style { bg: .Some(pal.bg_canvas) })
     v.stack("atrium-root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { v =>
         match s.screen {
-            .Login => atrium.sidebar.draw_login_screen(s, pal, now, mut v)
+            .Login => {
+                atrium.sidebar.draw_login_screen(s, pal, now, mut v)
+                if s.modal is .Profiles { atrium.overlays.draw_modals(s, pal, now, mut v) }
+            }
             .Workspace => {
                 // Workspace-scoped shortcuts
                 v.key(.Char { ch: 97u32 }, ui.Mods { cmd: true, shift: true }, .OpenCommandPalette)
@@ -1815,7 +1819,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, atrium.platform.MacosNotify, atrium.platform.MacFileOffer, atrium.voice.Native, std.tasks.Tasks,
     atrium.platform.LinuxShell, atrium.platform.SecretService, std.os.Libc,
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys,
 } {
     let listener = open_links(opts.link_socket)
     defer close_links(opts.link_socket, move listener)
@@ -1914,6 +1918,8 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         return if ok { 0u8 } else { 4u8 }
     }
 
+    app.profiles.current = opts.profile.clone()
+    let profiles = ProfileHost { binary: desktop_binary() }
     let worker_res = try atrium.worker.MatrixWorker.start()
     let .Ok(worker) = move worker_res else {
         atrium.media.release_all_images(mut app, mut sh)
@@ -1967,6 +1973,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     let exit_code = 0u8
 
     while open {
+        reap_profiles(mut profiles)
         let now_ns = app.clock.advance(ui.WindowHost.now_ns())
         app.wall_time_ms = atrium.overlays.wall_time_ms()
 
@@ -2089,8 +2096,14 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         if drain_alerts(mut app, now_ns) { w.invalidate() }
         if alert_wake is .Some(fw) { let _ = fw.rearm() }
         let busy = pending_link.is_some() || (app.modal is .ConfirmLink { .. }) || app.session_gen != last_session_gen
-        if receive_link(listener, app, busy) is .Some(request) {
-            pending_link = .Some(move request)
+        let x11 = linux && sh.has_cap(ui.CAP_PANEL_ORIGIN)
+        match move receive_link(listener, app, busy, opts.profile, x11) {
+            .Some(.Focus) => {
+                sh.set_visible(true)
+                w.invalidate()
+            }
+            .Some(.Link(request)) => pending_link = .Some(move request)
+            .None => {}
         }
         let link_watching = match link_watch { .Some(fw) => fw.rearm(), .None => false }
         if pending_link.is_some() {
@@ -2220,6 +2233,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             if opening_login is .Some(gen) && (gen != app.session_gen || !(app.login_op is .Browser(_))) {
                 atrium.platform.cancel_portal(false)
             }
+            if handle_profiles(mut app, opts.profile, mut profiles) { w.invalidate() }
             for action in move std.mem.take(mut app.pending_host_actions) {
                 if !action_is_current(app, action) { continue }
                 match action {
@@ -2363,7 +2377,7 @@ pub fn main() -> u8 {
         ui.WindowHost,
         atrium.platform.MacosNotify, atrium.platform.MacFileOffer, atrium.voice.Native,
         atrium.platform.LinuxShell, atrium.platform.SecretService, std.os.Libc,
-        std.sys.Host,
+        std.sys.Host, std.sys.ProcSys,
         std.sys.Threads.Live,
         std.tasks.PoolTasks,
     } {
@@ -2378,7 +2392,7 @@ priv fn desktop_main() -> u8 needs {
     ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, atrium.platform.MacosNotify, atrium.platform.MacFileOffer, atrium.voice.Native, std.tasks.Tasks,
     atrium.platform.LinuxShell, atrium.platform.SecretService, std.os.Libc,
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys,
 } {
     let args = std.os.args()
     if uses_raw_headless(args.view_of()) {
@@ -2399,14 +2413,14 @@ priv fn launch_desktop(move opts: LaunchOptions) -> u8 needs {
     ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, atrium.platform.MacosNotify, atrium.platform.MacFileOffer, atrium.voice.Native, std.tasks.Tasks,
     atrium.platform.LinuxShell, atrium.platform.SecretService, std.os.Libc,
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys,
 } {
     if !opts.screenshot_path.is_empty() { return run_app(opts) }
     let .Some(dir) = atrium.platform.app_dir(.State, opts.profile) else {
         if !opts.profile.is_default() || !opts.link_uri.is_empty() { return 5u8 }
         return run_app(opts)
     }
-    if std.os.target() is .Linux { opts.link_socket = std.path.join(dir, ".matrix.sock") }
+    if std.os.target() is .Linux | .MacOs { opts.link_socket = profile_socket(dir) }
     // Two independent writers could race on the first credential or
     // replace each other's outbox. Never wait behind a running instance.
     let lock = std.path.join(dir, ".desktop.lock")
