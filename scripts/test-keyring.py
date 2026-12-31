@@ -61,39 +61,75 @@ def private_bus(directory):
 @contextmanager
 def private_keyring(directory):
     with private_bus(directory) as env:
-        runtime = env["XDG_RUNTIME_DIR"]
-        with daemon(["gnome-keyring-daemon", "--foreground", "--components=secrets", "--unlock",
-                     f"--control-directory={runtime}/keyring"], env=env,
-                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as service:
-            service.stdin.write(secrets.token_hex(32).encode())
-            service.stdin.close()
-            until = time.monotonic() + 10
-            while service.poll() is None and time.monotonic() < until:
-                owner = subprocess.check_output([
-                    "gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
-                    "--object-path", "/org/freedesktop/DBus", "--method",
-                    "org.freedesktop.DBus.NameHasOwner", "org.freedesktop.secrets",
-                ], env=env, timeout=2)
-                if owner.strip() == b"(true,)":
-                    yield env
-                    return
-                time.sleep(0.05)
-            raise RuntimeError("Private Secret Service failed to start")
+        with unlocked(env, secrets.token_hex(32).encode()):
+            yield env
+
+
+@contextmanager
+def unlocked(env, key):
+    runtime = env["XDG_RUNTIME_DIR"]
+    with daemon(["gnome-keyring-daemon", "--foreground", "--components=secrets", "--unlock",
+                 f"--control-directory={runtime}/keyring"], env=env,
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as service:
+        service.stdin.write(key)
+        service.stdin.close()
+        until = time.monotonic() + 10
+        while service.poll() is None and time.monotonic() < until:
+            owner = subprocess.check_output([
+                "gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                "--object-path", "/org/freedesktop/DBus", "--method",
+                "org.freedesktop.DBus.NameHasOwner", "org.freedesktop.secrets",
+            ], env=env, timeout=2)
+            if owner.strip() == b"(true,)":
+                yield
+                return
+            time.sleep(0.05)
+        raise RuntimeError("Private Secret Service failed to start")
+
+
+def lock(env):
+    collection = "/org/freedesktop/secrets/collection/login"
+    service = ["gdbus", "call", "--session", "--dest", "org.freedesktop.secrets"]
+    subprocess.run([*service, "--object-path", "/org/freedesktop/secrets", "--method",
+                    "org.freedesktop.Secret.Service.Lock", f"['{collection}']"],
+                   env=env, check=True, timeout=5, capture_output=True)
+    state = subprocess.check_output([*service, "--object-path", collection, "--method",
+                                     "org.freedesktop.DBus.Properties.Get",
+                                     "org.freedesktop.Secret.Collection", "Locked"],
+                                    env=env, timeout=5)
+    if state.strip() != b"(<true>,)":
+        raise RuntimeError("GNOME keyring did not lock")
+
+
+def build(client):
+    subprocess.run(["blood", "--frozen", "build", "--dev", "atrium.keyring.main", "-o", client],
+                   cwd=Path(__file__).resolve().parents[1], check=True)
 
 
 def main():
     with tempfile.TemporaryDirectory(prefix="atrium-keyring-") as tmp:
         client = Path(tmp) / "probe"
-        subprocess.run(["blood", "--frozen", "build", "--dev", "atrium.keyring.main", "-o", client],
-                       cwd=Path(__file__).resolve().parents[1], check=True)
+        build(client)
         test_id = secrets.token_hex(16).encode()
-        with private_keyring(tmp) as env:
-            for action in ("store", "reopen", "removed", "absent-bus"):
-                if action == "absent-bus":
-                    env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={tmp}/missing"
-                subprocess.run([client, action], input=test_id, env=env,
-                               cwd=tmp, check=True, timeout=45)
-    print("Secret Service: binary round trip across processes, replacement, deletion and unavailable bus")
+        key = secrets.token_hex(32).encode()
+        with private_bus(tmp) as env:
+            def probe(action):
+                subprocess.run([client, action], input=test_id, env=env, cwd=tmp,
+                               check=True, timeout=45, capture_output=True)
+
+            probe("unavailable")
+            with unlocked(env, key):
+                probe("store")
+                lock(env)
+                probe("locked")
+            # Reopen the same on-disk keyring in a new daemon. Both the
+            # binary secret and the saved session must still be intact.
+            with unlocked(env, key):
+                probe("reopen")
+                probe("removed")
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={tmp}/missing"
+            probe("unavailable")
+    print("Secret Service: binary round trip, locked session, replacement, deletion and unavailable service/bus")
 
 
 if __name__ == "__main__":

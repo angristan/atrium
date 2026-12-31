@@ -26,6 +26,27 @@ static const SecretSchema schema = {
     },
 };
 
+// libsecret can report success when the user dismisses a CreateItem or
+// Delete prompt. Check the postcondition without asking to unlock again.
+// Reuse the original deadline and never retry a possibly committed write.
+static int32_t verify_change(AtriumRequest *r, GHashTable *attrs, const uint8_t *input, uint64_t len) {
+    g_autoptr(GError) error = NULL;
+    SecretSearchFlags flags = SECRET_SEARCH_ALL;
+    if (input) flags |= SECRET_SEARCH_LOAD_SECRETS;
+    secret_service_search(NULL, &schema, attrs, flags, r->cancel, atrium_ready, r);
+    g_autoptr(GAsyncResult) result = atrium_wait(r);
+    g_autolist(SecretItem) matches = secret_service_search_finish(NULL, result, &error);
+    if (error || (matches && matches->next)) return FAILED;
+    if (!input) return matches ? FAILED : OK;
+    if (!matches) return FAILED;
+    SecretItem *item = matches->data;
+    if (secret_item_get_locked(item)) return DENIED;
+    g_autoptr(SecretValue) value = secret_item_get_secret(item);
+    gsize n = 0;
+    const char *bytes = value ? secret_value_get(value, &n) : NULL;
+    return bytes && n == len && !memcmp(bytes, input, n) ? OK : FAILED;
+}
+
 static int32_t operate(int32_t op, const char *service, const char *account,
                        const uint8_t *input, uint64_t len, uint8_t *out, uint64_t cap, uint64_t *size) {
     g_autoptr(GHashTable) attrs = secret_attributes_build(&schema, "service", service, "account", account, NULL);
@@ -57,7 +78,8 @@ static int32_t operate(int32_t op, const char *service, const char *account,
     if (op == DELETE) {
         secret_item_delete(item, r.cancel, atrium_ready, &r);
         g_autoptr(GAsyncResult) deleted = atrium_wait(&r);
-        return secret_item_delete_finish(item, deleted, &error) ? OK : FAILED;
+        if (!secret_item_delete_finish(item, deleted, &error)) return FAILED;
+        return verify_change(&r, attrs, NULL, 0);
     }
     if (op != WRITE || !input || len == 0 || len > 65536) return FAILED;
     g_autoptr(SecretValue) value = secret_value_new((const char *)input, (gssize)len, "application/octet-stream");
@@ -69,7 +91,8 @@ static int32_t operate(int32_t op, const char *service, const char *account,
     secret_service_store(NULL, &schema, attrs, SECRET_COLLECTION_DEFAULT, "Atrium", value,
                          r.cancel, atrium_ready, &r);
     g_autoptr(GAsyncResult) stored = atrium_wait(&r);
-    return secret_service_store_finish(NULL, stored, &error) ? OK : FAILED;
+    if (!secret_service_store_finish(NULL, stored, &error)) return FAILED;
+    return verify_change(&r, attrs, input, len);
 }
 #endif
 
