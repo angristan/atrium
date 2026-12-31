@@ -1,0 +1,184 @@
+namespace atrium
+
+priv fn saved_action(mut s: AppState, move action: SearchAction) {
+    let gen = s.session_gen
+    let _ = handle_msg(mut s, .SavedSearch { gen, action }, ui.Cmds.new<Msg>())
+}
+
+test "saved filters stay in the protected device journal and replay against current membership" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.drawer_tab = .Search
+        let body = "private-photo from:@a:srv has:attachment thread:$$root since:1970-01-01 before:1970-01-03"
+        let pinned = "$body in:!a:srv"
+        let _ = handle_msg(mut s, .SetRoomSearchQuery("/local $body"), ui.Cmds.new<Msg>())
+        saved_action(mut s, .Save)
+        assert s.saved_queries().len() == 1 && s.saved_queries()[0] == pinned
+        assert s.pending_worker_cmds.is_empty()
+        save_test_journal(mut s)?
+        let .Some(a) = s.journal.account else { assert false; return }
+        let bytes = std.sys.Fs.read(a.path("outbox"))?
+        assert !std.text.from_utf8_lossy(bytes.view_of()).contains("private-photo")
+        for device in [true, false] {
+            let other = journal_session()
+            if device { other.device_id = "B" } else { other.user_id = "@other:srv" }
+            let account = atrium.local.unlock(other, "/me.sqlite")?
+            assert load_journal(account, other.user_id)?.queries.is_empty()
+            s.session = .Some(move other)
+            assert !s.can_save_search()
+            saved_action(mut s, .Remove)
+            assert s.saved_queries().len() == 1
+        }
+        let restored = open_test_journal()?
+        restored.drawer_tab = .Search
+        restored.active_room_id = "!b:srv"
+        for rid in ["!a:srv", "!b:srv"] {
+            restored.store.rooms.insert(rid.clone(), matrix.types.RoomSummary { room_id: rid.clone() })
+            restored.store.timelines.insert(rid.clone(), [matrix.types.TimelineEvent {
+                room_id: rid.clone(), event_id: "$$photo-$rid", event_type: "m.room.message"
+                sender: "@a:srv", body: "private-photo", msgtype: .Image, origin_server_ts: 86400000
+                relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+            }])
+        }
+        let _ = handle_msg(mut restored, .SavedSearch { gen: 6, action: .Use(pinned.clone()) }, ui.Cmds.new<Msg>())
+        assert restored.room_search_query.is_empty()
+        saved_action(mut restored, .Use(pinned.clone()))
+        let hits = restored.drawer_search_hits()
+        assert hits.len() == 1 && hits[0].room_id == "!a:srv" && hits[0].thread_root_id == "$$root"
+        let link = Msg.OpenDrawerHit { gen: 7, room_id: "!a:srv", event_id: "$$photo-!a:srv" }
+        restored.store.apply_ignore_list(r#"{"ignored_users":{"@a:srv":{}}}"#)
+        bump_store_rev(mut restored)
+        let _ = handle_msg(mut restored, move link, ui.Cmds.new<Msg>())
+        assert restored.active_room_id == "!b:srv" && restored.pending_worker_cmds.is_empty()
+        restored.store.apply_ignore_list(r#"{"ignored_users":{}}"#)
+        bump_store_rev(mut restored)
+        let _ = restored.store.rooms.remove("!a:srv")
+        saved_action(mut restored, .Use(pinned.clone()))
+        assert restored.drawer_search_hits().is_empty()
+        let _ = handle_msg(mut restored, .JumpToSearchHit {
+            room_id: "!a:srv", event_id: "$$photo-!a:srv", thread_root_id: "$$root"
+        }, ui.Cmds.new<Msg>())
+        assert restored.active_room_id == "!b:srv" && restored.pending_worker_cmds.is_empty()
+        saved_action(mut restored, .Remove)
+        save_test_journal(mut restored)?
+        let removed = open_test_journal()?
+        assert removed.saved_queries().is_empty()
+    }
+}
+
+test "device edits and scope shortcuts invalidate old server pages" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.drawer_tab = .Search
+        let _ = handle_msg(mut s, .SetRoomSearchQuery("public"), ui.Cmds.new<Msg>())
+        let first = s.search_request_id
+        let _ = handle_msg(mut s, .OpenSearch(.AllRooms), ui.Cmds.new<Msg>())
+        assert s.search_request_id > first && s.search_busy
+        let second = s.search_request_id
+        receive(mut s, .SearchServerResults {
+            session_gen: 7, request_id: second, query: "public", room_id_filter: .Some("!a:srv"), hits: [], count: 8
+        })
+        assert s.search_busy && s.search_server_count == 0
+        s.pending_worker_cmds = []
+        saved_action(mut s, .New)
+        for text in ["", "has:bad", "secret"] {
+            let _ = handle_msg(mut s, .EditDeviceSearch(text.clone()), ui.Cmds.new<Msg>())
+            saved_action(mut s, .Save)
+            assert s.saved_queries().is_empty() == (text != "secret")
+        }
+        receive(mut s, .SearchServerResults {
+            session_gen: 7, request_id: second, query: "public", room_id_filter: .None, hits: [], count: 8
+        })
+        assert s.search_server_count == 0 && !s.search_busy
+        let _ = handle_msg(mut s, .EditDeviceSearch("private"), ui.Cmds.new<Msg>())
+        saved_action(mut s, .Save)
+        assert s.saved_queries().len() == 1 && s.saved_queries()[0] == "private"
+        assert s.pending_worker_cmds.is_empty()
+        let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+        assert s.saved_queries().is_empty() && s.room_search_query.is_empty()
+    }
+}
+
+test "drawn saved search controls support mouse, keyboard and private paste" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.screen = .Workspace
+        s.drawer_tab = .Search
+        s.drawer_w = ui.motion.Track.rest(356.0)
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(256u64, WIN_W, WIN_H)
+        w.prefer(.Instant)
+        let text = ui.OutlineText { advance: 7.5 }
+        let col = ui.Id.root().child("atrium-root").child("workspace").child("right-drawer")
+            .child("drawer-inner").child("search-tab-col")
+        let _ = w.step_with(s, mut sh, text, draw)
+        let .Some(box) = w.rect_of(col.child("search-tools").child("save")) else { assert false; return }
+        w.input_with(mut s, .Down { x: box.x + 12.0, y: box.y + 12.0 }, draw, handle_msg)
+        w.input_with(mut s, .Up { x: box.x + 12.0, y: box.y + 12.0 }, draw, handle_msg)
+        assert s.device_search()
+        let _ = w.step_with(s, mut sh, text, draw)
+        let field = focus_target_id(.RoomSearch, s.search_field_key())
+        w.input_with(mut s, .Focus { id: field }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.clipboard = "has:file"
+        w.input_with(mut s, .Key { key: .Char { ch: 118u32 }, mods: ui.Mods { cmd: true } }, draw, handle_msg)
+        assert s.room_search_query == "/local has:file"
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, .Key { key: .Char { ch: 115u32 }, mods: ui.Mods { cmd: true } }, draw, handle_msg)
+        assert s.editing_saved()
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, .Key { key: .Char { ch: 115u32 }, mods: ui.Mods { cmd: true, shift: true } }, draw, handle_msg)
+        assert !s.device_search()
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert w.rect_of(col.child("saved-searches").child("list").child("saved-0")).is_some()
+        w.input_with(mut s, .Key { key: .Char { ch: 49u32 }, mods: ui.Mods { cmd: true, opt: true } }, draw, handle_msg)
+        assert s.room_search_query == "/local has:file in:!a:srv"
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, .Key { key: .Char { ch: 120u32 }, mods: ui.Mods { cmd: true, shift: true } }, draw, handle_msg)
+        assert s.saved_queries().is_empty() && s.pending_worker_cmds.is_empty()
+    }
+}
+
+test "saved searches fit the small drawer in both themes" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.screen = .Workspace
+        s.drawer_tab = .Search
+        s.drawer_w = ui.motion.Track.rest(356.0)
+        s.journal.queries = ["has:attachment since:2026-01-01 thread:yes in:!a:srv", "has:media in:!old:srv"]
+        assert s.saved_scope(s.journal.queries[1]) == "Room unavailable"
+        for edit in [false, true] {
+            if edit { saved_action(mut s, .Use("has:media in:!old:srv")) }
+            s.refresh_derived_cache()
+            for theme in ["light", "dark"] {
+                let findings = audit_one(s, AuditCase { name: "saved-search", args: ["--theme", theme.clone()], w: 960.0, h: 640.0 })
+                assert std.text.join(findings, "\n") == ""
+            }
+        }
+    }
+}
+
+test "duplicate and over-limit edits preserve the numbered searches" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.drawer_tab = .Search
+        s.search_scope = .AllRooms
+        for i in 0u64..10u64 {
+            saved_action(mut s, .New)
+            let _ = handle_msg(mut s, .EditDeviceSearch("item $i"), ui.Cmds.new<Msg>())
+            saved_action(mut s, .Save)
+        }
+        assert s.saved_queries().len() == 9 && s.saved_queries()[8] == "item 8"
+        saved_action(mut s, .Use("item 1"))
+        let _ = handle_msg(mut s, .EditDeviceSearch("item 2"), ui.Cmds.new<Msg>())
+        saved_action(mut s, .Save)
+        assert s.saved_queries()[1] == "item 1"
+        let _ = handle_msg(mut s, .EditDeviceSearch("changed"), ui.Cmds.new<Msg>())
+        saved_action(mut s, .Save)
+        assert s.saved_queries()[1] == "changed" && s.saved_queries()[2] == "item 2"
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        assert restored.journal.queries == s.journal.queries && !restored.device_search()
+        assert restored.room_search_query.is_empty() && s.pending_worker_cmds.is_empty()
+    }
+}
