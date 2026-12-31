@@ -1,0 +1,83 @@
+namespace atrium
+
+priv fn join_with_reply(mut s: AppState) -> matrix.types.AggregatedMessage {
+    let child = inbox_event("child")
+    child.relation = matrix.types.EventRelation { kind: .Reply, event_id: "parent" }
+    receive(mut s, .SyncOk { session_gen: 7u64, is_initial: false, sync: matrix.types.SyncResponse {
+        next_batch: "joined", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!a:srv", timeline_events: [child],
+        }],
+    } })
+    assert s.store.find_event_index("!a:srv", "parent").is_none()
+    s.store.aggregated_timeline("!a:srv")[0].clone()
+}
+
+priv fn start_parent_lookup(
+    mut s: AppState, msg: matrix.types.AggregatedMessage, sender: str = "@a:srv", body: str = "before leave",
+) -> WorkerEvent fails { NotFound } {
+    queue_reply_preview(mut s, msg)
+    let .FetchEventPreview { room_id, event_id, request_id, session_gen } = s.pending_worker_cmds.pop()? else { fail NotFound {} }
+    .EventPreviewFetched { room_id, event_id, session_gen, request_id, sender: sender.clone(), body: body.clone() }
+}
+
+test "a fetched quote cannot survive a leave and rejoin without its parent" {
+    let s = live_room()
+    let child = join_with_reply(mut s)
+    let reply = start_parent_lookup(mut s, child)?
+    receive(mut s, move reply)
+    assert atrium.timeline.resolve_reply_quote(s, child) == ("parent", "@a:srv", "before leave")
+    receive(mut s, .RoomLeft { room_id: "!a:srv", session_gen: 7u64 })
+    // The parent was redacted during our absence. The new window contains
+    // neither the original nor its redaction, only the surviving child.
+    let fresh = join_with_reply(mut s)
+    assert atrium.timeline.resolve_reply_quote(s, fresh) == ("parent", "", "Replied to an earlier message")
+    assert !s.fetched_reply_previews.contains("parent")
+}
+
+test "a delayed parent callback cannot claim the new lookup after a sync departure" {
+    let s = live_room()
+    let child = join_with_reply(mut s)
+    let stale = start_parent_lookup(mut s, child)?
+    receive(mut s, .SyncOk { session_gen: 7u64, is_initial: false, sync: matrix.types.SyncResponse {
+        next_batch: "left", left_room_ids: ["!a:srv"],
+    } })
+    assert !s.requested_reply_events.contains("parent")
+    queue_reply_preview(mut s, child)
+    assert !s.requested_reply_events.contains("parent")
+    receive(mut s, stale.clone())
+    assert !s.fetched_reply_previews.contains("parent")
+    let fresh = join_with_reply(mut s)
+    let current = start_parent_lookup(mut s, fresh, "@a:srv", "[Message]")?
+    receive(mut s, stale.clone())
+    assert s.requested_reply_events.contains("parent") && !s.fetched_reply_previews.contains("parent")
+    receive(mut s, move current)
+    receive(mut s, move stale)
+    assert !s.requested_reply_events.contains("parent") && s.fetched_reply_previews.contains("parent")
+    assert atrium.timeline.resolve_reply_quote(s, fresh) == ("parent", "@a:srv", "[Message]")
+}
+
+test "departure drops queued parent lookups only in the departed room" {
+    let s = live_room()
+    let a = join_with_reply(mut s)
+    s.store.rooms.insert("!b:srv", matrix.types.RoomSummary { room_id: "!b:srv", membership: "join" })
+    let b = a.clone()
+    b.event.room_id = "!b:srv"
+    b.event.relation.event_id = "other"
+    let reply = start_parent_lookup(mut s, b, "@b:srv", "unaffected")?
+    receive(mut s, move reply)
+    queue_reply_preview(mut s, a)
+    let pending = b.clone()
+    pending.event.relation.event_id = "pending"
+    queue_reply_preview(mut s, pending)
+    receive(mut s, .RoomLeft { room_id: "!a:srv", session_gen: 7u64 })
+    assert atrium.timeline.resolve_reply_quote(s, b) == ("other", "@b:srv", "unaffected")
+    assert s.requested_reply_events.len() == 1 && s.requested_reply_events.contains("pending")
+    let count = 0u64
+    for cmd in s.pending_worker_cmds {
+        if cmd is .FetchEventPreview { room_id, event_id, .. } {
+            assert room_id == "!b:srv" && event_id == "pending"
+            count += 1u64
+        }
+    }
+    assert count == 1
+}

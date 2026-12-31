@@ -35,7 +35,7 @@ priv fn hidden_composer_target(s: AppState, id: str) -> bool {
 
 fn bump_store_rev(mut s: AppState) {
     s.store_revision += 1u64
-    discard_redacted_previews(mut s)
+    discard_reply_previews(mut s)
     if s.composer_mode is .Reply { event_id, .. } && hidden_composer_target(s, event_id) {
         s.composer_mode = .Normal
     }
@@ -967,6 +967,7 @@ priv fn select_replacement_room(mut s: AppState, now: u64) {
 /// must not repopulate member or thread caches after either kind of leave.
 priv fn detach_room(mut s: AppState, room_id: str) {
     forget_pending_notifications(mut s, room_id)
+    discard_reply_previews(mut s, room_id)
     let _ = s.writes.flags.remove(room_id)
     let _ = s.pending_upgrades.remove(room_id)
     let _ = s.pending_visibility.remove(room_id)
@@ -1563,19 +1564,35 @@ pub struct ReplyPreview {
     pub body: str = ""
 }
 
-// A redaction can arrive via sync, pagination or a successful local PUT,
-// including when the parent has never been in our timeline.
-priv fn discard_redacted_previews(mut s: AppState) {
+// A room can be left and rejoined within one session while an old GET
+// is in flight for the very same parent.
+pub struct ReplyLookup {
+    pub room_id: str
+    pub request_id: u64
+}
+
+priv fn discard_reply_previews(mut s: AppState, departed: str = "") {
     let removed: Vec<str> = []
     for id in s.fetched_reply_previews.keys_view() {
-        if s.fetched_reply_previews.get_view_str(id) is .Some(p) && s.store.known_redaction(p.room_id, id) {
+        if s.fetched_reply_previews.get_view_str(id) is .Some(p)
+            && (p.room_id == departed || s.store.known_redaction(p.room_id, id)) {
             removed.push(id.clone())
         }
     }
     for id in removed { let _ = s.fetched_reply_previews.remove(id) }
+    if !s.store.ignored_users.is_empty() {
+        let previews = s.fetched_reply_previews.values_view_mut()
+        for i in 0..previews.len() {
+            if s.store.is_user_ignored(previews[i].sender_id) {
+                previews[i].display = ""
+                previews[i].body = ""
+            }
+        }
+    }
     removed.clear()
     for id in s.requested_reply_events.keys_view() {
-        if s.requested_reply_events.get_view_str(id) is .Some(room) && s.store.known_redaction(room, id) {
+        if s.requested_reply_events.get_view_str(id) is .Some(req)
+            && (req.room_id == departed || s.store.known_redaction(req.room_id, id)) {
             removed.push(id.clone())
         }
     }
@@ -1585,13 +1602,18 @@ priv fn discard_redacted_previews(mut s: AppState) {
 }
 
 priv fn queue_reply_preview(mut s: AppState, m: matrix.types.AggregatedMessage) {
-    if !m.reply_preview_body.is_empty() { return }
+    if !m.reply_preview_body.is_empty() || !follow_room(s, m.event.room_id) { return }
     let id = atrium.timeline.reply_target(m)
     if id.is_empty() || s.requested_reply_events.contains_str(id)
         || atrium.timeline.hidden_reply(s, m, id) { return }
     if s.fetched_reply_previews.get_view_str(id) is .Some(p) && !p.body.is_empty() { return }
-    s.requested_reply_events.insert(id.clone(), m.event.room_id.clone())
-    s.pending_worker_cmds.push(.FetchEventPreview { room_id: m.event.room_id.clone(), event_id: move id })
+    s.reply_request_id += 1u64
+    s.requested_reply_events.insert(id.clone(), ReplyLookup {
+        room_id: m.event.room_id.clone(), request_id: s.reply_request_id,
+    })
+    s.pending_worker_cmds.push(.FetchEventPreview {
+        room_id: m.event.room_id.clone(), event_id: move id, request_id: s.reply_request_id, session_gen: s.session_gen,
+    })
 }
 
 /// Queues background downloads for all visible room/space avatars, active room members,
@@ -4870,10 +4892,12 @@ fn apply_worker_event(
                 let _ = s.failed_mxc.insert(mxc_url)
             }
         }
-        .EventPreviewFetched { room_id, event_id, sender, body, session_gen } => {
-            if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
-            if sender.is_empty() || event_id.is_empty() { return move eff }
+        .EventPreviewFetched { room_id, event_id, sender, body, request_id, session_gen } => {
+            if session_gen != s.session_gen { return move eff }
+            let .Some(req) = s.requested_reply_events.get_view_str(event_id) else { return move eff }
+            if req.room_id != room_id || req.request_id != request_id { return move eff }
             let _ = s.requested_reply_events.remove(event_id)
+            if sender.is_empty() || !follow_room(s, room_id) { return move eff }
             if s.store.known_redaction(room_id, event_id) {
                 let _ = s.fetched_reply_previews.remove(event_id)
                 return move eff
