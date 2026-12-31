@@ -31,7 +31,9 @@ With Nix and a Vulkan driver, run the demo on Wayland or X11:
 "$(nix build --no-link --print-out-paths -f .)/bin/atrium" --demo
 ```
 
-For sign-in, unlock your Secret Service keyring. File dialogs and browser login use desktop portals. [Linux builds and tests](docs/development.md#linux-builds) · [Flatpak](docs/flatpak.md)
+For sign-in, unlock your Secret Service keyring. File dialogs and browser login use desktop portals. The optional [voice build](docs/development.md#optional-linux-voice-calls) adds experimental one-to-one calls and voice messages.
+
+[Linux builds and tests](docs/development.md#linux-builds) · [Flatpak](docs/flatpak.md)
 
 ### macOS 15+ on Apple Silicon
 

@@ -38,7 +38,9 @@ The tables compare public APIs in the [Blood package](../sdk/), [matrix-rust-sdk
 - **Rust:** [Markdown formatting][r-markdown] requires the `markdown` feature. See [replies, threads and mentions][r-reply], [thread roots][r-roots], [MSC4306 thread subscriptions][r-subscribe], [edits][r-edit], [reactions][r-reaction], [redaction][r-redact], [poll responses][r-poll], [delayed sends][r-delay] and [cancellation][r-cancel-delay]. Rust [detects active MatrixRTC calls][r-rtc] from [membership events][r-rtc-member] using [unstable MSC3401][ruma-rtc], [enabled by the SDK][r-msc]. It also [handles incoming invites][r-incoming-call] and can [decline calls][r-decline]. Its [voice call option][r-widget] configures a [separate widget][r-widget-config].
 - **JS:** Callers supply the [formatted HTML][j-html]. [Typed sends][j-send] accept [replies and mentions][j-reply], [edits][j-edit] and [reactions][j-reaction]. See [thread replies][j-thread], [thread roots][j-roots], [redaction][j-redact], [poll responses][j-poll], [delayed sends][j-delay], [cancellation][j-cancel-delay], [MatrixRTC sessions][j-rtc] and [WebRTC calls][j-call]. The [session manager API][j-rtc-status] is unstable.
 
-Poll responses use [MSC3381 events][j-poll-types]. Blood uses the [Matrix v1.20 delayed event endpoints](https://spec.matrix.org/v1.20/client-server-api/#delayed-events). The Rust and JS versions above use MSC4140. The VoIP row covers creating a [WebRTC offer and sending `m.call.invite`][j-offer] in the SDK.
+Poll responses use [MSC3381 events][j-poll-types]. Blood uses the [Matrix v1.20 delayed event endpoints](https://spec.matrix.org/v1.20/client-server-api/#delayed-events). The Rust and JS versions above use MSC4140.
+
+The VoIP row covers creating a [WebRTC offer and sending `m.call.invite`][j-offer] in the SDK. Blood handles [Matrix signalling](../sdk/calls.blood). Atrium creates offers in its [Linux media adapter](../app/voice.blood).
 
 ## Receipts and presence
 
@@ -83,7 +85,7 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-discover]: ../sdk/api.blood#L657-L676
 [b-dispatch]: ../sdk/outbox.blood#L83-L120
 [b-dm]: ../sdk/api.blood#L1601-L1630
-[b-download]: ../sdk/api.blood#L1855-L1879
+[b-download]: ../sdk/api.blood#L1856-L1889
 [b-draft]: ../sdk/outbox_queue.blood#L30-L37
 [b-echo]: ../sdk/store.blood#L598-L631
 [b-edit]: ../sdk/api.blood#L1407-L1421
@@ -104,7 +106,7 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-knock]: ../sdk/room_admin_api.blood#L82-L93
 [b-leave]: ../sdk/api.blood#L1584-L1598
 [b-index]: ../sdk/local_search.blood#L207-L223
-[b-local]: ../sdk/store.blood#L1397-L1431
+[b-local]: ../sdk/store.blood#L1405-L1439
 [b-logout]: ../sdk/api.blood#L823-L829
 [b-markdown]: ../sdk/format.blood#L2601-L2628
 [b-marker]: ../sdk/api.blood#L1546-L1572
@@ -119,7 +121,7 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-password]: ../sdk/api.blood#L717-L741
 [b-power]: ../sdk/room_admin.blood#L142-L167
 [b-presence]: ../sdk/presence_api.blood#L9-L26
-[b-public]: ../sdk/api.blood#L1916-L1936
+[b-public]: ../sdk/api.blood#L1926-L1946
 [b-push]: ../sdk/push_rules.blood#L213-L230
 [b-pusher]: ../sdk/push_api.blood#L233-L261
 [b-reaction]: ../sdk/api.blood#L1423-L1441
@@ -143,7 +145,7 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-sas-step]: ../sdk/sas.blood#L473-L502
 [b-search]: ../sdk/client.blood#L228-L237
 [b-secret]: ../sdk/recovery.blood#L189-L251
-[b-send-device]: ../sdk/api.blood#L2104-L2115
+[b-send-device]: ../sdk/api.blood#L2114-L2125
 [b-set-ignore]: ../sdk/inbox_api.blood#L38-L59
 [b-set-unread]: ../sdk/inbox_api.blood#L3-L9
 [b-shortcode]: ../sdk/format_tests.blood#L264-L274
@@ -156,10 +158,10 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-time]: ../sdk/client.blood#L218-L226
 [b-token]: ../sdk/api.blood#L744-L767
 [b-typing]: ../sdk/api.blood#L1503-L1523
-[b-unread]: ../sdk/store.blood#L2908-L2924
+[b-unread]: ../sdk/store.blood#L2917-L2933
 [b-upgrade]: ../sdk/room_policy_store.blood#L113-L122
 [b-upload]: ../sdk/api.blood#L1786-L1810
-[b-users]: ../sdk/api.blood#L1970-L1986
+[b-users]: ../sdk/api.blood#L1980-L1996
 
 [r-account]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1078-L1090
 [r-alias]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1824-L1829
