@@ -5,10 +5,12 @@ namespace atrium
 pub struct PendingNotification {
     pub room_id: str
     pub event_id: str
+    pub waiting_for: str = ""
     pub received_ns: u64
     pub session_gen: u64
 }
 
+priv const NOTIFICATION_LIMIT: u64 = 256u64
 priv const KEY_WAIT_NS: u64 = 120_000_000_000u64
 
 priv fn pending_is_current(p: PendingNotification, now: u64, generation: u64) -> bool {
@@ -19,43 +21,84 @@ priv fn forget_pending_notifications(mut s: AppState, rid: str) {
     s.pending_notifications.retain { p => p.room_id != rid }
 }
 
-/// Receives the same deduplicated incremental events as immediate delivery.
-/// A detached discovery row can become live for the first time in this batch.
-priv fn remember_locked_events(mut s: AppState, rid: str, events: [matrix.types.TimelineEvent], now: u64) {
-    let generation = s.session_gen
-    s.pending_notifications.retain { p => pending_is_current(p, now, generation) }
-    for ev in events {
-        if ev.event_type != "m.room.encrypted" || !ev.is_encrypted || ev.decrypted_ok
-            || ev.msgtype == .Redacted || ev.is_local_echo || ev.event_id.is_empty()
-            || ev.sender == s.store.me_user_id || s.store.is_user_ignored(ev.sender) { continue }
-        if s.pending_notifications.len() >= 256u64 {
-            let _ = s.pending_notifications.remove(0u64) catch { std.NotFound {} => return }
-        }
-        s.pending_notifications.push(PendingNotification {
-            room_id: rid.clone(), event_id: ev.event_id.clone(), received_ns: now, session_gen: generation
-        })
-    }
+priv fn locked_message(ev: matrix.types.TimelineEvent) -> bool {
+    ev.event_type == "m.room.encrypted" && ev.is_encrypted && !ev.decrypted_ok && ev.msgtype != .Redacted
 }
 
-priv fn notify_unlocked(
-    mut s: AppState, rid: str, events: [matrix.types.TimelineEvent], now: u64, mut eff: WorkerEventEffects,
+/// Keep the live edit's original deadline, even when its own key has arrived.
+/// An original from history can release a live delta but cannot itself notify.
+priv fn waiting_for_original(s: AppState, rid: str, ev: matrix.types.TimelineEvent) -> bool {
+    if ev.relation.kind != .Replace || ev.relation.event_id.is_empty() || ev.msgtype == .Redacted
+        || !s.store.mentions_me(ev, matrix.types.content_mentions(ev.raw_content)) { return false }
+    let .Some(i) = s.store.find_event_index(rid, ev.relation.event_id) else { return true }
+    let .Some(rows) = s.store.timelines.get_view_str(rid) else { return false }
+    rows[i].sender == ev.sender && locked_message(rows[i])
+}
+
+priv fn queue_notification(mut s: AppState, move p: PendingNotification) {
+    if s.pending_notifications.len() >= NOTIFICATION_LIMIT {
+        let _ = s.pending_notifications.remove(0u64) catch { std.NotFound {} => return }
+    }
+    s.pending_notifications.push(move p)
+}
+
+priv enum NotificationSource {
+    Live
+    Decrypted
+}
+
+/// Live sync supplies fresh candidates. Key recovery may only release candidates
+/// already in the bounded queue. Resolve both together so one winner alerts once.
+priv fn notify_batch(
+    mut s: AppState, rid: str, move events: Vec<matrix.types.TimelineEvent>, now: u64, mut eff: WorkerEventEffects,
+    source: NotificationSource,
 ) {
-    if s.pending_notifications.is_empty() { return }
+    let live = source is .Live
+    if !live && s.pending_notifications.is_empty() { return }
     let eligible: Vec<matrix.types.TimelineEvent> = []
-    let visible = rid == s.active_room_id && viewing_room(s)
-    let generation = s.session_gen
-    for ev in events {
-        let deliver = false
-        for p in s.pending_notifications {
-            if p.room_id == rid && p.event_id == ev.event_id && pending_is_current(p, now, generation) {
-                deliver = true
-                break
-            }
+    let changed: Set<str> = Set.new()
+    if !s.pending_notifications.is_empty() {
+        for ev in events { let _ = changed.insert(ev.event_id.clone()) }
+    }
+    let pending = std.mem.replace(mut s.pending_notifications, [])
+    for p in move pending {
+        if !pending_is_current(p, now, s.session_gen) { continue }
+        if p.room_id != rid {
+            s.pending_notifications.push(move p)
+            continue
         }
-        if deliver && !visible && s.desktop_notifications { eligible.push(ev.clone()) }
-        s.pending_notifications.retain { p =>
-            pending_is_current(p, now, generation) && !(p.room_id == rid && p.event_id == ev.event_id)
+        let .Some(idx) = s.store.find_event_index(rid, p.event_id) else { continue }
+        let .Some(rows) = s.store.timelines.get_view_str(rid) else { continue }
+        let ev = rows[idx]
+        if ev.msgtype == .Redacted || s.store.is_user_ignored(ev.sender) { continue }
+        if s.store.find_event_index(rid, p.waiting_for) is .Some(target) && rows[target].msgtype == .Redacted { continue }
+        if !changed.contains_str(p.event_id) && !changed.contains_str(p.waiting_for) {
+            s.pending_notifications.push(move p)
+            continue
+        }
+        if live && changed.contains_str(p.event_id) { continue }
+        if !s.desktop_notifications || (rid == s.active_room_id && viewing_room(s)) { continue }
+        if waiting_for_original(s, rid, ev) {
+            p.waiting_for = ev.relation.event_id.clone()
+            s.pending_notifications.push(move p)
+        } else {
+            eligible.push(ev.clone())
         }
     }
-    if !eligible.is_empty() { append_notifications(s, rid, eligible.view_of(), mut eff) }
+    if live {
+        for ev in move events {
+            if ev.is_local_echo || ev.event_id.is_empty() || ev.sender == s.store.me_user_id
+                || s.store.is_user_ignored(ev.sender) || ev.msgtype == .Redacted { continue }
+            let locked = locked_message(ev)
+            if locked || waiting_for_original(s, rid, ev) {
+                queue_notification(mut s, PendingNotification {
+                    room_id: rid.clone(), event_id: ev.event_id.clone(), received_ns: now, session_gen: s.session_gen,
+                    waiting_for: if locked { "" } else { ev.relation.event_id.clone() },
+                })
+            } else {
+                eligible.push(move ev)
+            }
+        }
+    }
+    if !eligible.is_empty() { append_notifications(mut s, rid, eligible.view_of(), mut eff) }
 }

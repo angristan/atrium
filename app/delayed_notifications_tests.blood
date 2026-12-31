@@ -1,0 +1,129 @@
+namespace atrium
+
+priv fn late_source(mention: bool = false) -> matrix.types.TimelineEvent {
+    let ev = push_slice("$$source").joined_rooms[0].timeline_events[0].clone()
+    ev.is_encrypted = true
+    if !mention { ev.raw_content = matrix.api.message_content(ev.body) }
+    move ev
+}
+
+priv fn late_locked(ev: matrix.types.TimelineEvent) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: ev.event_id.clone(), room_id: ev.room_id.clone(), sender: ev.sender.clone(),
+        origin_server_ts: ev.origin_server_ts, event_type: "m.room.encrypted", is_encrypted: true,
+        decrypted_ok: false, msgtype: .Encrypted,
+    }
+}
+
+priv fn late_sync(mut s: AppState, move rows: Vec<matrix.types.TimelineEvent>, initial: bool = false) -> WorkerEventEffects {
+    push_sync(mut s, matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!a:srv", timeline_events: move rows,
+    }] }, initial)
+}
+
+priv fn late_unlock(mut s: AppState, move ev: matrix.types.TimelineEvent, now: u64 = 10u64) -> WorkerEventEffects {
+    ev.is_encrypted = true
+    let retries: Map<str, u8> = Map.new()
+    apply_worker_event(mut s, .EventsDecrypted {
+        session_gen: 7u64, room_events: [("!a:srv", [ev])],
+    }, now, mut retries)
+}
+
+test "late keys: the live delta waits for its original and uses the latest eligible replacement once" {
+    let me = matrix.types.Mentions { user_ids: ["@me:srv"] }
+    let empty = matrix.types.Mentions {}
+    for mode in ["retain", "history", "remove", "ignored", "expired", "read", "redact-source", "redact-edit", "redact-winner", "repeat", "clear-edit"] {
+        let s = live_room()
+        s.window_focused = false
+        s.desktop_highlights_only = true
+        let source = late_source()
+        let edit = push_edit("$$added", 11i64, "first", me, empty)
+        let winner = push_edit("$$last", 22i64, "final", if mode == "remove" { empty } else { me },
+            if mode == "repeat" { empty } else { me })
+        assert late_sync(mut s, [late_locked(source)], mode == "history").notifications.is_empty()
+        if mode == "clear-edit" {
+            assert late_sync(mut s, [edit.clone(), winner.clone()]).notifications.is_empty()
+        } else {
+            assert late_sync(mut s, [late_locked(edit), late_locked(winner)]).notifications.is_empty()
+            assert late_unlock(mut s, winner.clone()).notifications.is_empty()
+            assert late_unlock(mut s, edit.clone()).notifications.is_empty()
+            assert late_unlock(mut s, edit.clone()).notifications.is_empty()
+        }
+        if mode == "ignored" {
+            let ids: Set<str> = Set.new()
+            let _ = ids.insert("@b:srv")
+            s.store.set_ignored_users(move ids)
+        }
+        if mode == "read" { clear_room_unread(mut s, "!a:srv") }
+        if mode.starts_with("redact-") {
+            assert late_sync(mut s, [matrix.types.TimelineEvent {
+                event_id: "$$r", room_id: "!a:srv", sender: "@b:srv", event_type: "m.room.redaction",
+                redacts: match mode {
+                    "redact-source" => "$$source"
+                    "redact-edit" => "$$added"
+                    _ => "$$last"
+                },
+            }]).notifications.is_empty()
+        }
+        let now = if mode == "expired" { KEY_WAIT_NS + 1u64 } else { 20u64 }
+        let result = late_unlock(mut s, source.clone(), now)
+        if mode == "retain" || mode == "history" || mode == "repeat" || mode == "clear-edit" || mode == "redact-winner" {
+            assert result.notifications.len() == 1u64
+            let note = result.notifications[0]
+            assert note.highlight && note.sound == "default"
+            if mode == "redact-winner" {
+                assert note.body == "first" && note.event_id == "$$added"
+            } else {
+                assert note.body == "final" && note.event_id == "$$last"
+            }
+        } else { assert result.notifications.is_empty() }
+        assert s.pending_notifications.is_empty()
+        assert late_unlock(mut s, source.clone(), now).notifications.is_empty()
+        assert late_sync(mut s, [source, edit, winner]).notifications.is_empty()
+    }
+}
+
+test "late keys: originals use earlier replacements without promoting history to a live mention" {
+    let empty = matrix.types.Mentions {}
+    let me = matrix.types.Mentions { user_ids: ["@me:srv"] }
+    for mode in ["history", "decrypted", "removed", "live", "stale", "forged"] {
+        let s = live_room()
+        s.window_focused = false
+        let source = late_source(mode == "removed")
+        let edit = push_edit("$$edit", 9i64, "corrected", if mode == "history" { me } else { empty }, empty)
+        if mode == "forged" { edit.sender = "@other:srv" }
+        if mode == "decrypted" || mode == "removed" {
+            assert late_sync(mut s, [late_locked(source), late_locked(edit)]).notifications.is_empty()
+            assert late_unlock(mut s, edit.clone()).notifications.is_empty()
+        } else {
+            assert late_sync(mut s, [edit.clone()], true).notifications.is_empty()
+            if mode != "live" { assert late_sync(mut s, [late_locked(source)]).notifications.is_empty() }
+        }
+        let result = if mode == "live" { late_sync(mut s, [source]) }
+            else { late_unlock(mut s, source, if mode == "stale" { KEY_WAIT_NS + 1u64 } else { 20u64 }) }
+        if mode == "stale" || mode == "removed" {
+            assert result.notifications.is_empty()
+        } else {
+            assert result.notifications.len() == 1u64 && !result.notifications[0].highlight
+            let note = result.notifications[0]
+            if mode == "forged" {
+                assert note.event_id == "$$source" && note.body == "Tea time"
+            } else {
+                assert note.event_id == "$$edit" && note.body == "corrected"
+            }
+        }
+    }
+}
+
+test "late keys: an older delta cannot deliver the same replacement twice across batches" {
+    let s = live_room()
+    s.window_focused = false
+    let me = matrix.types.Mentions { user_ids: ["@me:srv"] }
+    let older = push_edit("$$older", 1i64, "old", me, matrix.types.Mentions {})
+    let newer = push_edit("$$newer", 2i64, "new", me, matrix.types.Mentions {})
+    assert late_sync(mut s, [late_source()], true).notifications.is_empty()
+    assert late_sync(mut s, [late_locked(older), late_locked(newer)]).notifications.is_empty()
+    let first = late_unlock(mut s, newer)
+    assert first.notifications.len() == 1u64 && first.notifications[0].event_id == "$$newer"
+    assert late_unlock(mut s, older).notifications.is_empty()
+}
