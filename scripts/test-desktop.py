@@ -158,14 +158,25 @@ class Desktop:
         return run("magick", "import", "-window", self.window, "-crop", geometry,
                    "-depth", "8", mode + ":-", env=self.env)
 
+    def login_fields(self):
+        # Locate the three equal-height inputs by their horizontal borders.
+        # Adding another sign-in method can move the entire centered form.
+        pixels = self.region("320x340+320+200")
+        rows = [sorted(pixels[i:i + 320])[160] for i in range(0, len(pixels), 320)]
+        tops = [i for i in range(1, len(rows) - 38)
+                if rows[i] > rows[i - 1] + 20 and rows[i] > rows[i + 1] + 20
+                and rows[i + 37] > rows[i + 36] + 20]
+        if len(tops) == 3 and all(60 <= b - a <= 80 for a, b in zip(tops, tops[1:])):
+            return [200 + top + 19 for top in tops]
+
     def login(self, port, password):
-        self.wait(lambda: max(self.region("320x100+320+140")) > 130, "Login form missing")
-        self.click(480, 334)
+        server, user, secret = self.wait(self.login_fields, "Login form missing")
+        self.click(480, server)
         self.x("key", "ctrl+a")
         self.type(f"http://127.0.0.1:{port}")
-        self.click(480, 404)
+        self.click(480, user)
         self.type("alice")
-        self.click(480, 474)
+        self.click(480, secret)
         self.type(password)
         self.x("key", "Return")
         self.wait(lambda: credentials(self.env, "dev.atrium.matrix") == 1, "Login failed")

@@ -219,9 +219,9 @@ DEMO = {
 ATRIUM = {
     "name": "atrium", "args": ["--dark"],
     "expected": "d361f5d5b0733c1345ec59b0061803306d21d771a410f4066e07c550c1b2ea1f",
-    "login": [3, [600, 384, 1], .2, "Control_L+a", .2, "homeserver", .25,
-              [600, 454, 1], .3, "username", .25, [600, 524, 1], .3, "password",
-              .35, [600, 580, 1], 2],
+    "login": [3, [600, 365, 1], .2, "Control_L+a", .2, "homeserver", .25,
+              [600, 435, 1], .3, "username", .25, [600, 505, 1], .3, "password",
+              .35, "Return", 2],
     "select": [[700, 585, 1]],  # Later, on the new device verification prompt
     "ready": [[402, 14, 58, 22], [402, 730, 190, 18], [410, 785, 120, 17],
               [450, 345, 160, 20]],
