@@ -3,7 +3,7 @@
 #import <Intents/Intents.h>
 #import <AppKit/AppKit.h>
 
-static NSString *crimson_nsstring_from_bytes(const uint8_t *ptr, size_t len) {
+static NSString *atrium_nsstring_from_bytes(const uint8_t *ptr, size_t len) {
     if (ptr == NULL || len == 0) {
         return @"";
     }
@@ -13,7 +13,7 @@ static NSString *crimson_nsstring_from_bytes(const uint8_t *ptr, size_t len) {
 
 // Decodes any AppKit-supported image (PNG, JPEG, WebP, GIF, HEIC, TIFF) into a crisp
 // square PNG (128x128px) suitable for INImage / UNNotificationAttachment.
-static NSData *crimson_render_avatar_png(NSString *path) {
+static NSData *atrium_render_avatar_png(NSString *path) {
     if (path.length == 0) {
         return nil;
     }
@@ -59,10 +59,10 @@ static NSData *crimson_render_avatar_png(NSString *path) {
 }
 
 // Dispatches a native macOS notification with the sender's profile picture using
-// Communication Notifications (INSendMessageIntent) when running inside Crimson.app.
+// Communication Notifications (INSendMessageIntent) when running inside Atrium.app.
 // Falls back to UNNotificationAttachment if the intent update fails.
 // Returns 1 if dispatched via UNUserNotificationCenter, 0 if not running in an app bundle.
-int32_t crimson_macos_notify_with_avatar(
+int32_t atrium_macos_notify_with_avatar(
     const uint8_t *title_ptr, size_t title_len,
     const uint8_t *subtitle_ptr, size_t subtitle_len,
     const uint8_t *body_ptr, size_t body_len,
@@ -77,13 +77,13 @@ int32_t crimson_macos_notify_with_avatar(
             return 0;
         }
 
-        NSString *title = crimson_nsstring_from_bytes(title_ptr, title_len);
-        NSString *subtitle = crimson_nsstring_from_bytes(subtitle_ptr, subtitle_len);
-        NSString *body = crimson_nsstring_from_bytes(body_ptr, body_len);
-        NSString *ident = crimson_nsstring_from_bytes(ident_ptr, ident_len);
-        NSString *senderId = crimson_nsstring_from_bytes(sender_id_ptr, sender_id_len);
-        NSString *senderName = crimson_nsstring_from_bytes(sender_name_ptr, sender_name_len);
-        NSString *avatarPath = crimson_nsstring_from_bytes(avatar_path_ptr, avatar_path_len);
+        NSString *title = atrium_nsstring_from_bytes(title_ptr, title_len);
+        NSString *subtitle = atrium_nsstring_from_bytes(subtitle_ptr, subtitle_len);
+        NSString *body = atrium_nsstring_from_bytes(body_ptr, body_len);
+        NSString *ident = atrium_nsstring_from_bytes(ident_ptr, ident_len);
+        NSString *senderId = atrium_nsstring_from_bytes(sender_id_ptr, sender_id_len);
+        NSString *senderName = atrium_nsstring_from_bytes(sender_name_ptr, sender_name_len);
+        NSString *avatarPath = atrium_nsstring_from_bytes(avatar_path_ptr, avatar_path_len);
 
         if (title.length == 0) {
             title = @"Atrium";
@@ -116,7 +116,7 @@ int32_t crimson_macos_notify_with_avatar(
             mutableContent.threadIdentifier = ident;
         }
 
-        NSData *avatarPng = crimson_render_avatar_png(avatarPath);
+        NSData *avatarPng = atrium_render_avatar_png(avatarPath);
         UNNotificationContent *finalContent = mutableContent;
 
         if (avatarPng != nil && avatarPng.length > 0) {

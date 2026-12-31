@@ -10,7 +10,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 cd "$ROOT_DIR"
 
 echo "Building Atrium native Metal binary (release)..."
-blood build crimson.main --release -o "${ROOT_DIR}/atrium"
+blood build atrium.main --release -o "${ROOT_DIR}/atrium"
 
 echo "Assembling ${APP_DIR}..."
 rm -rf "$APP_DIR"
@@ -62,7 +62,7 @@ touch "$APP_DIR"
 
 # Sign with a stable local code-signing identity when available so macOS
 # Keychain ACLs match across rebuilds instead of pinning to a per-build cdhash.
-SIGN_IDENTITY="${ATRIUM_SIGN_IDENTITY:-${CRIMSON_SIGN_IDENTITY:-}}"
+SIGN_IDENTITY="${ATRIUM_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
     SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
         | awk '/Apple Development:/ { print $2; exit }')"
