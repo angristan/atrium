@@ -1,0 +1,225 @@
+namespace matrix.store
+
+// Matrix v1.20 #matrixrtc-membership and #building-ephemeral-state-like-maps.
+// Only m.rtc.member message events participate. Older m.call.member state
+// events and classic VoIP signals have different semantics.
+@derive(Eq, Show)
+pub struct RtcMember {
+    pub sender: str
+    pub member_id: str
+    pub event_id: str
+    pub expires_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct RtcSession {
+    pub slot_id: str
+    pub application: str
+    pub members: Vec<RtcMember> = []
+}
+
+priv struct RtcSlot {
+    event_id: str
+    application: str
+    encrypted: bool
+}
+
+priv struct RtcEntry {
+    member: RtcMember
+    intended_end: i64
+    encrypted: bool
+    slot_id: str
+    application: str
+}
+
+priv struct RtcRoom {
+    redacted: Map<str, i64> = Map.new()
+    slots: Map<str, RtcSlot> = Map.new()
+    entries: Map<str, RtcEntry> = Map.new()
+}
+
+priv fn rtc_identifier(id: str) -> bool {
+    if !id.contains(".") || id.starts_with(".") || id.ends_with(".") || id.contains("..") { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || b == '.' || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn rtc_slot(mut room: RtcRoom, ev: matrix.types.TimelineEvent) {
+    let .Some(id) = ev.state_key else { return }
+    // Closed, redacted and malformed replacements all close the slot.
+    let _ = room.slots.remove(id)
+    if was_redacted(ev) || id.len() > 255 || (try matrix.types.validate_event_id(ev.event_id)).is_err()
+        || (try matrix.types.validate_user_id(ev.sender)).is_err() { return }
+    let bytes = std.bytes.of_str(ev.raw_content)
+    let c = std.json.Cursor.new(bytes)
+    if (c.str_or("status", "") ?? "") != "open" { return }
+    let .Ok(app) = try c.field("application") else { return }
+    let kind = app.str_or("type", "") ?? ""
+    if !rtc_identifier(kind) || !id.starts_with("${kind}#") || id.len() <= kind.len() + 1 { return }
+    // Validate against the declared type without deriving an application from the slot ID.
+    if !rtc_identifier(id.replace("#", ".")) || (try id.find_from("#", kind.len() + 1)).is_ok() { return }
+    let encrypted = false
+    if (try c.field("encryption")) is .Ok(enc) {
+        if (enc.str_or("type", "") ?? "") != "m.per_member" { return }
+        encrypted = true
+    }
+    room.slots.insert(id.clone(), RtcSlot { event_id: ev.event_id.clone(), application: kind, encrypted: encrypted })
+}
+
+priv fn rtc_transports(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(t) = c.opt_field("transports")? else { return true }
+    if t.kind()? != .Object { return false }
+    if t.opt_field("can_subscribe")? is .Some(list) {
+        if list.kind()? != .Array { return false }
+        let items = list
+        while items.next_elem()? is .Some(item) {
+            if !rtc_identifier(item.as_str()?) { return false }
+        }
+    }
+    if t.opt_field("published")? is .Some(list) {
+        if list.kind()? != .Array { return false }
+        let items = list
+        while items.next_elem()? is .Some(item) {
+            if !rtc_identifier(item.field("type")?.as_str()?) { return false }
+        }
+    }
+    true
+}
+
+priv fn rtc_join(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let m = c.field("member")?
+    if m.field("membership")?.as_str()? != "join" || m.field("id")?.as_str()? != key
+        || c.opt_field("leave_reason")?.is_some() || !rtc_transports(c)? { return "" }
+    c.field("application")?.field("type")?.as_str()?
+}
+
+priv fn rtc_update(mut room: RtcRoom, ev: matrix.types.TimelineEvent, now_ms: i64) {
+    if ev.state_key.is_some() || was_redacted(ev) || !ev.decrypted_ok
+        || (try matrix.types.validate_event_id(ev.event_id)).is_err()
+        || (try matrix.types.validate_user_id(ev.sender)).is_err() { return }
+    let .Some(duration) = ev.sticky_duration_ms else { return }
+    let .Some(remaining) = ev.sticky_remaining_ms else { return }
+    if duration <= 0 || remaining <= 0 || remaining > duration || remaining > 3600000
+        || ev.origin_server_ts < 0 || ev.origin_server_ts > std.i64.MAX - duration
+        || now_ms < 0 || now_ms > std.i64.MAX - remaining { return }
+    let bytes = std.bytes.of_str(ev.raw_content)
+    let c = std.json.Cursor.new(bytes)
+    let .Ok(field) = try c.field("sticky_key") else { return }
+    let .Ok(key) = try field.as_str() else { return }
+    // Length-prefix the sender so arbitrary sticky keys cannot collide.
+    let index = "${ev.sender.len()}:${ev.sender}${key}"
+    let intended = ev.origin_server_ts + duration
+    if room.entries.get_view_str(index) is .Some(old) {
+        if old.member.event_id == ev.event_id || old.intended_end > intended
+            || (old.intended_end == intended && old.member.event_id >= ev.event_id) { return }
+    }
+    // A winning leave or invalid payload must still displace the old join.
+    // Only the server's remaining duration controls local expiry.
+    room.entries.insert(index, RtcEntry {
+        member: RtcMember {
+            sender: ev.sender.clone(), member_id: key.clone(), event_id: ev.event_id.clone()
+            expires_ms: now_ms + remaining
+        }
+        intended_end: intended, encrypted: ev.is_encrypted
+        slot_id: c.str_or("slot_id", "") ?? "", application: rtc_join(c, key) ?? ""
+    })
+}
+
+priv fn apply_rtc(mut s: MatrixStore, jr: matrix.types.JoinedRoomSync, now_ms: i64, full_state: bool) {
+    let room = s.rtc.take_or(jr.room_id, RtcRoom {})
+    if full_state { room.slots = Map.new() }
+    let expired: Vec<str> = []
+    for key in room.entries.keys_view() {
+        if room.entries.get_view_str(key) is .Some(entry) && entry.member.expires_ms <= now_ms {
+            expired.push(key.clone())
+        }
+    }
+    for key in expired { let _ = room.entries.remove(key) }
+    expired.clear()
+    for key in room.redacted.keys_view() {
+        if room.redacted.get_view_str(key) is .Some(end) && end <= now_ms { expired.push(key.clone()) }
+    }
+    for key in expired { let _ = room.redacted.remove(key) }
+    for ev in jr.state_events {
+        if ev.event_type == "m.rtc.slot" && ev.room_id == jr.room_id && !ev.is_local_echo && !ev.send_failed {
+            rtc_slot(mut room, ev)
+        }
+    }
+    for ev in jr.timeline_events {
+        if ev.room_id != jr.room_id || ev.is_local_echo || ev.send_failed { continue }
+        if ev.event_type == "m.rtc.slot" { rtc_slot(mut room, ev) }
+        if ev.event_type == "m.rtc.member" { rtc_update(mut room, ev, now_ms) }
+    }
+    for ev in jr.sticky_events {
+        if ev.room_id != jr.room_id || ev.is_local_echo || ev.send_failed { continue }
+        if ev.event_type == "m.rtc.member" { rtc_update(mut room, ev, now_ms) }
+        if ev.event_type == "m.room.redaction" {
+            let target = redaction_target(ev)
+            if ev.sticky_remaining_ms is .Some(ms) && ms > 0 && ms <= 3600000
+                && ev.sticky_duration_ms is .Some(duration) && duration >= ms
+                && now_ms <= std.i64.MAX - ms && (try matrix.types.validate_event_id(target)).is_ok() {
+                room.redacted.insert(target, now_ms + ms)
+            }
+        }
+    }
+    // The redaction itself can expire before its target. Never restore an
+    // observed redacted slot or membership when that happens.
+    if !room.redacted.is_empty() {
+        expired.clear()
+        for key in room.slots.keys_view() {
+            if room.slots.get_view_str(key) is .Some(slot) && room.redacted.contains_str(slot.event_id) {
+                expired.push(key.clone())
+            }
+        }
+        for key in expired { let _ = room.slots.remove(key) }
+        let entries = room.entries.values_view_mut()
+        for i in 0..entries.len() {
+            if room.redacted.contains_str(entries[i].member.event_id) { entries[i].application = "" }
+        }
+    }
+    if !room.entries.is_empty() || !room.slots.is_empty() || !room.redacted.is_empty() {
+        s.rtc.insert(jr.room_id.clone(), move room)
+    }
+}
+
+/// Active slots at the supplied time, in the same millisecond clock as
+/// apply_sync. Membership is re-evaluated even when no new sync has arrived.
+pub fn MatrixStore.rtc_sessions(s: MatrixStore, room_id: str, now_ms: i64) -> Vec<RtcSession> {
+    let result: Vec<RtcSession> = []
+    let .Some(room) = s.rtc.get_view_str(room_id) else { return result }
+    let .Some(summary) = s.rooms.get_view_str(room_id) else { return result }
+    let .Some(users) = s.members.get_view_str(room_id) else { return result }
+    if summary.membership != "join" || now_ms < 0 { return result }
+    let indices: Map<str, u64> = Map.new()
+    for entry in room.entries.values_view() {
+        let m = entry.member
+        if entry.application.is_empty() || m.expires_ms <= now_ms || entry.encrypted != summary.is_encrypted
+            || s.ignored_users.contains_str(m.sender)
+            || redaction_known(s, room_id, m.event_id) { continue }
+        let .Some(user) = users.get_view_str(m.sender) else { continue }
+        if user.membership != "join" { continue }
+        let .Some(slot) = room.slots.get_view_str(entry.slot_id) else { continue }
+        if slot.encrypted != summary.is_encrypted || slot.application != entry.application
+            || redaction_known(s, room_id, slot.event_id) { continue }
+        let i = indices.get(entry.slot_id) ?? result.len()
+        if i == result.len() {
+            indices.insert(entry.slot_id.clone(), i)
+            result.push(RtcSession { slot_id: entry.slot_id.clone(), application: entry.application.clone() })
+        }
+        result[i].members.push(m.clone())
+    }
+    result
+}
+
+/// v1.20 defines the RTC framework but no universal calling application.
+/// Supply the exact application type your client recognizes as a call.
+pub fn MatrixStore.has_active_rtc_call(s: MatrixStore, room_id: str, application: str, now_ms: i64) -> bool {
+    for session in s.rtc_sessions(room_id, now_ms) {
+        if session.application == application { return true }
+    }
+    false
+}

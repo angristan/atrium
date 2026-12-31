@@ -1,0 +1,213 @@
+namespace matrix.store
+
+// Adapted from v1.20 #mrtcslot, #mrtcmember and the sticky /sync extension.
+// The call type is application-defined, not a standardized Matrix call type.
+priv fn rtc_fixture() -> str {
+    """
+    {"next_batch":"s72595_4483","rooms":{"join":{"!r:example.org":{
+      "state":{"events":[
+        {"event_id":"$101","type":"m.room.member","sender":"@alice:example.org",
+         "state_key":"@alice:example.org","origin_server_ts":1432735800000,"content":{"membership":"join"}},
+        {"event_id":"$102","type":"m.rtc.slot","sender":"@alice:example.org",
+         "state_key":"org.example.call#default","origin_server_ts":1432735800100,
+         "content":{"status":"open","application":{"type":"org.example.call"}}}
+      ]},
+      "sticky":{"events":[
+        {"event_id":"$103","type":"m.rtc.member","sender":"@alice:example.org",
+         "origin_server_ts":1432735824653,"sticky":{"duration_ms":3600000},
+         "unsigned":{"age":1234,"sticky_duration_remaining_ms":258170},
+         "content":{"application":{"type":"org.example.call","org.example.muted":false},
+           "member":{"id":"zG2hvcAFcqAxrjXBwASV","membership":"join"},
+           "slot_id":"org.example.call#default","sticky_key":"zG2hvcAFcqAxrjXBwASV",
+           "transports":{"can_subscribe":["m.livekit"],"published":[
+             {"type":"org.example.transport","org.example.websocket":"wss://call.example.org/stream"}
+           ]}}}
+      ]}
+    }}}}
+    """
+}
+
+priv fn rtc_batch(mut s: MatrixStore, move events: Vec<matrix.types.TimelineEvent>, now: i64) {
+    s.apply_sync(matrix.types.SyncResponse {
+        next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!r:example.org", timeline_events: move events
+        }]
+    }, now)
+}
+
+test "RTC sticky sync uses remaining duration and deduplicates timeline delivery" {
+    let resp = matrix.types.parse_sync_response_json(rtc_fixture())?
+    let s = MatrixStore.new("@me:example.org")
+    s.apply_sync(resp, 1000)
+    let room = "!r:example.org"
+    assert s.has_active_rtc_call(room, "org.example.call", 1000)
+    assert !s.has_active_rtc_call(room, "org.example.editor", 1000)
+    assert !s.has_active_rtc_call("!other:example.org", "org.example.call", 1000)
+    let sessions = s.rtc_sessions(room, 1000)
+    assert sessions.len() == 1 && sessions[0].slot_id == "org.example.call#default"
+    assert sessions[0].members.len() == 1 && sessions[0].members[0].expires_ms == 259170
+    assert sessions[0].members[0].member_id == "zG2hvcAFcqAxrjXBwASV"
+    rtc_batch(mut s, resp.joined_rooms[0].sticky_events.clone(), 2000)
+    assert s.rtc_sessions(room, 259169) == sessions
+    assert s.rtc_sessions(room, 259170).is_empty()
+}
+
+test "RTC replacement follows intended expiry then event ID independent of delivery order" {
+    let resp = matrix.types.parse_sync_response_json(rtc_fixture().replace("\"sticky\":{\"events\"", "\"timeline\":{\"events\""))?
+    let s = MatrixStore.new("@me:example.org")
+    s.apply_sync(resp, 1000)
+    let room = "!r:example.org"
+    let join = resp.joined_rooms[0].timeline_events[0].clone()
+    let leave = join.clone()
+    leave.event_id = "$104"
+    leave.origin_server_ts += 1
+    leave.sticky_duration_ms = .Some(3599998)
+    leave.raw_content = """
+        {"slot_id":"org.example.call#default","sticky_key":"zG2hvcAFcqAxrjXBwASV",
+         "member":{"id":"zG2hvcAFcqAxrjXBwASV","membership":"leave"},"leave_reason":{"code":"delayed_leave"}}
+        """
+    rtc_batch(mut s, [leave.clone()], 1100)
+    assert s.has_active_rtc_call(room, "org.example.call", 1100)
+    leave.event_id = "$105"
+    leave.sticky_duration_ms = .Some(3599999)
+    rtc_batch(mut s, [leave, join.clone()], 1200)
+    assert s.rtc_sessions(room, 1200).is_empty()
+    join.event_id = "$100"
+    join.origin_server_ts += 10
+    join.sticky_remaining_ms = .Some(500)
+    rtc_batch(mut s, [join], 1300)
+    assert s.has_active_rtc_call(room, "org.example.call", 1799)
+    assert s.rtc_sessions(room, 1800).is_empty()
+}
+
+test "RTC invalid sticky payload replaces only its own member and room leave clears state" {
+    let resp = matrix.types.parse_sync_response_json(rtc_fixture())?
+    let s = MatrixStore.new("@me:example.org")
+    s.apply_sync(resp, 1000)
+    let room = "!r:example.org"
+    let other = resp.joined_rooms[0].sticky_events[0].clone()
+    other.raw_content = other.raw_content.replace("zG2hvcAFcqAxrjXBwASV", "other")
+    other.event_id = "$104"
+    rtc_batch(mut s, [other.clone()], 1100)
+    assert s.rtc_sessions(room, 1100)[0].members.len() == 2
+    other.event_id = "$105"
+    other.raw_content = r#"{"sticky_key":"other"}"#
+    rtc_batch(mut s, [other], 1200)
+    assert s.rtc_sessions(room, 1200)[0].members.len() == 1
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "c", left_room_ids: [room.clone()] }, 1300)
+    rtc_batch(mut s, [], 1400)
+    assert s.rtc_sessions(room, 1400).is_empty()
+}
+
+test "RTC checks current slot state and current room membership" {
+    let resp = matrix.types.parse_sync_response_json(rtc_fixture())?
+    let s = MatrixStore.new("@me:example.org")
+    s.apply_sync(resp, 1000)
+    let room = "!r:example.org"
+    let slot = resp.joined_rooms[0].state_events[1].clone()
+    let open = slot.raw_content.clone()
+    slot.event_id = "$106"
+    slot.raw_content = r#"{"status":"closed"}"#
+    rtc_batch(mut s, [slot.clone()], 1100)
+    assert s.rtc_sessions(room, 1100).is_empty()
+    slot.event_id = "$107"
+    slot.raw_content = open
+    rtc_batch(mut s, [slot], 1200)
+    assert s.has_active_rtc_call(room, "org.example.call", 1200)
+    let user = resp.joined_rooms[0].state_events[0].clone()
+    user.event_id = "$108"
+    user.raw_content = r#"{"membership":"leave"}"#
+    rtc_batch(mut s, [user], 1300)
+    assert s.rtc_sessions(room, 1300).is_empty()
+}
+
+test "RTC rejects unsupported, expired and malformed membership and slot data" {
+    let raw = rtc_fixture()
+    for bad in [
+        raw.replace("m.rtc.member", "m.call.member"),
+        raw.replace("m.rtc.member", "org.matrix.msc3401.call.member"),
+        raw.replace("m.rtc.member", "m.call.invite"),
+        raw.replace("sticky_duration_remaining_ms", "expires"),
+        raw.replace("1432735824653", "null"), raw.replace("call#default", "call#bad suffix"),
+        raw.replace("258170", "0"), raw.replace("258170", "3600001"),
+        raw.replace("3600000", "-1"), raw.replace("3600000", "9223372036854775807"),
+        raw.replace("\"id\":\"zG", "\"id\":\"xx"),
+        raw.replace("\"slot_id\":\"org", "\"slot_id\":\"net"),
+        raw.replace("\"type\":\"org.example.call\",\"org", "\"type\":\"org.example.editor\",\"org"),
+        raw.replace("\"membership\":\"join\"", "\"membership\":\"invite\""),
+        raw.replace("\"m.livekit\"", "123"),
+        raw.replace("\"status\":\"open\"", "\"status\":\"open\",\"encryption\":{\"type\":\"m.per_member\"}"),
+        raw.replace("\"status\":\"open\"", "\"status\":\"open\",\"encryption\":{\"type\":\"org.example.unknown\"}")
+    ] {
+        let s = MatrixStore.new("@me:example.org")
+        s.apply_sync(matrix.types.parse_sync_response_json(bad)?, 1000)
+        assert s.rtc_sessions("!r:example.org", 1000).is_empty()
+    }
+}
+
+test "RTC encrypted rooms require matching slot encryption and a decrypted member" {
+    let resp = matrix.types.parse_sync_response_json(rtc_fixture().replace("\"status\":\"open\"",
+        "\"status\":\"open\",\"encryption\":{\"type\":\"m.per_member\"}"))?
+    let s = MatrixStore.new("@me:example.org")
+    let room = "!r:example.org"
+    let encryption = matrix.types.parse_timeline_event_str(room, """
+        {"event_id":"$110","sender":"@alice:example.org","state_key":"","type":"m.room.encryption",
+         "origin_server_ts":1432735800000,"content":{"algorithm":"m.megolm.v1.aes-sha2"}}
+        """)?
+    resp.joined_rooms[0].state_events.push(encryption)
+    s.apply_sync(resp, 1000)
+    assert s.rtc_sessions(room, 1000).is_empty()
+    let member = resp.joined_rooms[0].sticky_events[0].clone()
+    member.event_id = "$111"
+    member.is_encrypted = true
+    member.decrypted_ok = false
+    rtc_batch(mut s, [member.clone()], 1100)
+    assert s.rtc_sessions(room, 1100).is_empty()
+    member.decrypted_ok = true
+    rtc_batch(mut s, [member], 1200)
+    assert s.has_active_rtc_call(room, "org.example.call", 1200)
+}
+
+test "RTC redactions invalidate both slots and sticky memberships" {
+    let room = "!r:example.org"
+    for target in ["$102", "$103"] {
+        let s = MatrixStore.new("@me:example.org")
+        s.apply_sync(matrix.types.parse_sync_response_json(rtc_fixture())?, 1000)
+        let redaction = matrix.types.parse_timeline_event_str(room, """
+            {"event_id":"$120","type":"m.room.redaction","sender":"@alice:example.org",
+             "origin_server_ts":1432735824654,"content":{"redacts":"${target}"},
+             "sticky":{"duration_ms":3600000},"unsigned":{"sticky_duration_remaining_ms":1}}
+            """)?
+        s.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: room.clone(), sticky_events: [redaction]
+        }] }, 1100)
+        assert s.rtc_sessions(room, 1100).is_empty()
+        rtc_batch(mut s, [], 1200)
+        assert s.rtc_sessions(room, 1200).is_empty()
+    }
+}
+
+test "RTC sticky keys are scoped to sender and sessions group by opaque slot" {
+    let resp = matrix.types.parse_sync_response_json(rtc_fixture())?
+    let s = MatrixStore.new("@me:example.org")
+    s.apply_sync(resp, 1000)
+    let room = "!r:example.org"
+    let bob = resp.joined_rooms[0].state_events[0].clone()
+    bob.event_id = "$201"
+    bob.sender = "@bob:example.org"
+    bob.state_key = .Some(bob.sender.clone())
+    let member = resp.joined_rooms[0].sticky_events[0].clone()
+    member.event_id = "$202"
+    member.sender = bob.sender.clone()
+    rtc_batch(mut s, [bob, member.clone()], 1100)
+    assert s.rtc_sessions(room, 1100)[0].members.len() == 2
+    let slot = resp.joined_rooms[0].state_events[1].clone()
+    slot.event_id = "$203"
+    slot.state_key = .Some("org.example.call#second")
+    member.event_id = "$204"
+    member.raw_content = member.raw_content.replace("#default", "#second")
+    rtc_batch(mut s, [slot, member], 1200)
+    let sessions = s.rtc_sessions(room, 1200)
+    assert sessions.len() == 2
+    for session in sessions { assert session.members.len() == 1 }
+}
