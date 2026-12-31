@@ -6,39 +6,6 @@ A [Matrix Client-Server SDK](https://spec.matrix.org/v1.20/client-server-api/) w
 
 > **Security:** Blood’s cryptography and TLS libraries are pre-alpha and unaudited. Don’t use this SDK for sensitive conversations.
 
-<a name="matrix-feature-coverage"></a>
-
-## SDK comparison
-
-✓ Yes · ✗ No · ? Unverified · [Sources](../../docs/comparisons.md#sdks)
-
-| Feature                         | matrix (Blood) | matrix-rust-sdk | matrix-js-sdk |
-| :------------------------------ | :------------: | :-------------: | :-----------: |
-| Classic `/sync`                 |       ✓        |        ✓        |       ✓       |
-| Managed sync loop               |       ✗        |        ✓        |       ✓       |
-| Create a direct message room    |       ✓        |        ✓        |       ✓       |
-| Upload media                    |       ✓        |        ✓        |       ✓       |
-| Local echo                      |       ✓        |        ✓        |       ✓       |
-| Persistent send queue           |       ✗        |        ✓        |       ✓       |
-| Automatic send retries          |       ✗        |        ✓        |       ✓       |
-| Threaded read receipts          |       ✓        |        ✓        |       ✓       |
-| Private read receipts           |       ✓        |        ✓        |       ✓       |
-| Send typing notifications       |       ✓        |        ✓        |       ✓       |
-| Check if a user is ignored      |       ✓        |        ✓        |       ✓       |
-| Set presence                    |       ✗        |        ✓        |       ✓       |
-| Read the replacement room ID    |       ✓        |        ✓        |       ✓       |
-| Typed history visibility        |       ✗        |        ✓        |       ✓       |
-| Typed `m.mentions`              |       ✗        |        ✓        |       ✓       |
-| End-to-end encryption           |       ✓        |        ✓        |       ✓       |
-| Matrix secret storage           |       ✗        |        ✓        |       ✓       |
-| SAS device verification         |       ✗        |        ✓        |       ✓       |
-| QR code device verification     |       ✗        |        ✓        |       ✓       |
-| Place a WebRTC voice call       |       ✗        |        ?        |       ✓       |
-| SQLite store                    |       ✓        |        ✓        |       ✗       |
-| IndexedDB store                 |       ✗        |        ✓        |       ✓       |
-
-The SDK matches [local echoes](../../docs/matrix-store.md#local-echoes) to server events by transaction ID. [Atrium’s outbox](../../app/journal.blood) saves pending sends and retries them.
-
 ## Sync
 
 Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../../app/worker.blood#L1611-L1655) before [calling `apply_sync`](../../app/worker.blood#L3925-L3939). [Save key changes](../../app/device_storage.blood#L61-L73) before persisting `next_batch`.
@@ -86,3 +53,36 @@ blood --frozen test sdk/matrix
 ```
 
 [Timeline order](../../docs/matrix-store.md#timeline-order) · [Synapse tests](../../docs/development.md#test-against-synapse) · [Benchmarks](../../docs/benchmarks.md) · [Matrix v1.20 coverage](../../docs/matrix-coverage.md) · [Desktop comparison](../../README.md#desktop-client-comparison)
+
+<a name="matrix-feature-coverage"></a>
+
+## SDK comparison
+
+✓ Yes · ✗ No · ? Unverified · [Sources](../../docs/comparisons.md#sdks)
+
+| Feature                         | matrix (Blood) | matrix-rust-sdk | matrix-js-sdk |
+| :------------------------------ | :------------: | :-------------: | :-----------: |
+| Classic `/sync`                 |       ✓        |        ✓        |       ✓       |
+| Managed sync loop               |       ✗        |        ✓        |       ✓       |
+| Create a direct message room    |       ✓        |        ✓        |       ✓       |
+| Upload media                    |       ✓        |        ✓        |       ✓       |
+| Local echo                      |       ✓        |        ✓        |       ✓       |
+| Persistent send queue           |       ✗        |        ✓        |       ✓       |
+| Automatic send retries          |       ✗        |        ✓        |       ✓       |
+| Threaded read receipts          |       ✓        |        ✓        |       ✓       |
+| Private read receipts           |       ✓        |        ✓        |       ✓       |
+| Send typing notifications       |       ✓        |        ✓        |       ✓       |
+| Check if a user is ignored      |       ✓        |        ✓        |       ✓       |
+| Set presence                    |       ✗        |        ✓        |       ✓       |
+| Read the replacement room ID    |       ✓        |        ✓        |       ✓       |
+| Typed history visibility        |       ✗        |        ✓        |       ✓       |
+| Typed `m.mentions`              |       ✗        |        ✓        |       ✓       |
+| End-to-end encryption           |       ✓        |        ✓        |       ✓       |
+| Matrix secret storage           |       ✗        |        ✓        |       ✓       |
+| SAS device verification         |       ✗        |        ✓        |       ✓       |
+| QR code device verification     |       ✗        |        ✓        |       ✓       |
+| Place a WebRTC voice call       |       ✗        |        ?        |       ✓       |
+| SQLite store                    |       ✓        |        ✓        |       ✗       |
+| IndexedDB store                 |       ✗        |        ✓        |       ✓       |
+
+The SDK matches [local echoes](../../docs/matrix-store.md#local-echoes) to server events by transaction ID. [Atrium’s outbox](../../app/journal.blood) saves pending sends and retries them.
