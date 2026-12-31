@@ -90,6 +90,7 @@ atrium/
 ├── assets/                App icon sources (`Atrium.icns`, `Atrium-1024.png`)
 ├── docs/                  Benchmark results, logo and demo-mode screenshots
 └── scripts/
+    ├── test.sh            Tests for local edits or explicit Blood selectors
     ├── check.sh           Frozen workspace checks, lint and tests
     └── build-app.sh       Development and release builds, bundle assembly and code signing
 ```
@@ -119,9 +120,20 @@ Run `blood pkg fetch` from the workspace root after checkout or a lockfile chang
 
 ```sh
 blood --frozen check                       # Type-check all three packages
-blood --frozen test app/dispatch_tests.blood -k 'late Megolm'
-./scripts/check.sh                         # Check, lint and run the entire suite
+./scripts/test.sh                          # Test local edits
+./scripts/test.sh app/dispatch_tests.blood -k 'late Megolm'
+./scripts/test.sh sdk/matrix/store.blood -k 'bounded message search'
+./scripts/test.sh sdk/matrix/store.blood --list
+./scripts/test.sh --last                   # Show the previous result without rerunning
+./scripts/test.sh --failed                 # Rerun the previous failures
+./scripts/check.sh                         # Check, lint and run the entire suite before pushing
 ```
+
+With no arguments, `test.sh` asks Blood to select tests for staged, unstaged and untracked Blood files. It runs the whole suite if there are no local source edits, Git is unavailable, or changes include manifests, removed sources or native code. Use `./scripts/test.sh --all` to run the full suite explicitly.
+
+Explicit arguments override Git selection. A source file selects sibling tests and direct callers. Add `--all-reaching` to include indirect callers or `--list` to preview the selection. A filter that matches nothing exits with status 2.
+
+For the fastest feedback, keep the same checkout and Blood cache and use `-k` with part of a test name. On the [Linux benchmark machine](docs/benchmarks.md#release-measurements) with four workers, the two `-k` commands above took 1.30 s after editing the test message and 1.48 s after changing the SDK search threshold. These are medians of three edits after warming each command. Selecting a widely used file can take as long as running the full suite.
 
 ### Run on macOS
 
