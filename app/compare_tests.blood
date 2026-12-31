@@ -55,7 +55,7 @@ priv fn compare_inbound(txn: str, now: u64) -> matrix.types.ToDeviceEvent {
     }
 }
 
-priv fn compare_deliver(mut st: WorkerState, move event: matrix.types.ToDeviceEvent) -> bool
+priv fn compare_deliver(mut st: WorkerState, move event: matrix.types.ToDeviceEvent, recheck: bool = false) -> bool
     needs { http.Client, std.sys.Random, std.sys.Clock } {
     let .Some(sess) = st.session.clone() else { return false }
     let ch = std.sync.Channel.unbounded<atrium.WorkerEvent>()
@@ -69,6 +69,7 @@ priv fn compare_deliver(mut st: WorkerState, move event: matrix.types.ToDeviceEv
         wake.release()
     }
     let resp = matrix.types.SyncResponse { next_batch: "batch", to_device_events: [move event] }
+    if recheck { resp.changed_device_lists.push(sess.user_id.clone()) }
     compare_sync(mut st, sess, resp, tx, pulse)
     ch.try_recv().is_ok()
 }
@@ -270,5 +271,59 @@ test "a rejected device query rechecks the incoming comparison once with the ack
         assert events.len() == 1 && events[0] is .Comparison { panel, .. }
             && panel.txn == "pending" && panel.phase is .Some(.Invited)
         assert http.ClientStubCtrl.request_count() == 2 && !st.refresh_required
+    }
+}
+
+test "an active comparison rechecks the same device after a rejected sync lookup and durable refresh" {
+    for outcome in ["same", "changed", "cancelled", "timeout", "rejected"] {
+        provide {
+            http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs,
+            std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet
+        } {
+            let st = compare_worker_fixture()
+            st.session = .Some(renewable())
+            let a = compare_record(compare_account("A", 10))?
+            let b = compare_record(compare_account("B", 20))?
+            let query = "/_matrix/client/v3/keys/query"
+            http.ClientStubCtrl.on_post(query, 200, compare_query_fixture(a, b))
+            let event = compare_inbound("active", compare_now())
+            assert compare_deliver(mut st, event.clone())
+            let initial = st.comparisons.panel.clone()
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post(query, 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+            if outcome == "cancelled" {
+                event.event_type = "m.key.verification.cancel"
+                event.content_json = r#"{"transaction_id":"active","code":"m.user","reason":"Cancelled"}"#
+            }
+            assert !compare_deliver(mut st, move event, true)
+            assert st.refresh_required && st.comparisons.recheck && st.comparisons.live.is_some()
+            assert st.comparisons.panel.revision == initial.revision && http.ClientStubCtrl.request_count() == 2
+            let next = renewable()
+            next.access_token = "durable"
+            st.pending_refresh = .Some(move next)
+            st.refresh_serial = 4
+            assert dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial: 3 }).is_empty()
+            assert http.ClientStubCtrl.request_count() == 2
+            if outcome == "timeout" { std.sys.Clock.Test.advance(std.time.millis(120001)) }
+            if outcome != "rejected" {
+                http.ClientStubCtrl.clear_routes()
+                let peer = if outcome == "changed" { compare_record(compare_account("B", 42))? } else { b.clone() }
+                http.ClientStubCtrl.on_post(query, 200, compare_query_fixture(a, peer))
+            }
+            http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/_matrix/client/v3/sendToDevice/" }, 200, "{}")
+            let updates = dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial: 4 })
+            assert !st.refresh_required && !st.comparisons.recheck && st.comparisons.waiting.is_empty()
+            assert http.ClientStubCtrl.requests()[2].headers.get("Authorization") == .Some("Bearer durable")
+            if outcome == "same" {
+                assert updates.is_empty() && st.comparisons.live.is_some()
+                assert st.comparisons.panel.txn == "active" && st.comparisons.panel.deadline_ms == initial.deadline_ms
+                assert st.comparisons.panel.phase is .Some(.Invited)
+            } else {
+                assert updates.len() == 1 && st.comparisons.live.is_none()
+                if outcome == "timeout" { assert st.comparisons.panel.phase is .Some(.Cancelled { code: "m.timeout" }) }
+                if outcome == "cancelled" { assert st.comparisons.panel.phase is .Some(.Cancelled { code: "m.user" }) }
+                if outcome == "changed" || outcome == "rejected" { assert st.comparisons.panel.phase.is_none() }
+            }
+        }
     }
 }

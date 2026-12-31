@@ -48,19 +48,21 @@ priv fn compare_records(
 }
 
 priv fn checked_records(cfg: matrix.api.ClientConfig, account: matrix.crypto.OlmAccount)
-    -> Option<Map<str, matrix.crypto.SasTarget>> needs { http.Client } {
-    let records: Option<Map<str, matrix.crypto.SasTarget>> = try compare_records(cfg, account)
-    move records
+    -> Map<str, matrix.crypto.SasTarget> needs { http.Client } fails { ComparisonQueryError } {
+    compare_records(cfg, account) catch {
+        matrix.types.MatrixError.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } => fail .Unauthorized
+        _ => fail .Unavailable
+    }
 }
 
-priv fn compare_current(
+priv fn recheck_device(
     cfg: matrix.api.ClientConfig, account: matrix.crypto.OlmAccount, device: matrix.crypto.SasDevice
-) -> Option<matrix.crypto.SasTarget> needs { http.Client } {
-    let .Some(records) = checked_records(cfg, account) else { return .None }
-    let .Some(target) = records.lookup(device.device_id) else { return .None }
-    let .Ok(current) = try target.checked_device() else { return .None }
-    if current != device { return .None }
-    .Some(move target)
+) -> matrix.crypto.SasTarget needs { http.Client } fails { ComparisonQueryError } {
+    let records = checked_records(cfg, account)?
+    let .Some(target) = records.lookup(device.device_id) else { fail .Unavailable }
+    let .Ok(current) = try target.checked_device() else { fail .Unavailable }
+    if current != device { fail .Unavailable }
+    move target
 }
 
 priv fn Comparisons.retire(mut c: Comparisons) needs { std.sys.Clock } {
@@ -100,7 +102,7 @@ priv fn Comparisons.advance(
     // Never release our MAC after a key change while the prompt was open.
     // Recheck again after the peer's done event, before presenting success.
     if action is .Confirm && flow.phase() is .Comparing && compare_now() < flow.deadline_ms() {
-        if c.panel.peer is .Some(peer) && compare_current(cfg, account, peer).is_none() {
+        if c.panel.peer is .Some(peer) && (try recheck_device(cfg, account, peer)).is_err() {
             let cancel = flow.step(.Cancel, compare_now())
             let _ = c.send(cfg, cancel.view_of())
             c.reset("Device keys changed or could not be checked. Start again.")
@@ -116,7 +118,7 @@ priv fn Comparisons.advance(
     c.panel.deadline_ms = flow.deadline_ms()
     if phase is .Verified {
         let .Some(device) = flow.verified_device() else { c.reset("No verified keys."); return }
-        if c.panel.peer != .Some(device.clone()) || compare_current(cfg, account, device).is_none() {
+        if c.panel.peer != .Some(device.clone()) || (try recheck_device(cfg, account, device)).is_err() {
             c.reset("Device keys changed or could not be checked. Start again.")
             return
         }
@@ -156,7 +158,7 @@ priv fn Comparisons.click(
     }
     if action is .List {
         c.reset("")
-        let .Some(records) = checked_records(cfg, account) else {
+        let .Ok(records) = try checked_records(cfg, account) else {
             c.panel.notice = "Could not check signed device keys. Refresh to retry."
             return
         }
@@ -172,7 +174,7 @@ priv fn Comparisons.click(
             if d.device_id == id { break .Some(d.clone()) }
         } else { .None }
         let .Some(device) = choice else { return }
-        let .Some(target) = compare_current(cfg, account, device) else {
+        let .Ok(target) = try recheck_device(cfg, account, device) else {
             c.reset("Device keys changed or could not be checked. Refresh devices.")
             return
         }
@@ -265,10 +267,7 @@ priv fn Comparisons.receive(
         }
         return false
     }
-    let records = compare_records(cfg, account) catch {
-        matrix.types.MatrixError.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } => fail .Unauthorized
-        _ => fail .Unavailable
-    }
+    let records = checked_records(cfg, account)?
     let .Some(target) = records.lookup(from) else { return false }
     let .Ok(device) = try target.checked_device() else { return false }
     let .Ok(.Some(flow)) = try matrix.crypto.SasVerification.incoming(account, target, event, now) else { return false }
@@ -335,7 +334,17 @@ priv fn compare_batch(
     }
     if recheck {
         if c.panel.peer is .Some(peer) && (c.live.is_some() || c.panel.phase is .Some(.Verified)) {
-            if compare_current(cfg, cm.account, peer).is_none() {
+            let checked = try recheck_device(cfg, cm.account, peer)
+            if checked is .Err(.Unauthorized) && !retried && sess.refresh_token.is_some() {
+                // Preserve both the original deadline and event order. A
+                // queued approval must still wait for the fresh device list.
+                st.refresh_required = true
+                c.recheck = true
+                if !c.hold(sess.user_id, events) { c.publish(st.active_session_gen, sink, wake) }
+                st.comparisons = move c
+                return
+            }
+            if checked.is_err() {
                 c.advance(cfg, cm.account, .Cancel)
                 c.reset("Device keys changed or could not be checked. Refresh devices.")
                 changed = true
