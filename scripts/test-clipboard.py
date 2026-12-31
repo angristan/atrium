@@ -48,11 +48,11 @@ def exercise(binary, wayland):
         # With the software Vulkan driver and nested Weston, FIFO can stop
         # delivering frame callbacks after the second frame.
         prefix = ["env", "-u", "DISPLAY", "MESA_VK_WSI_PRESENT_MODE=mailbox"]
-    with process(*prefix, binary, "--demo", "--dark", "--width", "960", "--height", "640") as app:
+    with process(*prefix, binary, "--demo", "--drawer", "thread", "--dark", "--width", "1240", "--height", "640") as app:
         def find():
             windows = run("xdotool", "search", "--onlyvisible", "--name", ".*").splitlines()
             for win in windows:
-                if b"960x640" in run("xdotool", "getwindowgeometry", win):
+                if b"1240x640" in run("xdotool", "getwindowgeometry", win):
                     return win
 
         window = wait_for(app, find, "Missing desktop window")
@@ -96,18 +96,30 @@ def exercise(binary, wayland):
 
         png = run("magick", "-size", "192x100", "xc:#fa01b3", "png32:-")
 
-        def image_visible():
-            return region("500x350+380+160").count(bytes([250, 1, 179])) > 15000
+        def image_visible(geometry):
+            return region(geometry).count(bytes([250, 1, 179])) > 15000
 
-        if image_visible():
+        room = "470x350+380+160"
+        thread = "340x405+890+138"
+        if image_visible(room) or image_visible(thread):
             raise RuntimeError("PNG fixture already visible")
+        run("xdotool", "mousemove", "--window", window, "1000", "600", "click", "1")
         with selection(wayland, "image/png", png):
             key("ctrl+v")
-            wait_for(app, image_visible, "Missing pasted image in timeline")
+            wait_for(app, lambda: image_visible(thread), "Missing pasted image in thread")
+            if image_visible(room):
+                raise RuntimeError("Thread attachment appeared in room")
+            # Search removes the focused editor without necessarily sending
+            # blur. The next room paste must not follow the hidden thread.
+            key("ctrl+f")
+            wait_for(app, lambda: not image_visible(thread), "Thread stayed visible")
+            run("xdotool", "mousemove", "--window", window, "550", "589", "click", "1")
+            key("ctrl+v")
+            wait_for(app, lambda: image_visible(room), "Missing pasted image in room")
         key("ctrl+q")
         if app.wait(timeout=5) != 0:
             raise RuntimeError("Unclean exit")
-    print(f"{'Wayland' if wayland else 'X11'}: UTF-8 paste, external copy/cut, self-paste and PNG attachment")
+    print(f"{'Wayland' if wayland else 'X11'}: UTF-8 paste, external copy/cut, self-paste and thread/room PNG attachments")
 
 
 def main():
@@ -128,7 +140,7 @@ def main():
     exercise(binary, False)
     # Nested Weston gives the Wayland seat real keyboard serials for selection writes.
     with process("weston", "-B", "x11", "--renderer=pixman", "--shell=kiosk-shell.so",
-                 "--socket=wayland-test", "--no-config", "--width=960", "--height=640",
+                 "--socket=wayland-test", "--no-config", "--width=1240", "--height=640",
                  "--log=weston.log") as weston:
         wait_for(weston, lambda: Path("wayland-test").is_socket(), "Weston unavailable")
         os.environ["WAYLAND_DISPLAY"] = "wayland-test"
