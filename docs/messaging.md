@@ -18,6 +18,8 @@ Queued messages appear immediately. Atrium waits for a successful save and sync 
 
 Atrium [checks room membership and encryption](../app/send_state.blood) with the homeserver before sharing room keys for the first time, replaying a delayed send or uploading a file. If someone has left, Atrium retires the shared key. Review the room before retrying a message marked **Not sent**. Subsequent live text sends use the latest synced state. Matrix can still accept a room change between a check and a send.
 
+In an encrypted room with other members, Atrium needs to share the room key with at least one of their devices before sending. If no device is available, check that the other person has finished signing in and retry. A successful send does not guarantee every member can decrypt it.
+
 After a network failure, Atrium retries once when sync succeeds. A matching sync event confirms the message even if the send response was lost. For a failed send:
 
 - **Retry** reuses the [transaction ID](https://spec.matrix.org/v1.20/client-server-api/#transaction-identifiers). The message moves below newer arrivals until sync establishes its position.
