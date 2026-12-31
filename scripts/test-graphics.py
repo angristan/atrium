@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Check an Atrium desktop binary using synthetic data and private displays."""
+
+import argparse
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE,
+                          timeout=30, **kwargs).stdout
+
+
+@contextmanager
+def process(*args):
+    with subprocess.Popen(args) as child:
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+
+
+def wait_for(child, condition, message):
+    until = time.monotonic() + 15
+    while child.poll() is None and time.monotonic() < until:
+        result = condition()
+        if result:
+            return result
+        time.sleep(0.05)
+    raise RuntimeError(f"{message} (process status: {child.poll()})")
+
+
+def pixels(path, width=960, height=640):
+    info = run("magick", "identify", "-format", "%m %w %h", path).decode()
+    if info != f"PNG {width} {height}":
+        raise RuntimeError(f"{path}: unexpected image {info}")
+    # Area averages keep the checks insensitive to font hinting and antialiasing.
+    return run("magick", path, "-background", "black", "-alpha", "remove",
+               "-scale", "96x64!", "-depth", "8", "gray:-")
+
+
+def difference(a, b):
+    return sum(abs(x - y) for x, y in zip(a, b, strict=True)) / len(a)
+
+
+def render(binary):
+    def capture(name, *args, scale=1):
+        path = Path(name + ".png")
+        run(binary, *args, "--width", "960", "--height", "640", "--frames", "4",
+            "--screenshot", path, "--screenshot-scale", str(scale))
+        return pixels(path, 960 * scale, 640 * scale)
+
+    dark = capture("dark", "--demo", "--dark")
+    light = capture("light", "--demo", "--light")
+    login = capture("login", "--login", "--dark")
+    switcher = capture("switcher", "--demo", "--dark", "--switcher")
+    hidpi = capture("hidpi", "--demo", "--dark", scale=2)
+    if difference(dark, light) < 120 or difference(dark, hidpi) > 12:
+        raise RuntimeError("Unexpected theme or backing scale")
+    if difference(dark, login) < 4 or difference(dark, switcher) < 4:
+        raise RuntimeError("Login, workspace and quick switcher must be distinct")
+    for mode, image in (("dark", dark), ("light", light)):
+        for start, end in ((0, 33), (36, 96)):
+            region = [image[y * 96 + x] for y in range(5, 58) for x in range(start, end)]
+            ink = sum(p > 55 if mode == "dark" else p < 208 for p in region)
+            if ink < 40:
+                raise RuntimeError(f"Missing content in {mode} workspace at x={start * 10}")
+    if Path("state/Atrium").exists() or Path("config/Atrium").exists():
+        raise RuntimeError("Capturing a fixture touched the user profile")
+    print("Offscreen: login, room list, timeline, themes, quick switcher, 1× and 2×")
+
+
+def x11(binary):
+    def find():
+        return subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "Atrium"],
+                              stdout=subprocess.PIPE, timeout=3).stdout.splitlines()
+
+    with process(binary, "--demo", "--dark", "--width", "960", "--height", "640") as app:
+        window, = wait_for(app, find, "X11 window missing")
+        run("xdotool", "windowfocus", "--sync", window)
+
+        def frame():
+            run("magick", "import", "-window", window, "screen.png")
+            return pixels("screen.png")
+
+        def workspace():
+            geometry = run("xdotool", "getwindowgeometry", "--shell", window).splitlines()
+            if b"WIDTH=960" not in geometry or b"HEIGHT=640" not in geometry:
+                return None
+            image = frame()
+            return image if min(image) < 40 and max(image) > 110 else None
+
+        home = wait_for(app, workspace, "X11 window stayed blank")
+        run("xdotool", "key", "ctrl+k")
+        wait_for(app, lambda: difference(home, frame()) > 4, "Ctrl+K did not open the switcher")
+        run("xdotool", "key", "Escape")
+        wait_for(app, lambda: difference(home, frame()) < 2, "Escape did not dismiss the switcher")
+        run("xdotool", "key", "ctrl+q")
+        if app.wait(timeout=10) != 0:
+            raise RuntimeError("Unclean X11 exit")
+    print("X11: mapped window, keyboard shortcuts, redraw and shutdown")
+
+
+def wayland(binary):
+    # No DISPLAY: a failed Wayland connection cannot fall back to X11.
+    socket = "wayland-atrium"
+    with process("weston", "-B", "headless", "--shell=kiosk-shell.so", "--no-config",
+                 "--socket", socket, "--width=1200", "--height=800", "--log=weston.log") as server:
+        wait_for(server, lambda: Path("runtime", socket).is_socket(), "Weston failed to start")
+        # Blood sends EV_QUIT after a successful swapchain presentation.
+        run(binary, "--demo", "--light", "--frames", "1",
+            env={**os.environ, "WAYLAND_DISPLAY": socket})
+    print("Wayland: window, swapchain presentation and shutdown")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--offscreen-only", action="store_true")
+    parser.add_argument("--x11-child", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    if args.x11_child:
+        x11(binary)
+        return
+    with tempfile.TemporaryDirectory(prefix="atrium-graphics-") as tmp:
+        base = Path(tmp).resolve()
+        os.chdir(base)
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"):
+            os.environ.pop(key, None)
+        os.environ.update(HOME=str(base), XDG_STATE_HOME=str(base / "state"),
+                          XDG_RUNTIME_DIR=str(base / "runtime"), XDG_CONFIG_HOME=str(base / "config"),
+                          XDG_CACHE_HOME=str(base / "cache"), XDG_DATA_HOME=str(base / "data"),
+                          DBUS_SESSION_BUS_ADDRESS=f"unix:path={base}/no-bus")
+        Path("runtime").mkdir(mode=0o700)
+        render(binary)
+        if not args.offscreen_only:
+            subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp",
+                            sys.executable, "-IB", __file__, binary, "--x11-child"],
+                           check=True, timeout=80)
+            wayland(binary)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    main()
