@@ -35,7 +35,7 @@ test "upgrade worker rejects stale actions and outgoing messages and reports ina
     }
 }
 
-test "history worker checks the snapshot before PUT and only refreshes on success" {
+test "history worker checks the snapshot before PUT and distinguishes rejection from success" {
     provide { http.Client.Stub(.empty()) } {
         let st = signed_in_worker()
         st.has_initial_sync = true
@@ -51,7 +51,7 @@ test "history worker checks the snapshot before PUT and only refreshes on succes
         http.ClientStubCtrl.on(.Put, .Exact { path: path.clone() }, 403u16, r#"{"errcode":"M_FORBIDDEN","error":"not allowed"}"#)
         let denied = dispatch_stubbed(mut st, .ApplyPolicy(req.clone()))
         assert denied[0] is .PolicyResult { error, .. } && error.contains("permission")
-        assert !st.force_sync_now
+        assert !st.force_sync_now && !st.refresh_visibility
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on(.Put, .Exact { path }, 200u16, "{\"event_id\":\"$$change\"}")
         let accepted = dispatch_stubbed(mut st, .ApplyPolicy(req.clone()))
@@ -83,5 +83,39 @@ test "queued writes to a newly upgraded room fail before HTTP and request optimi
         }
         let _ = dispatch_stubbed(mut st, .SendTyping { room_id: "!old:s", typing: true, timeout_ms: 1000u64 })
         assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "visibility PUT header timeout discards the old poll and fetches the committed audience without retrying PUT" {
+    provide { http.Client.Stub(.empty()), std.sys.Host } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        st.auth_media_probed = true
+        st.filter_attempted = true
+        st.sync_in_flight_gen = .Some(7u64)
+        st.store.next_batch = "before"
+        st.store.rooms.insert("!old:s", matrix.types.RoomSummary {
+            room_id: "!old:s", policy: matrix.types.RoomPolicy { history: "joined", history_id: "$$private" }
+        })
+        let req = atrium.PolicyRequest { room_id: "!old:s", history_id: "$$private", session_gen: 7u64, action: .Save(.WorldReadable) }
+        http.ClientStubCtrl.on_error(.Put, .Exact { path: "/_matrix/client/v3/rooms/%21old%3As/state/m.room.history_visibility" },
+            .Timeout { phase: .Header })
+        let events = dispatch_stubbed(mut st, .ApplyPolicy(req.clone()))
+        assert events.len() == 1u64 && events[0] is .VisibilityUncertain(pending) && pending == req
+        assert st.refresh_visibility && st.force_sync_now && !finish_sync(mut st, 7u64)
+        let queue = std.sync.Channel.unbounded<SyncReq>()
+        let tx = queue.sink()
+        defer { tx.release(); queue.release() }
+        maybe_launch_sync(mut st, tx)
+        let .Ok(refresh) = queue.try_recv() else { assert false; return }
+        assert refresh.full_state && refresh.since == "before"
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/sync?timeout=0&full_state=true&since=before" }, 200u16,
+            r#"{"next_batch":"after","rooms":{"join":{"!old:s":{"state":{"events":[{"type":"m.room.history_visibility","state_key":"","event_id":"$public","content":{"history_visibility":"world_readable"}}]}}}}}"#)
+        let done = exec_sync_req_http(refresh)
+        let .Ok { resp, .. } = done.outcome else { assert false; return }
+        assert resp.full_state
+        st.store.apply_sync(resp)
+        assert st.store.rooms.get("!old:s")?.policy.visibility() == .WorldReadable
+        assert http.ClientStubCtrl.request_count() == 2u64
     }
 }
