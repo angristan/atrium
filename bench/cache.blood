@@ -1,0 +1,113 @@
+namespace atrium_bench.cache
+
+// Compare per-save open/close with a retained writer on the same filesystem.
+// Each sample starts with the same room and event counts and a fresh file.
+priv const ME: str = "@bench:example.org"
+priv const ROOM: str = "!0:example.org"
+
+priv fn message(room: str, i: u64) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: "$$event_$i"
+        room_id: room.clone()
+        sender: ME.clone()
+        event_type: "m.room.message"
+        body: "Review project update $i."
+        origin_server_ts: i.to_i64()
+    }
+}
+
+priv fn fixture(rooms: u64, events: u64) -> matrix.store.MatrixStore {
+    let store = matrix.store.MatrixStore.new(ME)
+    let joined = Vec.with_capacity<matrix.types.JoinedRoomSync>(rooms)
+    for i in 0u64..rooms {
+        let rid = "!${i}:example.org"
+        let timeline = Vec.with_capacity<matrix.types.TimelineEvent>(events)
+        for j in 0u64..events { timeline.push(message(rid, i * events + j)) }
+        joined.push(matrix.types.JoinedRoomSync { room_id: move rid, timeline_events: move timeline })
+    }
+    store.apply_sync(matrix.types.SyncResponse { next_batch: "start", joined_rooms: move joined })
+    store
+}
+
+@derive(std.Json)
+priv struct Sample {
+    rooms: u64
+    events_per_room: u64
+    reuse: bool
+    create_ns: u64
+    receipt_ns: u64
+    append_ns: u64
+    close_ns: u64
+    reload_ns: u64
+}
+
+priv fn sample(rooms: u64, events: u64, reuse: bool) -> Sample
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { matrix.types.MatrixError, std.sys.IoError, std.os.Errno } {
+    // Use the workspace filesystem so the measurement includes disk sync.
+    let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "atrium-cache")?
+    defer tmp.close_quiet()
+    let path = std.path.join(tmp.path(), "store.sqlite")
+    let store = fixture(rooms, events)
+    let key = matrix.vault.Key.from_bytes(std.sys.Random.bytes(32u64)?)?
+    defer key.clear()
+
+    let writer = matrix.store.ProtectedWriter.new()
+    defer writer.close()
+    let start = std.sys.Clock.now()
+    writer.save(mut store, path, key)?
+    if !reuse { writer.reset() }
+    let create_ns = std.sys.Clock.now() - start
+
+    let last = "$$event_${events - 1u64}"
+    store.record_receipt(ROOM, last, ME, "m.read", "", 1234i64)
+    start = std.sys.Clock.now()
+    writer.save(mut store, path, key)?
+    if !reuse { writer.reset() }
+    let receipt_ns = std.sys.Clock.now() - start
+
+    let seq = rooms * events
+    store.apply_sync(matrix.types.SyncResponse {
+        next_batch: "end", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: ROOM.clone(), timeline_events: [message(ROOM, seq)]
+        }]
+    })
+    start = std.sys.Clock.now()
+    writer.save(mut store, path, key)?
+    if !reuse { writer.reset() }
+    let append_ns = std.sys.Clock.now() - start
+
+    start = std.sys.Clock.now()
+    writer.reset()
+    let close_ns = std.sys.Clock.now() - start
+    start = std.sys.Clock.now()
+    let loaded = matrix.store.load_protected_sqlite(path, ME, key)?
+    let reload_ns = std.sys.Clock.now() - start
+    if loaded.rooms.len() != rooms || loaded.next_batch != "end"
+        || loaded.find_event_index(ROOM, "$$event_$seq") != .Some(events)
+        || !(loaded.receipt_for(ROOM, ME, "") is .Some(entry) && entry.event_id == last) {
+        fail .Store { message: "Cache round-trip mismatch" }
+    }
+    Sample { rooms, events_per_room: events, reuse, create_ns, receipt_ns, append_ns, close_ns, reload_ns }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+        for (rooms, events) in [(1000u64, 1u64), (1u64, 10000u64)] {
+            // One warmup, then 20 independent samples.
+            for i in 0u64..21u64 {
+                // Alternate order so each mode runs first in ten samples.
+                let first = i % 2u64 == 1u64
+                for reuse in [first, !first] {
+                    let run: Option<Sample> = try sample(rooms, events, reuse)
+                    let .Some(result) = move run else {
+                        std.sys.Stdio.eprintln("Cache benchmark failed for $rooms rooms with $events events each")
+                        return 1
+                    }
+                    if i > 0u64 && (try std.sys.Stdio.write_out("${std.json.encode(result)}\n")).is_err() { return 1 }
+                }
+            }
+        }
+        0
+    }
+}

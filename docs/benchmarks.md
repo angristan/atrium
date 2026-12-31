@@ -74,3 +74,32 @@ Blood reports cumulative heap bytes allocated during one operation. These counte
 | Sort room members | 5,061,360 | 2,000,024 |
 | List active threads | 15,469,072 | 9,023,432 |
 | Aggregate timeline | 314,376 | 300,496 |
+
+## Protected SQLite writes
+
+For a sync loop, keep one [`ProtectedWriter`](../sdk/matrix/secure_store.blood) open on the task that owns the store. On a timeline with 10,000 events, saving a new message took a median of **2.418 ms** with the retained writer and **17.537 ms** when reopening the database for each change. The retained writer pays a separate cost when the task closes the connection.
+
+Run the [storage benchmark](../bench/cache.blood) from the workspace root on the filesystem you want to measure:
+
+```sh
+blood --frozen run --release atrium_bench.cache.main > cache.jsonl
+```
+
+Both modes use a fresh database for each sample, the same authenticated records and the same SQLite settings (`journal_mode=WAL`, `synchronous=FULL`, `fullfsync=ON`). Each sample creates a cache, records one read receipt, appends one event, closes the writer and reloads the cache. It checks the room count, sync token, receipt and event position. Timings include encryption and disk flushes, and exclude fixture creation and applying the updates in memory.
+
+| Cache | Operation | Reopen median (ms) | Retain median (ms) | Reopen p95 (ms) | Retain p95 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1,000 rooms × 1 event | Create | 40.833 | 34.772 | 47.638 | 37.718 |
+| | Receipt | 10.122 | 2.109 | 10.587 | 2.388 |
+| | Append | 10.234 | 2.128 | 12.159 | 2.343 |
+| | Close | Included | 6.421 | Included | 6.998 |
+| | Reload | 20.786 | 20.790 | 27.671 | 20.968 |
+| 1 room × 10,000 events | Create | 92.047 | 90.559 | 103.503 | 94.658 |
+| | Receipt | 17.648 | 2.021 | 19.952 | 2.253 |
+| | Append | 17.537 | 2.418 | 21.020 | 2.760 |
+| | Close | Included | 3.150 | Included | 3.564 |
+| | Reload | 27.604 | 27.996 | 30.389 | 32.310 |
+
+Each run emits 80 JSON lines with nanosecond timings. After one warmup per mode and cache size, the benchmark alternates which mode runs first for 20 pairs. The table reports the median of three run medians and the median of three run p95 values (the 19th of 20 sorted samples). The reopen columns include closing the connection in each write. The retained columns measure the final close separately.
+
+These runs used Btrfs on the [Linux machine and release settings above](#release-measurements). Filesystem, storage hardware and automatic checkpoint frequency affect these numbers. The short runs do not measure sustained write throughput or macOS flush latency.
