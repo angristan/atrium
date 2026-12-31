@@ -16,6 +16,8 @@ The [outbox](../app/journal.blood) saves text, replies, edits, stickers and atta
 
 Queued messages appear immediately. Atrium waits for a successful save and sync before sending. In a newly joined room, you can draft a message while Atrium fetches the encryption settings.
 
+Before replaying a delayed send or uploading a file, Atrium [checks room membership and encryption](../app/send_state.blood) with the homeserver. If the check fails, wait for a successful sync and review the room before retrying. Immediate text sends use the latest synced state. Matrix can still accept a room change between a check and a send.
+
 After a network failure, Atrium retries once when sync succeeds. A matching sync event confirms the message even if the send response was lost. For a failed send:
 
 - **Retry** reuses the [transaction ID](https://spec.matrix.org/v1.20/client-server-api/#transaction-identifiers). The message moves below newer arrivals until sync establishes its position.
