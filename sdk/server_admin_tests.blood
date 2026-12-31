@@ -126,7 +126,7 @@ test "server administration treats ambiguous writes as unconfirmed and never ret
             admin_routes()
             http.ClientStubCtrl.on(.Put, .Url { url: ADMIN_LOCK_URL }, status, r#"{"errcode":"private","error":"private"}"#)
             let .Err(err) = try admin_change_account(admin_fixture(), ADMIN_TARGET, .Lock) else { assert false; return }
-            if status == 403 { assert err == .Http(403) } else { assert err == .Unconfirmed }
+            if status == 403 { assert err is .Matrix(.Http { status: 403, errcode: "", .. }) } else { assert err == .Unconfirmed }
             assert !std.text.show(err).contains("private")
             assert http.ClientStubCtrl.request_count() == 3
         }
@@ -148,6 +148,7 @@ test "Matrix whois returns private typed records with optional connection metada
         let result = admin_whois(admin_fixture(), ADMIN_TARGET)?
         let printed = std.text.show(result)
         assert !printed.contains("192.0.2.1") && !printed.contains("private") && !printed.contains("DEVICE")
+        assert result.expose().user_id_reported && result.expose().devices_reported
         assert result.expose().user_id == ADMIN_TARGET && result.expose().devices.len() == 2
         let device = result.expose().devices.get("DEVICE")?
         assert device.sessions.len() == 2 && device.sessions[1].connections.is_empty()
@@ -162,7 +163,8 @@ test "Matrix whois returns private typed records with optional connection metada
 }
 
 test "Matrix whois rejects mismatched records malformed details and denials without disclosure" {
-    for raw in ["{}", ADMIN_RECORD.replace("@test", "@other"), ADMIN_RECORD.replace("1411996332123", "-1"),
+    for raw in [r#"{"user_id":null}"#, r#"{"user_id":false}"#, r#"{"user_id":""}"#, r#"{"devices":null}"#,
+        ADMIN_RECORD.replace("@test", "@other"), ADMIN_RECORD.replace("1411996332123", "-1"),
         ADMIN_RECORD.replace("DEVICE", "DEVICE\":{},\"DEVICE"), ADMIN_RECORD.replace("ip", "ip\":false,\"ip"),
         ADMIN_RECORD.replace("\"192.0.2.1\"", "true"), ADMIN_RECORD.replace("\"private\"", "null")] {
         provide { http.Client.Stub(.empty()) } {
@@ -175,7 +177,7 @@ test "Matrix whois rejects mismatched records malformed details and denials with
         provide { http.Client.Stub(.empty()) } {
             admin_routes()
             http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_WHOIS_URL }, status, ADMIN_RECORD)
-            assert (try admin_whois(admin_fixture(), ADMIN_TARGET)) is .Err(.Http(code)) && code == status
+            assert (try admin_whois(admin_fixture(), ADMIN_TARGET)) is .Err(.Matrix(.Http { status: actual, .. })) && actual == status
             assert http.ClientStubCtrl.request_count() == 2
         }
     }
@@ -185,12 +187,12 @@ test "server administration stops at failed preflight and refuses oversized ackn
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 200, ADMIN_ME)
         http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_CAP_URL }, 403, ADMIN_CAPS)
-        assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Lock)) is .Err(.Http(403))
+        assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Lock)) is .Err(.Matrix(.Http { status: 403, .. }))
         assert http.ClientStubCtrl.request_count() == 2
     }
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 302, ADMIN_ME)
-        assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Suspend)) is .Err(.Http(302))
+        assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Suspend)) is .Err(.Matrix(.Http { status: 302, .. }))
         assert http.ClientStubCtrl.request_count() == 1
     }
     provide { http.Client.Stub(.empty()) } {
@@ -200,5 +202,72 @@ test "server administration stops at failed preflight and refuses oversized ackn
         http.ClientStubCtrl.on(.Put, .Url { url: ADMIN_LOCK_URL }, 200, body)
         assert (try admin_change_account(admin_fixture(), ADMIN_TARGET, .Lock)) is .Err(.Unconfirmed)
         assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "admin errors distinguish missing accounts and endpoints and retain only known Matrix codes" {
+    for code in ["M_NOT_FOUND", "M_UNRECOGNIZED", "M_private"] {
+        provide { http.Client.Stub(.empty()) } {
+            admin_routes()
+            let body = "{\"errcode\":\"${code}\",\"error\":\"private\",\"soft_logout\":true}"
+            http.ClientStubCtrl.on(.Put, .Url { url: ADMIN_LOCK_URL }, 404, body)
+            let .Err(err) = try admin_change_account(admin_fixture(), ADMIN_TARGET, .Unlock) else { assert false; return }
+            let expected = if code == "M_private" { "" } else { code.clone() }
+            assert err == .Matrix(.Http { status: 404, errcode: expected, message: "" })
+            assert !std.text.show(err).contains("private")
+            assert http.ClientStubCtrl.request_count() == 3
+        }
+    }
+}
+
+test "admin identity failures preserve lock and token soft logout without subsequent requests" {
+    for code in ["M_UNKNOWN_TOKEN", "M_USER_LOCKED"] {
+        provide { http.Client.Stub(.empty()) } {
+            let body = "{\"errcode\":\"${code}\",\"soft_logout\":true,\"error\":\"private\"}"
+            http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 401, body)
+            let result = try admin_change_account(admin_fixture(), ADMIN_TARGET, .Suspend)
+            assert result is .Err(.Matrix(.Http { status: 401, errcode, soft_logout: true, message: "", .. })) && errcode == code
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+    for body in ["private", r#"{"errcode":"M_UNKNOWN_TOKEN","errcode":"M_USER_LOCKED","soft_logout":true}"#] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_ID_URL }, 401, body)
+            assert (try admin_whois(admin_fixture(), ADMIN_TARGET)) is .Err(.Matrix(.Http {
+                status: 401, errcode: "", message: "", soft_logout: false, ..
+            }))
+        }
+    }
+}
+
+test "admin rate limits use Matrix retry timing without automatic replay" {
+    for delay in [0u64, 1250u64] {
+        provide { http.Client.Stub(.empty()) } {
+            admin_routes()
+            let headers = http.ClientHeaders.new()
+            headers.set("Retry-After", "7")?
+            let body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"retry_after_ms\":${delay},\"error\":\"private\"}"
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: ADMIN_LOCK_URL }, 429, move headers, std.bytes.of_str(body)))
+            let expected = if delay == 0 { 7000u64 } else { delay }
+            assert (try admin_account_status(admin_fixture(), ADMIN_TARGET, .Lock)) is .Err(.Matrix(.Http {
+                status: 429, errcode: "M_LIMIT_EXCEEDED", retry_after_ms, message: "", ..
+            })) && retry_after_ms == expected
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "whois binds omitted identity to the requested account and distinguishes omitted devices" {
+    for body in ["{}", r#"{"devices":{}}"#, r#"{"devices":{"D":{}}}"#, r#"{"user_id":"@test/user:example.org"}"#] {
+        provide { http.Client.Stub(.empty()) } {
+            admin_routes()
+            http.ClientStubCtrl.on(.Get, .Url { url: ADMIN_WHOIS_URL }, 200, body)
+            let record = admin_whois(admin_fixture(), ADMIN_TARGET)?
+            let info = record.expose()
+            assert info.user_id == ADMIN_TARGET
+            assert info.user_id_reported == body.contains("user_id")
+            assert info.devices_reported == body.contains("devices")
+            assert info.devices.contains_str("D") == body.contains("\"D\"")
+        }
     }
 }

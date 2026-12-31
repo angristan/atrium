@@ -7,22 +7,44 @@ pub enum AccountRestriction { Lock, Suspension }
 @derive(Copy, Eq, Show)
 pub enum AccountChange { Lock, Unlock, Suspend, Unsuspend }
 
-/// Never include server-controlled strings, request URLs or account data.
-@derive(Copy, Eq, Show)
+/// No free-form server text, request URLs or account data.
+@derive(Eq, Show)
 pub enum ServerAdminError {
     InvalidSession
     InvalidTarget
     NotAllowed
-    Http(u16)
+    /// Sanitized MatrixError.Http. Unknown or ambiguous codes are empty.
+    Matrix(matrix.types.MatrixError)
     Transport
     InvalidResponse
     /// The PUT may have taken effect. Read the status before deciding again.
     Unconfirmed
 }
 
-priv fn admin_failure(status: u16, writing: bool) -> ServerAdminError {
-    if writing && (status < 400 || status >= 500 || status == 408) { return .Unconfirmed }
-    .Http(status)
+priv fn admin_failure(
+    req: http.ClientRequest, status: u16, headers: http.ClientHeaders, body: [u8],
+) -> ServerAdminError {
+    if req.method == .Put && (status < 400 || status >= 500 || status == 408) { return .Unconfirmed }
+    let code = ""
+    let soft = false
+    let retry = parse_retry_after_header_ms(headers)
+    // The shared decoder can fall back to the raw body as its message.
+    // Rebuild the error with only known codes and non-sensitive metadata.
+    if body.len <= req.max_response_bytes
+        && (try std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: 32, surrogates: .Reject })) is .Ok(doc)
+        && (unique_send_fields(std.json.Cursor.new(doc.raw())) ?? false)
+        && decode_matrix_http_error(status, headers, body) is .Http { errcode, soft_logout, retry_after_ms, .. } {
+        code = match errcode {
+            "M_NOT_FOUND" | "M_UNRECOGNIZED" | "M_USER_LOCKED" | "M_USER_SUSPENDED"
+            | "M_UNKNOWN_TOKEN" | "M_MISSING_TOKEN" | "M_UNAUTHORIZED" | "M_FORBIDDEN"
+            | "M_INVALID_PARAM" | "M_BAD_JSON" | "M_NOT_JSON" | "M_LIMIT_EXCEEDED"
+            | "M_RESOURCE_LIMIT_EXCEEDED" | "M_USER_LIMIT_EXCEEDED" | "M_UNKNOWN" => errcode.clone()
+            _ => ""
+        }
+        soft = status == 401 && (code == "M_USER_LOCKED" || code == "M_UNKNOWN_TOKEN") && soft_logout
+        retry = retry_after_ms
+    }
+    .Matrix(.Http { status, errcode: code, message: "", retry_after_ms: retry, soft_logout: soft })
 }
 
 priv fn admin_object(c: std.json.Cursor) -> bool fails { std.json.Bad } {
@@ -36,13 +58,13 @@ priv fn admin_request(req: http.ClientRequest) -> http.ClientResponse
     let writing = req.method == .Put
     let invalid: ServerAdminError = if writing { .Unconfirmed } else { .InvalidResponse }
     let resp = http.Client.execute(req) catch {
-        http.ClientError.Response { kind: .Status, status, .. } => fail admin_failure(status, writing)
+        http.ClientError.Response { kind: .Status, status, headers, body, .. } => fail admin_failure(req, status, headers, body)
         _ => {
             if writing { fail .Unconfirmed }
             fail .Transport
         }
     }
-    if resp.status != 200 { fail admin_failure(resp.status, writing) }
+    if resp.status != 200 { fail admin_failure(req, resp.status, resp.headers, resp.bytes()) }
     if resp.bytes().len > req.max_response_bytes { fail invalid }
     let doc = std.json.Doc.parse_bytes_with(resp.bytes(), std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch { _ => fail invalid }
     if !(admin_object(std.json.Cursor.new(doc.raw())) ?? false) { fail invalid }
@@ -150,7 +172,12 @@ pub struct WhoisDevice {
 }
 
 pub struct AdminWhois {
+    /// Always the validated request target, even if the response omits user_id.
     pub user_id: str
+    /// True only when the server explicitly returned the matching user_id.
+    pub user_id_reported: bool = false
+    /// False distinguishes an omitted devices field from an explicit empty map.
+    pub devices_reported: bool = false
     pub devices: Map<str, WhoisDevice> = Map.new()
 }
 
@@ -173,10 +200,13 @@ priv fn whois_session(c: std.json.Cursor) -> Option<WhoisSession> fails { std.js
 }
 
 priv fn decode_whois(root: std.json.Cursor, target: str) -> Option<AdminWhois> fails { std.json.Bad } {
-    // Bind private records to the requested identity even on a 200 response.
-    if root.field("user_id")?.as_str()? != target { return .None }
     let result = AdminWhois { user_id: target.clone() }
+    if root.get_field("user_id")? is .Some(id) {
+        if id.as_str()? != target { return .None }
+        result.user_id_reported = true
+    }
     if root.get_field("devices")? is .Some(devices) {
+        result.devices_reported = true
         let fields = devices
         loop {
             let .Some(field) = fields.next_field()? else { break }
