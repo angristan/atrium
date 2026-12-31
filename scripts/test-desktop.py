@@ -165,9 +165,11 @@ class Desktop:
         # Adding another sign-in method can move the entire centered form.
         pixels = self.region("320x340+320+200")
         rows = [sorted(pixels[i:i + 320])[160] for i in range(0, len(pixels), 320)]
+        # Fractional placement can put the lower hairline 37 or 38 rows
+        # below the upper one. Compare both to the flat field interior.
         tops = [i for i in range(1, len(rows) - 38)
-                if rows[i] > rows[i - 1] + 20 and rows[i] > rows[i + 1] + 20
-                and rows[i + 37] > rows[i + 36] + 20]
+                if rows[i] > rows[i - 1] + 20 and rows[i] > rows[i + 2] + 20
+                and max(rows[i + 37], rows[i + 38]) > rows[i + 35] + 20]
         if len(tops) == 3 and all(60 <= b - a <= 80 for a, b in zip(tops, tops[1:])):
             return [200 + top + 19 for top in tops]
 
