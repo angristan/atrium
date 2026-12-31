@@ -22,20 +22,66 @@ test "inbox worker retries flags, skips stale sessions and protects acknowledgem
     }
 }
 
-test "inbox worker removes ignored users against current account data and preserves failed removals" {
+test "ignore worker reconciles a newer server list even when the PUT fails and refetches on retry" {
     provide { http.Client.Stub(.empty()) } {
         let st = signed_in_worker()
+        st.has_initial_sync = true
+        st.sync_in_flight_gen = .Some(7u64)
         let _ = st.store.ignored_users.insert("@a:srv")
-        let _ = st.store.ignored_users.insert("@b:srv")
         let path = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/m.ignored_user_list"
+        let current = r#"{"ignored_users":{"@a:srv":{},"@new:srv":{"ext":1}},"extra":["x"]}"#
+        http.ClientStubCtrl.on_get(path, 200u16, current)
         http.ClientStubCtrl.on(.Put, .Exact { path: path.clone() }, 403u16, "{}")
-        let failed = dispatch_stubbed(mut st, .Unignore { uid: "@a:srv", session_gen: 7u64 })
-        assert failed[0] is .UnignoreResult { saved: false, .. } && st.store.is_user_ignored("@a:srv")
+        let cmd = atrium.WorkerCmd.ChangeIgnore { change: .Remove("@a:srv"), session_gen: 7u64 }
+        let failed = dispatch_stubbed(mut st, cmd.clone())
+        assert failed[0] is .IgnoreResult { saved: false, content, .. } && content == current
+        assert st.store.is_user_ignored("@a:srv") && st.store.is_user_ignored("@new:srv")
+        assert st.repeat_in_flight_sync && st.force_sync_now
         http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200u16, r#"{"ignored_users":{"@a:srv":{},"@new:srv":{"ext":1},"@b:srv":{}},"extra":["x"]}"#)
         http.ClientStubCtrl.on(.Put, .Exact { path }, 200u16, "{}")
-        let ok = dispatch_stubbed(mut st, .Unignore { uid: "@b:srv", session_gen: 7u64 })
-        assert ok[0] is .UnignoreResult { saved: true, .. } && !st.store.is_user_ignored("@b:srv")
+        let ok = dispatch_stubbed(mut st, move cmd)
+        let expected = r#"{"ignored_users":{"@new:srv":{"ext":1},"@b:srv":{}},"extra":["x"]}"#
+        assert ok[0] is .IgnoreResult { saved: true, content, .. } && content == expected
+        assert !st.store.is_user_ignored("@a:srv") && st.store.is_user_ignored("@b:srv")
+        assert st.store.account_data.get("m.ignored_user_list")? == expected
         let requests = http.ClientStubCtrl.requests()
-        assert requests[1].body is .Json { data } && data == r#"{"ignored_users":{"@a:srv":{}}}"#
+        assert requests.len() == 4u64 && requests[3].body is .Json { data } && data == expected
+    }
+}
+
+test "ignore worker checks account, session and room before adding a user and rejects malformed snapshots" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        let req = atrium.SafetyRequest {
+            action: .Ignore, room_id: "!a:srv", target: "@bob:srv", session_gen: 7u64, request_id: 1u64,
+        }
+        let cmd = atrium.WorkerCmd.ChangeIgnore { change: .Add(req.clone()), session_gen: 7u64 }
+        let gone = dispatch_stubbed(mut st, cmd.clone())
+        assert gone[0] is .IgnoreResult { saved: false, .. }
+        st.store.rooms.insert("!a:srv", matrix.types.RoomSummary { room_id: "!a:srv" })
+        let stale = dispatch_stubbed(mut st, .ChangeIgnore { change: .Add(req.clone()), session_gen: 6u64 })
+        assert stale.is_empty()
+        req.target = "@alice:srv"
+        let own = dispatch_stubbed(mut st, .ChangeIgnore { change: .Add(req), session_gen: 7u64 })
+        assert own[0] is .IgnoreResult { saved: false, .. }
+        st.store.me_user_id = "@other:srv"
+        let mismatch = dispatch_stubbed(mut st, cmd.clone())
+        assert mismatch[0] is .IgnoreResult { saved: false, .. } && http.ClientStubCtrl.request_count() == 0u64
+        st.store.me_user_id = "@alice:srv"
+        let path = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/m.ignored_user_list"
+        let _ = st.store.ignored_users.insert("@existing:srv")
+        http.ClientStubCtrl.on_get(path, 200u16, r#"{"ignored_users":null}"#)
+        let malformed = dispatch_stubbed(mut st, cmd.clone())
+        assert malformed[0] is .IgnoreResult { saved: false, content: "", .. }
+        assert st.store.is_user_ignored("@existing:srv") && http.ClientStubCtrl.request_count() == 1u64
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200u16, r#"{"ignored_users":{"@new:srv":{"x":2}}}"#)
+        http.ClientStubCtrl.on(.Put, .Exact { path }, 200u16, "{}")
+        let ok = dispatch_stubbed(mut st, move cmd)
+        assert ok[0] is .IgnoreResult { saved: true, ignore: true, .. }
+        assert st.store.is_user_ignored("@new:srv") && st.store.is_user_ignored("@bob:srv")
+        assert !st.store.is_user_ignored("@existing:srv")
     }
 }
