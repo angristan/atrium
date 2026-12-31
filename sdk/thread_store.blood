@@ -3,7 +3,7 @@ namespace matrix.store
 /// Keep authoritative timeline order, decrypted content and permanent
 /// redactions while refreshing mutable unsigned data on repeated pages.
 pub fn MatrixStore.merge_thread_page(
-    mut s: MatrixStore, room_id: str, events: [matrix.types.TimelineEvent],
+    mut s: MatrixStore, room_id: str, events: [matrix.types.TimelineEvent], older: bool = false,
 ) -> bool {
     for ev in events {
         if ev.event_id.is_empty() || ev.room_id != room_id { return false }
@@ -25,9 +25,98 @@ pub fn MatrixStore.merge_thread_page(
             changed = true
         }
     }
-    let merged = s.merge_room_page(room_id, events)
-    if changed { recompute_last_message(mut s, room_id) }
-    merged.changed() || changed
+    let roots: Vec<matrix.types.TimelineEvent> = []
+    let replies: Vec<matrix.types.TimelineEvent> = []
+    for ev in events {
+        if ev.relation.kind == .Thread { replies.push(ev.clone()) }
+        else { roots.push(ev.clone()) }
+    }
+    if s.merge_room_page(room_id, roots.view_of()).changed() { changed = true }
+    if !replies.is_empty() {
+        if insert_thread_replies(mut s, room_id, move replies, older) { changed = true }
+        if apply_page_redactions(mut s, room_id, redacted_event_ids(events, false)) > 0u64 {
+            changed = true
+        }
+    }
+    if changed {
+        recompute_last_message(mut s, room_id)
+        mark_room_dirty(mut s, room_id)
+    }
+    changed
+}
+
+/// /relations is newest first. Insert each run immediately before its
+/// nearest newer cached reply. A continuation starts before the first
+/// cached reply; a new bundled latest event follows all confirmed replies.
+/// Keep the room's /sync and /messages rows in their original order.
+priv fn insert_thread_replies(
+    mut s: MatrixStore, room_id: str, move events: Vec<matrix.types.TimelineEvent>, older: bool,
+) -> bool {
+    let boundaries: Map<str, u64> = Map.new()
+    let before: Map<u64, Vec<matrix.types.TimelineEvent>> = Map.new()
+    let seen: Set<str> = Set.new()
+    let replaced: Set<str> = Set.new()
+    let rows = s.timelines.take_or(room_id, [])
+    let page: Set<str> = Set.new()
+    for ev in events { let _ = page.insert(ev.event_id.clone()) }
+    for i in 0u64..rows.len() {
+        let ev = rows[i]
+        if ev.relation.kind != .Thread { continue }
+        let root = ev.relation.event_id
+        if (older || ev.is_local_echo) && !boundaries.contains_str(root) {
+            boundaries.insert(root.clone(), i)
+        }
+    }
+    for ev in rows {
+        if ev.bundled_latest_id.is_empty() || page.contains(ev.bundled_latest_id) || older { continue }
+        if s.find_event_index(room_id, ev.bundled_latest_id) is .Some(i) {
+            boundaries.insert(ev.event_id.clone(), i)
+        }
+    }
+    let capacity = rows.len() + events.len()
+    for item in move events {
+        if !seen.insert(item.event_id.clone()) { continue }
+        let root = item.relation.event_id.clone()
+        if s.find_event_index(room_id, item.event_id) is .Some(idx) {
+            if rows[idx].relation.kind != .Thread || rows[idx].relation.event_id != root { continue }
+            if rows[idx].position == .Ordered || rows[idx].position == .ThreadOrdered || rows[idx].is_local_echo {
+                boundaries.insert(root.clone(), idx)
+                continue
+            }
+            // Promote a /context hit or confirmed send, retaining decrypted data.
+            item = rows[idx].clone()
+            let _ = replaced.insert(item.event_id.clone())
+        }
+        item.position = .ThreadOrdered
+        check_bundled_edit(s, room_id, mut item)
+        if was_redacted(item) || redaction_known(s, room_id, item.event_id) {
+            clear_redacted_event_fields(mut item)
+        }
+        let at = boundaries.lookup_str(root) ?? rows.len()
+        before.push_entry(at, move item)
+    }
+    if before.is_empty() {
+        s.timelines.insert(room_id.clone(), move rows)
+        return false
+    }
+    let merged = Vec.with_capacity<matrix.types.TimelineEvent>(capacity)
+    let i = 0u64
+    for ev in move rows {
+        if before.remove(i) is .Some(group) {
+            group.reverse()
+            merged.append_move(move group)
+        }
+        if !replaced.contains(ev.event_id) { merged.push(move ev) }
+        i += 1u64
+    }
+    if before.remove(i) is .Some(group) {
+        group.reverse()
+        merged.append_move(move group)
+    }
+    s.timelines.insert(room_id.clone(), move merged)
+    rebuild_room_event_index(mut s, room_id)
+    let _ = s.dirty_timeline_replaced.insert(room_id.clone())
+    true
 }
 
 priv fn refresh_thread_event(mut cached: matrix.types.TimelineEvent, ev: matrix.types.TimelineEvent, removed: bool) -> bool {
@@ -146,15 +235,19 @@ priv fn thread_root_message(
     }
 }
 
-/// Only /sync and contiguous /messages rows have comparable server positions.
-/// An exact receipt also works for a detached result; a wall clock cannot
-/// establish whether another event preceded it.
+/// Thread positions are comparable only within one thread. A detached
+/// search hit is comparable only by exact event ID.
 priv fn compare_receipt_targets(s: MatrixStore, room_id: str, a: str, b: str) -> Option<Ordering> {
     if a == b { return .Some(.Equal) }
     let .Some(ai) = s.find_event_index(room_id, a) else { return .None }
     let .Some(bi) = s.find_event_index(room_id, b) else { return .None }
     let .Some(rows) = s.timelines.get_view_str(room_id) else { return .None }
-    if rows[ai].position != .Ordered || rows[bi].position != .Ordered { return .None }
+    if rows[ai].position != .Ordered || rows[bi].position != .Ordered {
+        if (rows[ai].position != .Ordered && rows[ai].position != .ThreadOrdered)
+            || (rows[bi].position != .Ordered && rows[bi].position != .ThreadOrdered)
+            || rows[ai].relation.kind != .Thread || rows[bi].relation.kind != .Thread
+            || rows[ai].relation.event_id != rows[bi].relation.event_id { return .None }
+    }
     if ai > bi { .Some(.Greater) } else { .Some(.Less) }
 }
 

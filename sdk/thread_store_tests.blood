@@ -37,6 +37,31 @@ test "thread discovery refreshes cached edits, counts and participation without 
     assert store.all_active_threads(0u64).is_empty()
 }
 
+test "a detached thread reply cannot revive a previously removed message or edit" {
+    let s = MatrixStore.new("@me:s")
+    let removed = make_msg_ev("gone", "room", "@other:s", 3i64, "removed")
+    removed.relation = matrix.types.EventRelation { kind: .Thread, event_id: "root" }
+    let edited = removed.clone()
+    edited.event_id = "kept"
+    edited.body = "original"
+    edited.bundled_edit_id = "removed-edit"
+    edited.bundled_edit_body = "secret"
+    edited.bundled_mentions = matrix.types.Mentions { room: true }
+    for target in ["gone", "removed-edit"] {
+        let redaction = matrix.types.TimelineEvent {
+            event_id: "redact-$target", room_id: "room", sender: "@mod:s",
+            event_type: "m.room.redaction", redacts: target.clone(),
+        }
+        assert s.merge_room_page("room", [move redaction]).changed()
+    }
+    assert s.merge_thread_page("room", [move edited, move removed])
+    let events = s.timelines.get("room")?
+    let gone = events[s.find_event_index("room", "gone") ?? std.u64.MAX]
+    let kept = events[s.find_event_index("room", "kept") ?? std.u64.MAX]
+    assert gone.msgtype == .Redacted && gone.body.is_empty()
+    assert kept.body == "original" && kept.bundled_edit_body.is_empty() && !kept.bundled_mentions.room
+}
+
 test "thread discovery counts pending replies once across confirmation and backfill" {
     let s = MatrixStore.new("@me:s")
     s.rooms.insert("r", matrix.types.RoomSummary { room_id: "r" })
@@ -305,6 +330,52 @@ test "thread review: ambiguous legacy receipts stay main-only across incremental
             if secure { save_protected_sqlite(mut loaded, path, key)? } else { save_incremental_to_sqlite(mut loaded, path)? }
             let fresh = if secure { load_protected_sqlite(path, "@me:s", key)? } else { load_from_sqlite(path, "@me:s")? }
             assert !fresh.all_active_threads(0u64)[0].unread && fresh.receipt_for("room", "@me:s", "main").is_some()
+        }
+    }
+}
+
+test "thread review: relation order and bundled frontier survive skew and cache reload" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("thread-order-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        for secure in [false, true] {
+            let path = std.path.join(dir.path(), "ordered-${secure}.sqlite")
+            let s = MatrixStore.new("@me:s")
+            s.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync { room_id: "room" }] })
+            let root = make_msg_ev("root", "room", "@me:s", 5i64, "root")
+            root.bundled_latest_id = "last"
+            root.bundled_thread_count = 8u64
+            let last = make_msg_ev("last", "room", "@b:s", 10i64, "new")
+            let mine = make_msg_ev("mine", "room", "@me:s", 9000i64, "old")
+            let first = make_msg_ev("first", "room", "@b:s", 9999i64, "oldest")
+            last.relation = matrix.types.EventRelation { kind: .Thread, event_id: "root" }
+            mine.relation = last.relation.clone()
+            first.relation = last.relation.clone()
+            if secure { assert s.merge_thread_page("room", [root.clone(), last.clone()]) }
+            assert s.merge_thread_page("room", [last.clone(), mine.clone()])
+            if !secure { assert s.merge_thread_page("room", [root.clone(), last.clone()]) }
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_to_sqlite(s, path)? }
+            assert s.merge_thread_page("room", [first.clone()], true)
+            s.record_receipt("room", "mine", "@me:s", "m.read", "root", 9000i64)
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_incremental_to_sqlite(mut s, path)? }
+            let loaded = if secure { load_protected_sqlite(path, "@me:s", key)? } else { load_from_sqlite(path, "@me:s")? }
+            let th = loaded.all_active_threads(0u64)[0]
+            assert th.unread && th.latest_body == "new" && th.latest_other_event_id == "last" && th.reply_count == 8u64
+            let drawer = loaded.thread_timeline("room", "root")
+            assert drawer.len() == 4u64 && drawer[1].event.event_id == "first"
+            assert drawer[2].event.event_id == "mine" && drawer[3].event.event_id == "last"
+            loaded.record_receipt("room", "last", "@me:s", "m.read", "root", 10i64)
+            assert !loaded.all_active_threads(0u64)[0].unread
+            let newer = last.clone()
+            newer.event_id = "after-bundle"
+            newer.origin_server_ts = 2i64
+            loaded.apply_sync(matrix.types.SyncResponse { next_batch: "c", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "room", timeline_events: [newer],
+            }] })
+            assert !loaded.merge_thread_page("room", [root, last])
+            let after = loaded.all_active_threads(0u64)[0]
+            assert after.unread && after.latest_other_event_id == "after-bundle" && after.reply_count == 9u64
         }
     }
 }
