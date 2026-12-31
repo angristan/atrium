@@ -127,3 +127,112 @@ test "late keys: an older delta cannot deliver the same replacement twice across
     assert first.notifications.len() == 1u64 && first.notifications[0].event_id == "$$newer"
     assert late_unlock(mut s, older).notifications.is_empty()
 }
+
+priv fn notice_page(mut s: AppState, path: str, move events: Vec<matrix.types.TimelineEvent>, now: u64) -> WorkerEventEffects {
+    let rid = "!a:srv"
+    let page: WorkerEvent = match path {
+        "roots" => {
+            let _ = handle_msg(mut s, .OpenAllThreads, ui.Cmds.new<Msg>())
+            .ThreadRootsLoaded {
+                room_id: rid, session_gen: 7u64, request_id: s.discovery.request, batch: ThreadRoots { events },
+            }
+        }
+        "replies" => {
+            s.thread_pages.insert(thread_draft_key(rid, "$$source"), .Loading { token: "", request_id: 3u64 })
+            .ThreadRepliesLoaded { room_id: rid, session_gen: 7u64, root_event_id: "$$source", request_id: 3u64, events }
+        }
+        "history" => {
+            let rooms = s.store.rooms.values_view_mut()
+            rooms[0].prev_batch = "older"
+            .HistoryPage { room_id: rid, session_gen: 7u64, page: matrix.types.MessagesPage {
+                start: "older", end: "", chunk: events,
+            } }
+        }
+        "date" => {
+            s.modal = .JumpToDate
+            s.jump_date_busy = true
+            .JumpToTimestampOk { room_id: rid, event_id: "$$source", events, session_gen: 7u64, request_id: s.jump_date_request_id }
+        }
+        _ => {
+            s.pending_context_event = "$$source"
+            .EventContextLoaded { room_id: rid, event_id: "$$source", events, session_gen: 7u64, request_id: s.context_request_id }
+        }
+    }
+    let retries: Map<str, u8> = Map.new()
+    apply_worker_event(mut s, move page, now, mut retries)
+}
+
+test "notice recovery: only a live delta can alert when a page supplies its missing original" {
+    let me = matrix.types.Mentions { user_ids: ["@me:srv"] }
+    for path in ["roots", "replies", "context", "date", "history"] {
+        let s = live_room()
+        s.window_focused = false
+        let delta = push_edit("$$added", 11i64, "new mention", me, matrix.types.Mentions {})
+        let latest = push_edit("$$latest", 22i64, "final", me, me)
+        assert late_sync(mut s, [delta.clone(), latest.clone()]).notifications.is_empty()
+        assert s.pending_notifications.len() == 1u64
+        let history = late_source(true)
+        history.event_id = "$$historical"
+        let result = notice_page(mut s, path, [history, late_source()], 10u64)
+        assert result.notifications.len() == 1u64 && s.pending_notifications.is_empty()
+        let note = result.notifications[0]
+        assert note.highlight && note.sound == "default" && note.event_id == "$$latest" && note.body == "final"
+        assert notice_page(mut s, path, [late_source()], 11u64).notifications.is_empty()
+        assert late_sync(mut s, [late_source(), delta, latest]).notifications.is_empty()
+    }
+}
+
+test "notice recovery: a locked page target waits for keys and expired or invalid edits stay silent" {
+    let me = matrix.types.Mentions { user_ids: ["@me:srv"] }
+    for mode in ["locked", "expired", "removed", "forged", "visible", "read"] {
+        let s = live_room()
+        s.window_focused = false
+        s.desktop_highlights_only = true
+        let delta = push_edit("$$added", 11i64, "new mention", me, matrix.types.Mentions {})
+        assert late_sync(mut s, [delta]).notifications.is_empty()
+        let source = late_source()
+        if mode == "forged" { source.sender = "@other:srv" }
+        if mode == "visible" { s.window_focused = true }
+        if mode == "read" { clear_room_unread(mut s, "!a:srv") }
+        let rows: Vec<matrix.types.TimelineEvent> = [if mode == "locked" { late_locked(source) } else { source.clone() }]
+        if mode == "removed" { rows.push(push_edit("$$removed", 22i64, "removed", matrix.types.Mentions {}, me)) }
+        let now = if mode == "expired" { KEY_WAIT_NS + 1u64 } else { 10u64 }
+        assert notice_page(mut s, "context", move rows, now).notifications.is_empty()
+        if mode == "locked" {
+            assert s.pending_notifications.len() == 1u64
+            assert late_unlock(mut s, source, 20u64).notifications.len() == 1u64
+        }
+        assert s.pending_notifications.is_empty()
+    }
+}
+
+test "notice recovery: bundled edits only retain authorized live mentions and alert once" {
+    let me = matrix.types.Mentions { user_ids: ["@me:srv"] }
+    for only in [false, true] {
+        for mode in ["removed", "retained", "unauthorized-room", "added"] {
+            let s = live_room()
+            s.window_focused = false
+            s.desktop_highlights_only = only
+            let source = late_source(mode != "added")
+            source.bundled_edit_id = "$$edit"
+            source.bundled_edit_body = "revised"
+            source.bundled_mentions = match mode {
+                "removed" => matrix.types.Mentions {}
+                "unauthorized-room" => matrix.types.Mentions { room: true }
+                _ => me.clone()
+            }
+            let result = late_sync(mut s, [source.clone()])
+            if mode == "retained" || (mode == "added" && !only) {
+                assert result.notifications.len() == 1u64
+                let note = result.notifications[0]
+                assert note.body == "revised" && note.event_id == "$$edit"
+                assert note.highlight == (mode == "retained")
+                assert note.sound == (if mode == "retained" { "default" } else { "" })
+            } else { assert result.notifications.is_empty() }
+            assert late_sync(mut s, [source]).notifications.is_empty()
+            if mode == "retained" {
+                assert late_sync(mut s, [push_edit("$$edit", 9i64, "revised", me, matrix.types.Mentions {})]).notifications.is_empty()
+            }
+        }
+    }
+}

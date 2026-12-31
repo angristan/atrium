@@ -229,6 +229,42 @@ pub fn MatrixStore.push_decision(s: MatrixStore, ev: matrix.types.TimelineEvent)
     PushDecision {}
 }
 
+/// Keep the triggering event's rule context and only our mention targets
+/// retained by the displayed edit. A historical edit cannot add a new ping.
+/// If a direct mention became room-only, do not play the direct mention sound.
+pub fn MatrixStore.replacement_push_decision(
+    s: MatrixStore, ev: matrix.types.TimelineEvent, final_mentions: matrix.types.Mentions,
+) -> PushDecision {
+    let outer = matrix.types.content_mentions(ev.raw_content)
+    if !s.mentions_me(ev, outer) { return s.push_decision(ev) }
+    let retained = outer.clone()
+    retained.room = outer.room && final_mentions.room
+    if !final_mentions.user_ids.contains(s.me_user_id) {
+        retained.user_ids.retain { id => id != s.me_user_id }
+    }
+    if !s.mentions_me(ev, retained) { return PushDecision {} }
+    if retained == outer { return s.push_decision(ev) }
+    let content: Option<str> = try filter_push_mentions(ev.raw_content, retained)
+    let .Some(raw) = move content else { return PushDecision {} }
+    let filtered = ev.clone()
+    filtered.raw_content = move raw
+    s.push_decision(filtered)
+}
+
+priv fn filter_push_mentions(raw: str, retained: matrix.types.Mentions) -> str fails { std.json.Bad, std.Malformed } {
+    let obj = std.json.Cursor.new(std.bytes.of_str(raw))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    while obj.next_field()? is .Some(field) {
+        if !field.key_eq("m.mentions") {
+            w.field_raw(field.key_str()?, std.text.from_utf8_slice(field.value.raw()?)?)?
+        }
+    }
+    retained.write_field(mut w)
+    w.end_object()
+    w.finish()
+}
+
 /// v1.20 predefined rules until the homeserver supplies an authoritative ruleset.
 priv fn default_push(s: MatrixStore, ev: matrix.types.TimelineEvent) -> PushDecision {
     if ev.msgtype == .Notice || json_str_field(ev.raw_content, "msgtype", "") == "m.notice" {
@@ -286,21 +322,34 @@ pub struct PushPreviews {
     pub edits: Map<str, PushEdit> = Map.new()
 }
 
-/// Ordinary batches only need a pass over incoming redactions. Resolve edit
+/// Ordinary batches use indexed lookups for stored bundles. Resolve edit
 /// winners once per room against the same aggregation used by the timeline.
 pub fn MatrixStore.push_previews(s: MatrixStore, rid: str, batch: [matrix.types.TimelineEvent]) -> PushPreviews {
     let targets: Set<str> = Set.new()
     let known = s.edit_targets.get_view_str(rid)
+    let out = PushPreviews { suppressed: redacted_event_ids(batch, false) }
+    let .Some(events) = s.timelines.get_view_str(rid) else { return move out }
     for ev in batch {
         if ev.relation.kind == .Replace {
             let _ = targets.insert(ev.relation.event_id.clone())
-        } else if known is .Some(ids) && ids.contains_str(ev.event_id) {
+            continue
+        }
+        if known is .Some(ids) && ids.contains_str(ev.event_id) {
             let _ = targets.insert(ev.event_id.clone())
         }
+        // Use the stored bundle: sync may already have cleared a redacted
+        // replacement. A valid standalone winner below takes precedence.
+        let .Some(i) = s.find_event_index(rid, ev.event_id) else { continue }
+        let row = events[i]
+        if (row.bundled_edit_body.is_empty() && row.bundled_edit_formatted.is_empty())
+            || redaction_known(s, rid, row.bundled_edit_id) { continue }
+        out.edits.insert(row.event_id.clone(), PushEdit {
+            event_id: if row.bundled_edit_id.is_empty() { row.event_id.clone() } else { row.bundled_edit_id.clone() },
+            body: if row.bundled_edit_body.is_empty() { row.body.clone() } else { row.bundled_edit_body.clone() },
+            mentions: row.bundled_mentions.clone(),
+        })
     }
-    let out = PushPreviews { suppressed: redacted_event_ids(batch, false) }
     if targets.is_empty() { return move out }
-    let .Some(events) = s.timelines.get_view_str(rid) else { return move out }
     let agg = build_aggregation_state(s, rid, events.view_of())
     for target in targets.items_view() {
         if agg.redacted_ids.contains_str(target) {
