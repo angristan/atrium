@@ -346,12 +346,16 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
             }
         }
 
+        // Edits, redactions and confirmed sends can change the preview
+        // without advancing its timestamp. Rescan at most once per batch.
+        let refresh_preview = false
         for ev in jr.timeline_events {
             if ev.state_key.is_some() {
                 apply_state_event(mut s, jr.room_id, ev)
             }
-            merge_timeline_event(mut s, jr.room_id, ev)
+            if merge_timeline_event(mut s, jr.room_id, ev) { refresh_preview = true }
         }
+        if refresh_preview { recompute_last_message(mut s, jr.room_id) }
 
         for ad in jr.account_data {
             apply_room_account_data(mut s, jr.room_id, ad.event_type, ad.content_json)
@@ -688,9 +692,16 @@ pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: 
         let id = existing[i].event_id
         if !id.is_empty() { seen.insert(id.clone()) }
     }
+    let redacted = redacted_event_ids(page.chunk.view_of(), false)
     let incoming = Vec.with_capacity<matrix.types.TimelineEvent>(page.chunk.len())
     for ev in move page.chunk {
         if !ev.event_id.is_empty() && !seen.insert(ev.event_id.clone()) { continue }
+        // An older page can replace a detached copy. Keep a redaction
+        // learned from a more recent response for the same event.
+        if was_redacted(ev) || (s.find_event_index(room_id, ev.event_id) is .Some(idx)
+            && idx < existing.len() && was_redacted(existing[idx])) {
+            clear_redacted_event_fields(mut ev)
+        }
         ev.room_id = room_id.clone()
         ev.position = .Ordered
         incoming.push(move ev)
@@ -721,14 +732,62 @@ pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: 
         vals[rslot].prev_batch = page.end.clone()
     }
 
-    if s.rooms.get_view_str(room_id) is .Some(r) {
-        if r.last_message_ts == 0i64 {
-            recompute_last_message(mut s, room_id)
-        }
+    // A redacted row may already have replaced the detached preview.
+    // In that case there is no second copy for apply_page_redactions to clear.
+    let _ = apply_page_redactions(mut s, room_id, redacted)
+    if !redacted.is_empty() || has_provisional || boundary > 0u64
+        || (s.rooms.get_view_str(room_id) is .Some(r) && r.last_message_ts == 0i64) {
+        recompute_last_message(mut s, room_id)
     }
 
     mark_room_dirty(mut s, room_id)
     let _ = s.dirty_timeline_replaced.insert(room_id.clone())
+}
+
+/// Replace the contents of encrypted placeholders without moving timeline
+/// rows. Return only accepted updates so callers can forward them to another
+/// store that may not have seen the same redactions or history pages.
+pub fn MatrixStore.apply_decrypted_events(
+    mut s: MatrixStore,
+    room_id: str,
+    move events: Vec<matrix.types.TimelineEvent>,
+) -> Vec<matrix.types.TimelineEvent> {
+    if events.is_empty() || !s.rooms.contains_str(room_id) { return [] }
+    let .Some(slot) = s.timelines.index_of_str_opt(room_id) else { return [] }
+    // A redaction can arrive before its target, e.g. in a backfilled page.
+    let redacted = redacted_event_ids(s.timelines.values_view()[slot].view_of(), false)
+    events.retain { ev =>
+        if ev.room_id != room_id || !ev.is_encrypted || !ev.decrypted_ok || ev.is_local_echo
+            || ev.event_type == "m.room.encrypted" || ev.msgtype == .Redacted || redacted.contains_str(ev.event_id) {
+            false
+        } else if s.find_event_index(room_id, ev.event_id) is .Some(idx) {
+            let rows = s.timelines.values_view_mut()
+            idx < rows[slot].len() && apply_decrypted_content(mut rows[slot][idx], ev)
+        } else { false }
+    }
+    if !events.is_empty() {
+        for ev in events { mark_event_dirty(mut s, room_id, ev.event_id) }
+        recompute_last_message(mut s, room_id)
+        mark_room_dirty(mut s, room_id)
+    }
+    move events
+}
+
+priv fn apply_decrypted_content(mut row: matrix.types.TimelineEvent, ev: matrix.types.TimelineEvent) -> bool {
+    if row.event_id != ev.event_id || row.sender != ev.sender || row.room_id != ev.room_id
+        || row.event_type != "m.room.encrypted" || !row.is_encrypted || row.decrypted_ok
+        || row.is_local_echo || row.msgtype == .Redacted { return false }
+    row.event_type = ev.event_type.clone()
+    row.msgtype = ev.msgtype.clone()
+    row.body = ev.body.clone()
+    row.formatted_body = ev.formatted_body.clone()
+    row.media_url = ev.media_url.clone()
+    row.media_info = ev.media_info.clone()
+    row.encrypted_file = ev.encrypted_file.clone()
+    row.relation = ev.relation.clone()
+    row.raw_content = ev.raw_content.clone()
+    row.decrypted_ok = true
+    true
 }
 
 /// Merge backfilled events (e.g. from `GET /rooms/{id}/relations/{root}/m.thread`) into
@@ -739,7 +798,28 @@ pub fn MatrixStore.merge_room_events(
     room_id: str,
     events: [matrix.types.TimelineEvent],
 ) -> u64 {
-    if events.is_empty() { return 0u64 }
+    s.merge_room_page(room_id, events).inserted
+}
+
+/// New timeline rows and previously cached rows cleared by a history page.
+@derive(Copy, Eq, Show)
+pub struct TimelineMerge {
+    pub inserted: u64 = 0u64
+    pub redacted: u64 = 0u64
+}
+
+pub fn TimelineMerge.changed(m: TimelineMerge) -> bool {
+    m.inserted > 0u64 || m.redacted > 0u64
+}
+
+/// Also report redactions applied to cached rows. A duplicate carrying
+/// `unsigned.redacted_because` can change the cache without inserting any rows.
+pub fn MatrixStore.merge_room_page(
+    mut s: MatrixStore,
+    room_id: str,
+    events: [matrix.types.TimelineEvent],
+) -> TimelineMerge {
+    if events.is_empty() { return TimelineMerge {} }
     let existing_ids: Set<str> = Set.new()
     if s.event_indices.get_view_str(room_id) is .Some(imap) {
         let keys = imap.keys_view()
@@ -762,11 +842,22 @@ pub fn MatrixStore.merge_room_events(
         let cloned = ev.clone()
         cloned.room_id = room_id.clone()
         cloned.position = .Detached
+        if was_redacted(cloned) {
+            clear_redacted_event_fields(mut cloned)
+        }
         to_add.push(move cloned)
     }
-    if to_add.is_empty() { return 0u64 }
     let added = to_add.len()
+    if added > 0u64 {
+        insert_detached_events(mut s, room_id, move to_add)
+    }
+    let removed = apply_page_redactions(mut s, room_id, redacted_event_ids(events, false))
+    if removed > 0u64 { recompute_last_message(mut s, room_id) }
+    if removed > 0u64 || added > 0u64 { mark_room_dirty(mut s, room_id) }
+    TimelineMerge { inserted: added, redacted: removed }
+}
 
+priv fn insert_detached_events(mut s: MatrixStore, room_id: str, move to_add: Vec<matrix.types.TimelineEvent>) {
     let existing = s.timelines.take_or(room_id, [])
     // A limited sync keeps pending sends ahead of the replacement page.
     // They can be discarded or confirmed while history is in flight.
@@ -794,9 +885,7 @@ pub fn MatrixStore.merge_room_events(
     }
     s.timelines.insert(room_id.clone(), move merged)
     rebuild_room_event_index(mut s, room_id)
-    mark_room_dirty(mut s, room_id)
     let _ = s.dirty_timeline_replaced.insert(room_id.clone())
-    added
 }
 
 /// Optimistically record a local read receipt (`m.read` or `m.read.private`, threaded or main).
@@ -2743,7 +2832,16 @@ priv fn apply_room_tags(mut s: MatrixStore, room_id: str, content_json: str) {
     }
 }
 
+/// The codec also labels a redaction itself `.Redacted`. It can still
+/// carry a reason until a second redaction removes its content.
+priv fn was_redacted(ev: matrix.types.TimelineEvent) -> bool {
+    ev.msgtype == .Redacted && (ev.event_type != "m.room.redaction" || ev.raw_content.is_empty())
+}
+
 priv fn clear_redacted_event_fields(mut ev: matrix.types.TimelineEvent) {
+    if ev.event_type == "m.room.redaction" && ev.redacts.is_empty() {
+        ev.redacts = json_str_field(ev.raw_content, "redacts", "")
+    }
     ev.msgtype = .Redacted
     ev.body = ""
     ev.formatted_body = ""
@@ -2753,6 +2851,26 @@ priv fn clear_redacted_event_fields(mut ev: matrix.types.TimelineEvent) {
     ev.raw_content = ""
     ev.bundled_edit_body = ""
     ev.bundled_edit_formatted = ""
+}
+
+priv fn redact_cached_event(mut s: MatrixStore, room_id: str, target: str) -> bool {
+    let .Some(idx) = s.find_event_index(room_id, target) else { return false }
+    let .Some(slot) = s.timelines.index_of_str_opt(room_id) else { return false }
+    let rows = s.timelines.values_view_mut()
+    if idx >= rows[slot].len() || rows[slot][idx].is_local_echo || was_redacted(rows[slot][idx]) { return false }
+    clear_redacted_event_fields(mut rows[slot][idx])
+    mark_event_dirty(mut s, room_id, target)
+    true
+}
+
+/// A history response can be the first place we learn that a cached event
+/// was removed. Clear its contents even if deduplication dropped the new copy.
+priv fn apply_page_redactions(mut s: MatrixStore, room_id: str, targets: Set<str>) -> u64 {
+    let changed = 0u64
+    for target in targets.items_view() {
+        if redact_cached_event(mut s, room_id, target) { changed += 1u64 }
+    }
+    changed
 }
 
 priv fn has_provisional_position(ev: matrix.types.TimelineEvent) -> bool {
@@ -2785,7 +2903,8 @@ priv fn sync_position(mut rows: Vec<matrix.types.TimelineEvent>, idx: u64) -> u6
     target
 }
 
-priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.TimelineEvent) {
+/// Return true when the room preview needs to be recomputed in server order.
+priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.TimelineEvent) -> bool {
     let item = ev.clone()
     item.room_id = room_id.clone()
     item.is_local_echo = false
@@ -2803,7 +2922,9 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
         ""
     }
 
-    if item.msgtype == .Redacted && !is_redaction {
+    let cached = s.find_event_index(room_id, item.event_id)
+    if was_redacted(item) || (cached is .Some(idx) && s.timelines.get_view_str(room_id) is .Some(rows)
+        && idx < rows.len() && was_redacted(rows[idx])) {
         clear_redacted_event_fields(mut item)
     }
 
@@ -2818,7 +2939,9 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
 
     let replace_idx: Option<u64> = .None
     let replaced_local_echo_eid = ""
-    let refresh_preview = false
+    // A redacted edit has lost its m.replace relation but its text may
+    // still be the current preview of the original message.
+    let refresh_preview = cached.is_some() && item.msgtype == .Redacted
 
     if !txn_id.is_empty() {
         if s.txn_indices.get_view_str(room_id) is .Some(tmap) {
@@ -2834,11 +2957,11 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
     }
 
     if replace_idx.is_none() && !ev_id.is_empty() {
-        replace_idx = s.find_event_index(room_id, ev_id)
+        replace_idx = cached
     } else if replace_idx is .Some(echo_i) && !ev_id.is_empty() {
         // If another slot already has `ev_id` (e.g. from /messages before /sync echoed txn_id),
         // remove the redundant local echo and update the canonical slot so no duplicate remains.
-        if s.find_event_index(room_id, ev_id) is .Some(existing_i) && existing_i != echo_i {
+        if cached is .Some(existing_i) && existing_i != echo_i {
             if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
                 let vals = s.timelines.values_view_mut()
                 if echo_i < vals[slot].len() {
@@ -2864,12 +2987,8 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
             final_idx = idx
             // Only a provisional position may move. Ordinary duplicate events
             // retain their server order even when their timestamps disagree.
+            if is_last_msg || is_last_message_candidate(vals[slot][idx]) { refresh_preview = true }
             if has_provisional_position(vals[slot][idx]) {
-                // A fast local clock can otherwise pin the preview to a timestamp
-                // that the server has yet to reach, even after the echo is gone.
-                if vals[slot][idx].origin_server_ts > ts && is_last_message_candidate(vals[slot][idx]) {
-                    refresh_preview = true
-                }
                 final_idx = sync_position(mut vals[slot], idx)
                 shifted = final_idx != idx
             }
@@ -2901,23 +3020,15 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
     mark_event_dirty(mut s, room_id, ev_id)
 
     if is_redaction {
-        if !redact_target.is_empty() {
-            if s.find_event_index(room_id, redact_target) is .Some(tidx) {
-                if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
-                    let vals = s.timelines.values_view_mut()
-                    if tidx < vals[slot].len() {
-                        clear_redacted_event_fields(mut vals[slot][tidx])
-                        mark_event_dirty(mut s, room_id, redact_target)
-                    }
-                }
-            }
-        }
-        recompute_last_message(mut s, room_id)
-    } else if refresh_preview || (is_replace && s.find_event_index(room_id, replace_target).is_some()) {
-        recompute_last_message(mut s, room_id)
-    } else if is_last_msg {
+        let _ = redact_cached_event(mut s, room_id, redact_target)
+        return true
+    }
+    if refresh_preview || (is_replace && s.find_event_index(room_id, replace_target).is_some()) { return true }
+    if is_last_msg {
+        if s.rooms.get_view_str(room_id) is .Some(room) && room.last_message_ts > ts { return true }
         update_last_message(mut s, room_id, sender, body, ts)
     }
+    false
 }
 
 priv fn is_last_message_candidate(ev: matrix.types.TimelineEvent) -> bool {
@@ -2950,12 +3061,59 @@ priv fn update_last_message(mut s: MatrixStore, room_id: str, sender: str, body:
     let display_sender = resolve_member_name(s, room_id, sender)
     if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
         let vals = s.rooms.values_view_mut()
-        if ts >= vals[slot].last_message_ts {
-            vals[slot].last_message_ts = ts
-            vals[slot].last_message_sender = display_sender
-            vals[slot].last_message_body = body.clone()
+        vals[slot].last_message_ts = ts
+        vals[slot].last_message_sender = display_sender
+        vals[slot].last_message_body = body.clone()
+    }
+}
+
+/// Optimistic redactions hide the preview immediately. Until confirmed, a
+/// failed redaction must still be able to reveal the newly readable message.
+priv fn redacted_event_ids(events: [matrix.types.TimelineEvent], include_pending: bool) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    for ev in events {
+        if ev.send_failed || (!include_pending && ev.is_local_echo) { continue }
+        if ev.event_type == "m.room.redaction" {
+            let target = if !ev.redacts.is_empty() {
+                ev.redacts.clone()
+            } else {
+                json_str_field(ev.raw_content, "redacts", "")
+            }
+            if !target.is_empty() { ids.insert(move target) }
+        } else if ev.msgtype == .Redacted && !ev.event_id.is_empty() {
+            ids.insert(ev.event_id.clone())
         }
     }
+    ids
+}
+
+/// Use server order, even with clock skew. A send appended after the last
+/// server row wins. If another sync arrived while the send was pending,
+/// use the timestamps until the echo settles its position. Detached search
+/// and thread results are only a fallback.
+priv fn preview_index(
+    events: [matrix.types.TimelineEvent], ignored: Set<str>, redacted: Set<str>,
+) -> Option<u64> {
+    let live: Option<u64> = .None
+    let outgoing: Option<u64> = .None
+    let detached: Option<u64> = .None
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if !is_last_message_candidate(ev) || ignored.contains_str(ev.sender) || redacted.contains_str(ev.event_id) { continue }
+        match ev.position {
+            .Ordered => { live = .Some(i) }
+            .AwaitingSync => { outgoing = .Some(i) }
+            .Detached => { detached = .Some(i) }
+        }
+    }
+    if live is .Some(i) {
+        if outgoing is .Some(j) && (j > i || events[j].origin_server_ts > events[i].origin_server_ts) {
+            return .Some(j)
+        }
+        return .Some(i)
+    }
+    if outgoing.is_some() { return outgoing }
+    detached
 }
 
 priv fn recompute_last_message(mut s: MatrixStore, room_id: str) {
@@ -2968,43 +3126,17 @@ priv fn recompute_last_message(mut s: MatrixStore, room_id: str) {
     let found = false
 
     if s.timelines.get_view_str(room_id) is .Some(evs) {
-        let redacted_ids: Set<str> = Set.new()
-        for i in 0u64..evs.len() {
-            let ev = evs[i]
-            if ev.send_failed {
-                continue
-            }
-            if ev.event_type == "m.room.redaction" {
-                let target = if !ev.redacts.is_empty() {
-                    ev.redacts.clone()
-                } else {
-                    json_str_field(ev.raw_content, "redacts", "")
-                }
-                if !target.is_empty() {
-                    redacted_ids.insert(target)
-                }
-            } else if ev.msgtype == .Redacted && !ev.event_id.is_empty() {
-                redacted_ids.insert(ev.event_id.clone())
-            }
-        }
+        let redacted_ids = redacted_event_ids(evs.view_of(), true)
 
-        for i in 0u64..evs.len() {
+        if preview_index(evs.view_of(), s.ignored_users, redacted_ids) is .Some(i) {
             let ev = evs[i]
-            if !is_last_message_candidate(ev) || s.ignored_users.contains(ev.sender) {
-                continue
-            }
-            if !ev.event_id.is_empty() && redacted_ids.contains(ev.event_id) {
-                continue
-            }
-            if !found || ev.origin_server_ts >= best_ts {
-                found = true
-                best_ts = ev.origin_server_ts
-                best_sender = ev.sender.clone()
-                best_body = last_message_preview_body(ev)
-                best_eid = ev.event_id.clone()
-                best_type = ev.event_type.clone()
-                best_is_state = ev.state_key.is_some()
-            }
+            found = true
+            best_ts = ev.origin_server_ts
+            best_sender = ev.sender.clone()
+            best_body = last_message_preview_body(ev)
+            best_eid = ev.event_id.clone()
+            best_type = ev.event_type.clone()
+            best_is_state = ev.state_key.is_some()
         }
 
         // Apply the latest valid `m.replace` edit targeting the latest message (CS spec §13.2.1.6).

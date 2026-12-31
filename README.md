@@ -25,7 +25,7 @@ Atrium is a native Apple Silicon desktop client for the [Matrix](https://matrix.
 
 Atrium targets the [Matrix v1.20 Desktop profile](https://spec.matrix.org/v1.20/client-server-api/#feature-profiles). Support is incomplete. For example, Atrium lacks voice calls and outgoing `m.mentions` metadata.
 
-> **Security note:** Blood's `std.crypto` and `pkg/tls` are pre-alpha and unaudited. Keep sensitive conversations off Atrium for now. Device keys and room sessions live in local files outside Keychain. The seven-emoji display is a preview; it cannot verify another device.
+> **Security note:** Blood's `std.crypto` and `pkg/tls` are pre-alpha and unaudited. Keep sensitive conversations off Atrium for now. Device keys and room sessions live in local files outside Keychain. After decryption, the SQLite cache stores messages in plain text. The seven-emoji display is a preview; it cannot verify another device.
 
 ## Screenshots
 
@@ -103,6 +103,7 @@ atrium/
 - Incoming messages stay unread while the window is in the background. When you return, Atrium catches up if you’re viewing the latest messages.
 - Opening a search result outside the local cache requests the surrounding messages. The thread drawer can load earlier replies and retry a failed page.
 - Retrying a message moves it below messages that arrived while the send was failing. Sync determines the final order, even when your clock differs from the server’s.
+- When a room key arrives or you import a key file, Atrium replaces matching encrypted placeholders in place. You can search the recovered messages and retry failed sends without reloading the room.
 
 ## Build & Run
 

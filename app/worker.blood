@@ -1012,58 +1012,30 @@ priv fn save_persisted_megolm_sessions(
     }
 }
 
-/// Re-decrypts any cached undecrypted Megolm events across every room in `store` and refreshes
-/// each room's sidebar preview (`last_message_body`). Returns `(unlocked_total, room_events)`
-/// containing only the newly decrypted events per room so the UI can merge them without replacing
-/// its live store.
+/// Retry only locked events. Apply the same updates to the worker cache and
+/// the UI without rebuilding untouched timelines or copying the whole store.
 priv fn redecrypt_store_events(
     mut crypto: matrix.crypto.CryptoMachine,
     mut store: matrix.store.MatrixStore,
 ) -> (u64, Vec<(str, Vec<matrix.types.TimelineEvent>)>) {
-    let unlocked_total: u64 = 0u64
-    let decrypted_by_room: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []
-    let room_ids: Vec<str> = []
-    for rid in store.timelines.keys_view() { room_ids.push(rid.clone()) }
-
-    for rid in room_ids {
-        let .Some(evs) = store.timelines.remove(rid) else { continue }
-        let room_unlocked: u64 = 0u64
-        let newly_dec: Vec<matrix.types.TimelineEvent> = []
-        let out_evs: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(evs.len())
-        for ev in move evs {
-            if ev.is_encrypted && !ev.decrypted_ok && ev.msgtype != .Redacted {
-                let dec = decrypt_timeline_event(mut crypto, rid, move ev)
-                if dec.decrypted_ok {
-                    room_unlocked += 1u64
-                    newly_dec.push(dec.clone())
-                }
-                out_evs.push(move dec)
-            } else {
-                out_evs.push(move ev)
-            }
+    let updates: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []
+    let count = 0u64
+    for i in 0u64..store.timelines.len() {
+        let rid = store.timelines.keys_view()[i]
+        let unlocked: Vec<matrix.types.TimelineEvent> = []
+        for ev in store.timelines.values_view()[i].view_of() {
+            if !ev.is_encrypted || ev.decrypted_ok || ev.msgtype == .Redacted { continue }
+            let dec = decrypt_timeline_event(mut crypto, rid, ev.clone())
+            if dec.decrypted_ok { unlocked.push(move dec) }
         }
-        if room_unlocked > 0u64 {
-            unlocked_total += room_unlocked
-            decrypted_by_room.push((rid.clone(), move newly_dec))
-            // Refresh room preview from the latest visible message in this timeline.
-            if store.rooms.remove(rid) is .Some(room) {
-                let i = out_evs.len()
-                while i > 0u64 {
-                    i -= 1u64
-                    let tev = out_evs[i]
-                    if tev.event_type == "m.room.message" && !tev.body.is_empty() && tev.relation.kind != .Replace {
-                        room.last_message_body = tev.body.clone()
-                        room.last_message_sender = tev.sender.clone()
-                        room.last_message_ts = tev.origin_server_ts
-                        break
-                    }
-                }
-                store.rooms.insert(rid.clone(), move room)
-            }
-        }
-        store.timelines.insert(rid.clone(), move out_evs)
+        if unlocked.is_empty() { continue }
+        let room_id = rid.clone()
+        let applied = store.apply_decrypted_events(room_id, move unlocked)
+        if applied.is_empty() { continue }
+        count += applied.len()
+        updates.push((move room_id, move applied))
     }
-    (unlocked_total, move decrypted_by_room)
+    (count, move updates)
 }
 
 /// Reconciles legacy server `unread_notifications.notification_count` against the user's
@@ -1111,7 +1083,9 @@ pub fn reconcile_unread_counts(mut store: matrix.store.MatrixStore) -> bool {
         let read_idx: Option<u64> = .None
         for i in 0u64..evs.len() {
             let ev = evs[i]
-            if ev.relation.kind == .Thread { continue }
+            // Pending sends and detached history have no confirmed position
+            // in the live timeline. A failed edit cannot mark later replies read.
+            if ev.relation.kind == .Thread || ev.is_local_echo || ev.send_failed || ev.position != .Ordered { continue }
             if ev.sender == me || (!ev.event_id.is_empty() && my_read_events.contains(ev.event_id)) {
                 read_idx = .Some(i)
             }
@@ -3292,7 +3266,7 @@ priv fn handle_cmd_http(
                 )
                 .None => ThreadBatch { next: from_token.clone(), error: "Not signed in" }
             }
-            if st.store.merge_room_events(room_id, batch.events.view_of()) > 0u64 {
+            if st.store.merge_room_page(room_id, batch.events.view_of()).changed() {
                 save_store_wal(mut st, ev_sink, wake_tx)
             }
             // Even an empty or fully cached batch must settle the request.
@@ -3569,6 +3543,7 @@ priv fn handle_cmd_http(
 
             // Step B: Restore Megolm room keys from server key backup when available.
             let imported: u64 = 0u64
+            let room_events: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []
             let decrypted: u64 = 0u64
             let backup_err = ""
             match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/version", 12_000u64, 512u64 * 1024u64) {
@@ -3598,7 +3573,8 @@ priv fn handle_cmd_http(
                                                     if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
                                                         imported = atrium.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
                                                         if imported > 0u64 {
-                                                            let (dec_cnt, _) = redecrypt_store_events(mut crypto, mut st.store)
+                                                            let (dec_cnt, updates) = redecrypt_store_events(mut crypto, mut st.store)
+                                                            room_events = move updates
                                                             decrypted = dec_cnt
                                                             let _ = reconcile_unread_counts(mut st.store)
                                                             save_persisted_megolm_sessions(crypto, st.db_path)
@@ -3649,14 +3625,9 @@ priv fn handle_cmd_http(
                 .Some(c) => (c.inbound_sessions.len(), c.outbound_sessions.len())
                 .None => (0u64, 0u64)
             }
-            if imported > 0u64 && !st.db_path.is_empty() {
-                match try matrix.store.save_to_sqlite(st.store, st.db_path) {
-                    .Ok(_) => {}
-                    .Err(_) => {}
-                }
-            }
+            if imported > 0u64 { save_store_wal(mut st, ev_sink, wake_tx) }
             emit_event(ev_sink, wake_tx, .KeysRecovered {
-                store: st.store.clone()
+                room_events: move room_events
                 imported_keys: imported
                 decrypted_events: decrypted
                 megolm_session_count: in_count
@@ -3685,20 +3656,15 @@ priv fn handle_cmd_http(
                 return
             }
             let imported = atrium.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
-            let (decrypted, _) = redecrypt_store_events(mut crypto, mut st.store)
+            let (decrypted, updates) = redecrypt_store_events(mut crypto, mut st.store)
             let _ = reconcile_unread_counts(mut st.store)
             save_persisted_megolm_sessions(crypto, st.db_path)
             let in_count = crypto.inbound_sessions.len()
             let out_count = crypto.outbound_sessions.len()
             st.crypto = .Some(move crypto)
-            if !st.db_path.is_empty() {
-                match try matrix.store.save_to_sqlite(st.store, st.db_path) {
-                    .Ok(_) => {}
-                    .Err(_) => {}
-                }
-            }
+            save_store_wal(mut st, ev_sink, wake_tx)
             emit_event(ev_sink, wake_tx, .KeysRecovered {
-                store: st.store.clone()
+                room_events: move updates
                 imported_keys: imported
                 decrypted_events: decrypted
                 megolm_session_count: in_count
@@ -4062,14 +4028,7 @@ priv fn apply_sync_done_http(
                 }
             }
             let _ = reconcile_unread_counts(mut st.store)
-            if redec_count > 0u64 && !st.db_path.is_empty() {
-                match try matrix.store.save_to_sqlite(st.store, st.db_path) {
-                    .Ok(_) => {}
-                    .Err(_) => {}
-                }
-            } else {
-                save_store_wal(mut st, ev_sink, wake_tx)
-            }
+            save_store_wal(mut st, ev_sink, wake_tx)
             st.has_initial_sync = true
             emit_event(ev_sink, wake_tx, .SyncOk {
                 sync: move dec_resp

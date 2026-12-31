@@ -2868,3 +2868,307 @@ test "a historical search hit ahead of the local clock yields to sync and backfi
     assert rows.len() == 3u64 && rows[0].event.event_id == "$$h" && rows[0].event.position == .Ordered
     assert rows[1].event.event_id == "$$first" && rows[2].event.event_id == "$$a"
 }
+
+priv fn locked_message(id: str, ts: i64) -> matrix.types.TimelineEvent {
+    let ev = make_msg_ev(id, "!r:s", "@you:s", ts, "Waiting for room key")
+    ev.event_type = "m.room.encrypted"
+    ev.msgtype = .Encrypted
+    ev.is_encrypted = true
+    ev.decrypted_ok = false
+    ev
+}
+
+test "late decryption preserves history boundaries, previews and event positions across incremental saves" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-unlock-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "store.sqlite")
+        let rid = "!r:s"
+        let store = MatrixStore.new("@me:s")
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), prev_batch: "earlier", timeline_events: [locked_message("$$latest", 50i64)]
+        }] })
+        assert store.merge_room_events(rid, [locked_message("$$older", 10i64)]) == 1u64
+        save_incremental_to_sqlite(mut store, path)?
+
+        let latest = make_msg_ev("$$latest", rid, "@you:s", 50i64, "Now readable")
+        latest.is_encrypted = true
+        latest.formatted_body = "<b>Now readable</b>"
+        latest.raw_content = r#"{"msgtype":"m.text","body":"Now readable"}"#
+        let older = make_msg_ev("$$older", rid, "@you:s", 10i64, "A photo")
+        older.is_encrypted = true
+        older.msgtype = .Image
+        older.media_url = "mxc://s/photo"
+        older.txn_id = "unrelated"
+        assert store.apply_decrypted_events(rid, [older, latest.clone()]).len() == 2u64
+        latest.body = "Duplicate response"
+        assert store.apply_decrypted_events(rid, [latest]).is_empty()
+        save_incremental_to_sqlite(mut store, path)?
+
+        let cached = load_from_sqlite(path, "@me:s")?
+        assert cached.next_batch == "s1" && cached.has_history_gap_after(rid, "$$older")
+        assert cached.find_event_index(rid, "$$older") == .Some(0u64)
+        assert cached.find_event_index(rid, "$$latest") == .Some(1u64)
+        let .Some(rows) = cached.timelines.get_view_str(rid) else { assert false; return }
+        assert rows.len() == 2u64 && rows[0].position == .Detached && rows[0].txn_id.is_empty()
+        assert rows[0].msgtype == .Image && rows[0].media_url == "mxc://s/photo"
+        assert rows[1].position == .Ordered && rows[1].is_encrypted && rows[1].decrypted_ok
+        assert rows[1].formatted_body == "<b>Now readable</b>" && rows[1].raw_content.contains("Now readable")
+        assert cached.rooms.get_view_str(rid) is .Some(room) && room.last_message_body == "Now readable"
+        assert cached.search_local_events("readable", .None, 5u64).len() == 1u64
+
+        let deleted = locked_message("$$latest", 50i64)
+        deleted.msgtype = .Redacted
+        assert cached.merge_room_events(rid, [deleted]) == 0u64
+        save_incremental_to_sqlite(mut cached, path)?
+        let restored = load_from_sqlite(path, "@me:s")?
+        let .Some(history) = restored.timelines.get_view_str(rid) else { assert false; return }
+        assert history.len() == 2u64 && history[1].msgtype == .Redacted && history[1].raw_content.is_empty()
+        assert history[1].body.is_empty() && history[1].formatted_body.is_empty()
+        assert restored.rooms.get(rid)?.last_message_body == "A photo"
+        assert restored.search_local_events("readable", .None, 5u64).is_empty()
+    }
+}
+
+test "late decryption ignores mismatched, missing and redacted events even when history arrived out of order" {
+    let rid = "!r:s"
+    let store = MatrixStore.new("@me:s")
+    let redaction = matrix.types.TimelineEvent {
+        event_id: "$$del", room_id: rid.clone(), sender: "@you:s", event_type: "m.room.redaction", redacts: "$$first"
+    }
+    store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: rid.clone(), timeline_events: [redaction, locked_message("$$last", 30i64)]
+    }] })
+    assert store.merge_room_events(rid, [locked_message("$$first", 10i64)]) == 1u64
+    let clear = make_msg_ev("$$last", rid, "@you:s", 30i64, "Plaintext")
+    clear.is_encrypted = true
+    let other_room = clear.clone()
+    other_room.room_id = "!other:s"
+    let other_sender = clear.clone()
+    other_sender.sender = "@other:s"
+    let gone = clear.clone()
+    gone.event_id = "$$missing"
+    let first = clear.clone()
+    first.event_id = "$$first"
+    assert store.apply_decrypted_events(rid, [other_room, other_sender, gone, first]).is_empty()
+    let del = matrix.types.TimelineEvent {
+        event_id: "$$del2", room_id: rid.clone(), sender: "@you:s", event_type: "m.room.redaction", redacts: "$$last"
+    }
+    store.apply_sync(matrix.types.SyncResponse { next_batch: "s2", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: rid.clone(), timeline_events: [del]
+    }] })
+    assert store.apply_decrypted_events(rid, [clear]).is_empty()
+    assert store.search_local_events("Plaintext", .None, 5u64).is_empty()
+    let .Some(rows) = store.timelines.get_view_str(rid) else { assert false; return }
+    for ev in rows { assert ev.body != "Plaintext" }
+}
+
+test "unlocking a backfilled or detached message with a fast clock keeps the live preview" {
+    let rid = "!r:s"
+    for detached in [false, true] {
+        let store = MatrixStore.new("@me:s")
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), prev_batch: "earlier", timeline_events: [make_msg_ev("$$live", rid, "@you:s", 50i64, "Latest")]
+        }] })
+        let locked = locked_message("$$older", 90i64)
+        if detached {
+            assert store.merge_room_events(rid, [locked]) == 1u64
+        } else {
+            store.prepend_history(rid, matrix.types.MessagesPage { start: "earlier", chunk: [locked] })
+        }
+        let older = make_msg_ev("$$older", rid, "@you:s", 90i64, "Older")
+        older.is_encrypted = true
+        assert store.apply_decrypted_events(rid, [older]).len() == 1u64
+        let room = store.rooms.get(rid)?
+        assert room.last_message_body == "Latest" && room.last_message_ts == 50i64
+    }
+}
+
+test "late decryption preserves an outgoing preview during a delayed sync until its event arrives" {
+    let rid = "!r:s"
+    for confirmed in [false, true] {
+        let store = MatrixStore.new("@me:s")
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), timeline_events: [locked_message("$$older", 10i64)]
+        }] })
+        let echo = make_msg_ev("~local:a", rid, "@me:s", 200i64, "Sent")
+        echo.txn_id = "a"
+        store.add_local_echo(move echo)
+        if confirmed { assert store.confirm_local_echo(rid, "a", "$$a") }
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s2", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), timeline_events: [make_msg_ev("$$delayed", rid, "@you:s", 100i64, "Delayed")]
+        }] })
+        assert store.rooms.get(rid)?.last_message_body == "Sent"
+        let older = make_msg_ev("$$older", rid, "@you:s", 10i64, "Recovered")
+        older.is_encrypted = true
+        assert store.apply_decrypted_events(rid, [older]).len() == 1u64
+        assert store.rooms.get(rid)?.last_message_body == "Sent"
+        let synced = make_msg_ev("$$a", rid, "@me:s", 150i64, "Sent")
+        synced.txn_id = "a"
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s3", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), timeline_events: [synced]
+        }] })
+        let room = store.rooms.get(rid)?
+        assert room.last_message_body == "Sent" && room.last_message_ts == 150i64
+    }
+}
+
+test "a redacted duplicate from context or history prevents recovery of the original event" {
+    let rid = "!r:s"
+    let deleted = matrix.types.parse_timeline_event_str(rid, r#"{
+        "event_id":"$locked","type":"m.room.encrypted","sender":"@you:s","origin_server_ts":10,
+        "unsigned":{"redacted_because":{"event_id":"$redaction","type":"m.room.redaction"}},"content":{}
+    }"#)?
+    assert deleted.msgtype == .Redacted
+    for context in [true, false] {
+        let store = MatrixStore.new("@me:s")
+        let locked = locked_message("$$locked", 10i64)
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), prev_batch: "earlier", timeline_events: [locked.clone()]
+        }] })
+        if context {
+            let result = store.merge_room_page(rid, [deleted.clone()])
+            assert result.changed() && result.inserted == 0u64 && result.redacted == 1u64
+            assert !store.merge_room_page(rid, [deleted.clone()]).changed()
+        } else {
+            store.prepend_history(rid, matrix.types.MessagesPage { start: "earlier", chunk: [deleted.clone()] })
+        }
+        let clear = make_msg_ev("$$locked", rid, "@you:s", 10i64, "Removed")
+        clear.is_encrypted = true
+        assert store.apply_decrypted_events(rid, [clear.clone()]).is_empty()
+        assert store.aggregated_timeline(rid)[0].redacted && store.rooms.get(rid)?.last_message_body.is_empty()
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s2", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), timeline_events: [locked.clone()]
+        }] })
+        assert store.apply_decrypted_events(rid, [clear]).is_empty()
+        assert store.aggregated_timeline(rid)[0].redacted && store.rooms.get(rid)?.last_message_body.is_empty()
+    }
+}
+
+test "a fast clock in older history cannot displace a pending send or its later sync echo" {
+    let rid = "!r:s"
+    for confirmed in [false, true] {
+        let store = MatrixStore.new("@me:s")
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), prev_batch: "earlier"
+        }] })
+        let echo = make_msg_ev("~local:a", rid, "@me:s", 200i64, "Sent")
+        echo.txn_id = "a"
+        store.add_local_echo(move echo)
+        if confirmed { assert store.confirm_local_echo(rid, "a", "$$a") }
+        store.prepend_history(rid, matrix.types.MessagesPage {
+            start: "earlier", chunk: [locked_message("$$older", 300i64)]
+        })
+        let older = make_msg_ev("$$older", rid, "@you:s", 300i64, "Older")
+        older.is_encrypted = true
+        assert store.apply_decrypted_events(rid, [older]).len() == 1u64
+        let pending = store.rooms.get(rid)?
+        let synced = make_msg_ev("$$a", rid, "@me:s", 210i64, "Sent")
+        synced.txn_id = "a"
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s2", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), timeline_events: [move synced]
+        }] })
+        let room = store.rooms.get(rid)?
+        assert room.last_message_body == "Sent" && room.last_message_ts == 210i64
+        assert pending.last_message_body == "Sent" && pending.last_message_ts == 200i64
+    }
+}
+
+test "a redacted history row replacing a detached preview clears its recovered text" {
+    let rid = "!r:s"
+    let store = MatrixStore.new("@me:s")
+    store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: rid.clone(), prev_batch: "earlier"
+    }] })
+    assert store.merge_room_events(rid, [locked_message("$$old", 10i64)]) == 1u64
+    let clear = make_msg_ev("$$old", rid, "@you:s", 10i64, "Recovered")
+    clear.is_encrypted = true
+    assert store.apply_decrypted_events(rid, [clear.clone()]).len() == 1u64
+    assert store.rooms.get(rid)?.last_message_body == "Recovered"
+    clear.msgtype = .Redacted
+    store.prepend_history(rid, matrix.types.MessagesPage { start: "earlier", chunk: [clear] })
+    let rows = store.aggregated_timeline(rid)
+    assert rows.len() == 1u64 && rows[0].redacted && rows[0].event.body.is_empty()
+    assert store.rooms.get(rid)?.last_message_body.is_empty()
+}
+
+test "previews follow sync order when a fast historical clock or a duplicate disagrees" {
+    let store = MatrixStore.new("@me:s")
+    let rid = "!r:s"
+    let first = make_msg_ev("$$first", rid, "@you:s", 300i64, "First")
+    let last = make_msg_ev("$$last", rid, "@you:s", 100i64, "Last")
+    store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: rid.clone(), timeline_events: [first.clone(), last]
+    }] })
+    assert store.rooms.get(rid)?.last_message_body == "Last"
+    store.apply_sync(matrix.types.SyncResponse { next_batch: "s2", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: rid.clone(), timeline_events: [first]
+    }] })
+    assert store.rooms.get(rid)?.last_message_body == "Last"
+    let send = make_msg_ev("~local:send", rid, "@me:s", 50i64, "Sending")
+    send.txn_id = "send"
+    store.add_local_echo(move send)
+    assert store.rooms.get(rid)?.last_message_body == "Sending"
+    let echo = make_msg_ev("$$send", rid, "@me:s", 80i64, "Sent")
+    echo.txn_id = "send"
+    store.apply_sync(matrix.types.SyncResponse { next_batch: "s3", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: rid.clone(), timeline_events: [echo]
+    }] })
+    let room = store.rooms.get(rid)?
+    assert room.last_message_body == "Sent" && room.last_message_ts == 80i64
+}
+
+test "a redacted duplicate of an edit removes the edited preview from the cache" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-redacted-edit-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "store.sqlite")
+        let rid = "!r:s"
+        let store = MatrixStore.new("@me:s")
+        let root = make_msg_ev("$$root", rid, "@you:s", 10i64, "Original")
+        let edit = make_msg_ev("$$edit", rid, "@you:s", 20i64, "* Edited")
+        edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "$$root" }
+        edit.raw_content = r#"{"m.new_content":{"msgtype":"m.text","body":"Edited"}}"#
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), timeline_events: [root, edit]
+        }] })
+        assert store.rooms.get(rid)?.last_message_body == "Edited"
+        save_incremental_to_sqlite(mut store, path)?
+        let deleted = matrix.types.parse_timeline_event_str(rid, r#"{
+            "event_id":"$edit","type":"m.room.message","sender":"@you:s","origin_server_ts":20,
+            "unsigned":{"redacted_because":{"event_id":"$redaction","type":"m.room.redaction"}},"content":{}
+        }"#)?
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s2", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), timeline_events: [deleted]
+        }] })
+        save_incremental_to_sqlite(mut store, path)?
+        let cached = load_from_sqlite(path, "@me:s")?
+        assert cached.aggregated_timeline(rid)[0].event.body == "Original"
+        assert cached.rooms.get(rid)?.last_message_body == "Original"
+        assert cached.search_local_events("Edited", .None, 5u64).is_empty()
+    }
+}
+
+test "redacting a redaction clears its reason and keeps the original message removed" {
+    let rid = "!r:s"
+    let store = MatrixStore.new("@me:s")
+    let root = make_msg_ev("$$root", rid, "@you:s", 10i64, "Original")
+    let redaction = matrix.types.parse_timeline_event_str(rid, r#"{
+        "event_id":"$first","type":"m.room.redaction","sender":"@you:s","origin_server_ts":20,
+        "content":{"redacts":"$root","reason":"Removed reason"}
+    }"#)?
+    store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: rid.clone(), timeline_events: [root, redaction]
+    }] })
+    let second = matrix.types.parse_timeline_event_str(rid, r#"{
+        "event_id":"$second","type":"m.room.redaction","sender":"@you:s","origin_server_ts":30,
+        "content":{"redacts":"$first"}
+    }"#)?
+    store.apply_sync(matrix.types.SyncResponse { next_batch: "s2", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: rid.clone(), timeline_events: [second.clone()]
+    }] })
+    assert !store.merge_room_page(rid, [second]).changed()
+    let .Some(rows) = store.timelines.get_view_str(rid) else { assert false; return }
+    assert rows[1].redacts == "$$root" && rows[1].raw_content.is_empty()
+    assert store.aggregated_timeline(rid)[0].redacted && store.rooms.get(rid)?.last_message_body.is_empty()
+}

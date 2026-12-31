@@ -244,18 +244,23 @@ test "newly readable replies keep followers at the bottom and leave older replie
                 is_encrypted: true, decrypted_ok: true
                 relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
             }
+            let pending = reply.clone()
+            pending.event_type = "m.room.encrypted"
+            pending.decrypted_ok = false
+            pending.body = "Waiting for room key"
+            let _ = s.store.merge_room_events("!a:srv", [pending])
             if recovery {
                 s.modal = .UnlockKeys
-                let store = s.store.clone()
-                let _ = store.merge_room_events("!a:srv", [reply])
                 receive(mut s, .KeysRecovered {
-                    store: move store, imported_keys: 1u64, decrypted_events: 1u64, session_gen: 7u64
+                    room_events: [("!a:srv", [reply])], imported_keys: 1u64, decrypted_events: 1u64, session_gen: 7u64
                 })
             } else {
                 receive(mut s, .EventsDecrypted {
                     room_events: [("!a:srv", [reply])], decrypted_count: 1u64, session_gen: 7u64
                 })
             }
+            let rows = s.store.thread_timeline("!a:srv", "$$root")
+            assert rows.len() == 1u64 && rows[0].event.decrypted_ok && rows[0].event.body == "A newly readable reply"
             assert s.modal is .None && s.pending_thread_scroll_bottom == latest
             assert receipt_count(s, "$$root") == (if latest { 1u64 } else { 0u64 })
         }
@@ -834,4 +839,70 @@ test "a limited sync dropping an open thread root requests it again" {
         }] }
     })
     assert s.pending_worker_cmds[0] is .LoadThreadReplies { root_event_id: "$$root", need_root: true, .. }
+}
+
+test "recovery keeps a failed local echo available for retry and confirmation" {
+    let s = live_room()
+    s.draft = "Retry after recovery"
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    let txn = fail_message(mut s)
+    s.modal = .UnlockKeys
+    receive(mut s, .KeysRecovered {
+        imported_keys: 0u64, decrypted_events: 0u64, device_verified: true, session_gen: 7u64
+    })
+    let rows = s.store.aggregated_timeline("!a:srv")
+    assert rows.len() == 1u64 && rows[0].event.send_failed && rows[0].event.txn_id == txn
+    recover_send(mut s, txn, .Retry, 2u64)
+    receive(mut s, .SendConfirmed {
+        room_id: "!a:srv", txn_id: txn, event_id: "$$sent", session_gen: 7u64
+    })
+    assert s.outgoing.is_empty() && s.store.find_event_index("!a:srv", "$$sent") == .Some(0u64)
+}
+
+test "late decryption cannot restore a room after a leave or a discarded sync window" {
+    for left in [false, true] {
+        let s = live_room()
+        if left { s.store.remove_room("!a:srv") }
+        receive(mut s, .EventsDecrypted {
+            session_gen: 7u64, decrypted_count: 1u64
+            room_events: [("!a:srv", [matrix.types.TimelineEvent {
+                event_id: "$$gone", room_id: "!a:srv", sender: "@other:srv", event_type: "m.room.message"
+                is_encrypted: true, decrypted_ok: true, body: "Outside the current window"
+            }])]
+        })
+        assert !s.store.timelines.contains("!a:srv")
+        assert s.store.rooms.contains("!a:srv") == !left
+    }
+}
+
+test "unlocking history below a failed edit preserves unread messages while scrolled up" {
+    let s = live_room()
+    s.timeline_stick_bottom = false
+    let rid = "!a:srv"
+    let locked = matrix.types.TimelineEvent {
+        event_id: "$$new", room_id: rid.clone(), sender: "@other:srv", event_type: "m.room.encrypted"
+        is_encrypted: true, decrypted_ok: false, msgtype: .Encrypted
+    }
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: rid.clone(), unread_count: 1u64, highlight_count: 1u64, has_unread_counts: true
+        timeline_events: [matrix.types.TimelineEvent {
+            event_id: "$$old", room_id: rid.clone(), sender: "@me:srv", event_type: "m.room.message", body: "Original"
+        }, locked.clone()]
+    }] })
+    s.store.add_local_echo(matrix.types.TimelineEvent {
+        event_id: "~local:edit", room_id: rid.clone(), sender: "@me:srv", event_type: "m.room.message", txn_id: "edit"
+        body: "Edited", relation: matrix.types.EventRelation { kind: .Replace, event_id: "$$old" }
+    })
+    s.store.mark_local_echo_failed(rid, "edit")
+    locked.event_type = "m.room.message"
+    locked.msgtype = .Text
+    locked.decrypted_ok = true
+    locked.body = "Unread"
+    s.modal = .UnlockKeys
+    receive(mut s, .KeysRecovered {
+        room_events: [(rid.clone(), [locked])], imported_keys: 1u64, decrypted_events: 1u64, session_gen: 7u64
+    })
+    let room = s.store.rooms.get(rid)?
+    assert room.last_message_body == "Unread" && receipt_count(s, "main") == 0u64
+    assert room.unread_count == 1u64 && room.highlight_count == 1u64
 }

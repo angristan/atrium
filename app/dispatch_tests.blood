@@ -51,7 +51,7 @@ priv fn signed_in_worker() -> WorkerState {
 
 /// Exercise the command handler, Matrix requests and UI events together.
 priv fn dispatch_stubbed(
-    mut st: WorkerState, move cmd: atrium.WorkerCmd,
+    mut st: WorkerState, move cmd: atrium.WorkerCmd, key_file: str = "",
 ) -> Vec<atrium.WorkerEvent> needs { http.Client } {
     let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
     let wake = std.sync.Channel.unbounded<u8>()
@@ -61,6 +61,7 @@ priv fn dispatch_stubbed(
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
         std.sys.Random.Fixed, std.sys.MemFs
     } {
+        if !key_file.is_empty() { assert (try std.sys.write_text("export.txt", key_file)).is_ok() }
         handle_cmd_http(mut st, event_tx, wake_tx, move cmd, false)
     }
     event_tx.release()
@@ -168,5 +169,113 @@ test "an invalid database path stops session restore before opening storage" {
         })
         assert events.len() == 1u64 && events[0] is .LoginErr { session_gen: 7u64, .. }
         assert st.session.is_none() && st.db_path.is_empty()
+    }
+}
+
+test "a late Megolm room key updates the same encrypted row in the worker and the UI" {
+    provide { std.sys.Random.Fixed } {
+        let rid = "!a:srv"
+        let sender = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+            "@sender:srv", "A", [1u8; 32], [2u8; 32]
+        ))
+        let receiver = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+            "@me:srv", "B", [3u8; 32], [4u8; 32]
+        ))
+        let encrypted = sender.encrypt_room_event(rid, "m.room.message", r#"{"msgtype":"m.text","body":"After unlock"}"#)?
+        let store = matrix.store.MatrixStore.new("@me:srv")
+        store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: rid.clone(), timeline_events: [matrix.types.TimelineEvent {
+                room_id: rid.clone(), event_id: "$$late", event_type: "m.room.encrypted"
+                sender: "@sender:srv", origin_server_ts: 5000i64, raw_content: move encrypted
+                is_encrypted: true, decrypted_ok: false
+            }]
+        }] })
+        let (before, _) = redecrypt_store_events(mut receiver, mut store)
+        assert before == 0u64
+        let app = atrium.AppState { store: store.clone(), demo_mode: false, active_room_id: rid.clone(), session_gen: 7u64 }
+        // The worker may have a /context page the user closed before it arrived.
+        // Its redaction must also suppress the update sent to the older UI cache.
+        let second_body = sender.encrypt_room_event(rid, "m.room.message", r#"{"msgtype":"m.text","body":"Other"}"#)?
+        let other = matrix.types.TimelineEvent {
+            room_id: rid.clone(), event_id: "$$other", event_type: "m.room.encrypted", msgtype: .Encrypted
+            sender: "@sender:srv", origin_server_ts: 4000i64, raw_content: move second_body
+            is_encrypted: true, decrypted_ok: false
+        }
+        assert store.merge_room_events(rid, [other.clone()]) == 1u64
+        assert app.store.merge_room_events(rid, [other]) == 1u64
+        assert store.merge_room_events(rid, [matrix.types.TimelineEvent {
+            room_id: rid.clone(), event_id: "$$delete", event_type: "m.room.redaction"
+            sender: "@sender:srv", origin_server_ts: 6000i64, redacts: "$$other"
+        }]) == 1u64
+        let .Some(outbound) = sender.outbound_sessions.get_view_str(rid) else { assert false; return }
+        let inbound = matrix.crypto.InboundGroupSession.import_session_key(rid, outbound.session_key_from_start())?
+        receiver.import_inbound_session(rid, sender.account.curve25519_key_b64(), move inbound)?
+        let (count, updates) = redecrypt_store_events(mut receiver, mut store)
+        assert count == 1u64 && updates.len() == 1u64
+        let visible = store.aggregated_timeline(rid)
+        assert visible.len() == 2u64 && visible[0].redacted && visible[1].event.body == "After unlock"
+        let delivered = updates[0].1.len()
+        let retries: Map<str, u8> = Map.new()
+        let _ = atrium.apply_worker_event(mut app, .EventsDecrypted {
+            room_events: move updates, decrypted_count: count, session_gen: 7u64
+        }, 1000u64, mut retries)
+        let rows = app.store.aggregated_timeline(rid)
+        assert rows.len() == 2u64 && rows[1].event.event_id == "$$late"
+        assert rows[1].event.body == "After unlock" && rows[1].event.decrypted_ok
+        assert !rows[0].event.decrypted_ok && rows[0].event.body != "Other"
+        assert delivered == count
+        assert app.store.search_local_events("unlock", .None, 1u64).len() == 1u64
+        assert app.store.rooms.get_view_str(rid) is .Some(room) && room.last_message_body == "After unlock"
+    }
+}
+
+test "key file recovery delivers readable history without replacing newer local sends" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let st = signed_in_worker()
+        st.crypto = .Some(matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+            "@alice:srv", "A", [1u8; 32], [2u8; 32]
+        )))
+        let sender = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+            "@bob:srv", "B", [3u8; 32], [4u8; 32]
+        ))
+        let payload = sender.encrypt_room_event("room", "m.room.message", r#"{"msgtype":"m.text","body":"Recovered"}"#)?
+        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "room", timeline_events: [matrix.types.TimelineEvent {
+                event_id: "$$history", room_id: "room", sender: "@bob:srv", event_type: "m.room.encrypted"
+                is_encrypted: true, decrypted_ok: false, msgtype: .Encrypted, raw_content: move payload
+            }]
+        }] })
+        let app = atrium.AppState {
+            store: st.store.clone(), demo_mode: false, active_room_id: "room", session_gen: 7u64, modal: .UnlockKeys
+        }
+        app.store.add_local_echo(matrix.types.TimelineEvent {
+            event_id: "~local:pending", room_id: "room", sender: "@alice:srv", event_type: "m.room.message"
+            txn_id: "pending", body: "Sending", origin_server_ts: 100i64
+        })
+        let .Some(session) = sender.outbound_sessions.get_view_str("room") else { assert false; return }
+        let json = std.json.Writer.new()
+        json.begin_array()
+        json.begin_object()
+        json.field_str("algorithm", "m.megolm.v1.aes-sha2")
+        json.field_str("room_id", "room")
+        json.field_str("sender_key", sender.account.curve25519_key_b64())
+        json.field_str("session_id", session.session_id)
+        json.field_str("session_key", session.session_key_from_start())
+        json.end_object()
+        json.end_array()
+        let exported = atrium.recovery.key_export_fixture(json.finish(), "test")
+        let events = dispatch_stubbed(mut st, .ImportKeyFile {
+            path: "export.txt", passphrase: "test", session_gen: 7u64
+        }, exported)
+        assert events.len() == 1u64 && events[0] is .KeysRecovered {
+            imported_keys: 1u64, decrypted_events: 1u64, megolm_session_count: 1u64, session_gen: 7u64, ..
+        }
+        assert st.store.aggregated_timeline("room")[0].event.body == "Recovered"
+        let retries: Map<str, u8> = Map.new()
+        let effects = atrium.apply_worker_event(mut app, events.pop()?, 1000u64, mut retries)
+        assert effects.queue_media && app.modal is .None && app.megolm_inbound_count == 1u64
+        let rows = app.store.aggregated_timeline("room")
+        assert rows.len() == 2u64 && rows[0].event.body == "Recovered" && rows[1].event.is_local_echo
+        assert app.store.confirm_local_echo("room", "pending", "$$sent")
     }
 }

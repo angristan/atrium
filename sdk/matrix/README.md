@@ -17,6 +17,10 @@ A pure-Blood library for the Matrix Client-Server API (`Package { name: "matrix"
 
 Use `apply_sync` for the live timeline and `prepend_history` for backward `/messages` pages. Use `merge_room_events` for disconnected `/context` windows and thread replies. It places those events by timestamp until the server supplies their position in the timeline. Historical room state must never replace current membership or permissions.
 
+`merge_room_events` returns the number of inserted events. If you also need to refresh a view or save the cache after a redaction, use `merge_room_page` and check `result.changed()`. A page can redact a cached event without adding any rows.
+
+When a room key arrives, pass the newly decrypted events to `apply_decrypted_events`. It updates matching placeholders in place and returns the events it accepted. If the UI has a separate store, forward only that returned list: the worker may already know about a redaction that the UI missed. `save_incremental_to_sqlite` persists the updated events and room previews, including decrypted text.
+
 Give each outgoing message a temporary event ID and a unique transaction ID before calling `add_local_echo`. Call `confirm_local_echo` with the server ID after a successful PUT. `apply_sync` can also confirm the event by transaction ID. To retry a failed send, call `retry_local_echo` with the original transaction ID and the new local timestamp. Reuse that transaction ID for the PUT.
 
 `TimelineEvent.position` distinguishes sends awaiting sync from detached search and thread results. Consecutive sends keep their relative order while the server returns them in separate syncs. A matching `/sync` or `/messages` event takes precedence over a timestamp-based position.
