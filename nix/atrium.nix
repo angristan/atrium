@@ -116,7 +116,10 @@ blood.buildBloodPackage {
   ];
   postInstall = ''
     install -Dm644 ${../assets/Atrium-1024.png} "$out/share/icons/hicolor/1024x1024/apps/atrium.png"
-    wrapProgram "$out/bin/atrium" --suffix PATH : ${lib.makeBinPath [ xdg-utils ]}
+    # Blood uses the executable basename for X11 WM_CLASS.
+    mkdir -p "$out/libexec"
+    mv "$out/bin/atrium" "$out/libexec/atrium"
+    makeWrapper "$out/libexec/atrium" "$out/bin/atrium" --suffix PATH : ${lib.makeBinPath [ xdg-utils ]}
   '';
 
   meta = {

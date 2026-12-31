@@ -88,6 +88,10 @@ def x11(binary):
 
     with process(binary, "--demo", "--dark", "--width", "960", "--height", "640") as app:
         window, = wait_for(app, find, "X11 window missing")
+        if binary.name == "atrium":
+            matches = run("xdotool", "search", "--class", "^Atrium$").splitlines()
+            if window not in matches:
+                raise RuntimeError("Unexpected X11 window class")
         run("xdotool", "windowfocus", "--sync", window)
 
         def frame():
