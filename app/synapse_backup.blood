@@ -4,7 +4,8 @@ namespace atrium.worker
 // from another login without using that device's existing local key store.
 priv fn synapse_backup(
     st: WorkerState, sess: matrix.types.Session, tablet: matrix.types.Session, room: str, message: SynapseMessage,
-) needs { http.Client, std.sys.Random } fails { matrix.types.MatrixError } {
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { matrix.types.MatrixError } {
     let .Some(machine) = st.crypto else { fail .Crypto { message: "Missing backup device" } }
     let failure = matrix.types.MatrixError.Crypto { message: "Backup scenario failed" }
     let random = std.sys.Random.bytes(32) catch { _ => fail failure }
@@ -13,7 +14,7 @@ priv fn synapse_backup(
     for i in 0..32 { secret[i] = random[i] }
     let target = matrix.api.create_first_backup(sess, secret) catch { _ => fail failure }
     synapse_check((try matrix.api.create_first_backup(tablet, secret)) is .Err(.AlreadyExists))?
-    synapse_secret_storage(sess, tablet, target, secret)?
+    let recovery = synapse_secret_storage(sess, tablet, target, secret)?
     let .Some(account) = st.account else { fail failure }
     let initial = matrix.api.BackupSync.start(sess, machine, target) catch { _ => fail failure }
     let saved = initial.seal(account.key) catch { _ => fail failure }
@@ -48,4 +49,38 @@ priv fn synapse_backup(
     let .Some((sender, id, ct)) = parse_megolm_envelope(wire.raw_content) else { fail failure }
     let (kind, content) = restored.decrypt_room_event(room, sender, id, ct)?
     synapse_check(kind == "m.room.message" && content.contains(message.body))?
+
+    // Run the desktop path against the existing version, including a restart
+    // and a new local session. No live desktop or wall-clock sleeps required.
+    let desktop = WorkerState { session: .Some(sess.clone()), account: .Some(account.clone()),
+        crypto: .Some(machine.clone()), active_session_gen: 1 }
+    let gate = new_login_gate()
+    let jobs = std.sync.Channel.unbounded<BackupJob>()
+    let replies = std.sync.Channel.unbounded<WorkerInput>()
+    let sink = jobs.sink()
+    let reply = replies.sink()
+    defer {
+        release_login_gate(move gate)
+        sink.release(); reply.release()
+        jobs.release(); replies.release()
+    }
+    backup_command(mut desktop, 1, .Enable(move recovery), tx, pulse)
+    for i in 0..3 {
+        if i == 2 {
+            desktop.backup = AutoBackup {}
+            let fresh = machine.clone()
+            fresh.set_outbound_session(room, matrix.crypto.OutboundGroupSession.create(room)?)?
+            desktop.crypto = .Some(move fresh)
+        }
+        drive_backup(gate, mut desktop, sink, tx, pulse)
+        let .Ok(job) = move jobs.try_recv() else { fail failure }
+        run_backup(gate, move job, reply)
+        let .Ok(.BackupDone(done)) = move replies.try_recv() else { fail failure }
+        finish_backup(gate, mut desktop, move done, tx, pulse)
+        synapse_check(desktop.backup.status == (if i == 0 { atrium.BackupState.Checking } else { atrium.BackupState.Current }))?
+    }
+    backup_command(mut desktop, 1, .Stop, tx, pulse)
+    synapse_check(desktop.backup.status == .Off && (load_backup(account, sess, machine) catch { _ => fail failure }).is_none())?
+    let final_version = matrix.api.lookup_backup(tablet, secret) catch { _ => fail failure }
+    synapse_check(final_version.id() == target.id() && final_version.status.count == offset + 1)?
 }
