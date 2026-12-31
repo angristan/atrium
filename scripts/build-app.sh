@@ -9,8 +9,13 @@ RES_DIR="${APP_DIR}/Contents/Resources"
 export MACOSX_DEPLOYMENT_TARGET=15.0
 cd "$ROOT_DIR"
 
-echo "Building Atrium native Metal binary (release)..."
-blood --frozen build atrium.main --release -o "${ROOT_DIR}/atrium"
+case "$#:${1:-}" in
+    0:|1:--release) mode=--release ;;
+    1:--dev) mode=--dev ;;
+    *) echo "Usage: $0 [--dev|--release]" >&2; exit 2 ;;
+esac
+echo "Building Atrium native Metal binary (${mode#--})..."
+blood --frozen build atrium.main "$mode" -o "${ROOT_DIR}/atrium"
 
 echo "Assembling ${APP_DIR}..."
 rm -rf "$APP_DIR"
@@ -78,5 +83,16 @@ else
     echo "No code-signing identity found; ad-hoc signing ${APP_DIR}..."
     codesign --force --deep --sign - "$APP_DIR"
 fi
+
+# Keep the release checks available on a local Mac without a CI runner.
+if [[ $mode == --release ]]; then
+    plist="${APP_DIR}/Contents/Info.plist"
+    plutil -lint "$plist"
+    [[ $(plutil -extract LSMinimumSystemVersion raw "$plist") == "$MACOSX_DEPLOYMENT_TARGET" ]]
+    lipo "$BIN_PATH" -verify_arch arm64
+    xcrun vtool -arch arm64 -show-build "$BIN_PATH" \
+        | awk -v expected="$MACOSX_DEPLOYMENT_TARGET" '$1 == "minos" && $2 == expected { ok = 1 } END { exit !ok }'
+fi
+codesign --verify --strict --deep "$APP_DIR"
 
 echo "Built ${APP_DIR}"

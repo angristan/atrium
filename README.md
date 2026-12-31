@@ -91,7 +91,7 @@ atrium/
 ├── docs/                  Benchmark results, logo and demo-mode screenshots
 └── scripts/
     ├── check.sh           Frozen workspace checks, lint and tests
-    └── build-app.sh       Release build, `.app` bundle assembly and code signing
+    └── build-app.sh       Development and release builds, bundle assembly and code signing
 ```
 
 ## Delivery and history
@@ -109,23 +109,29 @@ atrium/
 
 ### Requirements
 
-- macOS 15+ on Apple Silicon (arm64)
-- Clang 16+ (Xcode Command Line Tools) and Git
+- macOS 15+ on Apple Silicon (arm64) for the desktop app, or Linux x86-64 for headless development
+- Clang 16+ (Xcode Command Line Tools on macOS) and Git
 - [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) on `PATH`
 
-### Commands
+### Local development
+
+Run `blood pkg fetch` from the workspace root after checkout or a lockfile change. After that, checks and tests work offline. The suite uses synthetic data and a loopback homeserver. You don’t need a Matrix account or a GitHub runner.
 
 ```sh
-# Download the dependencies pinned in package.lock, then check, lint and test offline
-blood pkg fetch
-./scripts/check.sh
+blood --frozen check                       # Type-check all three packages
+blood --frozen test app/dispatch_tests.blood -k 'late Megolm'
+./scripts/check.sh                         # Check, lint and run the entire suite
+```
 
-# Build and sign Atrium.app
+### Run on macOS
+
+```sh
+# Build the development bundle and open the offline demo
+./scripts/build-app.sh --dev
+open ./Atrium.app --args --demo
+
+# Build, sign and verify the release bundle
 ./scripts/build-app.sh
-open ./Atrium.app
-
-# Run the offline demo workspace
-./atrium --demo
 
 # Launch directly on the sign-in screen
 ./atrium --login
@@ -134,7 +140,13 @@ open ./Atrium.app
 ./atrium --demo --dark --width 1360 --height 860 --frames 6 --screenshot /tmp/atrium.png
 ```
 
-[CI](.github/workflows/ci.yml) verifies the Blood archive against its SHA-256 digest, fetches locked packages, then runs the checks and links a release on Linux x86-64 and Apple Silicon. The macOS job verifies the bundle’s deployment target, architecture and ad-hoc signature. Tests use synthetic data, including a loopback homeserver. They need no Matrix account.
+### CI
+
+[Linux CI](.github/workflows/ci.yml) runs the full checks in parallel with the release build on pull requests and pushes to `main`. It skips documentation-only changes. Both jobs verify the Blood archive’s SHA-256 digest and fetch locked packages before going offline. They can reuse compiler objects saved by owner pushes to `main`. Pull requests only read the cache. Every test runs again.
+
+[macOS](.github/workflows/macos.yml) runs separately on `main` when the platform integration, build scripts, app icon or package inputs change. It runs the suite and verifies the ad hoc signatures on development and release bundles. It also checks the release’s arm64 architecture and deployment target. The default runner is macOS 26. You can select macOS 15, the minimum deployment target, for a manual run.
+
+Both workflows run on `v*` tags. Use **Run workflow** to check a branch with a cold cache.
 
 See [SDK benchmarks](docs/benchmarks.md) for the release-mode command, fixtures and results.
 

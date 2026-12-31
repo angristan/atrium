@@ -7,4 +7,4 @@ This is a three-package Blood workspace (`workspace.blood`):
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide packages` for workspace conventions.
 Use the Blood version pinned in `workspace.blood`. Run `blood pkg fetch` after a fresh checkout, then `./scripts/check.sh` from the root for frozen checks, lint and tests across all packages.
 Run `blood --frozen run --release atrium_bench.main` for SDK benchmarks. See `docs/benchmarks.md`.
-Build and sign `Atrium.app` with `./scripts/build-app.sh`.
+On a Mac, use `./scripts/build-app.sh --dev` during development and `./scripts/build-app.sh` to build, sign and verify the release bundle.
