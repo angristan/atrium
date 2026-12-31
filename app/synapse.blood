@@ -1,0 +1,349 @@
+namespace atrium.worker
+
+// Separate entry point for scripts/test-synapse.py. The launcher supplies two
+// disposable passwords over stdin and runs this client in a private directory.
+pub fn main() -> u8 {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Host, std.sys.Threads.Live } {
+        let .Ok(input) = try std.sys.Stdio.read_all_bytes(256u64) else { return 1 }
+        let .Ok(text) = try input.to_str() else { return 1 }
+        let fields = text.split("\n")
+        if fields.len() != 3u64 { return 1 }
+        let parsed: Option<u64> = try std.num.parse_u64(fields[0])
+        let .Some(port) = parsed else { return 1 }
+        if port < 1024u64 || port > 65535u64 { return 1 }
+
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        defer {
+            tx.release()
+            pulse.release()
+            events.release()
+            wake.release()
+        }
+        provide {
+            tls.Disabled,
+            http.LiteralLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            let result = try synapse_scenario("http://127.0.0.1:${port}", fields[1], fields[2], tx, pulse)
+            if result.is_err() { return 1 }
+            if (try std.sys.Stdio.write_out("passed\n")).is_err() { return 1 }
+            0
+        }
+    }
+}
+
+priv fn synapse_check(ok: bool) fails { matrix.types.MatrixError } {
+    if !ok { fail .Crypto { message: "Synapse scenario invariant failed" } }
+}
+
+priv fn synapse_device(
+    sess: matrix.types.Session,
+) -> WorkerState needs { ui.desktop.CredentialHost, http.Client, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let path = "./${atrium.platform.account_slug(sess.user_id)}.sqlite"
+    let st = WorkerState {
+        db_path: path.clone(), session: .Some(sess.clone()), txn_nonce: std.enc.hex_32(random_32()?), active_session_gen: 1u64
+    }
+    let a = atrium.local.unlock(sess, path)?
+    let .Some((device, _)) = open_device(mut st, sess, path, .Some(move a))? else {
+        fail .Store { message: "No protected storage" }
+    }
+    let payload = prepare_keys(mut st)?
+    device.commit()?
+    publish_keys(mut st, sess, payload)
+    synapse_check(!st.keys_dirty)?
+    st.account = .Some(move device)
+    let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { fail .Crypto { message: "Missing device" } }
+    synapse_check(crypto.account.unpublished_one_time_key_count() == 0u64)?
+    crypto.set_rotation_period_msgs(2u64)
+    st.crypto = .Some(move crypto)
+    st
+}
+
+priv fn synapse_sync(
+    mut st: WorkerState, sess: matrix.types.Session,
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) -> matrix.types.SyncResponse needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    let initial = st.store.next_batch.is_empty()
+    let raw = matrix.sync(make_client_cfg(sess), st.store.next_batch, 500u64, "")?
+    synapse_check(!raw.next_batch.is_empty())?
+    let (resp, _, _, got_keys) = process_sync_e2ee(mut st, sess, move raw, initial, tx, pulse)
+    st.store.apply_sync(resp)
+    if got_keys {
+        if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
+            let _ = redecrypt_store_events(mut crypto, mut st.store)
+            st.crypto = .Some(move crypto)
+        }
+    }
+    st.has_initial_sync = true
+    resp
+}
+
+priv struct SynapseMessage {
+    event_id: str
+    sender: str
+    body: str
+    session_id: str
+}
+
+priv fn synapse_send(
+    mut st: WorkerState, sess: matrix.types.Session, room: str, body: str, replay: bool = false,
+) -> SynapseMessage needs { http.Client, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    ensure_room_keys_shared(mut st, sess, room)?
+    let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else {
+        fail .Crypto { message: "Missing sender" }
+    }
+    let content = build_message_content_json(body, "", .Normal)
+    let encrypted = crypto.encrypt_room_event(room, "m.room.message", content)?
+    st.crypto = .Some(move crypto)
+
+    let cfg = make_client_cfg(sess)
+    let txn = alloc_worker_txn(mut st, "message")
+    let id = matrix.api.send_event(cfg, room, "m.room.encrypted", txn, encrypted)?
+    if replay {
+        let repeated = matrix.api.send_event(cfg, room, "m.room.encrypted", txn, encrypted)?
+        synapse_check(repeated == id)?
+    }
+    let wire = matrix.api.get_event(cfg, room, id)?
+    synapse_check(wire.event_type == "m.room.encrypted" && !wire.raw_content.contains(body))?
+    let .Some((_, sid, _)) = parse_megolm_envelope(wire.raw_content) else {
+        fail .Crypto { message: "Expected Megolm" }
+    }
+    SynapseMessage {
+        event_id: move id, sender: sess.user_id.clone(), body: body.clone(),
+        session_id: move sid,
+    }
+}
+
+priv fn synapse_received(st: WorkerState, room: str, msg: SynapseMessage) fails { matrix.types.MatrixError } {
+    let matches = 0u64
+    let timeline = st.store.timelines.lookup(room) ?? []
+    for ev in timeline {
+        if ev.sender == msg.sender && ev.body == msg.body {
+            synapse_check(ev.event_id == msg.event_id && ev.is_encrypted && ev.decrypted_ok)?
+            matches += 1u64
+        }
+    }
+    synapse_check(matches == 1u64)?
+}
+
+priv fn synapse_apply(mut app: atrium.AppState, move event: atrium.WorkerEvent) {
+    let retries: Map<str, u8> = Map.new()
+    let _ = atrium.apply_worker_event(mut app, move event, 1u64, mut retries)
+}
+
+priv fn synapse_desktop(st: WorkerState, sess: matrix.types.Session) -> atrium.AppState
+    needs { std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let .Some(account) = st.account else { fail .Store { message: "No desktop account" } }
+    let saved = atrium.load_journal(account, sess.user_id)?
+    let app = atrium.AppState { demo_mode: false, session_gen: st.active_session_gen, txn_nonce: std.enc.hex_32(random_32()?) }
+    synapse_apply(mut app, .LoginOk {
+        session: sess.clone(), cached_store: .Some(st.store.clone()), device_fingerprint: ""
+        local_state: .Some((account.clone(), move saved)), session_gen: st.active_session_gen
+    })
+    app
+}
+
+priv fn synapse_commit(mut app: atrium.AppState)
+    needs { std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let .Some(work) = atrium.snapshot_journal(mut app)? else { fail .Store { message: "Expected a queued write" } }
+    work.write()?
+    synapse_apply(mut app, .JournalSaved { session_gen: work.session_gen, serial: work.serial, ok: true })
+}
+
+/// One command must yield exactly one transition: no event PUT in the same
+/// step as the media POST. Keep the two replies out of the normal sync lane.
+priv fn synapse_command(mut st: WorkerState, mut app: atrium.AppState) -> atrium.WorkerEvent
+    needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    app.pending_worker_cmds.clear()
+    atrium.dispatch_saved(mut app)
+    synapse_check(app.pending_worker_cmds.len() == 1u64)?
+    let cmd = app.pending_worker_cmds.pop() catch { _ => fail .Store { message: "Missing outbox command" } }
+    synapse_dispatch(mut st, move cmd)?
+}
+
+priv fn synapse_dispatch(mut st: WorkerState, move cmd: atrium.WorkerCmd) -> atrium.WorkerEvent
+    needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    defer {
+        tx.release()
+        pulse.release()
+        events.release()
+        wake.release()
+    }
+    let cache = matrix.store.ProtectedWriter.new()
+    defer cache.close()
+    handle_cmd_http(mut st, mut cache, tx, pulse, move cmd, true)
+    let out: Vec<atrium.WorkerEvent> = []
+    synapse_check(events.drain(mut out) == 1u64)?
+    out.pop() catch { _ => fail .Store { message: "Missing worker response" } }
+}
+
+/// Exercise the real composer, encrypted media POST and event PUT. Rebuild
+/// the sender after each HTTP response and deliberately lose the PUT reply.
+priv fn synapse_attachment(
+    mut a: WorkerState, alice: matrix.types.Session, mut b: WorkerState, bob: matrix.types.Session,
+    room: str, tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { std.sys.Clock, ui.desktop.CredentialHost, http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+    fails { matrix.types.MatrixError } {
+    synapse_check((try std.sys.Stdio.write_out("upload\n")).is_ok())?
+    let plain = std.bytes.of_str("a short encrypted attachment")
+    let cache = matrix.store.ProtectedWriter.new()
+    defer cache.close()
+    let app = synapse_desktop(b, bob)?
+    synapse_check(app.active_room_id == room)?
+    atrium.dispatch_attachment(mut app, "memo.txt", "text/plain", plain.clone(), false, 1u64)
+    app.draft = "unfinished reply"
+    synapse_commit(mut app)?
+    atrium.dispatch_saved(mut app)
+    synapse_check(app.pending_worker_cmds.is_empty())?
+    let sync = synapse_sync(mut b, bob, tx, pulse)?
+    synapse_apply(mut app, .SyncOk { sync, is_initial: true, session_gen: b.active_session_gen })
+    let uploaded = synapse_command(mut b, mut app)?
+    let .AttachmentUploaded { txn_id, content_json, .. } = uploaded else {
+        fail .Store { message: "Missing media POST" }
+    }
+    let txn = txn_id.clone()
+    let json = std.bytes.of_str(content_json)
+    let uri = try {
+        std.json.Cursor.new(json.view_of()).field("file")?.field("url")?.as_str()?
+    } catch { _ => fail .Parse { message: "Missing encrypted URI" } }
+    synapse_apply(mut app, move uploaded)
+    synapse_commit(mut app)?
+    persist_cache(mut b, mut cache)?
+    app = atrium.AppState {}
+    cache.reset()
+    b = WorkerState {}
+
+    synapse_check((try std.sys.Stdio.write_out("put\n")).is_ok())?
+    b = synapse_device(bob)?
+    app = synapse_desktop(b, bob)?
+    synapse_check(app.draft == "unfinished reply" && app.outgoing.contains_str(txn))?
+    synapse_check(app.outgoing.values_view()[0].command is .SendUploadedAttachment { encrypted: true, .. })?
+    let before = synapse_sync(mut b, bob, tx, pulse)?
+    synapse_apply(mut app, .SyncOk { sync: move before, is_initial: true, session_gen: b.active_session_gen })
+    persist_cache(mut b, mut cache)?
+    let .SendConfirmed { txn_id: sent_txn, event_id, .. } = synapse_command(mut b, mut app)? else {
+        fail .Store { message: "Missing event PUT" }
+    }
+    synapse_check(sent_txn == txn)?
+    app = atrium.AppState {}
+    cache.reset()
+    b = WorkerState {}
+
+    synapse_check((try std.sys.Stdio.write_out("reconcile\n")).is_ok())?
+    b = synapse_device(bob)?
+    app = synapse_desktop(b, bob)?
+    synapse_check(app.outgoing.contains_str(txn))?
+    let after = synapse_sync(mut b, bob, tx, pulse)?
+    synapse_apply(mut app, .SyncOk { sync: move after, is_initial: true, session_gen: b.active_session_gen })
+    synapse_check(app.outgoing.is_empty() && app.store.find_event_index(room, event_id).is_some())?
+    synapse_commit(mut app)?
+    synapse_check(synapse_desktop(b, bob)?.outgoing.is_empty())?
+
+    let _ = synapse_sync(mut a, alice, tx, pulse)?
+    let copies = 0u64
+    for ev in a.store.timelines.lookup(room) ?? [] {
+        if ev.sender != bob.user_id || ev.body != "memo.txt" { continue }
+        copies += 1u64
+        synapse_check(ev.event_id == event_id && ev.is_encrypted && ev.decrypted_ok)?
+        let .Some(file) = ev.encrypted_file else { fail .Crypto { message: "Missing encrypted file" } }
+        synapse_check(file.url == uri)?
+        let mxc = matrix.types.parse_mxc(uri)?
+        let raw = matrix.api.download_media(make_client_cfg(alice), mxc.server, mxc.media_id)?
+        synapse_check(raw != plain && matrix.crypto.decrypt_attachment(raw.view_of(), file)? == plain)?
+    }
+    synapse_check(copies == 1u64)?
+}
+
+priv fn synapse_scenario(
+    base: str, alice_password: str, bob_password: str,
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { ui.desktop.CredentialHost, http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { matrix.types.MatrixError } {
+    synapse_check((try std.sys.Stdio.write_out("login\n")).is_ok())?
+    let login = matrix.api.LoginRequest { user: "alice", password: alice_password.clone() }
+    let alice = matrix.api.login_password(base, login)?
+    let tablet = matrix.api.login_password(base, login)?
+    let bob = matrix.api.login_password(base, matrix.api.LoginRequest { user: "bob", password: bob_password.clone() })?
+    synapse_check(alice.user_id == tablet.user_id && alice.device_id != tablet.device_id && alice.user_id != bob.user_id)?
+    let a = synapse_device(alice)?
+    let t = synapse_device(tablet)?
+    let cache = matrix.store.ProtectedWriter.new()
+    defer cache.close()
+    let b = synapse_device(bob)?
+
+    synapse_check((try std.sys.Stdio.write_out("join\n")).is_ok())?
+    let room = matrix.api.create_room(make_client_cfg(alice), matrix.api.CreateRoomRequest {
+        invite: [bob.user_id.clone()]
+        initial_state_json: r#"[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]"#
+    })?
+    let joined = matrix.api.join_room(make_client_cfg(bob), room)?
+    synapse_check(joined == room)?
+    let _ = synapse_sync(mut a, alice, tx, pulse)?
+    let _ = synapse_sync(mut t, tablet, tx, pulse)?
+    let _ = synapse_sync(mut b, bob, tx, pulse)?
+    let .Some(summary) = b.store.rooms.lookup(room) else { fail .Crypto { message: "Room missing" } }
+    synapse_check(summary.membership == "join" && summary.is_encrypted && a.store.room_members(room).len() == 2u64)?
+
+    synapse_check((try std.sys.Stdio.write_out("exchange\n")).is_ok())?
+    let first = synapse_send(mut a, alice, room, "hello from Alice", true)?
+    let _ = synapse_sync(mut b, bob, tx, pulse)?
+    synapse_received(b, room, first)?
+    let _ = synapse_sync(mut t, tablet, tx, pulse)?
+    synapse_received(t, room, first)?
+    let reply = synapse_send(mut b, bob, room, "hello from Bob")?
+    let _ = synapse_sync(mut a, alice, tx, pulse)?
+    synapse_received(a, room, reply)?
+
+    // Drop Bob's state before Alice sends again. The second message needs the
+    // persisted inbound session, the third a new room key delivered via Olm.
+    synapse_check((try std.sys.Stdio.write_out("restore\n")).is_ok())?
+    persist_cache(mut b, mut cache)?
+    let since = b.store.next_batch.clone()
+    cache.reset()
+    b = WorkerState {}
+    let second = synapse_send(mut a, alice, room, "offline before rotation")?
+    let third = synapse_send(mut a, alice, room, "offline after rotation")?
+    synapse_check(first.session_id == second.session_id && second.session_id != third.session_id)?
+    b = synapse_device(bob)?
+    synapse_received(b, room, first)?
+    synapse_check(b.store.next_batch == since)?
+    let _ = synapse_sync(mut b, bob, tx, pulse)?
+    synapse_received(b, room, second)?
+    synapse_received(b, room, third)?
+
+    synapse_attachment(mut a, alice, mut b, bob, room, tx, pulse)?
+
+    // The session has one message left before automatic rotation.
+    synapse_check((try std.sys.Stdio.write_out("leave\n")).is_ok())?
+    matrix.api.leave_room(make_client_cfg(bob), room)?
+    let _ = synapse_sync(mut a, alice, tx, pulse)?
+    synapse_check(a.store.room_members(room).len() == 1u64)?
+    let fourth = synapse_send(mut a, alice, room, "only Alice remains")?
+    synapse_check(fourth.session_id != third.session_id)?
+    let _ = synapse_sync(mut t, tablet, tx, pulse)?
+    synapse_received(t, room, fourth)?
+    // After leaving, Bob must receive no new encrypted key delivery, even
+    // one his client fails to import.
+    let after_leave = matrix.sync(make_client_cfg(bob), b.store.next_batch, 500u64, "")?
+    synapse_check(after_leave.left_room_ids.contains(room))?
+    for ev in after_leave.to_device_events {
+        synapse_check(ev.sender != alice.user_id || ev.event_type != "m.room.encrypted")?
+    }
+
+    // Sign out the tablet through the same command as the desktop. Synapse
+    // must revoke that device while keeping Alice's other session usable.
+    synapse_check((try std.sys.Stdio.write_out("logout\n")).is_ok())?
+    let signed_out = synapse_dispatch(mut t, .SignOut { session_gen: 2u64 })?
+    synapse_check(signed_out is .SignedOut { session_gen: 2u64, confirmed: true })?
+    synapse_check(t.session.is_none() && t.account.is_none() && t.crypto.is_none())?
+    let tablet_status = try matrix.api.whoami(make_client_cfg(tablet))
+    synapse_check(tablet_status is .Err(.Http { status: 401u16, errcode: "M_UNKNOWN_TOKEN", .. }))?
+    let (uid, device) = matrix.api.whoami(make_client_cfg(alice))?
+    synapse_check(uid == alice.user_id && device == alice.device_id)?
+}
