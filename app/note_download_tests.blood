@@ -215,3 +215,69 @@ test "queued sync invalidates both fresh and renewed voice downloads before medi
         }
     }
 }
+
+priv fn note_presence() -> atrium.WorkerCmd needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_put("/_matrix/client/v3/presence/%40alice%3Asrv/status", 200, "{}")
+    .Presence { session_gen: 7, update: .Some(atrium.PresenceUpdate { state: .Unavailable, message: "" }) }
+}
+
+test "presence replay holds new and renewed playback through stale and failed replacement syncs" {
+    for renewed in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let cmd = playback_command(mut st)?
+            if renewed {
+                st.pending_refresh = .Some(renewable())
+                assert dispatch_stubbed(mut st, move cmd).is_empty()
+                cmd = .RefreshSaved { session_gen: 7, serial: 0 }
+            }
+            http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/audio", 200, "OggS fixture")
+            let resp = matrix.types.SyncResponse { next_batch: "after", left_room_ids: ["room"] }
+            let done = SyncDone { session_gen: 7, is_initial: false, was_manual: false,
+                outcome: .Ok { resp: resp.clone(), filter_id: "" } }
+            st.sync_in_flight_gen = .Some(7)
+            let events = drain_voice_events(mut st, [move cmd, note_presence()], .Some(move done))
+            assert st.store.next_batch == "n" && st.force_sync_now
+            assert http.ClientStubCtrl.request_count() == 1 && events.len() == 1
+            st.sync_in_flight_gen = .Some(7)
+            assert finish_poll(mut st, .Ok { resp: resp.clone(), filter_id: "" }, 6).is_empty()
+            let failed = finish_poll(mut st, .Err { message: "offline", retry_after_ms: 10 })
+            assert failed.len() == 1 && failed[0] is .SyncErr { .. }
+            st.sync_in_flight_gen = .Some(7)
+            let out = finish_poll(mut st, .Ok { resp: move resp, filter_id: "" })
+            assert out.len() == 2 && out[1] is .NoteLoaded { ticket: 4, result: .Cancelled, .. }
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "replayed playback resumes once on empty success unless cancelled or stopped" {
+    for mode in ["resume", "cancel", "stop"] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let cmd = playback_command(mut st)?
+            st.sync_in_flight_gen = .Some(7)
+            replay_sync(mut st)
+            assert dispatch_stubbed(mut st, move cmd).is_empty()
+            let ok = SyncOutcome.Ok { resp: matrix.types.SyncResponse { next_batch: "next" }, filter_id: "" }
+            assert finish_poll(mut st, ok.clone()).is_empty()
+            if mode == "cancel" {
+                assert dispatch_stubbed(mut st, .CancelNoteDownload { session_gen: 7, ticket: 4 }).is_empty()
+            }
+            if mode == "stop" {
+                assert dispatch_stubbed(mut st, .StopSession { session_gen: 7 }).is_empty()
+                assert st.deferred_notes.is_empty() && !st.wait_for_note_sync
+                continue
+            }
+            http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/audio", 200, "OggS fixture")
+            st.sync_in_flight_gen = .Some(7)
+            let resumed = finish_poll(mut st, ok.clone())
+            if mode == "resume" {
+                assert resumed.len() == 1 && resumed[0] is .NoteLoaded { ticket: 4, result: .Audio(_), .. }
+            } else { assert resumed.is_empty() }
+            st.sync_in_flight_gen = .Some(7)
+            assert finish_poll(mut st, move ok).is_empty()
+            assert http.ClientStubCtrl.request_count() == (if mode == "resume" { 1u64 } else { 0u64 })
+        }
+    }
+}
