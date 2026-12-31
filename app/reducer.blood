@@ -420,19 +420,22 @@ priv fn dispatch_server_search_if_needed(mut s: AppState) {
 
 /// Clamped selection for the multi-line thread reply composer.
 pub fn thread_draft_sel_clamped(s: AppState) -> DraftSel {
-    let n = s.thread_draft.len()
+    let bytes = std.bytes.of_str(s.thread_draft)
     DraftSel {
-        anchor: if s.thread_draft_sel.anchor > n { n } else { s.thread_draft_sel.anchor }
-        caret: if s.thread_draft_sel.caret > n { n } else { s.thread_draft_sel.caret }
+        anchor: ui.edit_snap(bytes, 0, bytes.len(), s.thread_draft_sel.anchor)
+        caret: ui.edit_snap(bytes, 0, bytes.len(), s.thread_draft_sel.caret)
     }
 }
 
 priv fn thread_draft_replace(mut s: AppState, start: u64, end: u64, insert_txt: str) {
     let n = s.thread_draft.len()
-    let a = if start > n { n } else { start }
-    let b = if end > n { n } else { end }
+    let bytes = std.bytes.of_str(s.thread_draft)
+    let a = ui.edit_snap(bytes, 0, n, start)
+    let b = ui.edit_snap(bytes, 0, n, end)
+    if a == b && insert_txt.is_empty() { return }
     let lo = if a < b { a } else { b }
     let hi = if a > b { a } else { b }
+    thread_before_replace(mut s, lo, hi, insert_txt)
     let next = ""
     next.push(s.thread_draft[0u64..lo])
     next.push(insert_txt)
@@ -445,13 +448,18 @@ priv fn thread_draft_replace(mut s: AppState, start: u64, end: u64, insert_txt: 
 }
 
 priv fn handle_thread_composer_op(mut s: AppState, first_line: u64, move op: ComposerOp) {
+    if !(op is .CommitText { .. } | .Replace { .. } | .KeyUp { .. } | .Preedit(_) | .Drag(_) | .Scroll(_)) {
+        s.thread_editor.coalesce = false
+        s.thread_editor.goal_x = -1.0
+    }
+    if !(op is .Scroll(_) | .Focus(_) | .Drag(_) | .KeyUp { .. }) { s.thread_editor.follow_caret = true }
     s.thread_composer_scroll_line = first_line
     let sel = thread_draft_sel_clamped(s)
     match move op {
         .Focus(on) => {
             s.thread_composer_focused = on
             if on { s.composer_focused = false }
-            if !on { s.thread_composer_dragging = false }
+            if !on { s.thread_composer_dragging = false; s.thread_editor.preedit = "" }
         }
         .Press { anchor, caret } => {
             s.thread_composer_focused = true
@@ -462,7 +470,8 @@ priv fn handle_thread_composer_op(mut s: AppState, first_line: u64, move op: Com
         .Drag(on) => {
             s.thread_composer_dragging = on
         }
-        .Select { anchor, caret, .. } => {
+        .Select { anchor, caret, goal_x } => {
+            s.thread_editor.goal_x = goal_x
             s.thread_draft_sel = DraftSel { anchor, caret }
         }
         .SelectAll => {
@@ -475,28 +484,14 @@ priv fn handle_thread_composer_op(mut s: AppState, first_line: u64, move op: Com
             thread_draft_replace(mut s, start, end, text)
         }
         .WrapSelection { prefix, suffix } => {
-            let lo = sel.lo()
-            let hi = sel.hi()
-            let selected = s.thread_draft[lo..hi].clone()
-            let (eff_pre, eff_suf) = if prefix == "`" && suffix == "`" && selected.contains("\n") {
-                ("```\n", "\n```")
-            } else {
-                (prefix, suffix)
-            }
-            let wrapped = "${eff_pre}${selected}${eff_suf}"
-            thread_draft_replace(mut s, lo, hi, wrapped)
-            if lo == hi {
-                s.thread_draft_sel = DraftSel.at(lo + eff_pre.len())
-            } else if eff_suf == "](url)" {
-                let u_start = lo + eff_pre.len() + selected.len() + 2u64
-                s.thread_draft_sel = DraftSel { anchor: u_start, caret: u_start + 3u64 }
-            } else {
-                s.thread_draft_sel = DraftSel { anchor: lo + eff_pre.len(), caret: lo + eff_pre.len() + selected.len() }
-            }
+            let (wrapped, next) = markdown_wrap(s.thread_draft, sel, prefix, suffix)
+            thread_draft_replace(mut s, sel.lo(), sel.hi(), wrapped)
+            s.thread_editor.coalesce = false
+            s.thread_draft_sel = next
         }
         .Step { unit, right, extend } => {
             let bytes = std.bytes.of_str(s.thread_draft)
-            let target = if !extend && sel.lo() != sel.hi() {
+            let target = if !extend && sel.lo() != sel.hi() && unit is .Grapheme {
                 if right { sel.hi() } else { sel.lo() }
             } else {
                 ui.edit_step(bytes, 0u64, bytes.len(), sel.caret, right, unit)
@@ -525,7 +520,11 @@ priv fn handle_thread_composer_op(mut s: AppState, first_line: u64, move op: Com
                 queue_selection(mut s, move slice, sel, true, cut)
             }
         }
+        .Undo => thread_history(mut s, false)
+        .Redo => thread_history(mut s, true)
+        .Preedit(text) => s.thread_editor.preedit = move text
         .Scroll(delta) => {
+            s.thread_editor.follow_caret = false
             let next_i = s.thread_composer_scroll_line.to_i64() + delta
             s.thread_composer_scroll_line = if next_i < 0i64 { 0u64 } else { next_i.to_u64() }
         }
@@ -1062,7 +1061,7 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
     refresh_shortcode_autocomplete(mut s)
     s.active_thread_root_id = ""
     s.thread_draft = ""
-    s.thread_draft_sel = DraftSel.at(0u64)
+    reset_thread_editor(mut s)
     s.pending_thread_scroll_bottom = false
     s.thread_reply_to = .None
     s.room_search_query = ""
@@ -1105,6 +1104,7 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
                 s.active_thread_root_id = th.root_event_id.clone()
                 s.thread_marks = s.saved_marks.lookup(thread_draft_key(s.active_room_id, s.active_thread_root_id)) ?? []
                 s.thread_draft = s.thread_drafts.lookup(thread_draft_key(s.active_room_id, s.active_thread_root_id)) ?? ""
+                reset_thread_editor(mut s)
                 break
             }
         }
@@ -1831,7 +1831,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     let now = s.clock.now_ns()
     let ts_ms = effective_ts_ms(s)
     if !(s.main_pane is .Room) && (msg is .SendDraft | .SendThreadDraft | .SendSticker(_)
-        | .Composer { .. } | .ThreadComposer { .. } | .AttachFile | .PasteClipboard(_)
+        | .FormatDraft { .. } | .Composer { .. } | .ThreadComposer { .. } | .AttachFile | .PasteClipboard(_)
         | .ToggleEmojiPicker | .OpenThreadEmojiPicker | .ToggleStudioSticker(_) | .InsertComposerEmote(_)
         | .SetDraft(_) | .SetThreadDraft(_) | .ChooseMention { .. } | .ToggleReplyPing { .. }
         | .SelectAutocomplete(_) | .AutocompleteConfirm | .StartReply { .. } | .StartEdit { .. }
@@ -1861,7 +1861,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
     }
 
-    if (msg is .Composer { .. } | .ThreadComposer { .. } | .SetDraft(_) | .SetThreadDraft(_)
+    if (msg is .FormatDraft { .. } | .Composer { .. } | .ThreadComposer { .. } | .SetDraft(_) | .SetThreadDraft(_)
         | .ChooseMention { .. } | .ToggleReplyPing { .. } | .SelectAutocomplete(_) | .AutocompleteConfirm
         | .StartReply { .. } | .StartEdit { .. } | .EditLastOwnMessage | .StartThreadReplyTo { .. }
         | .InsertComposerEmote(_)
@@ -2193,6 +2193,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             let caret = text.len()
             draft_set_all(mut s, move text, caret, now)
         }
+        .FormatDraft { target, thread, context, action } => {
+            let next = apply_format(mut s, target, thread, context, action)
+            if !(next is .Noop) { return handle_msg(mut s, move next, move cmds) }
+        }
         .Composer { first_line, op } => {
             s.composer_scroll_line = first_line
             if !(op is .Scroll(_) | .Focus(_) | .Drag(_) | .Preedit(_) | .KeyUp { .. }) { s.composer_follow_caret = true }
@@ -2200,24 +2204,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 .Replace { start, end, text } => { draft_replace(mut s, start, end, text, now) }
                 .WrapSelection { prefix, suffix } => {
                     let sel = draft_sel_clamped(s)
-                    let lo = sel.lo()
-                    let hi = sel.hi()
-                    let selected = s.draft[lo..hi].clone()
-                    let (eff_pre, eff_suf) = if prefix == "`" && suffix == "`" && selected.contains("\n") {
-                        ("```\n", "\n```")
-                    } else {
-                        (prefix, suffix)
-                    }
-                    let wrapped = "${eff_pre}${selected}${eff_suf}"
-                    draft_replace(mut s, lo, hi, wrapped, now)
-                    if lo == hi {
-                        draft_select(mut s, lo + eff_pre.len(), lo + eff_pre.len(), -1.0)
-                    } else if eff_suf == "](url)" {
-                        let u_start = lo + eff_pre.len() + selected.len() + 2u64
-                        draft_select(mut s, u_start, u_start + 3u64, -1.0)
-                    } else {
-                        draft_select(mut s, lo + eff_pre.len(), lo + eff_pre.len() + selected.len(), -1.0)
-                    }
+                    let (wrapped, next) = markdown_wrap(s.draft, sel, prefix, suffix)
+                    s.draft_coalesce = false
+                    draft_replace(mut s, sel.lo(), sel.hi(), wrapped, now)
+                    draft_select(mut s, next.anchor, next.caret, -1.0)
                 }
                 .CommitText { text, time_ns } => { draft_commit_text(mut s, text, time_ns, now) }
                 .KeyUp { key, time_ns } => { draft_key_up(mut s, key, time_ns, now) }
@@ -2646,10 +2636,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .OpenThread(root_id) => open_thread(mut s, root_id, now, true)
         .LoadEarlierReplies => request_thread_replies(mut s, true)
         .SetThreadDraft(text) => {
-            s.thread_marks = []
-            s.thread_draft = move text
-            s.thread_draft_sel = DraftSel.at(s.thread_draft.len())
-            save_active_thread_draft(mut s)
+            if text != s.thread_draft { thread_draft_replace(mut s, 0, s.thread_draft.len(), text) }
             refresh_mentions(mut s, true)
         }
         .StartThreadReplyTo { event_id, sender, preview } => {
@@ -2737,6 +2724,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.thread_marks = []
                 s.mention_menu = MentionMenu {}
                 let _ = s.saved_marks.remove(thread_draft_key(rid, root_id))
+                reset_thread_editor(mut s)
                 let _ = s.thread_drafts.remove(thread_draft_key(rid, root_id))
                 s.pending_thread_scroll_bottom = true
                 s.pending_focus = .ThreadComposer
@@ -2887,8 +2875,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 }
                 .ThreadComposer => {
                     record_emoji_usage(mut s, emoji)
-                    s.thread_draft.push(emoji)
-                    save_active_thread_draft(mut s)
+                    let sel = thread_draft_sel_clamped(s)
+                    thread_draft_replace(mut s, sel.lo(), sel.hi(), emoji)
+                    refresh_mentions(mut s, true)
                 }
                 .Reaction { room_id, event_id } => {
                     return handle_msg(mut s, .ToggleReaction { room_id, event_id, key: move emoji }, move cmds)
@@ -2908,9 +2897,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 }
                 .ThreadComposer => {
                     if !emote.url.is_empty() { record_emoji_usage(mut s, emote.url) }
-                    if !s.thread_draft.is_empty() && !s.thread_draft.ends_with(" ") { s.thread_draft.push(" ") }
-                    s.thread_draft.push(":${emote.shortcode}: ")
-                    save_active_thread_draft(mut s)
+                    let sel = thread_draft_sel_clamped(s)
+                    let prefix = if sel.lo() > 0 && s.thread_draft.byte(sel.lo() - 1) != 32u8 { " " } else { "" }
+                    thread_draft_replace(mut s, sel.lo(), sel.hi(), "${prefix}:${emote.shortcode}: ")
+                    refresh_mentions(mut s, true)
                 }
                 .Reaction { room_id, event_id } => {
                     return handle_msg(mut s, .ToggleReaction { room_id, event_id, key: emote.url }, move cmds)
@@ -4098,6 +4088,7 @@ fn apply_worker_event(
             s.shortcode_index = 0u64
             s.active_thread_root_id = ""
             s.thread_draft = ""
+            reset_thread_editor(mut s)
             s.thread_drafts = Map.new()
             s.room_search_query = ""
             dispatch_server_search_if_needed(mut s)

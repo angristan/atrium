@@ -1,0 +1,138 @@
+namespace atrium
+
+/// Keep the inner text selected in the same direction. Links instead select
+/// their destination so a paste can immediately replace the placeholder.
+priv fn markdown_wrap(text: str, sel: DraftSel, prefix: str, suffix: str) -> (str, DraftSel) {
+    let lo = sel.lo()
+    let hi = sel.hi()
+    let selected = text[lo..hi].clone()
+    let opening = prefix.clone()
+    let closing = suffix.clone()
+    if selected.contains("\n") {
+        if prefix == "`" && suffix == "`" {
+            // Fences must be on their own lines even for a partial selection.
+            opening = if lo > 0 && text.byte(lo - 1) != '\n' { "\n```\n" } else { "```\n" }
+            closing = if hi < text.len() && text.byte(hi) != '\n' { "\n```\n" } else { "\n```" }
+        } else if prefix == suffix {
+            // The Matrix formatter parses inline markup one line at a time.
+            let parts: Vec<str> = []
+            for line in selected.split("\n") {
+                parts.push(if line.is_empty() { "" } else { "${prefix}${line}${suffix}" })
+            }
+            let wrapped = std.text.join(parts, "\n")
+            let a = if selected.starts_with("\n") { lo } else { lo + prefix.len() }
+            let b = if selected.ends_with("\n") { lo + wrapped.len() } else { lo + wrapped.len() - suffix.len() }
+            return (move wrapped, directed_selection(sel, a, b))
+        }
+    }
+    let a = lo + opening.len()
+    let b = a + selected.len()
+    let next = if lo != hi && closing == "](url)" {
+        DraftSel { anchor: b + 2, caret: b + 5 }
+    } else { directed_selection(sel, a, b) }
+    ("${opening}${selected}${closing}", next)
+}
+
+priv fn directed_selection(sel: DraftSel, a: u64, b: u64) -> DraftSel {
+    if sel.anchor > sel.caret { DraftSel { anchor: b, caret: a } } else { DraftSel { anchor: a, caret: b } }
+}
+
+priv fn reset_thread_editor(mut s: AppState) {
+    s.thread_draft_sel = DraftSel.at(s.thread_draft.len())
+    s.thread_composer_scroll_line = 0
+    s.thread_editor = ThreadEditor {}
+}
+
+priv fn thread_snapshot(s: AppState) -> DraftSnap {
+    DraftSnap { text: s.thread_draft.clone(), sel: thread_draft_sel_clamped(s), marks: s.thread_marks.clone() }
+}
+
+priv fn thread_history(mut s: AppState, redo: bool) {
+    let snap = if redo {
+        s.thread_editor.redo.pop() catch { std.NotFound {} => return }
+    } else {
+        s.thread_editor.undo.pop() catch { std.NotFound {} => return }
+    }
+    let current = thread_snapshot(s)
+    if redo { s.thread_editor.undo.push(move current) } else { s.thread_editor.redo.push(move current) }
+    s.thread_marks = snap.marks
+    s.thread_draft = snap.text
+    s.thread_draft_sel = snap.sel
+    s.thread_editor.preedit = ""
+    save_active_thread_draft(mut s)
+}
+
+priv fn thread_before_replace(mut s: AppState, lo: u64, hi: u64, text: str) {
+    let typing = lo == hi && !text.is_empty() && !text.contains(" ") && !text.contains("\n")
+    if !typing || !s.thread_editor.coalesce || s.thread_draft_sel != DraftSel.at(lo) {
+        let snap = thread_snapshot(s)
+        s.thread_editor.undo.push(move snap)
+        if s.thread_editor.undo.len() > DRAFT_UNDO_MAX {
+            let _ = s.thread_editor.undo.remove(0) catch { std.NotFound {} => return }
+        }
+        s.thread_editor.redo = []
+    }
+    s.thread_editor.coalesce = typing
+    s.thread_editor.goal_x = -1.0
+    s.thread_editor.follow_caret = true
+    s.thread_editor.preedit = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum FormatAction { Toggle, Preview, Bold, Italic, Code, Strike, Link }
+
+priv fn format_context(s: AppState, thread: bool) -> str {
+    if thread {
+        if s.thread_reply_to is .Some(reply) { return reply.event_id.clone() }
+        return ""
+    }
+    match s.composer_mode {
+        .Normal => ""
+        .Edit { event_id, .. } => "edit:${event_id}"
+        .Reply { event_id, .. } => "reply:${event_id}"
+    }
+}
+
+/// A click may blur the editor before dispatch. Capture the destination in the
+/// view and validate it again without depending on which field now has focus.
+pub fn format_message(s: AppState, thread: bool, action: FormatAction) -> Msg {
+    .FormatDraft { target: desktop_target(s, thread), thread, context: format_context(s, thread), action }
+}
+
+priv fn apply_format(mut s: AppState, target: DesktopTarget, thread: bool, context: str, action: FormatAction) -> Msg {
+    if !target_matches(s, target) || !can_attach(s) || thread != !target.thread.is_empty()
+        || context != format_context(s, thread) { return .Noop }
+    if thread {
+        if !thread_editor_visible(s) || !s.thread_editor.preedit.is_empty() { return .Noop }
+    } else if !s.draft_preedit.is_empty() { return .Noop }
+    s.pending_focus = if thread { .ThreadComposer } else { .Composer }
+    let mode = if thread { s.thread_editor.formatting } else { s.formatting }
+    let op: ComposerOp = match action {
+        .Toggle | .Preview => {
+            let next: Formatting = if action is .Toggle {
+                if mode is .Closed { .Tools } else { .Closed }
+            } else if mode is .Preview { .Tools } else { .Preview }
+            if thread { s.thread_editor.formatting = next } else { s.formatting = next }
+            return .Noop
+        }
+        .Bold => .WrapSelection { prefix: "**", suffix: "**" }
+        .Italic => .WrapSelection { prefix: "*", suffix: "*" }
+        .Code => .WrapSelection { prefix: "`", suffix: "`" }
+        .Strike => .WrapSelection { prefix: "~~", suffix: "~~" }
+        .Link => .WrapSelection { prefix: "[", suffix: "](url)" }
+    }
+    if thread { .ThreadComposer { first_line: s.thread_composer_scroll_line, op } }
+    else { .Composer { first_line: s.composer_scroll_line, op } }
+}
+
+pub fn preview_event(s: AppState, thread: bool) -> matrix.types.TimelineEvent {
+    let raw = if thread { s.thread_draft.trim() } else { s.draft.trim() }
+    let emotes = resolve_draft_shortcodes(s, raw)
+    let targets = if thread { selected_mentions(s, s.thread_draft, s.thread_marks.view_of()) }
+        else { selected_mentions(s, s.draft, s.draft_marks.view_of()) }
+    let composed = matrix.format.compose_with_mentions(raw, emotes.view_of(), targets.user_ids.view_of())
+    matrix.types.TimelineEvent {
+        event_id: "", room_id: s.active_room_id.clone(), sender: s.store.me_user_id.clone()
+        event_type: "m.room.message", body: composed.body, formatted_body: composed.formatted_body
+    }
+}
