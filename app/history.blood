@@ -1,0 +1,103 @@
+namespace atrium.worker
+
+priv fn decrypt_history(
+    mut st: WorkerState,
+    room_id: str,
+    move events: Vec<matrix.types.TimelineEvent>,
+) -> Vec<matrix.types.TimelineEvent> {
+    let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { return move events }
+    let out = Vec.with_capacity<matrix.types.TimelineEvent>(events.len())
+    for ev in move events {
+        out.push(decrypt_timeline_event(mut crypto, room_id, move ev))
+    }
+    st.crypto = .Some(move crypto)
+    out
+}
+
+/// Bound each worker turn while keeping the next token, even if a filter hid
+/// every event on a page. A partial batch can resume at the failed request.
+priv fn fetch_history(
+    mut st: WorkerState,
+    cfg: matrix.api.ClientConfig,
+    room_id: str,
+    from_token: str,
+) -> matrix.types.MessagesPage needs { http.Client } fails { matrix.types.MatrixError } {
+    let batch = matrix.types.MessagesPage { start: from_token.clone(), end: from_token.clone() }
+    let visible = 0u64
+    let seen: Set<str> = Set.new()
+    for i in 0u64..4u64 {
+        let _ = seen.insert(batch.end.clone())
+        let page = matrix.get_messages(cfg, room_id, batch.end, "b", 100u64) catch { err => {
+            if i == 0u64 { fail err }
+            break
+        } }
+        let events = decrypt_history(mut st, room_id, move page.chunk)
+        for ev in events {
+            if is_visible_main_timeline_event(ev) { visible += 1u64 }
+        }
+        batch.chunk.append_move(move events)
+        batch.state.append_move(move page.state)
+        batch.end = if seen.contains(page.end) { "" } else { move page.end }
+        if batch.end.is_empty() || visible >= 40u64 { break }
+    }
+    batch
+}
+
+/// Context describes a historical point in the room. Only its timeline belongs
+/// in the cache: /sync and /members supply current membership and power levels.
+priv fn fetch_event_context(
+    mut st: WorkerState,
+    cfg: matrix.api.ClientConfig,
+    room_id: str,
+    event_id: str,
+) -> Vec<matrix.types.TimelineEvent> needs { http.Client } fails { matrix.types.MatrixError } {
+    let ctx = matrix.api.get_event_context(cfg, room_id, event_id, 20u64)?
+    let .Some(target) = move ctx.event else { fail .NotFound { what: "Message unavailable" } }
+    if target.event_id != event_id { fail .NotFound { what: "Message unavailable" } }
+    // merge_room_events consumes reverse-chronological pages.
+    let events: Vec<matrix.types.TimelineEvent> = []
+    while !ctx.events_after.is_empty() {
+        events.push(ctx.events_after.pop() catch { std.NotFound {} => break })
+    }
+    events.push(move target)
+    events.append_move(move ctx.events_before)
+    let decoded = decrypt_history(mut st, room_id, move events)
+    let _ = st.store.merge_room_events(room_id, decoded.view_of())
+    decoded
+}
+
+/// Keep a bounded batch per worker command. The drawer can resume long
+/// threads, including when a later page failed after some replies arrived.
+priv struct ThreadBatch {
+    pub events: Vec<matrix.types.TimelineEvent> = []
+    pub next: str = ""
+    pub error: str = ""
+}
+
+priv fn fetch_replies(
+    mut st: WorkerState,
+    cfg: matrix.api.ClientConfig,
+    room_id: str,
+    root_id: str,
+    from_token: str,
+) -> ThreadBatch needs { http.Client } {
+    let batch = ThreadBatch { next: from_token.clone() }
+    let seen: Set<str> = Set.new()
+    for _ in 0u64..5u64 {
+        let _ = seen.insert(batch.next.clone())
+        match try matrix.api.get_relations(cfg, room_id, root_id, "m.thread", "", batch.next, 50u64) {
+            .Ok(page) => {
+                batch.events.append_move(move page.chunk)
+                batch.next = if seen.contains(page.next_batch) { "" } else { move page.next_batch }
+                if batch.next.is_empty() { break }
+            }
+            .Err(err) => {
+                batch.error = "${err}"
+                break
+            }
+        }
+    }
+    let raw = std.mem.replace(mut batch.events, [])
+    batch.events = decrypt_history(mut st, room_id, move raw)
+    batch
+}

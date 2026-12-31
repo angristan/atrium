@@ -176,3 +176,90 @@ test "delete requires confirmation in the same room" {
     assert s.pending_worker_cmds.len() == 1u64
     assert s.pending_worker_cmds[0] is .RedactEvent { room_id, .. } && room_id == "!b:srv"
 }
+
+test "thread requests coalesce, retry failures and resume at the next page" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 1u64
+    receive(mut s, .ThreadRepliesLoaded {
+        room_id: "!a:srv", root_event_id: "$$root", events: [], error: "timeout", session_gen: 7u64
+    })
+    let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 2u64
+    receive(mut s, .ThreadRepliesLoaded {
+        room_id: "!a:srv", root_event_id: "$$root", events: [], next_token: "more", session_gen: 7u64
+    })
+    let _ = handle_msg(mut s, .LoadEarlierReplies, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 3u64
+    assert s.pending_worker_cmds[2] is .LoadThreadReplies { from_token, session_gen, .. }
+        && from_token == "more" && session_gen == 7u64
+    receive(mut s, .ThreadRepliesLoaded {
+        room_id: "!a:srv", root_event_id: "$$root", events: [], session_gen: 7u64
+    })
+    let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 3u64
+}
+
+test "uncached search jumps fetch context and ignore superseded or stale responses" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .JumpToSearchHit {
+        room_id: "!a:srv", event_id: "$$first", thread_root_id: ""
+    }, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds[0] is .LoadEventContext { event_id, session_gen, .. }
+        && event_id == "$$first" && session_gen == 7u64
+    let first = s.context_request_id
+    let _ = handle_msg(mut s, .JumpToSearchHit {
+        room_id: "!a:srv", event_id: "$$second", thread_root_id: ""
+    }, ui.Cmds.new<Msg>())
+    receive(mut s, .EventContextLoaded {
+        room_id: "!a:srv", event_id: "$$first", request_id: first, session_gen: 7u64
+    })
+    receive(mut s, .EventContextLoaded {
+        room_id: "!a:srv", event_id: "$$second", request_id: s.context_request_id, session_gen: 6u64
+    })
+    assert s.pending_context_event == "$$second" && s.highlighted_event_id.is_empty()
+    receive(mut s, .EventContextLoaded {
+        room_id: "!a:srv", event_id: "$$second", request_id: s.context_request_id, session_gen: 7u64
+        events: [matrix.types.TimelineEvent {
+            room_id: "!a:srv", event_id: "$$second", sender: "@other:srv"
+            event_type: "m.room.message", body: "Found"
+        }]
+    })
+    assert s.store.find_event_index("!a:srv", "$$second").is_some()
+    assert s.scroll_intent == .JumpToEvent { event_id: "$$second" }
+    assert s.pending_context_event.is_empty() && s.highlighted_event_id == "$$second"
+    s.pending_worker_cmds.clear()
+    let _ = handle_msg(mut s, .JumpToSearchHit {
+        room_id: "!a:srv", event_id: "$$second", thread_root_id: ""
+    }, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.is_empty()
+}
+
+test "thread search preserves each draft and targets the actual reply row" {
+    let s = live_room()
+    receive_messages(mut s)
+    let _ = handle_msg(mut s, .OpenThread("$$other"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SetThreadDraft("other thread"), ui.Cmds.new<Msg>())
+    s.pending_worker_cmds.clear()
+    let _ = handle_msg(mut s, .JumpToSearchHit {
+        room_id: "!a:srv", event_id: "$$reply", thread_root_id: "$$root"
+    }, ui.Cmds.new<Msg>())
+    assert s.thread_draft.is_empty()
+    assert s.thread_drafts.lookup(thread_draft_key("!a:srv", "$$other")) == .Some("other thread")
+    assert s.pending_thread_jump == "$$reply" && !s.pending_thread_scroll_bottom
+    let queued = false
+    for cmd in s.pending_worker_cmds {
+        if cmd is .LoadThreadReplies { session_gen, root_event_id, .. } {
+            assert session_gen == 7u64 && root_event_id == "$$root"
+            queued = true
+        }
+    }
+    assert queued
+    s.drawer_w = ui.motion.Track.rest(356.0)
+    s.refresh_derived_cache()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(2048u64, WIN_W, WIN_H)
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    assert w.rect_of(thread_row_id(s, "$$reply")).is_some()
+}

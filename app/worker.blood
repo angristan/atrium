@@ -3135,73 +3135,10 @@ priv fn handle_cmd_http(
                 return
             }
             let cfg = make_client_cfg(sess, 15_000u64)
-            // Fetch pages of 100 raw events (up to 4 pages / 400 events) until we have collected
-            // at least 40 visible main-timeline messages, so rooms heavy with reactions, edits,
-            // state events, and thread replies fill cleanly in a single history batch.
-            let combined_chunk: Vec<matrix.types.TimelineEvent> = []
-            let combined_state: Vec<matrix.types.TimelineEvent> = []
-            let cur_token = from_token.clone()
-            let final_end = ""
-            let visible_fetched: u64 = 0u64
-            let fetched_any = false
-            let first_err: Option<str> = .None
-
-            for _ in 0u64..4u64 {
-                if cur_token.is_empty() { break }
-                match try matrix.get_messages(cfg, room_id, cur_token, "b", 100u64) {
-                    .Ok(page) => {
-                        fetched_any = true
-                        let next_end = if page.chunk.is_empty() || page.end == cur_token {
-                            ""
-                        } else {
-                            page.end.clone()
-                        }
-                        let dec_evs: Vec<matrix.types.TimelineEvent> = if st.crypto is .Some {
-                            if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
-                                let out_evs: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(page.chunk.len())
-                                for ev in move page.chunk {
-                                    out_evs.push(decrypt_timeline_event(mut crypto, room_id, move ev))
-                                }
-                                st.crypto = .Some(move crypto)
-                                move out_evs
-                            } else { move page.chunk }
-                        } else { move page.chunk }
-                        for ev in move dec_evs {
-                            if is_visible_main_timeline_event(ev) {
-                                visible_fetched += 1u64
-                            }
-                            combined_chunk.push(move ev)
-                        }
-                        for sev in move page.state {
-                            combined_state.push(move sev)
-                        }
-                        final_end = next_end.clone()
-                        cur_token = move next_end
-                        if cur_token.is_empty() || visible_fetched >= 40u64 {
-                            break
-                        }
-                    }
-                    .Err(err) => {
-                        if !fetched_any {
-                            first_err = .Some("${err}")
-                        }
-                        break
-                    }
-                }
-            }
-
-            if !fetched_any {
-                let emsg = first_err ?? "No older messages returned"
-                emit_event(ev_sink, wake_tx, .HistoryErr { room_id, message: move emsg, session_gen: sgen })
+            let merged_page = fetch_history(mut st, cfg, room_id, from_token) catch { err => {
+                emit_event(ev_sink, wake_tx, .HistoryErr { room_id, message: "${err}", session_gen: sgen })
                 return
-            }
-
-            let merged_page = matrix.types.MessagesPage {
-                start: from_token.clone()
-                end: move final_end
-                chunk: move combined_chunk
-                state: move combined_state
-            }
+            } }
             st.store.prepend_history(room_id, merged_page.clone())
             save_store_wal(mut st, ev_sink, wake_tx)
             emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move merged_page, session_gen: sgen })
@@ -3345,53 +3282,38 @@ priv fn handle_cmd_http(
             }
         }
 
-        .LoadThreadReplies { room_id, root_event_id, session_gen } => {
+        .LoadThreadReplies { room_id, root_event_id, session_gen, from_token } => {
             if session_gen != st.active_session_gen || room_id.is_empty() || root_event_id.is_empty() { return }
-            let .Some(sess) = st.session.clone() else { return }
-            let cfg = make_client_cfg(sess, 15_000u64)
-            // Paginate up to 5 pages (250 replies) so long threads load completely.
-            let all_evs: Vec<matrix.types.TimelineEvent> = []
-            let next_tok = ""
-            let first_err: Option<str> = .None
-            for _ in 0u64..5u64 {
-                match try matrix.api.get_relations(cfg, room_id, root_event_id, "m.thread", "", next_tok, 50u64) {
-                    .Ok(page) => {
-                        for ev in move page.chunk { all_evs.push(move ev) }
-                        if page.next_batch.is_empty() || page.next_batch == next_tok { break }
-                        next_tok = move page.next_batch
-                    }
-                    .Err(err) => {
-                        if all_evs.is_empty() { first_err = .Some("${err}") }
-                        break
-                    }
-                }
+            let batch = match st.session {
+                .Some(sess) => fetch_replies(mut st, make_client_cfg(sess, 15_000u64), room_id, root_event_id, from_token)
+                .None => ThreadBatch { next: from_token.clone(), error: "Not signed in" }
             }
-            if all_evs.is_empty() {
-                if first_err is .Some(emsg) {
-                    emit_event(ev_sink, wake_tx, .StatusToast {
-                        message: "Could not load thread replies: ${emsg}", is_error: true,
-                    })
-                }
+            if st.store.merge_room_events(room_id, batch.events.view_of()) > 0u64 {
+                save_store_wal(mut st, ev_sink, wake_tx)
+            }
+            // Even an empty or fully cached batch must settle the request.
+            emit_event(ev_sink, wake_tx, .ThreadRepliesLoaded {
+                room_id, root_event_id, session_gen,
+                events: move batch.events, next_token: move batch.next, error: move batch.error,
+            })
+        }
+
+        .LoadEventContext { room_id, event_id, session_gen, request_id } => {
+            if session_gen != st.active_session_gen { return }
+            let .Some(sess) = st.session.clone() else {
+                emit_event(ev_sink, wake_tx, .EventContextLoaded {
+                    room_id, event_id, session_gen, request_id, error: "Not signed in",
+                })
                 return
             }
-            let dec_evs: Vec<matrix.types.TimelineEvent> = if st.crypto is .Some {
-                if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
-                    let out: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(all_evs.len())
-                    for ev in move all_evs {
-                        out.push(decrypt_timeline_event(mut crypto, room_id, move ev))
-                    }
-                    st.crypto = .Some(move crypto)
-                    move out
-                } else { move all_evs }
-            } else { move all_evs }
-            let added = st.store.merge_room_events(room_id, dec_evs.view_of())
-            if added > 0u64 {
-                save_store_wal(mut st, ev_sink, wake_tx)
-                emit_event(ev_sink, wake_tx, .ThreadRepliesLoaded {
-                    room_id: move room_id
-                    root_event_id: move root_event_id
-                    events: move dec_evs
-                    session_gen: session_gen
+            let cfg = make_client_cfg(sess, 15_000u64)
+            match try fetch_event_context(mut st, cfg, room_id, event_id) {
+                .Ok(events) => {
+                    save_store_wal(mut st, ev_sink, wake_tx)
+                    emit_event(ev_sink, wake_tx, .EventContextLoaded { room_id, event_id, events, session_gen, request_id })
+                }
+                .Err(_) => emit_event(ev_sink, wake_tx, .EventContextLoaded {
+                    room_id, event_id, session_gen, request_id, error: "Could not load this message",
                 })
             }
         }
@@ -3507,41 +3429,13 @@ priv fn handle_cmd_http(
                     }
                 }
             }
-            let ctx_evs: Vec<matrix.types.TimelineEvent> = []
-            if (try matrix.api.get_event_context(cfg, room_id, target_eid, 20u64)) is .Ok(ctx) {
-                for sev in move ctx.state {
-                    if sev.event_type == "m.room.member" {
-                        st.store.apply_member_events(room_id, [sev])
-                    }
-                }
-                // events_before is reverse-chronological; append oldest -> target -> events_after.
-                let nb = ctx.events_before.len()
-                let bi = nb
-                while bi > 0u64 {
-                    bi -= 1u64
-                    ctx_evs.push(ctx.events_before[bi].clone())
-                }
-                if move ctx.event is .Some(tev) {
-                    ctx_evs.push(move tev)
-                }
-                for aev in move ctx.events_after {
-                    ctx_evs.push(move aev)
-                }
-            }
-            let dec_evs: Vec<matrix.types.TimelineEvent> = if st.crypto is .Some {
-                if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
-                    let out: Vec<matrix.types.TimelineEvent> = Vec.with_capacity(ctx_evs.len())
-                    for ev in move ctx_evs {
-                        out.push(decrypt_timeline_event(mut crypto, room_id, move ev))
-                    }
-                    st.crypto = .Some(move crypto)
-                    move out
-                } else { move ctx_evs }
-            } else { move ctx_evs }
-            if !dec_evs.is_empty() {
-                let _ = st.store.merge_room_events(room_id, dec_evs.view_of())
-                save_store_wal(mut st, ev_sink, wake_tx)
-            }
+            let dec_evs = fetch_event_context(mut st, cfg, room_id, target_eid) catch { _ => {
+                emit_event(ev_sink, wake_tx, .JumpToTimestampErr {
+                    room_id, message: "Could not load messages near that date", session_gen,
+                })
+                return
+            } }
+            save_store_wal(mut st, ev_sink, wake_tx)
             emit_event(ev_sink, wake_tx, .JumpToTimestampOk {
                 room_id: move room_id
                 event_id: move target_eid

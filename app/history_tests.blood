@@ -1,0 +1,74 @@
+namespace atrium.worker
+
+priv fn history_config() -> matrix.api.ClientConfig {
+    matrix.api.ClientConfig { homeserver: "https://example.org", access_token: "test" }
+}
+
+test "backfill follows an advancing empty page and stops on a repeated token" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/room/messages?dir=b&from=a&limit=100" },
+            200u16, r#"{"start":"a","end":"b","chunk":[]}"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/room/messages?dir=b&from=b&limit=100" },
+            200u16, r#"{"start":"b","end":"b","chunk":[{"event_id":"$older","type":"m.room.message","sender":"@a:srv","content":{"body":"Found","msgtype":"m.text"}}]}"#)
+        let st = WorkerState {}
+        let page = fetch_history(mut st, history_config(), "room", "a")?
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert page.end.is_empty()
+        assert page.chunk.len() == 1u64 && page.chunk[0].event_id == "$$older"
+    }
+}
+
+test "partial history keeps the continuation of the last successful empty page" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/room/messages?dir=b&from=a&limit=100" },
+            200u16, r#"{"start":"a","end":"b","chunk":[]}"#)
+        http.ClientStubCtrl.on(.Get, .Any, 503u16, "{}")
+        let st = WorkerState {}
+        let page = fetch_history(mut st, history_config(), "room", "a")?
+        assert page.end == "b" && page.chunk.is_empty()
+        assert (try fetch_history(mut st, history_config(), "room", "b")).is_err()
+    }
+}
+
+test "event context merges the timeline without applying historical membership" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Any, 200u16, r#"{
+            "event":{"event_id":"$hit","sender":"@a:srv","type":"m.room.message","content":{"body":"Found","msgtype":"m.text"}},
+            "state":[{"type":"m.room.member","state_key":"@a:srv","sender":"@a:srv","content":{"membership":"leave","displayname":"Old"}}]
+        }"#)
+        let st = WorkerState {}
+        st.store.apply_member_events("room", [matrix.types.TimelineEvent {
+            room_id: "room", event_id: "$$current", sender: "@a:srv", state_key: .Some("@a:srv")
+            event_type: "m.room.member", raw_content: r#"{"membership":"join","displayname":"Current"}"#
+        }])
+        let events = fetch_event_context(mut st, history_config(), "room", "$$hit")?
+        assert events.len() == 1u64 && st.store.find_event_index("room", "$$hit").is_some()
+        let members = st.store.room_members("room")
+        assert members.len() == 1u64 && members[0].display_name == "Current" && members[0].membership == "join"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Any, 200u16, "{}")
+        assert (try fetch_event_context(mut st, history_config(), "room", "$$missing")).is_err()
+    }
+}
+
+test "thread batches retain the cursor after five pages, retry errors and finish on an empty page" {
+    provide { http.Client.Stub(.empty()) } {
+        let base = "/_matrix/client/v1/rooms/room/relations/root/m.thread"
+        for i in 0u64..5u64 {
+            let from = if i == 0u64 { "" } else { "from=p${i}&" }
+            http.ClientStubCtrl.on(.Get, .Target { target: "${base}?${from}limit=50" },
+                200u16, "{\"next_batch\":\"p${i + 1u64}\",\"chunk\":[]}")
+        }
+        let st = WorkerState {}
+        let batch = fetch_replies(mut st, history_config(), "room", "root", "")
+        assert batch.error.is_empty() && batch.next == "p5"
+        assert http.ClientStubCtrl.request_count() == 5u64
+        http.ClientStubCtrl.on(.Get, .Any, 503u16, "{}")
+        let failed = fetch_replies(mut st, history_config(), "room", "root", batch.next)
+        assert !failed.error.is_empty() && failed.next == "p5"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Target { target: "${base}?from=p5&limit=50" }, 200u16, r#"{"chunk":[]}"#)
+        let done = fetch_replies(mut st, history_config(), "room", "root", failed.next)
+        assert done.next.is_empty() && done.error.is_empty()
+    }
+}
