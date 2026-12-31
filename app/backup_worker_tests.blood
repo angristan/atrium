@@ -100,7 +100,7 @@ test "automatic worker serializes jobs, backs off, notices new keys and discards
         run_backup(g, late.clone(), reply)
         assert http.ClientStubCtrl.request_count() == requests && replies.try_recv().is_err()
         backup_command(mut st, 1, .Stop, tx, pulse)
-        finish_backup(g, mut st, BackupReply { generation: 7, serial: late.serial, epoch: late.epoch,
+        finish_backup(g, mut st, BackupReply { generation: 7, refresh_serial: late.refresh_serial, serial: late.serial, epoch: late.epoch,
             count: 1, result: .Advanced(move sync, .Current) }, tx, pulse)
         assert st.backup.status == .Off && load_backup(a, sess, m)?.is_none()
         assert worker_wait_ns(st).is_none()
@@ -108,5 +108,83 @@ test "automatic worker serializes jobs, backs off, notices new keys and discards
         enable_verified_backup(mut st, target)?
         let _ = dispatch_with_storage(mut st, .SignOut { session_gen: 8 })
         assert st.account.is_none() && load_backup(a, sess, m)?.is_none()
+    }
+}
+
+test "backup ignores obsolete bearer replies during and after refresh persistence" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+        for before_save in [true, false] {
+            provide { http.Client.Stub(.empty()) } {
+                let tmp = std.r#test.TempDir.with_prefix("atrium-rotation-")?
+                defer tmp.close_quiet()
+                let sess = renewable()
+                let a = atrium.local.unlock(sess, std.path.join(tmp.path(), "store"))?
+                std.sys.Fs.make_dir_all(a.dir)?
+                let m = fixture_identity(sess)
+                let st = WorkerState { account: .Some(a.clone()), active_session_gen: 7,
+                    session: .Some(sess.clone()), crypto: .Some(m.clone()) }
+                let g = new_login_gate()
+                let jobs = std.sync.Channel.unbounded<BackupJob>()
+                let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+                let wake = std.sync.Channel.unbounded<u8>()
+                let replies = std.sync.Channel.unbounded<WorkerInput>()
+                let tx = events.sink()
+                let pulse = wake.sink()
+                let reply = replies.sink()
+                let sink = jobs.sink()
+                defer {
+                    release_login_gate(move g)
+                    tx.release(); pulse.release(); reply.release(); sink.release()
+                    events.release(); wake.release(); replies.release(); jobs.release()
+                }
+                stub_backup_version()
+                enable_verified_backup(mut st, matrix.api.lookup_backup(sess, [77u8; 32])?)?
+                let saved = std.sys.Fs.read_regular_bounded_nofollow(a.path(BACKUP_FILE), BACKUP_LIMIT)?
+                drive_backup(g, mut st, sink, tx, pulse)
+                let .Ok(old) = move jobs.try_recv() else { assert false; return }
+                assert old.refresh_serial == 0 && old.session.access_token == "first"
+                http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+                run_backup(g, move old, reply)
+                let .Ok(.BackupDone(done)) = move replies.try_recv() else { assert false; return }
+                assert done.result is .Failed(.Http { status: 401, .. })
+                http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200,
+                    r#"{"access_token":"second","refresh_token":"rotated"}"#)
+                st.sync_in_flight_gen = .Some(7)
+                let rotated = finish_poll(mut st, .UnknownToken { soft_logout: false })
+                let .RefreshReady { serial, replacement, .. } = rotated[0] else { assert false; return }
+                assert st.pending_refresh.is_some() && serial == 1
+                if before_save {
+                    finish_backup(g, mut st, done.clone(), tx, pulse)
+                    drive_backup(g, mut st, sink, tx, pulse)
+                    assert jobs.try_recv().is_err() && st.backup.status == .Paused
+                }
+                let _ = dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial })
+                if !before_save { finish_backup(g, mut st, done.clone(), tx, pulse) }
+                assert st.pending_refresh.is_none() && !st.refresh_required && begin_refresh(mut st, 0).is_none()
+                assert http.ClientStubCtrl.request_count() == 3
+                assert std.crypto.ct_eq(std.sys.Fs.read_regular_bounded_nofollow(a.path(BACKUP_FILE), BACKUP_LIMIT)?.view_of(), saved.view_of())
+                assert load_backup(a, replacement, m)?.is_some()
+                drive_backup(g, mut st, sink, tx, pulse)
+                let .Ok(new_job) = move jobs.try_recv() else { assert false; return }
+                assert new_job.session.access_token == "second" && new_job.refresh_serial == 1
+                finish_backup(g, mut st, move done, tx, pulse)
+                assert st.backup.running == .Some(1) && st.backup.sync.is_some() && !st.refresh_required
+                run_backup(g, move new_job, reply)
+                let .Ok(.BackupDone(current)) = move replies.try_recv() else { assert false; return }
+                finish_backup(g, mut st, move current, tx, pulse)
+                assert !st.refresh_required && st.backup.status == .Paused && load_backup(a, replacement, m)?.is_some()
+                // A late successful key lookup cannot turn backup back on either.
+                backup_command(mut st, 1, .Stop, tx, pulse)
+                backup_command(mut st, 2, .Enable(matrix.recovery.format_recovery_key([77u8; 32])), tx, pulse)
+                drive_backup(g, mut st, sink, tx, pulse)
+                let .Ok(verify) = move jobs.try_recv() else { assert false; return }
+                run_backup(g, move verify, reply)
+                let .Ok(.BackupDone(verified)) = move replies.try_recv() else { assert false; return }
+                assert verified.result is .Verified(_)
+                st.refresh_serial += 1
+                finish_backup(g, mut st, move verified, tx, pulse)
+                assert st.backup.status == .Rejected && load_backup(a, replacement, m)?.is_none()
+            }
+        }
     }
 }
