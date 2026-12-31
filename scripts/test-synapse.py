@@ -79,8 +79,10 @@ def run(directory, interop):
             "federation_domain_whitelist": [],
             "enable_registration": True,
             "enable_registration_without_verification": True,
-            "refreshable_access_token_lifetime": 10,
-            "refresh_token_lifetime": 50,
+            # Give Synapse time to finish writing the session before login
+            # returns. Only the refresh scenario requests expiring tokens.
+            "refreshable_access_token_lifetime": "1s",
+            "refresh_token_lifetime": "2s",
             "macaroon_secret_key": secrets.token_hex(32),
             "signing_key_path": "server.signing.key",
             "database": {"name": "sqlite3", "args": {"database": "server.db"}},
@@ -117,7 +119,8 @@ def run(directory, interop):
             stage = "startup"
             for marker in result.stdout.splitlines():
                 if marker in (b"login", b"join", b"exchange", b"restore",
-                              b"upload", b"put", b"reconcile", b"threads", b"leave", b"logout"):
+                              b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke",
+                              b"logout", b"refresh-login", b"refresh-rotation", b"refresh-expiry"):
                     stage = marker.decode()
             sys.exit(f"Synapse scenario failed during {stage}.")
 
