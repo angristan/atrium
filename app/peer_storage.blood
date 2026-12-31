@@ -1,0 +1,104 @@
+namespace atrium.worker
+
+// The Matrix actor is the only writer. Both names live in the profile's
+// private device directory and retire with the account storage key.
+priv const PEERS: str = "compared-peers"
+priv const PEER_REVISION: str = "compared-revision"
+
+@derive(Copy)
+priv enum ComparisonStorageError { Unavailable }
+
+priv fn comparison_store(
+    a: atrium.local.Account, sess: matrix.types.Session,
+) -> Option<matrix.api.PeerTrust> needs { std.sys.Fs } fails { ComparisonStorageError } {
+    if a.id != atrium.local.account_id(sess) { fail .Unavailable }
+    let file = a.exists(PEERS) catch { _ => fail .Unavailable }
+    let anchor = a.exists(PEER_REVISION) catch { _ => fail .Unavailable }
+    if !file && !anchor { return .None }
+    if !file || !anchor { fail .Unavailable }
+    let revision = a.read_text(PEER_REVISION, 64) catch { _ => fail .Unavailable }
+    if revision.len() != 64 { fail .Unavailable }
+    .Some(matrix.api.PeerTrust { path: a.path(PEERS), revision })
+}
+
+priv fn save_peer_revision(a: atrium.local.Account, store: matrix.api.PeerTrust)
+    needs { std.sys.Fs, std.sys.Random } fails { ComparisonStorageError } {
+    a.write(PEER_REVISION, store.revision, 64) catch { _ => fail .Unavailable }
+    let saved = a.read_text(PEER_REVISION, 64) catch { _ => fail .Unavailable }
+    if saved != store.revision { fail .Unavailable }
+}
+
+priv fn remember_comparison(
+    st: WorkerState, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, flow: matrix.crypto.SasVerification,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { ComparisonStorageError } {
+    let .Some(a) = st.account else { fail .Unavailable }
+    if st.session != .Some(sess.clone()) || st.storage_blocked || st.keys_dirty { fail .Unavailable }
+    let .Some(peer) = flow.verified_device() else { fail .Unavailable }
+    let store = match comparison_store(a, sess)? {
+        .Some(existing) => existing.clone()
+        .None => {
+            let fresh = matrix.api.PeerTrust.create(a.path(PEERS), a.key, sess, olm) catch { _ => fail .Unavailable }
+            save_peer_revision(a, fresh)?
+            move fresh
+        }
+    }
+    let saved = store.saved_peers(a.key, sess, olm) catch { _ => fail .Unavailable }
+    for previous in saved {
+        if previous.device_id != peer.device_id { continue }
+        // Never replace a different pin as a side effect of comparison.
+        if previous != peer || !((try store.check(a.key, sess, olm, peer)) is .Ok(.Compared)) { fail .Unavailable }
+        return
+    }
+    store.remember_sas(a.key, sess, olm, flow, compare_now()) catch { _ => fail .Unavailable }
+    save_peer_revision(a, store)?
+}
+
+priv fn comparison_status(st: WorkerState, sess: matrix.types.Session, id: str)
+    -> atrium.PeerStatus needs { std.sys.Fs, http.Client } {
+    if id == sess.device_id { return .Absent }
+    let .Some(a) = st.account else { return .Absent }
+    let .Some(cm) = st.crypto else { return .Unavailable }
+    if st.storage_blocked || st.keys_dirty { return .Unavailable }
+    let .Some(store) = comparison_store(a, sess) catch { ComparisonStorageError.Unavailable => return .Unavailable } else { return .Absent }
+    let .Ok(peers) = try store.saved_peers(a.key, sess, cm.account) else { return .Unavailable }
+    for peer in peers {
+        if peer.device_id != id { continue }
+        match try store.check(a.key, sess, cm.account, peer) {
+            .Ok(.Compared) => return .Compared(store.revision.clone())
+            .Err(.Changed) => return .Changed(store.revision.clone())
+            .Err(.QueryFailed) => return .Unchecked(store.revision.clone())
+            _ => return .Unavailable
+        }
+    }
+    .Absent
+}
+
+priv fn forget_comparison(
+    st: WorkerState, sess: matrix.types.Session, id: str, expected: Option<str>,
+) needs { std.sys.Fs, std.sys.Random } fails { ComparisonStorageError } {
+    if id == sess.device_id || id.is_empty() { fail .Unavailable }
+    let .Some(a) = st.account else {
+        if expected.is_some() { fail .Unavailable }
+        return
+    }
+    let .Some(store) = comparison_store(a, sess)? else {
+        if expected.is_some() { fail .Unavailable }
+        return
+    }
+    if expected is .Some(revision) && revision != store.revision { fail .Unavailable }
+    let .Some(cm) = st.crypto else { fail .Unavailable }
+    let removed = store.forget(a.key, sess, cm.account, id) catch { _ => fail .Unavailable }
+    if removed { save_peer_revision(a, store)? }
+    else if expected.is_some() { fail .Unavailable }
+}
+
+priv fn saved_comparisons(st: WorkerState, sess: matrix.types.Session)
+    -> atrium.DeviceReply needs { std.sys.Fs } fails { ComparisonStorageError } {
+    let .Some(a) = st.account else { fail .Unavailable }
+    let .Some(cm) = st.crypto else { fail .Unavailable }
+    let .Some(store) = comparison_store(a, sess)? else { return .Saved([], "") }
+    let peers = store.saved_peers(a.key, sess, cm.account) catch { _ => fail .Unavailable }
+    let items: Vec<matrix.api.AccountDevice> = []
+    for peer in peers { items.push(matrix.api.AccountDevice { device_id: peer.device_id.clone() }) }
+    .Saved(move items, store.revision.clone())
+}

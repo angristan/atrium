@@ -5,6 +5,7 @@ namespace atrium.worker
 priv struct Comparisons {
     panel: atrium.ComparePanel = atrium.ComparePanel {}
     live: Option<matrix.crypto.SasVerification> = .None
+    completed: Option<matrix.crypto.SasVerification> = .None
     retired: Map<str, u64> = Map.new()
     waiting: Vec<matrix.types.ToDeviceEvent> = []
     recheck: bool = false
@@ -123,6 +124,7 @@ priv fn Comparisons.advance(
             return
         }
         if compare_now() >= deadline { c.reset("Comparison expired."); return }
+        c.completed = .Some(move flow)
         c.retire()
     } else if phase is .Cancelled { .. } {
         c.retire()
@@ -278,7 +280,7 @@ priv fn Comparisons.receive(
 priv fn compare_sync(
     mut st: WorkerState, sess: matrix.types.Session, resp: matrix.types.SyncResponse,
     sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
-) needs { http.Client, std.sys.Random, std.sys.Clock } {
+) needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     if resp.to_device_events.is_empty() && st.comparisons.panel.revision == 0 { return }
     let recheck = resp.changed_device_lists.contains(sess.user_id) || resp.left_device_lists.contains(sess.user_id)
     compare_batch(mut st, sess, resp.to_device_events.view_of(), recheck, false, sink, wake)
@@ -304,7 +306,7 @@ priv fn Comparisons.hold(mut c: Comparisons, user: str, events: [matrix.types.To
 
 priv fn resume_comparisons(
     mut st: WorkerState, sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
-) needs { http.Client, std.sys.Random, std.sys.Clock } {
+) needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     if st.comparisons.waiting.is_empty() && !st.comparisons.recheck { return }
     if bearer_blocked(st, atrium.overlays.wall_time_ms()) { return }
     let .Some(sess) = st.session.clone() else { return }
@@ -316,7 +318,7 @@ priv fn resume_comparisons(
 priv fn compare_batch(
     mut st: WorkerState, sess: matrix.types.Session, events: [matrix.types.ToDeviceEvent], recheck: bool, retried: bool,
     sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
-) needs { http.Client, std.sys.Random, std.sys.Clock } {
+) needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     let .Some(cm) = st.crypto else { return }
     if cm.account.user_id != sess.user_id || cm.account.device_id != sess.device_id { return }
     if bearer_blocked(st, atrium.overlays.wall_time_ms()) {
@@ -356,7 +358,16 @@ priv fn compare_batch(
     }
     for i in 0..events.len {
         match try c.receive(cfg, cm.account, events[i]) {
-            .Ok(updated) => if updated { changed = true }
+            .Ok(updated) => if updated {
+                changed = true
+                if move c.completed.take() is .Some(flow) {
+                    if (try remember_comparison(st, sess, cm.account, flow)).is_err() {
+                        c.reset("Could not save this comparison. Check device keys and storage.")
+                    } else {
+                        c.panel.notice = "Comparison saved on this device."
+                    }
+                }
+            }
             .Err(.Unauthorized) if !retried && sess.refresh_token.is_some() => {
                 st.refresh_required = true
                 if !c.hold(sess.user_id, events[i..events.len]) { changed = true }
@@ -379,4 +390,15 @@ priv fn stop_comparison(mut st: WorkerState) needs { std.sys.Random, std.sys.Clo
         && st.session is .Some(sess) && st.crypto is .Some(cm) {
         c.advance(make_client_cfg(sess, 1500), cm.account, .Cancel)
     }
+}
+
+priv fn forget_result(mut c: Comparisons, cfg: matrix.api.ClientConfig)
+    -> atrium.ComparePanel needs { std.sys.Clock, std.sys.Random, http.Client } {
+    if move c.live.take() is .Some(flow) {
+        let messages = flow.step(.Cancel, compare_now())
+        let _ = c.send(cfg, messages.view_of())
+    }
+    c.reset("")
+    c.panel.revision += 1
+    c.panel.clone()
 }

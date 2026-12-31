@@ -1,0 +1,137 @@
+namespace atrium.worker
+
+priv fn trust_routes(a: str, b: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200, compare_query_fixture(a, b))
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:srv","device_id":"A"}"#)
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/devices/B", 200, r#"{"device_id":"B"}"#)
+    http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/_matrix/client/v3/sendToDevice/" }, 200, "{}")
+}
+
+priv fn finish_peer_comparison(mut st: WorkerState)
+    needs { http.Client, http.ClientStubCtrl, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net }
+    fails { matrix.types.MatrixError, std.json.Bad, std.Malformed } {
+    let a = compare_account("A", 10)
+    let b = compare_account("B", 20)
+    let signed = compare_record(a)?
+    trust_routes(signed, compare_record(b)?)
+    let target = matrix.crypto.SasTarget { user_id: a.user_id.clone(), device_id: "A", record: signed.clone() }
+    let (peer, request) = matrix.crypto.SasVerification.request(b, target, compare_now())?
+    assert compare_deliver(mut st, simulated_peer_event(request))
+    let approve = st.comparisons.panel.request(7, .Approve)
+    let _ = dispatch_with_storage(mut st, .Compare(move approve))
+    let start = peer.step(.Receive(last_compare_event("ready")?), compare_now())
+    assert compare_deliver(mut st, simulated_peer_event(start[0]))
+    let key = peer.step(.Receive(last_compare_event("accept")?), compare_now())
+    assert compare_deliver(mut st, simulated_peer_event(key[0]))
+    let _ = peer.step(.Receive(last_compare_event("key")?), compare_now())
+    assert peer.display().is_some() && peer.display() == st.comparisons.panel.display
+    let confirm = st.comparisons.panel.request(7, .Confirm)
+    let _ = dispatch_with_storage(mut st, .Compare(move confirm))
+    let mac = peer.step(.Confirm, compare_now())
+    let done = peer.step(.Receive(last_compare_event("mac")?), compare_now())
+    assert compare_deliver(mut st, simulated_peer_event(mac[0]))
+    assert st.comparisons.panel.phase is .Some(.WaitingDone)
+    let _ = peer.step(.Receive(last_compare_event("done")?), compare_now())
+    assert peer.verified_device().is_some()
+    assert compare_deliver(mut st, simulated_peer_event(done[0]))
+}
+
+priv fn trust_command(mut st: WorkerState, move request: atrium.DeviceRequest, gen: u64 = 7)
+    -> Vec<atrium.WorkerEvent> needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    dispatch_with_storage(mut st, .Devices { session_gen: gen, serial: 1, request })
+}
+
+test "desktop saves completed SAS, checks exact keys after restart, rejects stale forget and cleans up signed-out devices" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-peer-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let path = tmp.join("local.sqlite")?
+        let a = atrium.local.unlock(sess, path)?
+        a.commit()?
+        st.account = .Some(a.clone())
+        finish_peer_comparison(mut st)?
+        assert st.comparisons.panel.phase is .Some(.Verified)
+        let changed_peer = compare_record(compare_account("B", 30))?
+        trust_routes(compare_record(compare_account("A", 10))?, changed_peer)
+        let reread = trust_command(mut st, .Read("B"))
+        assert reread[0] is .Devices { reply: .PeerDetails { status: .Changed(_), .. }, cleared: .Some(_), .. }
+        assert st.comparisons.panel.phase.is_none()
+        trust_routes(compare_record(compare_account("A", 10))?, compare_record(compare_account("B", 20))?)
+        let rev = a.read_text(PEER_REVISION, 64)?
+        assert rev.len() == 64
+        assert !std.enc.hex_str(std.sys.Fs.read(a.path(PEER_REVISION))?).contains(std.enc.hex_str(rev))
+        let original = std.sys.Fs.read(a.path(PEERS))?
+        let b = compare_account("B", 20)
+        assert !std.enc.hex_str(original.view_of()).contains(std.enc.hex_str(b.ed25519_key_b64()))
+        clear_worker_session_state(mut st)
+        let next = compare_worker_fixture()
+        next.account = .Some(atrium.local.unlock(sess, path, true)?)
+        let read = trust_command(mut next, .Read("B"))
+        assert read[0] is .Devices { reply: .PeerDetails { status: .Compared(r), .. }, .. } && r == rev
+        assert trust_command(mut next, .Forget { id: "B", revision: rev.clone() }, 6).is_empty()
+        let stale = trust_command(mut next, .Forget { id: "B", revision: "wrong" })
+        assert stale[0] is .Devices { reply: .Failed(_), .. }
+        let replaced = matrix.crypto.OlmAccount.from_seeds(sess.user_id, "B", [20u8; 32], [40u8; 32])
+        trust_routes(compare_record(compare_account("A", 10))?, compare_record(replaced)?)
+        let changed = trust_command(mut next, .Read("B"))
+        assert changed[0] is .Devices { reply: .PeerDetails { status: .Changed(_), .. }, .. }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 503, "{}")
+        assert comparison_status(next, sess, "B") is .Unchecked(_)
+        let count = http.ClientStubCtrl.request_count()
+        let local = trust_command(mut next, .Saved)
+        assert local[0] is .Devices { reply: .Saved(items, version), .. }
+            && items.len() == 1 && items[0].device_id == "B" && version == rev
+        let forgotten = trust_command(mut next, .Forget { id: "B", revision: rev.clone() })
+        assert http.ClientStubCtrl.request_count() == count
+        assert forgotten[0] is .Devices { reply: .Forgotten("B"), .. }
+        assert comparison_status(next, sess, "B") is .Absent
+        let empty = std.sys.Fs.read(a.path(PEERS))?
+        std.sys.Fs.write(a.path(PEERS), original)?
+        assert comparison_status(next, sess, "B") is .Unavailable
+        std.sys.Fs.write(a.path(PEERS), empty)?
+        finish_peer_comparison(mut next)?
+        assert comparison_status(next, sess, "B") is .Compared(_)
+        assert compare_deliver(mut next, compare_inbound("during-removal", compare_now()))
+        assert next.comparisons.live.is_some()
+        http.ClientStubCtrl.on_delete("/_matrix/client/v3/devices/B", 200, "{}")
+        let logout = trust_command(mut next, .Delete { id: "B", auth: .None })
+        assert logout[0] is .Devices { reply: .Deleted, .. }
+        assert comparison_status(next, sess, "B") is .Absent
+        assert next.comparisons.panel.phase.is_none() && next.comparisons.live.is_none()
+        assert last_compare_event("cancel")?.content_json.contains("during-removal")
+        let _ = dispatch_with_storage(mut next, .SignOut { session_gen: 8 })
+        assert next.account.is_none() && next.session.is_none()
+        atrium.local.forget_key(a.id)?
+        a.files().erase()?
+        assert !a.exists(PEERS)? && !a.exists(PEER_REVISION)?
+    }
+}
+
+test "desktop refuses comparison success with missing or corrupted protected revision" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-peer-io-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let a = atrium.local.unlock(sess, tmp.join("local.sqlite")?)?
+        a.commit()?
+        st.account = .Some(a.clone())
+        std.sys.Fs.make_dir_all(a.path(PEER_REVISION))?
+        finish_peer_comparison(mut st)?
+        assert st.comparisons.panel.phase.is_none() && !st.comparisons.panel.notice.is_empty()
+        assert comparison_status(st, sess, "B") is .Unavailable
+        assert !a.exists(PEERS)?
+        std.sys.Fs.remove_tree(a.path(PEER_REVISION))?
+        finish_peer_comparison(mut st)?
+        assert comparison_status(st, sess, "B") is .Compared(_)
+        std.sys.Fs.write(a.path(PEER_REVISION), [1u8])?
+        assert comparison_status(st, sess, "B") is .Unavailable
+        std.sys.Fs.remove(a.path(PEER_REVISION))?
+        assert comparison_status(st, sess, "B") is .Unavailable
+        assert (try forget_comparison(st, sess, "B", .None)).is_err()
+    }
+}
