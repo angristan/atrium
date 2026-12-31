@@ -87,6 +87,9 @@ pub struct MatrixStore {
     /// Per-room receipts keyed by `receipt_key(user_id, thread_id, receipt_type)`.
     pub receipts: Map<str, Map<str, ReceiptEntry>> = Map.new()
     priv event_indices: Map<str, Map<str, u64>> = Map.new()
+    // A redaction can precede its target in /sync, /context or a history
+    // page. Rebuild this index from the same window as event_indices.
+    priv redaction_targets: Map<str, Set<str>> = Map.new()
     priv txn_indices: Map<str, Map<str, u64>> = Map.new()
     priv dirty_rooms: Set<str> = Set.new()
     priv dirty_timeline_replaced: Set<str> = Set.new()
@@ -438,6 +441,7 @@ pub fn MatrixStore.remove_room(mut s: MatrixStore, rid: str) {
     let _ = s.reached_room_start.remove(rid)
     let _ = s.history_heads.remove(rid)
     let _ = s.event_indices.remove(rid)
+    let _ = s.redaction_targets.remove(rid)
     let _ = s.txn_indices.remove(rid)
     let _ = s.dirty_rooms.remove(rid)
     let _ = s.dirty_timeline_replaced.remove(rid)
@@ -718,7 +722,8 @@ pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: 
         if !ev.event_id.is_empty() && !seen.insert(ev.event_id.clone()) { continue }
         // An older page can replace a detached copy. Keep a redaction
         // learned from a more recent response for the same event.
-        if was_redacted(ev) || (s.find_event_index(room_id, ev.event_id) is .Some(idx)
+        if was_redacted(ev) || redaction_known(s, room_id, ev.event_id)
+            || (s.find_event_index(room_id, ev.event_id) is .Some(idx)
             && idx < existing.len() && was_redacted(existing[idx])) {
             clear_redacted_event_fields(mut ev)
         }
@@ -862,7 +867,7 @@ pub fn MatrixStore.merge_room_page(
         let cloned = ev.clone()
         cloned.room_id = room_id.clone()
         cloned.position = .Detached
-        if was_redacted(cloned) {
+        if was_redacted(cloned) || redaction_known(s, room_id, cloned.event_id) {
             clear_redacted_event_fields(mut cloned)
         }
         to_add.push(move cloned)
@@ -2420,6 +2425,7 @@ priv fn unindex_txn_id(mut s: MatrixStore, room_id: str, txn_id: str) {
 priv fn rebuild_room_event_index(mut s: MatrixStore, room_id: str) {
     let eidx: Map<str, u64> = Map.new()
     let tidx: Map<str, u64> = Map.new()
+    let targets: Set<str> = Set.new()
     if s.timelines.get_view_str(room_id) is .Some(evs) {
         eidx.reserve(evs.len())
         for i in 0u64..evs.len() {
@@ -2430,9 +2436,18 @@ priv fn rebuild_room_event_index(mut s: MatrixStore, room_id: str) {
             if ev.is_local_echo && !ev.txn_id.is_empty() {
                 tidx.insert(ev.txn_id.clone(), i)
             }
+            if ev.event_type == "m.room.redaction" && !ev.is_local_echo && !ev.send_failed {
+                let target = redaction_target(ev)
+                if !target.is_empty() { let _ = targets.insert(move target) }
+            }
         }
     }
     s.event_indices.insert(room_id.clone(), move eidx)
+    if targets.is_empty() {
+        let _ = s.redaction_targets.remove(room_id)
+    } else {
+        s.redaction_targets.insert(room_id.clone(), move targets)
+    }
     if tidx.is_empty() {
         let _ = s.txn_indices.remove(room_id)
     } else {
@@ -2442,6 +2457,7 @@ priv fn rebuild_room_event_index(mut s: MatrixStore, room_id: str) {
 
 priv fn rebuild_all_event_indices(mut s: MatrixStore) {
     s.event_indices = Map.new()
+    s.redaction_targets = Map.new()
     s.txn_indices = Map.new()
     let rids: Vec<str> = []
     let keys = s.timelines.keys_view()
@@ -2890,6 +2906,14 @@ priv fn apply_room_tags(mut s: MatrixStore, room_id: str, content_json: str) {
     }
 }
 
+priv fn redaction_target(ev: matrix.types.TimelineEvent) -> str {
+    if !ev.redacts.is_empty() { ev.redacts.clone() } else { json_str_field(ev.raw_content, "redacts", "") }
+}
+
+priv fn redaction_known(s: MatrixStore, room_id: str, event_id: str) -> bool {
+    s.redaction_targets.get_view_str(room_id) is .Some(targets) && targets.contains_str(event_id)
+}
+
 /// The codec also labels a redaction itself `.Redacted`. It can still
 /// carry a reason until a second redaction removes its content.
 priv fn was_redacted(ev: matrix.types.TimelineEvent) -> bool {
@@ -2977,18 +3001,11 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
     item.send_failed = false
 
     let is_redaction = item.event_type == "m.room.redaction"
-    let redact_target = if is_redaction {
-        if !item.redacts.is_empty() {
-            item.redacts.clone()
-        } else {
-            json_str_field(item.raw_content, "redacts", "")
-        }
-    } else {
-        ""
-    }
+    let redact_target = if is_redaction { redaction_target(item) } else { "" }
 
     let cached = s.find_event_index(room_id, item.event_id)
-    if was_redacted(item) || (cached is .Some(idx) && s.timelines.get_view_str(room_id) is .Some(rows)
+    if was_redacted(item) || redaction_known(s, room_id, item.event_id)
+        || (cached is .Some(idx) && s.timelines.get_view_str(room_id) is .Some(rows)
         && idx < rows.len() && was_redacted(rows[idx])) {
         clear_redacted_event_fields(mut item)
     }
@@ -3086,6 +3103,11 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
 
     if is_redaction {
         let _ = redact_cached_event(mut s, room_id, redact_target)
+        if !redact_target.is_empty() {
+            let targets = s.redaction_targets.take_or(room_id, Set.new())
+            let _ = targets.insert(move redact_target)
+            s.redaction_targets.insert(room_id.clone(), move targets)
+        }
         return true
     }
     if refresh_preview || (is_replace && s.find_event_index(room_id, replace_target).is_some()) { return true }
@@ -3139,11 +3161,7 @@ priv fn redacted_event_ids(events: [matrix.types.TimelineEvent], include_pending
     for ev in events {
         if ev.send_failed || (!include_pending && ev.is_local_echo) { continue }
         if ev.event_type == "m.room.redaction" {
-            let target = if !ev.redacts.is_empty() {
-                ev.redacts.clone()
-            } else {
-                json_str_field(ev.raw_content, "redacts", "")
-            }
+            let target = redaction_target(ev)
             if !target.is_empty() { ids.insert(move target) }
         } else if ev.msgtype == .Redacted && !ev.event_id.is_empty() {
             ids.insert(ev.event_id.clone())
@@ -3519,11 +3537,7 @@ priv fn build_aggregation_state(
             continue
         }
         if ev.event_type == "m.room.redaction" {
-            let target = if !ev.redacts.is_empty() {
-                ev.redacts.clone()
-            } else {
-                json_str_field(ev.raw_content, "redacts", "")
-            }
+            let target = redaction_target(ev)
             if !target.is_empty() {
                 redacted_ids.insert(target)
             }
