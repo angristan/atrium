@@ -420,6 +420,7 @@ priv fn thread_draft_replace(mut s: AppState, start: u64, end: u64, insert_txt: 
     next.push(insert_txt)
     next.push(s.thread_draft[hi..n])
     let caret = lo + insert_txt.len()
+    shift_mentions(mut s.thread_marks, lo, hi, insert_txt.len())
     s.thread_draft = move next
     s.thread_draft_sel = DraftSel.at(caret)
     save_active_thread_draft(mut s)
@@ -656,6 +657,7 @@ priv fn save_active_thread_draft(mut s: AppState) {
     if s.active_room_id.is_empty() || s.active_thread_root_id.is_empty() { return }
     let key = thread_draft_key(s.active_room_id, s.active_thread_root_id)
     s.journal.dirty = true
+    save_marks(mut s, key, true)
     if s.thread_draft.is_empty() {
         let _ = s.thread_drafts.remove(key)
     } else {
@@ -943,6 +945,7 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
         return
     }
     if !old_room.is_empty() {
+        if !(s.composer_mode is .Edit { .. }) { save_marks(mut s, old_room, false) }
         // When leaving while editing a message, save the ordinary prior draft rather than the edit buffer.
         let draft_to_save = match s.composer_mode.clone() {
             .Edit { prior_draft, .. } => move prior_draft
@@ -960,6 +963,8 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
         }
     }
     reset_draft(mut s, s.room_drafts.lookup(room_id) ?? "")
+    s.draft_marks = s.saved_marks.lookup(room_id) ?? []
+    s.thread_marks = []
     s.unread_divider_event_id = ""
     if s.store.rooms.lookup(room_id) is .Some(r) {
         if r.unread_count > 0u64 && !r.fully_read_event_id.is_empty() {
@@ -1014,6 +1019,7 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
         for m in msgs {
             if m.thread is .Some(th) {
                 s.active_thread_root_id = th.root_event_id.clone()
+                s.thread_marks = s.saved_marks.lookup(thread_draft_key(s.active_room_id, s.active_thread_root_id)) ?? []
                 s.thread_draft = s.thread_drafts.lookup(thread_draft_key(s.active_room_id, s.active_thread_root_id)) ?? ""
                 break
             }
@@ -1022,6 +1028,7 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
 }
 
 fn refresh_shortcode_autocomplete(mut s: AppState) {
+    refresh_mentions(mut s, false)
     // Only a plain caret completes a shortcode; a selection means the user is not typing one.
     let sel = draft_sel_clamped(s)
     let q_opt = if sel.lo() == sel.hi() { matrix.format.extract_shortcode_query(s.draft, sel.caret) } else { Option<matrix.format.ShortcodeQuery>.None }
@@ -2026,10 +2033,28 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 }
             }
         }
+        .ChooseMention { id, thread } => choose_mention(mut s, id, thread, now)
+        .ToggleReplyPing { thread } => {
+            if thread {
+                if s.thread_reply_to is .Some(rt) {
+                    let updated = rt.clone()
+                    updated.silent = !rt.silent
+                    s.thread_reply_to = .Some(move updated)
+                }
+                s.pending_focus = .ThreadComposer
+            } else {
+                if s.composer_mode is .Reply { event_id, sender, preview, silent } {
+                    s.composer_mode = .Reply {
+                        event_id: event_id.clone(), sender: sender.clone(), preview: preview.clone(), silent: !silent
+                    }
+                }
+                s.pending_focus = .Composer
+            }
+        }
         .SelectAutocomplete(shortcode) => {
             if s.shortcode_query is .Some(q) {
-                let (new_text, new_caret) = matrix.format.apply_shortcode_completion(s.draft, q, shortcode)
-                draft_set_all(mut s, move new_text, new_caret, now)
+                let clean = matrix.types.normalize_shortcode(shortcode)
+                draft_replace(mut s, q.start_byte, q.end_byte, ":${clean}: ", now)
                 s.store.emotes.record_recent(shortcode)
                 bump_store_rev(mut s)
                 s.shortcode_query = .None
@@ -2039,14 +2064,20 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .AutocompleteMove(delta) => {
-            if !s.shortcode_suggestions.is_empty() {
+            if !s.mention_menu.choices.is_empty() {
+                let n = s.mention_menu.choices.len()
+                s.mention_menu.selected = (s.mention_menu.selected + (if delta < 0 { n - 1u64 } else { 1u64 })) % n
+            } else if !s.shortcode_suggestions.is_empty() {
                 let n = s.shortcode_suggestions.len()
                 if delta > 0 { s.shortcode_index = (s.shortcode_index + 1u64) % n }
                 else if delta < 0 { s.shortcode_index = if s.shortcode_index == 0u64 { n - 1u64 } else { s.shortcode_index - 1u64 } }
             }
         }
         .AutocompleteConfirm => {
-            if !s.shortcode_suggestions.is_empty() {
+            if !s.mention_menu.choices.is_empty() {
+                let id = s.mention_menu.choices[s.mention_menu.selected].id.clone()
+                choose_mention(mut s, id, s.mention_menu.thread, now)
+            } else if !s.shortcode_suggestions.is_empty() {
                 let ix = s.shortcode_index % s.shortcode_suggestions.len()
                 let sc = s.shortcode_suggestions[ix].shortcode.clone()
                 return handle_msg(mut s, .SelectAutocomplete(move sc), move cmds)
@@ -2055,6 +2086,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .CancelComposerMode => {
             if std.mem.replace(mut s.composer_mode, .Normal) is .Edit { prior_draft, .. } {
                 reset_draft(mut s, move prior_draft)
+                s.draft_marks = s.saved_marks.lookup(s.active_room_id) ?? []
                 refresh_shortcode_autocomplete(mut s)
             } else {
                 s.shortcode_query = .None
@@ -2082,6 +2114,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             if is_pending_target(s, event_id) { return move cmds }
             if std.mem.replace(mut s.composer_mode, .Normal) is .Edit { prior_draft, .. } {
                 reset_draft(mut s, move prior_draft)
+                s.draft_marks = s.saved_marks.lookup(s.active_room_id) ?? []
                 refresh_shortcode_autocomplete(mut s)
             }
             s.composer_mode = .Reply { event_id, sender, preview }
@@ -2093,7 +2126,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 .Edit { prior_draft, .. } => move prior_draft
                 _ => s.draft.clone()
             }
+            if !(s.composer_mode is .Edit { .. }) { save_marks(mut s, s.active_room_id.clone(), false) }
             reset_draft(mut s, body.clone())
+            s.draft_marks = existing_marks(body, s.store.resolved_mentions(s.active_room_id, event_id))
             s.composer_mode = .Edit { event_id, original_body: move body, prior_draft: move prior }
             s.pending_focus = .Composer
             refresh_shortcode_autocomplete(mut s)
@@ -2104,7 +2139,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             let raw = s.draft.trim().clone()
             if !raw.is_empty() && !s.active_room_id.is_empty() {
                 let emotes = resolve_draft_shortcodes(s, raw)
-                let composed = matrix.format.compose_message(raw, emotes.view_of())
+                let targets = selected_mentions(s, s.draft, s.draft_marks.view_of())
+                let composed = matrix.format.compose_with_mentions(raw, emotes.view_of(), targets.user_ids.view_of())
                 for used in composed.used_emotes { s.store.emotes.record_recent(used) }
                 let txn_id = s.alloc_txn_id()
                 let is_edit = s.composer_mode is .Edit { .. }
@@ -2134,8 +2170,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     is_encrypted: is_enc
                     is_local_echo: !s.demo_mode
                 }
+                prepare_message(mut ev, s, move targets, send_mode is .Reply { silent: true, .. })
                 if !s.demo_mode {
                     queue_message(mut s, rid, txn_id, raw, ev, .SendComposed {
+                        content_json: ev.raw_content.clone()
                         room_id: rid.clone()
                         txn_id: txn_id.clone()
                         composed: move composed
@@ -2145,6 +2183,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 }
                 append_local_event(mut s, rid, move ev)
                 reset_draft(mut s, move restored_draft)
+                if is_edit { s.draft_marks = s.saved_marks.lookup(rid) ?? [] } else { let _ = s.saved_marks.remove(rid) }
                 if s.draft.is_empty() {
                     let _ = s.room_drafts.remove(s.active_room_id)
                 } else {
@@ -2410,9 +2449,11 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .OpenThread(root_id) => open_thread(mut s, root_id, now, true)
         .LoadEarlierReplies => request_thread_replies(mut s, true)
         .SetThreadDraft(text) => {
+            s.thread_marks = []
             s.thread_draft = move text
             s.thread_draft_sel = DraftSel.at(s.thread_draft.len())
             save_active_thread_draft(mut s)
+            refresh_mentions(mut s, true)
         }
         .StartThreadReplyTo { event_id, sender, preview } => {
             if is_pending_target(s, event_id) { return move cmds }
@@ -2448,7 +2489,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             let raw = s.thread_draft.trim().clone()
             if !raw.is_empty() && !s.active_room_id.is_empty() && !s.active_thread_root_id.is_empty() {
                 let emotes = resolve_draft_shortcodes(s, raw)
-                let composed = matrix.format.compose_message(raw, emotes.view_of())
+                let targets = selected_mentions(s, s.thread_draft, s.thread_marks.view_of())
+                let composed = matrix.format.compose_with_mentions(raw, emotes.view_of(), targets.user_ids.view_of())
                 let html = if composed.has_html { composed.formatted_body.clone() } else { "" }
                 let txn_id = s.alloc_txn_id()
                 let rid = s.active_room_id.clone()
@@ -2480,8 +2522,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     is_encrypted: is_enc
                     is_local_echo: !s.demo_mode
                 }
+                prepare_message(mut ev, s, move targets, reply is .Some(rt) && rt.silent)
                 if !s.demo_mode {
                     queue_message(mut s, rid, txn_id, raw, ev, .SendThreadReply {
+                        content_json: ev.raw_content.clone()
                         room_id: rid.clone()
                         txn_id: txn_id.clone()
                         root_event_id: root_id.clone()
@@ -2493,6 +2537,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 }
                 append_local_event(mut s, rid.clone(), move ev)
                 s.thread_draft = ""
+                s.thread_marks = []
+                s.mention_menu = MentionMenu {}
+                let _ = s.saved_marks.remove(thread_draft_key(rid, root_id))
                 let _ = s.thread_drafts.remove(thread_draft_key(rid, root_id))
                 s.pending_thread_scroll_bottom = true
                 s.pending_focus = .ThreadComposer
@@ -2729,6 +2776,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.picker_selected_ix = 0u64
                 s.pending_focus = if was_thread { .ThreadComposer } else { .Composer }
                 atrium.theme.trigger_picker(mut s, false, now)
+            } else if !s.mention_menu.choices.is_empty() {
+                s.mention_menu = MentionMenu {}
             } else if !s.shortcode_suggestions.is_empty() {
                 s.shortcode_query = .None
                 s.shortcode_suggestions = []
@@ -2736,6 +2785,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             } else if !(s.composer_mode is .Normal) {
                 if std.mem.replace(mut s.composer_mode, .Normal) is .Edit { prior_draft, .. } {
                     reset_draft(mut s, move prior_draft)
+                    s.draft_marks = s.saved_marks.lookup(s.active_room_id) ?? []
                     refresh_shortcode_autocomplete(mut s)
                 }
                 s.pending_focus = .Composer
@@ -3488,7 +3538,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .ThreadComposer { first_line, op } => {
+            let refresh = !(op is .Focus(_) | .Drag(_) | .Scroll(_) | .KeyUp { .. })
             handle_thread_composer_op(mut s, first_line, move op)
+            if refresh { refresh_mentions(mut s, true) }
         }
         .OpenAllThreads => {
             open_all_threads_impl(mut s, now, true)
@@ -3821,6 +3873,10 @@ fn apply_worker_event(
             s.active_room_id = ""
             reset_draft(mut s, "")
             s.room_drafts = Map.new()
+            s.saved_marks = Map.new()
+            s.thread_marks = []
+            s.draft_marks = []
+            s.mention_menu = MentionMenu {}
             s.composer_mode = .Normal
             s.shortcode_query = .None
             s.shortcode_suggestions = []
@@ -3949,7 +4005,7 @@ fn apply_worker_event(
             bump_store_rev(mut s)
 
             // Emit desktop notifications using updated room names & member profiles, skipping
-            // edits, undecrypted placeholders, redactions, reactions, and state events.
+            // edits without fresh mentions, undecrypted placeholders, redactions, reactions, and state events.
             for (rid, evs) in notif_candidates {
                 let room_label = matrix.store.room_display_name(s.store, rid)
                 let room_avatar = match s.store.rooms.get_view_str(rid) {
@@ -3959,7 +4015,7 @@ fn apply_worker_event(
                 for tev in evs {
                     let is_visible_msg = (tev.event_type == "m.room.message" || tev.event_type == "m.sticker")
                         && tev.msgtype != .Redacted
-                        && tev.relation.kind != .Replace
+                        && (tev.relation.kind != .Replace || notifying_edit(s, tev))
                         && tev.relation.kind != .Annotation
                         && !(tev.is_encrypted && !tev.decrypted_ok)
                     if is_visible_msg
@@ -4011,6 +4067,9 @@ fn apply_worker_event(
             if session_gen != s.session_gen { return move eff }
             if !s.store.rooms.contains(room_id) { return move eff }
             s.store.apply_member_events(room_id, member_events.view_of())
+            if room_id == s.active_room_id && (s.composer_focused || s.thread_composer_focused) {
+                refresh_mentions(mut s, s.thread_composer_focused)
+            }
             bump_store_rev(mut s)
             eff.queue_media = true
         }

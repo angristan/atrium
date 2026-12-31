@@ -1955,76 +1955,13 @@ priv fn ensure_room_keys_shared(
     st.shared_sessions.insert(move share_key, move already)
 }
 
-priv fn build_message_content_json(
-    body: str,
-    formatted_body: str,
-    mode: atrium.ComposerMode,
-    thread_root_id: str = "",
-    thread_reply_to: str = "",
-) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("msgtype", "m.text")
-    match mode {
-        .Edit { event_id, .. } => {
-            w.field_str("body", "* ${body}")
-            if !formatted_body.is_empty() {
-                w.field_str("format", "org.matrix.custom.html")
-                w.field_str("formatted_body", "* ${formatted_body}")
-            }
-            w.key("m.new_content")
-            w.begin_object()
-            w.field_str("msgtype", "m.text")
-            w.field_str("body", body)
-            if !formatted_body.is_empty() {
-                w.field_str("format", "org.matrix.custom.html")
-                w.field_str("formatted_body", formatted_body)
-            }
-            w.end_object()
-            w.key("m.relates_to")
-            w.begin_object()
-            w.field_str("rel_type", "m.replace")
-            w.field_str("event_id", event_id)
-            w.end_object()
-        }
-        .Reply { event_id, .. } => {
-            w.field_str("body", body)
-            if !formatted_body.is_empty() {
-                w.field_str("format", "org.matrix.custom.html")
-                w.field_str("formatted_body", formatted_body)
-            }
-            w.key("m.relates_to")
-            w.begin_object()
-            w.key("m.in_reply_to")
-            w.begin_object()
-            w.field_str("event_id", event_id)
-            w.end_object()
-            w.end_object()
-        }
-        .Normal => {
-            w.field_str("body", body)
-            if !formatted_body.is_empty() {
-                w.field_str("format", "org.matrix.custom.html")
-                w.field_str("formatted_body", formatted_body)
-            }
-            if !thread_root_id.is_empty() {
-                let is_fallback = thread_reply_to.is_empty()
-                let reply_target = if is_fallback { thread_root_id } else { thread_reply_to }
-                w.key("m.relates_to")
-                w.begin_object()
-                w.field_str("rel_type", "m.thread")
-                w.field_str("event_id", thread_root_id)
-                w.field_bool("is_falling_back", is_fallback)
-                w.key("m.in_reply_to")
-                w.begin_object()
-                w.field_str("event_id", reply_target)
-                w.end_object()
-                w.end_object()
-            }
-        }
+priv fn build_message_content_json(body: str, formatted_body: str, mode: atrium.ComposerMode) -> str {
+    let rel = match mode {
+        .Normal => matrix.types.EventRelation {}
+        .Reply { event_id, .. } => matrix.types.EventRelation { kind: .Reply, reply_to_event_id: event_id.clone() }
+        .Edit { event_id, .. } => matrix.types.EventRelation { kind: .Replace, event_id: event_id.clone() }
     }
-    w.end_object()
-    w.finish()
+    matrix.api.message_content(body, formatted_body, rel)
 }
 
 priv fn build_sticker_content_json(
@@ -2035,6 +1972,7 @@ priv fn build_sticker_content_json(
 ) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
+    matrix.types.Mentions {}.write_field(mut w)
     w.field_str("body", label)
     w.field_str("url", mxc_url)
     w.key("info")
@@ -2082,6 +2020,7 @@ priv fn build_attachment_content_json(
         "m.file"
     }
     w.field_str("msgtype", msgtype)
+    matrix.types.Mentions {}.write_field(mut w)
     w.field_str("body", filename)
     w.field_str("filename", filename)
     match encrypted_file {
@@ -2453,15 +2392,15 @@ priv fn handle_cmd_http(
             st.next_sync_allowed_ns = 0u64
         }
 
-        .SendComposed { room_id, txn_id, composed, mode, encrypted } => {
+        .SendComposed { room_id, txn_id, content_json, encrypted, .. }
+        | .SendThreadReply { room_id, txn_id, content_json, encrypted, .. } => {
+            let sgen = st.active_session_gen
             let .Some(sess) = st.session.clone() else {
-                emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in", session_gen: st.active_session_gen })
+                emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in", session_gen: sgen })
                 return
             }
-            let html = if composed.has_html { composed.formatted_body.clone() } else { "" }
 
             if encrypted {
-                let content_json = build_message_content_json(composed.body, html, mode)
                 send_encrypted_room_event(mut st, ev_sink, wake_tx, sess, move EncryptedRoomPayload {
                     room_id: move room_id
                     txn_id: move txn_id
@@ -2472,42 +2411,7 @@ priv fn handle_cmd_http(
                 return
             }
 
-            match try atrium.overlays.live_send_composed(sess, room_id, txn_id, composed, mode) {
-                .Ok(ev_id) => {
-                    emit_event(ev_sink, wake_tx, .SendConfirmed {
-                        room_id, txn_id, event_id: move ev_id, session_gen: st.active_session_gen,
-                    })
-                    st.force_sync_now = true
-                }
-                .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed {
-                    room_id, txn_id, error: "${err}", transient: err is .Transport { .. }, session_gen: st.active_session_gen,
-                })
-            }
-        }
-
-        .SendThreadReply { room_id, txn_id, root_event_id, reply_to_event_id, body, formatted_body, encrypted } => {
-            let sgen = st.active_session_gen
-            let .Some(sess) = st.session.clone() else {
-                emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in", session_gen: sgen })
-                return
-            }
-
-            if encrypted {
-                let content_json = build_message_content_json(body, formatted_body, .Normal, root_event_id, reply_to_event_id)
-                send_encrypted_room_event(mut st, ev_sink, wake_tx, sess, move EncryptedRoomPayload {
-                    room_id: move room_id
-                    txn_id: move txn_id
-                    event_type: "m.room.message"
-                    content_json: move content_json
-                    err_prefix: "E2EE thread reply failed"
-                })
-                return
-            }
-
-            let cfg = make_client_cfg(sess, 15_000u64)
-            let is_fallback = reply_to_event_id.is_empty()
-            let target_id = if is_fallback { root_event_id.clone() } else { reply_to_event_id }
-            match try matrix.api.send_thread_reply(cfg, room_id, txn_id, root_event_id, target_id, body, formatted_body, is_fallback) {
+            match try atrium.overlays.live_send_composed(sess, room_id, txn_id, content_json) {
                 .Ok(ev_id) => {
                     emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id, session_gen: sgen })
                     st.force_sync_now = true

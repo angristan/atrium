@@ -1,0 +1,199 @@
+namespace atrium
+
+priv fn mention_members(mut s: AppState) {
+    let members: Map<str, matrix.types.RoomMember> = Map.new()
+    for id in ["@me:srv", "@a:srv", "@b:srv", "@gone:srv"] {
+        members.insert(id.clone(), matrix.types.RoomMember {
+            user_id: id.clone(), display_name: if id == "@a:srv" { "Alice" } else { "Bob" }
+            membership: if id == "@gone:srv" { "leave" } else { "join" }
+        })
+    }
+    s.store.members.insert("!a:srv", move members)
+    s.send_typing_indicators = false
+}
+
+priv fn mention_msg(mut s: AppState, move msg: Msg) {
+    let _ = handle_msg(mut s, move msg, ui.Cmds.new<Msg>())
+}
+
+priv fn mention_source(mut s: AppState, sender: str) {
+    let ev = matrix.types.TimelineEvent {
+        event_id: "$$source", room_id: "!a:srv", sender: sender.clone(), event_type: "m.room.message"
+        body: "Hi @a:srv", raw_content: r#"{"body":"Hi @a:srv","m.mentions":{"user_ids":["@a:srv"]}}"#
+    }
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!a:srv", timeline_events: [ev]
+    }] })
+}
+
+test "mentions: only a live selection not a pasted ID, email, stale completion or retyped token notifies" {
+    let s = live_room()
+    mention_members(mut s)
+    mention_msg(mut s, .SetDraft("user@a"))
+    assert !s.choosing_mention(false)
+    mention_msg(mut s, .SetDraft("Hello 🌍 @ALi"))
+    assert s.mention_menu.choices.len() == 1u64
+    s.refresh_derived_cache()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(2048u64, WIN_W, WIN_H)
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let stage = ui.Id.root().child("atrium-root").child("workspace").child("chat-pane").child("timeline-stage")
+    assert w.rect_of(stage.child("stage-overlays").child("mention-menu").child("mention-0")).is_some()
+    mention_msg(mut s, .ChooseMention { id: "@b:srv", thread: false })
+    assert s.draft == "Hello 🌍 @ALi"
+    mention_msg(mut s, .AutocompleteConfirm)
+    assert s.draft == "Hello 🌍 @a:srv "
+    draft_replace(mut s, 0u64, 0u64, "👍 ", 1u64)
+    assert mention_status(s, false).contains("@a:srv")
+    let at = s.draft.find("@a:srv")?
+    draft_replace(mut s, at, at + 6u64, "@a:srv", 2u64)
+    assert mention_status(s, false).is_empty()
+    draft_undo(mut s, 3u64)
+    assert mention_status(s, false).contains("@a:srv")
+    draft_redo(mut s, 4u64)
+    mention_msg(mut s, .SendDraft)
+    assert s.outgoing.values_view()[0].echo.raw_content.contains(r#""m.mentions":{}"#)
+    mention_msg(mut s, .SetDraft("@room @a:srv [Bob](https://matrix.to/#/@b:srv)"))
+    mention_msg(mut s, .SendDraft)
+    assert s.outgoing.values_view()[1].echo.raw_content.contains(r#""m.mentions":{}"#)
+}
+
+test "mentions: room completion requires power when selecting and sending" {
+    let s = live_room()
+    mention_members(mut s)
+    mention_msg(mut s, .SetDraft("@room"))
+    assert !s.choosing_mention(false)
+    s.store.power_levels.insert("!a:srv", matrix.store.RoomPowerLevels { users_default: 50i64 })
+    refresh_mentions(mut s, false)
+    mention_msg(mut s, .AutocompleteConfirm)
+    assert mention_status(s, false).contains("@room")
+    s.store.power_levels.insert("!a:srv", matrix.store.RoomPowerLevels { notify_room: 75i64 })
+    mention_msg(mut s, .SendDraft)
+    assert !matrix.types.content_mentions(s.outgoing.values_view()[0].echo.raw_content).room
+    s.store.power_levels.insert("!a:srv", matrix.store.RoomPowerLevels { users_default: 100i64 })
+    mention_msg(mut s, .SetDraft("@roo"))
+    mention_msg(mut s, .AutocompleteConfirm)
+    mention_msg(mut s, .SendDraft)
+    assert matrix.types.content_mentions(s.outgoing.values_view()[1].echo.raw_content).room
+}
+
+test "mentions: explicit replies use the event sender, silent replies and thread fallback never propagate pings" {
+    let s = live_room()
+    mention_members(mut s)
+    mention_source(mut s, "@b:srv")
+    for silent in [false, true] {
+        mention_msg(mut s, .StartReply { event_id: "$$source", sender: "@wrong:srv", preview: "Hi" })
+        if silent { mention_msg(mut s, .ToggleReplyPing { thread: false }) }
+        mention_msg(mut s, .SetDraft("ok"))
+        mention_msg(mut s, .SendDraft)
+    }
+    open_thread(mut s, "$$source", 0u64, true)
+    mention_msg(mut s, .SetThreadDraft("ok"))
+    mention_msg(mut s, .SendThreadDraft)
+    mention_msg(mut s, .StartThreadReplyTo { event_id: "$$source", sender: "Bob", preview: "Hi" })
+    mention_msg(mut s, .SetThreadDraft("@ali"))
+    mention_msg(mut s, .AutocompleteConfirm)
+    mention_msg(mut s, .SendThreadDraft)
+    let items = s.outgoing.values_view()
+    assert matrix.types.content_mentions(items[0].echo.raw_content).user_ids == ["@b:srv"]
+    assert matrix.types.content_mentions(items[1].echo.raw_content).user_ids.is_empty()
+    assert matrix.types.content_mentions(items[2].echo.raw_content).user_ids.is_empty()
+    assert items[3].command is .SendThreadReply { content_json, .. }
+        && matrix.types.content_mentions(content_json).user_ids == ["@a:srv", "@b:srv"]
+}
+
+test "mentions: edit additions notify once, a subsequent edit can clear the resolved echo" {
+    let s = live_room()
+    mention_members(mut s)
+    mention_source(mut s, "@me:srv")
+    mention_msg(mut s, .StartEdit { event_id: "$$source", body: "Hi @a:srv" })
+    draft_replace(mut s, s.draft.len(), s.draft.len(), " @bob", 1u64)
+    mention_msg(mut s, .AutocompleteConfirm)
+    mention_msg(mut s, .SendDraft)
+    let json = s.outgoing.values_view()[0].echo.raw_content.clone()
+    assert matrix.types.content_mentions(json).user_ids == ["@b:srv"]
+    assert matrix.types.content_mentions(json, true).user_ids == ["@a:srv", "@b:srv"]
+    let row = s.store.aggregated_timeline("!a:srv")[0]
+    assert row.mentions == matrix.types.content_mentions(json, true)
+    mention_msg(mut s, .StartEdit { event_id: "$$source", body: row.event.body.clone() })
+    mention_msg(mut s, .SetDraft("Hi"))
+    mention_msg(mut s, .SendDraft)
+    assert s.outgoing.values_view()[1].echo.raw_content.split(r#""m.mentions":{}"#).len() == 3u64
+    assert s.store.aggregated_timeline("!a:srv")[0].mentions.user_ids.is_empty()
+}
+
+test "mentions: encrypted draft, journal replay, retry and local echo agree" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        mention_members(mut s)
+        mention_msg(mut s, .SetDraft("**Hello** @ali"))
+        mention_msg(mut s, .AutocompleteConfirm)
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        online(mut restored)
+        let rooms = restored.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        mention_msg(mut restored, .SendDraft)
+        let json = restored.outgoing.values_view()[0].echo.raw_content.clone()
+        assert matrix.types.content_mentions(json).user_ids == ["@a:srv"]
+        assert json.contains("matrix.to/") && json.contains("<strong>")
+        save_test_journal(mut restored)?
+        let resumed = open_test_journal()?
+        online(mut resumed)
+        assert resumed.pending_worker_cmds[0] is .SendComposed { encrypted: true, content_json, .. } && content_json == json
+        let txn = fail_message(mut resumed)
+        recover_send(mut resumed, txn, .Retry, 3u64)
+        assert resumed.outgoing.values_view()[0].command is .SendComposed { content_json, .. } && content_json == json
+        assert resumed.store.aggregated_timeline("!a:srv")[0].mentions.user_ids == ["@a:srv"]
+    }
+}
+
+test "mentions: desktop edit notifications require a fresh authorized outer mention after decryption" {
+    let s = live_room()
+    mention_source(mut s, "@b:srv")
+    s.window_focused = false
+    s.desktop_notifications = true
+    let retries: Map<str, u8> = Map.new()
+    let targets = matrix.types.Mentions { user_ids: ["@me:srv"] }
+    let rel = matrix.types.EventRelation { kind: .Replace, event_id: "$$source" }
+    for i in 0u64..5u64 {
+        let m = if i == 0u64 { matrix.types.Mentions { room: true } } else { targets }
+        let previous = if i == 4u64 { targets } else { matrix.types.Mentions {} }
+        let ev = matrix.types.TimelineEvent {
+            event_id: "$$edit${i}", room_id: "!a:srv", sender: if i == 1u64 { "@impostor:srv" } else { "@b:srv" }
+            event_type: "m.room.message", body: "updated", origin_server_ts: i.to_i64() + 1i64
+            relation: rel.clone(), is_encrypted: true, decrypted_ok: i != 2u64
+            raw_content: matrix.api.message_content("updated", "", rel, m, previous)
+        }
+        let eff = apply_worker_event(mut s, .SyncOk {
+            session_gen: 7u64, is_initial: false, sync: matrix.types.SyncResponse {
+                next_batch: "b${i}", joined_rooms: [matrix.types.JoinedRoomSync {
+                    room_id: "!a:srv", timeline_events: [ev]
+                }]
+            }
+        }, 1u64, mut retries)
+        assert eff.notifications.len() == (if i == 3u64 { 1u64 } else { 0u64 })
+    }
+}
+
+test "mentions: stale suggestions, self-replies and a longer domain stay silent" {
+    let s = live_room()
+    mention_members(mut s)
+    mention_source(mut s, "@me:srv")
+    mention_msg(mut s, .SetDraft("@ali"))
+    assert s.choosing_mention(false)
+    let _ = s.store.members.remove("!a:srv")
+    mention_msg(mut s, .AutocompleteConfirm)
+    assert s.draft == "@ali" && s.draft_marks.is_empty()
+    mention_members(mut s)
+    refresh_mentions(mut s, false)
+    mention_msg(mut s, .AutocompleteConfirm)
+    let end = s.draft.len() - 1u64
+    draft_replace(mut s, end, s.draft.len(), "!", 1u64)
+    assert mention_status(s, false).contains("@a:srv")
+    draft_replace(mut s, end, s.draft.len(), ".other", 2u64)
+    mention_msg(mut s, .StartReply { event_id: "$$source", sender: "@b:srv", preview: "Hi" })
+    mention_msg(mut s, .SendDraft)
+    assert s.outgoing.values_view()[0].echo.raw_content.contains(r#""m.mentions":{}"#)
+}
