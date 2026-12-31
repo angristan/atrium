@@ -231,3 +231,80 @@ test "cross-signing without UIA authenticates a second device only with matching
         assert (try check_own_device(account, pins, expected)) is .Err(.WrongDevice)
     }
 }
+
+priv fn copy_signing_seed(raw: [u8]) -> std.crypto.Secret<[u8; 32]> {
+    let seed = [0u8; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    std.crypto.Secret.from_mut(mut seed)
+}
+
+priv fn refused_resume(
+    account: matrix.types.Session, olm: matrix.crypto.OlmAccount, saved: CrossSigningCheckpoint,
+    original: CrossSigningSetup, swap: bool = false,
+) -> Option<CrossSigningError> needs { http.Client } {
+    let seeds = CrossSigningSeeds {
+        master: copy_signing_seed(original.seed(.Master)),
+        self_signing: copy_signing_seed(original.seed(if swap { .UserSigning } else { .SelfSigning })),
+        user_signing: copy_signing_seed(original.seed(.UserSigning))
+    }
+    let setup = CrossSigningSetup.resume(account, olm, saved, move seeds) catch { err => return .Some(err) }
+    setup.wipe()
+    .None
+}
+
+test "cross-signing resume requires matching protected seeds, device, server and complete published pins before any signature" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Live } {
+        let account = device_test_session()
+        let olm = signing_fixture()
+        let record = fixture_record(olm)?
+        signing_routes(fixture_query(record)?)
+        let setup = CrossSigningSetup.begin(account, olm, .None)?
+        defer setup.wipe()
+        let checkpoint = setup.checkpoint()
+        let saved = std.json.decode<CrossSigningCheckpoint>(std.json.encode(checkpoint))?
+        assert saved == checkpoint
+        let upload = signing_upload(setup, .None)?
+        let published = fixture_query(record, upload)?
+        signing_routes(published)
+        let altered = saved.clone()
+        altered.homeserver = "https://other.example.org"
+        assert refused_resume(account, olm, altered, setup) is .Some(.WrongSession)
+        altered = saved.clone()
+        altered.ed25519 = olm.curve25519_key_b64()
+        assert refused_resume(account, olm, altered, setup) is .Some(.WrongDevice)
+        altered = saved.clone()
+        altered.identity.user_signing = olm.curve25519_key_b64()
+        assert refused_resume(account, olm, altered, setup) is .Some(.IdentityMismatch)
+        assert refused_resume(account, olm, saved, setup, true) is .Some(.IdentityMismatch)
+        assert http.ClientStubCtrl.request_count() == 0
+        for bad in [
+            fixture_query(record)?,
+            published.replace("master_keys", "missing"),
+            published.replace(saved.identity.self_signing, olm.curve25519_key_b64()),
+        ] {
+            signing_routes(bad)
+            assert refused_resume(account, olm, saved, setup) is .Some(.IdentityMismatch)
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+        let rotated = account.clone()
+        rotated.access_token = "rotated"
+        signing_routes(published)
+        let seeds = CrossSigningSeeds {
+            master: copy_signing_seed(setup.seed(.Master)),
+            self_signing: copy_signing_seed(setup.seed(.SelfSigning)),
+            user_signing: copy_signing_seed(setup.seed(.UserSigning))
+        }
+        let resumed = CrossSigningSetup.resume(rotated, olm, saved, move seeds)?
+        defer resumed.wipe()
+        assert resumed.checkpoint() == saved
+        assert http.ClientStubCtrl.request_count() == 2
+        assert (try resumed.advance(account, olm, .None)) is .Err(.WrongSession)
+        signing_routes(fixture_query(record)?)
+        assert (try resumed.advance(rotated, olm, .None)) is .Err(.IdentityMismatch)
+        assert http.ClientStubCtrl.request_count() == 2
+        signing_routes(published)
+        http.ClientStubCtrl.on_post(SIGN_DEVICES, 200, "{}")
+        assert resumed.advance(rotated, olm, .None)? is .SignaturesSubmitted
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
