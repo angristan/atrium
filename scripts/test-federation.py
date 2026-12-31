@@ -140,7 +140,8 @@ def run(directory):
         if result.returncode or not result.stdout.endswith(b"passed\n"):
             stage = "startup"
             for marker in result.stdout.splitlines():
-                if marker in (b"login", b"routing", b"join", b"exchange", b"restore",
+                if marker in (b"login", b"routing", b"join", b"remote invite", b"remote join",
+                              b"origin membership", b"joined state", b"exchange", b"restore",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke", b"logout"):
                     stage = marker.decode()
             sys.exit(f"Federation scenario failed during {stage}.")
