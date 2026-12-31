@@ -371,12 +371,15 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
         // Edits, redactions and confirmed sends can change the preview
         // without advancing its timestamp. Rescan at most once per batch.
         let refresh_preview = false
+        let removed = false
         for ev in jr.timeline_events {
             if ev.state_key.is_some() {
                 apply_state_event(mut s, jr.room_id, ev)
             }
             if merge_timeline_event(mut s, jr.room_id, ev) { refresh_preview = true }
+            if ev.msgtype == .Redacted || ev.event_type == "m.room.redaction" { removed = true }
         }
+        if removed && erase_removed_bundles(mut s, jr.room_id) > 0u64 { refresh_preview = true }
         if refresh_preview { recompute_last_message(mut s, jr.room_id) }
 
         for ad in jr.account_data {
@@ -736,6 +739,7 @@ pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: 
         }
         ev.room_id = room_id.clone()
         ev.position = .Ordered
+        check_bundled_edit(s, room_id, mut ev)
         incoming.push(move ev)
     }
     let next_head = if !incoming.is_empty() { incoming[incoming.len() - 1u64].event_id.clone() } else { move head }
@@ -874,6 +878,7 @@ pub fn MatrixStore.merge_room_page(
         let cloned = ev.clone()
         cloned.room_id = room_id.clone()
         cloned.position = .Detached
+        check_bundled_edit(s, room_id, mut cloned)
         if was_redacted(cloned) || redaction_known(s, room_id, cloned.event_id) {
             clear_redacted_event_fields(mut cloned)
         }
@@ -2462,6 +2467,8 @@ priv fn rebuild_room_event_index(mut s: MatrixStore, room_id: str) {
             if ev.event_type == "m.room.redaction" && !ev.is_local_echo && !ev.send_failed {
                 let target = redaction_target(ev)
                 if !target.is_empty() { let _ = targets.insert(move target) }
+            } else if ev.msgtype == .Redacted && !ev.event_id.is_empty() && !ev.is_local_echo && !ev.send_failed {
+                let _ = targets.insert(ev.event_id.clone())
             }
         }
     }
@@ -2928,6 +2935,38 @@ priv fn was_redacted(ev: matrix.types.TimelineEvent) -> bool {
     ev.msgtype == .Redacted && (ev.event_type != "m.room.redaction" || ev.raw_content.is_empty())
 }
 
+priv fn clear_bundled_edit(mut ev: matrix.types.TimelineEvent) {
+    ev.bundled_mentions = matrix.types.Mentions {}
+    ev.bundled_edit_id = ""
+    ev.bundled_edit_body = ""
+    ev.bundled_edit_formatted = ""
+}
+
+priv fn check_bundled_edit(s: MatrixStore, rid: str, mut ev: matrix.types.TimelineEvent) {
+    if !ev.bundled_edit_id.is_empty() && redaction_known(s, rid, ev.bundled_edit_id) {
+        clear_bundled_edit(mut ev)
+    }
+}
+
+/// A bundled replacement may exist only inside its original event's
+/// unsigned data. Remove both the text and the mention targets there too.
+/// Scan once per batch containing removals, never per ordinary message.
+priv fn erase_removed_bundles(mut s: MatrixStore, rid: str) -> u64 {
+    let .Some(targets) = s.redaction_targets.get_view_str(rid) else { return 0u64 }
+    let .Some(slot) = s.timelines.index_of_str_opt(rid) else { return 0u64 }
+    let dirty: Vec<str> = []
+    let rows = s.timelines.values_view_mut()
+    let events = rows[slot].items.slice_mut(0u64, rows[slot].len())
+    for i in 0u64..events.len() {
+        if !events[i].bundled_edit_id.is_empty() && targets.contains_str(events[i].bundled_edit_id) {
+            clear_bundled_edit(mut events[i])
+            dirty.push(events[i].event_id.clone())
+        }
+    }
+    for id in dirty { mark_event_dirty(mut s, rid, id) }
+    dirty.len()
+}
+
 priv fn clear_redacted_event_fields(mut ev: matrix.types.TimelineEvent) {
     if ev.event_type == "m.room.redaction" && ev.redacts.is_empty() {
         ev.redacts = json_str_field(ev.raw_content, "redacts", "")
@@ -2939,10 +2978,7 @@ priv fn clear_redacted_event_fields(mut ev: matrix.types.TimelineEvent) {
     ev.media_info = matrix.types.MediaInfo {}
     ev.encrypted_file = .None
     ev.raw_content = ""
-    ev.bundled_mentions = matrix.types.Mentions {}
-    ev.bundled_edit_id = ""
-    ev.bundled_edit_body = ""
-    ev.bundled_edit_formatted = ""
+    clear_bundled_edit(mut ev)
 }
 
 priv fn redact_cached_event(mut s: MatrixStore, room_id: str, target: str) -> bool {
@@ -2964,11 +3000,15 @@ priv fn redact_cached_event(mut s: MatrixStore, room_id: str, target: str) -> bo
 /// A history response can be the first place we learn that a cached event
 /// was removed. Clear its contents even if deduplication dropped the new copy.
 priv fn apply_page_redactions(mut s: MatrixStore, room_id: str, targets: Set<str>) -> u64 {
+    if targets.is_empty() { return 0u64 }
     let changed = 0u64
+    let known = s.redaction_targets.take_or(room_id, Set.new())
     for target in targets.items_view() {
         if redact_cached_event(mut s, room_id, target) { changed += 1u64 }
+        let _ = known.insert(target.clone())
     }
-    changed
+    s.redaction_targets.insert(room_id.clone(), move known)
+    changed + erase_removed_bundles(mut s, room_id)
 }
 
 priv fn has_provisional_position(ev: matrix.types.TimelineEvent) -> bool {
@@ -3008,6 +3048,7 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
     item.is_local_echo = false
     item.position = .Ordered
     item.send_failed = false
+    check_bundled_edit(s, room_id, mut item)
 
     let is_redaction = item.event_type == "m.room.redaction"
     let redact_target = if is_redaction { redaction_target(item) } else { "" }
@@ -3110,8 +3151,12 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
     index_event_id(mut s, room_id, ev_id, final_idx)
     mark_event_dirty(mut s, room_id, ev_id)
 
-    if is_redaction {
-        let _ = redact_cached_event(mut s, room_id, redact_target)
+    if is_redaction || ev.msgtype == .Redacted {
+        if is_redaction {
+            let _ = redact_cached_event(mut s, room_id, redact_target)
+        } else {
+            redact_target = ev_id.clone()
+        }
         if !redact_target.is_empty() {
             let targets = s.redaction_targets.take_or(room_id, Set.new())
             let _ = targets.insert(move redact_target)

@@ -180,3 +180,88 @@ test "thread review: normalized SQLite reads older caches and migrates all threa
         }
     }
 }
+
+test "bundled replacements lose their text and mentions when only the edit is redacted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bundled-redaction-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([6u8; 32])?
+        let rid = "!private:example.org"
+        let root = matrix.types.parse_timeline_event_str(rid, r#"{
+            "event_id":"$root","type":"m.room.message","sender":"@sender:example.org","origin_server_ts":3,
+            "content":{"body":"unchanged","msgtype":"m.text"},
+            "unsigned":{"m.relations":{"m.replace":{"event_id":"$edit","sender":"@sender:example.org",
+            "type":"m.room.message","content":{"m.new_content":{"msgtype":"m.text","body":"removed",
+            "format":"org.matrix.custom.html","formatted_body":"<i>removed</i>","m.mentions":{"room":true}}}}}}
+        }"#)?
+        let redaction = matrix.types.parse_timeline_event_str(rid, r#"{
+            "event_id":"$r","type":"m.room.redaction","sender":"@sender:example.org","origin_server_ts":9,
+            "content":{"redacts":"$edit"}
+        }"#)?
+        let direct = matrix.types.parse_timeline_event_str(rid, r#"{
+            "event_id":"$edit","type":"m.room.message","sender":"@sender:example.org","origin_server_ts":8,
+            "content":{},"unsigned":{"redacted_because":{"event_id":"$r"}}
+        }"#)?
+        for source in ["sync", "history", "detached", "direct", "early"] {
+            let path = std.path.join(dir.path(), "${source}.sqlite")
+            let s = MatrixStore.new("@me:example.org")
+            if source == "early" {
+                cache_sync(mut s, redaction.clone())
+            } else {
+                cache_sync(mut s, root.clone())
+                assert s.resolved_mentions(rid, "$$root").room
+                assert s.rooms.get(rid)?.last_message_body == "removed"
+            }
+            save_protected_sqlite(mut s, path, key)?
+            s = load_protected_sqlite(path, "@me:example.org", key)?
+            if source == "early" {
+                cache_sync(mut s, root.clone())
+            } else if source == "history" {
+                s.prepend_history(rid, matrix.types.MessagesPage { chunk: [redaction.clone()] })
+            } else if source == "detached" {
+                assert s.merge_room_page(rid, [redaction.clone()]).changed()
+            } else if source == "direct" {
+                cache_sync(mut s, direct.clone())
+            } else {
+                cache_sync(mut s, redaction.clone())
+            }
+            save_protected_sqlite(mut s, path, key)?
+            let restored = load_protected_sqlite(path, "@me:example.org", key)?
+            let _ = restored.merge_thread_page(rid, [root.clone()])
+            let i = restored.find_event_index(rid, "$$root") ?? std.u64.MAX
+            let ev = restored.timelines.get(rid)?[i]
+            assert ev.body == "unchanged" && ev.bundled_edit_body.is_empty() && ev.bundled_edit_formatted.is_empty()
+            assert ev.bundled_edit_id.is_empty() && !ev.bundled_mentions.room
+            assert !restored.resolved_mentions(rid, "$$root").room
+            assert restored.rooms.get(rid)?.last_message_body == "unchanged"
+        }
+    }
+}
+
+test "thread refresh persists mention-only changes along with edit identity and participation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("thread-mentions-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "normalized.sqlite")
+        let s = MatrixStore.new("@me:x")
+        let root = make_msg_ev("root", "room", "@a:x", 100i64, "before")
+        root.bundled_edit_id = "edit"
+        root.bundled_edit_body = "after"
+        root.bundled_participated = true
+        root.bundled_latest_id = "reply"
+        root.bundled_mentions.room = true
+        s.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "room", timeline_events: [root.clone()]
+        }] })
+        save_to_sqlite(s, path)?
+        s = load_from_sqlite(path, "@me:x")?
+        assert s.timelines.get("room")?[0] == root
+        root.bundled_mentions = matrix.types.Mentions { user_ids: ["@me:x"] }
+        assert s.merge_thread_page("room", [root.clone()])
+        assert !s.merge_thread_page("room", [root.clone()])
+        save_incremental_to_sqlite(mut s, path)?
+        s = load_from_sqlite(path, "@me:x")?
+        assert s.timelines.get("room")?[0] == root
+        assert s.resolved_mentions("room", "root").user_ids == ["@me:x"]
+    }
+}
