@@ -389,7 +389,7 @@ pub fn MatrixWorker.fetch_lightbox_media(
         sess: sess.clone()
         allow_local_http: allow_local_http
         authenticated_media: authenticated_media
-        cache_dir: media_cache_dir_for_db(db_path)
+        cache_dir: atrium.platform.media_cache_dir(db_path)
         mxc_url: move mxc_url
         is_thumbnail: false
         width: width
@@ -2407,27 +2407,6 @@ priv fn send_uploaded_attachment(
     }
 }
 
-/// Replaces the leaf filename of `hint_db_path` with a sanitized slug derived from the
-/// authenticated `user_id` so two users or different login spellings never share a DB path.
-priv fn canonical_db_path_for_authenticated_user(hint_db_path: str, user_id: str) -> str {
-    if hint_db_path.is_empty() || user_id.is_empty() { return hint_db_path.clone() }
-    let last_slash: Option<u64> = .None
-    for i in 0u64..hint_db_path.len() {
-        if hint_db_path.byte(i) == 47u8 { last_slash = .Some(i) }
-    }
-    let .Some(ix) = last_slash else { return hint_db_path.clone() }
-    let dir = hint_db_path[0u64..ix]
-    let out = std.bytes.Bytes.with_capacity(user_id.len())
-    for i in 0u64..user_id.len() {
-        let b = user_id.byte(i)
-        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-            || b == 45u8 || b == 95u8 || b == 46u8
-        out.push_byte(if ok { b } else { 95u8 })
-    }
-    let slug = out.to_str() catch { std.Malformed {} => "default" }
-    if slug.is_empty() { "${dir}/default.sqlite" } else { "${dir}/${slug}.sqlite" }
-}
-
 // ---------------------------------------------------------------------------
 // Session Activation & Command Execution (with http.Client in scope)
 // ---------------------------------------------------------------------------
@@ -2437,9 +2416,19 @@ priv fn activate_session_http(
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
     sess: matrix.types.Session,
-    db_path: str,
+    db_hint: str,
     use_local: bool,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+    // An explicitly empty path is the worker's in-memory mode. Never
+    // redirect an invalid storage path there or write to the login alias.
+    let db_path = atrium.platform.authenticated_db_path(db_hint, sess.user_id)
+    if !db_hint.is_empty() && db_path.is_empty() {
+        emit_event(ev_sink, wake_tx, .LoginErr {
+            message: "Cannot open the account database. Check your data folder."
+            session_gen: st.active_session_gen
+        })
+        return
+    }
     let norm_sess = matrix.types.Session {
         homeserver: if use_local {
             normalize_local_homeserver(sess.homeserver)
@@ -2492,7 +2481,7 @@ priv fn activate_session_http(
     st.sent_reaction_ids = Map.new()
     st.deferred_media.clear()
     st.deferred_media_head = 0u64
-    st.pending_cache_prune_dir = media_cache_dir_for_db(db_path)
+    st.pending_cache_prune_dir = atrium.platform.media_cache_dir(db_path)
 
     let prof_cfg = make_client_cfg(norm_sess, 8_000u64)
     let (display_name, avatar_url) = match try matrix.api.get_profile(prof_cfg, norm_sess.user_id) {
@@ -2571,8 +2560,7 @@ priv fn handle_cmd_http(
             }
             match move login_res {
                 .Ok(sess) => {
-                    let canon_db = canonical_db_path_for_authenticated_user(db_path, sess.user_id)
-                    activate_session_http(mut st, ev_sink, wake_tx, sess, canon_db, use_local)
+                    activate_session_http(mut st, ev_sink, wake_tx, sess, db_path, use_local)
                 }
                 .Err(err) => emit_event(ev_sink, wake_tx, .LoginErr {
                     message: "${err}", session_gen: session_gen,
@@ -3359,7 +3347,7 @@ priv fn handle_cmd_http(
                 }
                 .None => move raw
             }
-            let out_path = hashed_attachment_path(st.db_path, mxc_url, filename, mxc.media_id)
+            let out_path = hashed_attachment_path(st.db_path, mxc_url, filename, "attachment.bin")
             if out_path.is_empty() {
                 emit_event(ev_sink, wake_tx, .StatusToast { message: "Could not prepare download directory", is_error: true })
                 return
@@ -3379,7 +3367,7 @@ priv fn handle_cmd_http(
                 emit_event(ev_sink, wake_tx, .StatusToast { message: "Invalid video URL", is_error: true })
                 return
             }
-            let out_path = hashed_attachment_path(st.db_path, mxc_url, filename, "${mxc.media_id}.mp4")
+            let out_path = hashed_attachment_path(st.db_path, mxc_url, filename, "attachment.mp4")
             if out_path.is_empty() {
                 emit_event(ev_sink, wake_tx, .StatusToast { message: "Could not prepare video cache", is_error: true })
                 return
@@ -3783,22 +3771,22 @@ priv fn hashed_attachment_path(
     db_path: str,
     mxc_url: str,
     filename: str,
-    fallback_id: str,
+    fallback_name: str,
 ) -> str needs { std.sys.Fs } {
-    let safe_name = sanitize_attachment_filename(filename, fallback_id)
+    let safe_name = sanitize_attachment_filename(filename, fallback_name)
     let kb = std.bytes.of_str(mxc_url)
     let digest = std.crypto.sha256(kb.view_of())
     let hex_full = std.enc.hex_32(digest)
     let short_hex = if hex_full.len() >= 12u64 { hex_full[0u64..12u64].clone() } else { move hex_full }
     let base_dir = if !db_path.is_empty() {
-        let pdir = media_cache_dir_for_db(db_path)
+        let pdir = atrium.platform.media_cache_dir(db_path)
         if !pdir.is_empty() { "${pdir}-files" } else { "" }
     } else {
         ""
     }
     if base_dir.is_empty() { return "" }
     match try std.sys.Fs.make_dir_all(base_dir) {
-        .Ok(_) => "${base_dir}/${short_hex}_${safe_name}"
+        .Ok(_) => std.path.join_in(std.path.host_flavor(), base_dir, "${short_hex}_${safe_name}")
         .Err(_) => ""
     }
 }
@@ -4254,8 +4242,9 @@ priv fn find_my_reaction_on_server(
     ""
 }
 
-priv fn sanitize_attachment_filename(raw: str, fallback_id: str) -> str {
-    let base = atrium.overlays.file_basename(raw).trim().clone()
+priv fn sanitize_attachment_filename(raw: str, fallback_name: str) -> str {
+    let .Some(leaf) = atrium.platform.file_leaf(std.path.host_flavor(), raw) else { return fallback_name.clone() }
+    let base = leaf.trim()
     let out = std.bytes.Bytes.with_capacity(base.len() + 16u64)
     for i in 0u64..base.len() {
         let b = base.byte(i)
@@ -4271,22 +4260,10 @@ priv fn sanitize_attachment_filename(raw: str, fallback_id: str) -> str {
     }
     let clean = std.text.from_utf8_lossy(out.view_of()).trim().clone()
     if clean.is_empty() || clean == "." || clean == ".." {
-        if !fallback_id.is_empty() { "attachment-${fallback_id}" } else { "attachment.bin" }
+        fallback_name.clone()
     } else {
         move clean
     }
-}
-
-priv fn media_cache_dir_for_db(db_path: str) -> str {
-    if db_path.is_empty() { return "" }
-    let i = db_path.len()
-    while i > 0u64 {
-        i -= 1u64
-        if db_path.byte(i) == 47u8 {
-            return "${db_path[0..i]}/media-cache"
-        }
-    }
-    ""
 }
 
 priv fn media_cache_file_path(
@@ -4314,7 +4291,7 @@ priv fn media_cache_file_path(
     let kb = std.bytes.of_str(key_str)
     let digest = std.crypto.sha256(kb.view_of())
     let hex = std.enc.hex_32(digest)
-    "${cache_dir}/${hex}.bin"
+    std.path.join_in(std.path.host_flavor(), cache_dir, "${hex}.bin")
 }
 
 /// Resolves an already-cached local image path for `mxc_url` (sender avatar) on disk,
@@ -4323,7 +4300,7 @@ pub fn cached_avatar_file_path(db_path: str, mxc_url: str) -> str needs { std.sy
     if db_path.is_empty() || mxc_url.is_empty() || !mxc_url.starts_with("mxc://") {
         return ""
     }
-    let cache_dir = media_cache_dir_for_db(db_path)
+    let cache_dir = atrium.platform.media_cache_dir(db_path)
     if cache_dir.is_empty() { return "" }
     let candidates: Vec<str> = [
         media_cache_file_path(cache_dir, mxc_url, false, true, true, 128u32, 128u32),
@@ -4497,7 +4474,10 @@ pub fn prune_media_cache_dir(
     let total_bytes: u64 = 0u64
     for e in entries {
         if !e.name.ends_with(".bin") { continue }
-        let full = "${cache_dir}/${e.name}"
+        let flavor = std.path.host_flavor()
+        let .Some(leaf) = atrium.platform.file_leaf(flavor, e.name) else { continue }
+        if leaf != e.name { continue }
+        let full = std.path.join_in(flavor, cache_dir, e.name)
         let .Ok(st) = (try std.sys.Fs.stat(full)) else { continue }
         total_bytes += st.len
         files.push(CacheFileEntry { path: move full, size: st.len, mtime_ns: st.modified.ns })
@@ -4589,7 +4569,7 @@ priv fn dispatch_deferred_media_to_pool(
         }
     }
     let .Some(sess) = st.session.clone() else { return }
-    let cache_dir = media_cache_dir_for_db(st.db_path)
+    let cache_dir = atrium.platform.media_cache_dir(st.db_path)
     let jobs = std.mem.replace(mut st.deferred_media, [])
     st.deferred_media_head = 0u64
     let n = media_sinks.len()
