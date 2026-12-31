@@ -1,0 +1,69 @@
+namespace matrix.api
+
+// Only recovery and media operations need a separate snapshot. Read the
+// security-sensitive slots directly, without allocating a timeline for all
+// members or losing duplicate JSON keys in the tolerant timeline decoder.
+priv fn unique_send_fields(cursor: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let c = cursor
+    let keys: Set<str> = Set.new()
+    loop {
+        let .Some(field) = c.next_field()? else { break }
+        if !keys.insert(field.key_str()?) { return false }
+    }
+    true
+}
+
+priv fn send_members(
+    body: [u8], room: matrix.types.RoomSummary, encrypted: bool,
+) -> Option<Set<str>> fails { std.json.Bad } {
+    let events = std.json.Cursor.new(body)
+    let created = false
+    let protected = false
+    let seen: Set<str> = Set.new()
+    let joined: Set<str> = Set.new()
+    loop {
+        let .Some(ev) = events.next_elem()? else { break }
+        if !unique_send_fields(ev)? { return .None }
+        if ev.get_field("room_id")? is .Some(id) && id.as_str()? != room.room_id { return .None }
+        let kind = ev.field("type")?.as_str()?
+        let key = ev.field("state_key")?.as_str()?
+        let content = ev.field("content")?
+        if kind.is_empty() || content.kind()? != .Object { return .None }
+        match kind {
+            "m.room.create" => {
+                if created || !key.is_empty() || !unique_send_fields(content)? { return .None }
+                if !room.policy.create_id.is_empty() && ev.field("event_id")?.as_str()? != room.policy.create_id { return .None }
+                if content.get_field("type")? is .Some(t) && t.as_str()? == "m.space" { return .None }
+                created = true
+            }
+            "m.room.encryption" => {
+                if !encrypted || protected || !key.is_empty() || !unique_send_fields(content)?
+                    || content.field("algorithm")?.as_str()? != "m.megolm.v1.aes-sha2" { return .None }
+                protected = true
+            }
+            "m.room.member" => {
+                if key.is_empty() || !seen.insert(key.clone()) || !unique_send_fields(content)? { return .None }
+                if content.field("membership")?.as_str()? == "join" { let _ = joined.insert(move key) }
+            }
+            "m.room.tombstone" => {
+                // A redacted tombstone retains its slot with empty content.
+                if !key.is_empty() || ev.field("unsigned")?.field("redacted_because")?.kind()? != .Object
+                    || content.next_field()?.is_some() { return .None }
+            }
+            _ => {}
+        }
+    }
+    if !events.at_end() || !created || protected != encrypted { return .None }
+    .Some(move joined)
+}
+
+/// A missing encryption slot only establishes plaintext in a complete snapshot.
+pub fn checked_send_members(
+    cfg: ClientConfig, room: matrix.types.RoomSummary, encrypted: bool,
+) -> Set<str> needs { http.Client } fails { matrix.types.MatrixError } {
+    let resp = room_state_response(cfg, room.room_id)?
+    if resp.status == 200 && (send_members(resp.bytes(), room, encrypted) ?? .None) is .Some(joined) {
+        return joined
+    }
+    fail .Parse { message: "Room state changed or could not be verified" }
+}

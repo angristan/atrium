@@ -1,0 +1,155 @@
+namespace atrium.worker
+
+priv fn send_state(encrypted: bool = false) -> str {
+    if !encrypted { return upgrade_state() }
+    upgrade_state().replace("]", r#",{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]"#)
+}
+
+priv fn stub_send_state(encrypted: bool = false, room: str = "room") needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/${matrix.types.url_encode_component(room)}/state", 200, send_state(encrypted))
+}
+
+test "a rejected PUT and held sends cannot cross encryption enablement before sync" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.session = .Some(renewable())
+        let path = "/_matrix/client/v3/rooms/room/send/m.room.message/t"
+        reject_put(path)
+        assert dispatch_stubbed(mut st, held_send("t")).is_empty()
+        assert st.rejected_put.is_some() && http.ClientStubCtrl.request_count() == 1
+        let queued: Vec<atrium.WorkerCmd> = [
+            held_send("next"),
+            .SendThreadReply { room_id: "room", txn_id: "thread", root_event_id: "$$r", body: "reply",
+                formatted_body: "", content_json: "{}", encrypted: false },
+            .SendSticker { room_id: "room", txn_id: "sticker", emote: matrix.types.CustomEmote { shortcode: "a", url: "mxc://s/a" } },
+            .ToggleReaction { room_id: "room", txn_id: "react", event_id: "$$r", key: "x", remove_event_id: "" },
+            .UploadAndSendAttachment { room_id: "room", txn_id: "upload", filename: "note.txt",
+                mime_type: "text/plain", data: [1u8], width: 0, height: 0, is_image: false },
+            .SendUploadedAttachment { room_id: "room", txn_id: "media", content_json: "{}", encrypted: false },
+        ]
+        for cmd in move queued { assert dispatch_stubbed(mut st, move cmd).is_empty() }
+        st.pending_refresh = .Some(renewable())
+        http.ClientStubCtrl.clear_routes()
+        stub_send_state(true)
+        http.ClientStubCtrl.on(.Put, .Exact { path }, 200, r#"{"event_id":"$unexpected"}"#)
+        let out = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        assert out[0] is .SendFailed { txn_id: "t", transient: false, .. }
+        assert out.len() == 7 && st.after_refresh.is_empty() && st.rejected_put.is_none()
+        for event in out {
+            assert event is .SendFailed { txn_id, remove_echo, session_gen: 7, transient: false, .. } && remove_echo == (txn_id == "react")
+        }
+        let requests = http.ClientStubCtrl.requests()
+        for i in 1..requests.len() { assert requests[i].url.ends_with("/state") }
+    }
+}
+
+test "recovered sends fail closed on ambiguous snapshots, lost membership and unavailable state" {
+    let ok = send_state()
+    for state in [
+        "[]", "${ok}[]", ok.replace("join", "leave"), ok.replace("join", "invite"),
+        ok.replace("m.room.member", "m.other"), ok.replace("m.room.create", "m.other"),
+        ok.replace(r#""membership":"join""#, r#""membership":"join","membership":"ban""#),
+        ok.replace("]", r#",{"type":"m.room.member","state_key":"@alice:srv","content":{"membership":"join"}}]"#),
+        ok.replace("]", r#",{"type":"m.room.encryption","type":"m.other","state_key":"","content":{}}]"#),
+        ok.replace("]", r#",{"type":"m.room.encryption","state_key":"","content":{}}]"#),
+        ok.replace("]", r#",{"type":"m.room.tombstone","state_key":"","content":{"replacement_room":"!new:srv"}}]"#),
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/room/state", 200, state)
+            let result = dispatch_stubbed(mut st, .SendComposed {
+                room_id: "room", txn_id: "old", mode: .Normal, encrypted: false, recheck: true
+                composed: matrix.format.ComposedMessage { body: "old", formatted_body: "" }, content_json: "{}"
+            })
+            assert result[0] is .SendFailed { txn_id: "old", remove_echo: false, transient: false, session_gen: 7, .. }
+            assert st.force_sync_now && st.recheck_sends && http.ClientStubCtrl.request_count() == 1
+            assert http.ClientStubCtrl.requests()[0].url.ends_with("/state")
+        }
+    }
+    for status in [206u16, 403u16, 503u16] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/room/state", status, ok)
+            let result = dispatch_stubbed(mut st, .UploadAndSendAttachment {
+                room_id: "room", txn_id: "media", filename: "note.txt", mime_type: "text/plain", data: [1u8],
+                width: 0, height: 0, is_image: false
+            })
+            assert result[0] is .SendFailed { transient: false, .. }
+            assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.requests()[0].url.ends_with("/state")
+        }
+    }
+}
+
+test "a member departure prevents replay under an otherwise active Megolm session" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let st = signed_in_worker()
+        let sess = renewable()
+        let crypto = fixture_identity(sess)
+        let _ = crypto.ensure_outbound_session("room")?
+        let content_json = crypto.encrypt_room_event("room", "m.room.message", matrix.api.message_content("old"))?
+        st.crypto = .Some(move crypto)
+        st.rejected_put = .Some(RoomPut { room_id: "room", txn_id: "t", event_type: "m.room.encrypted", content_json })
+        let rooms = st.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        let members: Map<str, matrix.types.RoomMember> = Map.new()
+        members.insert("@bob:srv", matrix.types.RoomMember { user_id: "@bob:srv" })
+        st.store.members.insert("room", move members)
+        st.pending_refresh = .Some(move sess)
+        stub_send_state(true)
+        let result = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        assert result[0] is .SendFailed { txn_id: "t", transient: false, .. }
+        assert st.rejected_put.is_none() && http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/state")
+    }
+}
+
+test "reaction undo checks fresh membership after refresh without adding an annotation" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.pending_refresh = .Some(renewable())
+        assert dispatch_stubbed(mut st, .ToggleReaction {
+            room_id: "room", txn_id: "undo", event_id: "$$r", key: "x", remove_event_id: "$$old"
+        }).is_empty()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/room/state", 200, send_state().replace("join", "leave"))
+        let result = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        assert result[0] is .SendFailed { txn_id: "undo", remove_echo: true, session_gen: 7, .. }
+        assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.requests()[0].url.ends_with("/state")
+    }
+}
+
+test "a cached join cannot authorize a plaintext upload or MXC retry after encryption starts" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        stub_send_state(true)
+        let upload = dispatch_stubbed(mut st, .UploadAndSendAttachment {
+            room_id: "room", txn_id: "upload", filename: "note.txt", mime_type: "text/plain", data: [1u8],
+            width: 0, height: 0, is_image: false
+        })
+        assert upload[0] is .SendFailed { txn_id: "upload", transient: false, remove_echo: false, .. }
+        let replay = dispatch_stubbed(mut st, .SendUploadedAttachment {
+            room_id: "room", txn_id: "replay", content_json: r#"{"url":"mxc://s/id"}"#, encrypted: false
+        })
+        assert replay[0] is .SendFailed { txn_id: "replay", transient: false, remove_echo: false, .. }
+        assert dispatch_stubbed(mut st, held_send("later"))[0] is .SendFailed { txn_id: "later", .. }
+        for request in http.ClientStubCtrl.requests() { assert request.url.ends_with("/state") }
+    }
+}
+
+test "a retired outbound session stops the rejected PUT before any network work" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let st = signed_in_worker()
+        let sess = renewable()
+        let crypto = fixture_identity(sess)
+        let _ = crypto.ensure_outbound_session("room")?
+        let content_json = crypto.encrypt_room_event("room", "m.room.message", matrix.api.message_content("old"))?
+        assert crypto.discard_outbound_session("room")
+        st.crypto = .Some(move crypto)
+        st.rejected_put = .Some(RoomPut { room_id: "room", txn_id: "t", event_type: "m.room.encrypted", content_json })
+        let rooms = st.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        st.pending_refresh = .Some(move sess)
+        let result = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        assert result[0] is .SendFailed { txn_id: "t", transient: false, .. }
+        assert st.rejected_put.is_none() && http.ClientStubCtrl.request_count() == 0
+    }
+}
