@@ -1,0 +1,87 @@
+namespace atrium
+
+@derive(Eq, Show)
+pub struct LinkRoom {
+    pub id: str
+    pub name: str
+}
+
+// Neither cached membership (which can come from scrollback) nor the
+// flattened direct_room_ids set proves which person owns a conversation.
+// Keep only evidence from live sync in this session, never in the journal.
+pub struct LinkEvidence {
+    pub direct: str = ""
+    pub peers: Map<str, str> = Map.new()
+}
+
+priv fn link_member(mut evidence: LinkEvidence, room: str, me: str, event: matrix.types.TimelineEvent) {
+    if event.event_type != "m.room.member" { return }
+    let .Some(id) = event.state_key else { return }
+    if id == me { return }
+    let bytes = std.bytes.of_str(event.raw_content)
+    let content = std.json.Cursor.new(bytes.view_of())
+    if (content.str_or("membership", "") ?? "") == "join" {
+        evidence.peers.insert(room.clone(), id.clone())
+    } else {
+        let _ = evidence.peers.remove(room)
+    }
+}
+
+priv fn observe_link_sync(mut evidence: LinkEvidence, sync: matrix.types.SyncResponse, me: str) {
+    for data in sync.account_data {
+        if data.event_type == "m.direct" { evidence.direct = data.content_json.clone() }
+    }
+    for jr in sync.joined_rooms {
+        // Only a live two-member summary can start a candidate. Lazy
+        // membership in a larger room cannot establish a private pair.
+        if jr.timeline_limited || jr.joined_member_count.is_some() {
+            let _ = evidence.peers.remove(jr.room_id)
+        }
+        if jr.joined_member_count != .Some(2) && !evidence.peers.contains_str(jr.room_id) { continue }
+        for ev in jr.state_events { link_member(mut evidence, jr.room_id, me, ev) }
+        for ev in jr.timeline_events { link_member(mut evidence, jr.room_id, me, ev) }
+    }
+    for room in sync.left_room_ids { let _ = evidence.peers.remove(room) }
+}
+
+// Require a single room for the exact user and no competing owner for
+// that room. Reject duplicate keys even if a map decoder collapses them.
+priv fn mapped_direct(raw: str, peer: str) -> Option<str> {
+    let .Ok(mapping) = try std.json.decode<Map<str, Vec<str>>>(raw) else { return .None }
+    let .Some(ids) = mapping.get_view_str(peer) else { return .None }
+    if ids.len() != 1 || !ids[0].starts_with("!") || !link_id(ids[0]) { return .None }
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let count = 0u64
+    loop {
+        let .Ok(field) = try cursor.next_field() else { return .None }
+        if field.is_none() { break }
+        count += 1
+    }
+    if count != mapping.len() { return .None }
+    for owner in mapping.keys_view() {
+        if owner != peer && mapping.get_view_str(owner) is .Some(other) && other.contains(ids[0]) { return .None }
+    }
+    .Some(ids[0].clone())
+}
+
+priv fn direct_destination(s: AppState, peer: str) -> Option<LinkRoom> {
+    if peer == s.store.me_user_id || s.link_evidence.direct.is_empty() { return .None }
+    let .Some(raw) = s.store.account_data.get_view_str("m.direct") else { return .None }
+    if raw != s.link_evidence.direct { return .None }
+    let .Some(id) = mapped_direct(raw, peer) else { return .None }
+    let .Some(observed) = s.link_evidence.peers.get_view_str(id) else { return .None }
+    let .Some(room) = s.store.rooms.get_view_str(id) else { return .None }
+    if observed != peer || room.room_id != id || !(room.kind is .Direct) || room.membership != "join"
+        || room.joined_member_count != 2 || room.invited_member_count != 0
+        || !room.tombstone_replacement.is_empty() || s.leaving_rooms.contains(id) { return .None }
+    let .Some(members) = s.store.members.get_view_str(id) else { return .None }
+    let .Some(member) = members.get_view_str(peer) else { return .None }
+    if member.membership != "join" { return .None }
+    for m in members.values_view() {
+        if m.user_id != peer && m.user_id != s.store.me_user_id
+            && (m.membership == "join" || m.membership == "invite") { return .None }
+    }
+    let name = matrix.store.room_display_name(s.store, id)
+    .Some(LinkRoom { id, name })
+}

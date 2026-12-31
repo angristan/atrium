@@ -97,30 +97,115 @@ test "Linux Matrix link never accepts invites, creates DMs or joins unknown room
     for uri in ["matrix:roomid/invite:s?action=join", "matrix:u/bob:s?action=chat", "matrix:r/new:s?action=join"] {
         let .Some(target) = desktop_link(uri) else { assert false; return }
         let pending = bind_link(s, target)
-        assert present_link(mut s, mut pending, 1)
-        let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
+        if target is .User { .. } {
+            assert !present_link(mut s, mut pending, 1) && s.modal is .None
+        } else {
+            assert present_link(mut s, mut pending, 1)
+            let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
+        }
         assert s.pending_worker_cmds.is_empty() && s.pending_host_actions.is_empty() && s.active_room_id.is_empty()
     }
     assert s.modal is .CreateJoinRoom && s.join_room_alias == "#new:s"
 }
 
-test "Linux Matrix user link opens only a joined direct room with matching membership" {
+priv fn direct_link_fixture() -> AppState {
     let s = link_workspace()
-    s.store.rooms.insert("!direct:s", matrix.types.RoomSummary {
-        room_id: "!direct:s", name: "@bob:s", membership: "join", kind: .Direct
+    let joined: Vec<matrix.types.JoinedRoomSync> = []
+    for id in ["!carol:s", "!bob:s"] {
+        let member = matrix.types.TimelineEvent {
+            room_id: id.clone(), event_id: "$$join", event_type: "m.room.member", sender: "@bob:s",
+            state_key: .Some("@bob:s"), raw_content: r#"{"membership":"join"}"#
+        }
+        let name = matrix.types.TimelineEvent {
+            room_id: id.clone(), event_id: "$$name", event_type: "m.room.name", sender: "@bob:s",
+            state_key: .Some(""), raw_content: r#"{"name":"Private chat"}"#
+        }
+        joined.push(matrix.types.JoinedRoomSync {
+            room_id: id.clone(), joined_member_count: .Some(2), invited_member_count: .Some(0),
+            state_events: [move member, move name]
+        })
+    }
+    let sync = matrix.types.SyncResponse {
+        next_batch: "fresh", joined_rooms: move joined, account_data: [matrix.types.AccountDataEvent {
+            event_type: "m.direct", content_json: r#"{"@carol:s":["!carol:s"],"@bob:s":["!bob:s"]}"#
+        }]
+    }
+    receive(mut s, .SyncOk {
+        session_gen: 1, sync: move sync, is_initial: true, megolm_session_count: 0, megolm_outbound_count: 0
     })
+    s.pending_worker_cmds.clear()
+    s.active_room_id = "!abc:s"
+    s
+}
+
+test "Linux user link names and opens the unique mapped room, never another person's former DM" {
+    if !(std.os.target() is .Linux) { return }
+    let s = direct_link_fixture()
     let target = MatrixPermalink.User { user_id: "@bob:s" }
     let pending = bind_link(s, target)
     assert present_link(mut s, mut pending, 1)
+    assert s.modal is .ConfirmLink { direct: .Some(room), .. } && room.id == "!bob:s" && room.name == "Private chat"
+    assert s.active_room_id == "!abc:s" && s.pending_worker_cmds.is_empty()
     let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
-    assert s.active_room_id.is_empty() && s.pending_worker_cmds.is_empty()
-    let members = Map.new<str, matrix.types.RoomMember>()
-    members.insert("@bob:s", matrix.types.RoomMember { user_id: "@bob:s" })
-    s.store.members.insert("!direct:s", move members)
-    pending = bind_link(s, target)
-    assert present_link(mut s, mut pending, 2)
-    let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
-    assert s.active_room_id == "!direct:s" && s.pending_host_actions.is_empty()
+    assert s.active_room_id == "!bob:s" && s.pending_host_actions.is_empty()
+}
+
+test "Linux user links decline stale, ambiguous, malformed or unrelated direct room data" {
+    if !(std.os.target() is .Linux) { return }
+    let target = MatrixPermalink.User { user_id: "@bob:s" }
+    for mapping in [
+        r#"{"@carol:s":["!carol:s"]}"#,
+        r#"{"@carol:s":["!carol:s"],"@bob:s":["!carol:s"]}"#,
+        r#"{"@bob:s":["!bob:s","!carol:s"]}"#,
+        r#"{"@bob:s":["!bob:s"],"@bob:s":["!carol:s"]}"#,
+        r#"{"@bob:s":"!bob:s"}"#, "{}", "bad"
+    ] {
+        let s = direct_link_fixture()
+        s.link_evidence.direct = mapping.clone()
+        s.store.account_data.insert("m.direct", mapping.clone())
+        let pending = bind_link(s, target)
+        assert !present_link(mut s, mut pending, 1) && pending.is_none()
+        assert s.modal is .None && s.active_room_id == "!abc:s"
+        assert s.toasts[s.toasts.len() - 1].message.contains("DM")
+        assert s.pending_worker_cmds.is_empty() && s.pending_host_actions.is_empty()
+    }
+    let s = direct_link_fixture()
+    s.link_evidence = LinkEvidence {}
+    assert direct_destination(s, "@bob:s").is_none()
+    s.link_evidence.direct = s.store.account_data.get("m.direct")?
+    assert direct_destination(s, "@bob:s").is_none()
+}
+
+test "Linux user link consent is invalidated by room changes even when a replacement is available" {
+    if !(std.os.target() is .Linux) { return }
+    for change in ["remap", "rename", "group", "leave", "stale", "gap"] {
+        let s = direct_link_fixture()
+        let pending = bind_link(s, .User { user_id: "@bob:s" })
+        assert present_link(mut s, mut pending, 1)
+        let room = s.store.rooms.get("!bob:s")?
+        match change {
+            "remap" => {
+                let content = r#"{"@bob:s":["!carol:s"]}"#
+                s.link_evidence.direct = content.clone()
+                s.store.account_data.insert("m.direct", content)
+            }
+            "rename" => room.name = "Different room"
+            "group" => room.joined_member_count = 3
+            "leave" => room.membership = "leave"
+            "stale" => s.store.account_data.insert("m.direct", "{}")
+            _ => {
+                let sync = matrix.types.SyncResponse {
+                    next_batch: "gap", joined_rooms: [matrix.types.JoinedRoomSync { room_id: "!bob:s", timeline_limited: true }]
+                }
+                observe_link_sync(mut s.link_evidence, sync, "@me:s")
+            }
+        }
+        s.store.rooms.insert("!bob:s", move room)
+        let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
+        assert s.active_room_id == "!abc:s" && s.modal is .None
+        assert s.pending_worker_cmds.is_empty() && s.pending_host_actions.is_empty()
+        assert s.toasts[s.toasts.len() - 1].message.contains("changed")
+    }
 }
 
 test "a desktop link forwards deduplicated routing hints only after both confirmations" {

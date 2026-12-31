@@ -233,6 +233,7 @@ def scenario(binary, root, env):
 
         rooms = {}
         links = {}
+        room_ids = {}
         for name, marker in (("Observatory", (2, 4, 3, 5)), ("Garden", (5, 3, 4, 2))):
             room = request(port, "POST", "createRoom", {
                 "name": name, "invite": [alice["user_id"]],
@@ -241,6 +242,7 @@ def scenario(binary, root, env):
             request(port, "POST", path + "join", {}, alice["access_token"])
             post(path, name, marker)
             rooms[marker] = name, path
+            room_ids[marker] = room
             links[marker] = "matrix:roomid/" + quote(room[1:], safe="") + "?via=atrium.test"
 
         def devices():
@@ -291,6 +293,11 @@ def scenario(binary, root, env):
 
             app.wait(received, "Bob did not receive the desktop message")
             reply = (3, 5, 2, 4)
+            # Bob is a joined member of both rooms. Only one belongs to
+            # Bob in Alice's m.direct, irrespective of the sidebar order.
+            request(port, "PUT", "user/" + quote(alice["user_id"], safe="") + "/account_data/m.direct",
+                    {bob["user_id"]: [room_ids[first]], "@carol:atrium.test": [room_ids[target]]},
+                    alice["access_token"])
             post(path, "reply", reply)
             app.wait(lambda: app.shows(reply), "Bob's reply did not render")
 
@@ -321,9 +328,9 @@ def scenario(binary, root, env):
             second(links[target], 5)  # Cannot replace the target behind a visible prompt.
             app.x("key", "Escape")
             app.wait(lambda: app.shows(reply), "Cancelled link changed rooms")
-            second(links[first], 0)
-            app.wait(lambda: app.shows(reply, dimmed=True), "Repeated link missing")
-            app.click(686, 416)
+            second("matrix:u/bob:atrium.test", 0)
+            app.wait(lambda: app.shows(reply, dimmed=True), "Direct room confirmation missing")
+            app.click(686, 438)
             app.wait(lambda: app.shows(first), "Confirmed link did not navigate")
             if len(devices() - {alice["device_id"]}) != 1:
                 raise RuntimeError("Link launch created a second device")
