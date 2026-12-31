@@ -11,6 +11,7 @@ pub fn cancel<C, M>(
     let .Some(slot) = find(items, room_id, txn_id) else { return .Missing }
     let item = items.values_view()[slot]
     if !valid_echo(item.echo, store.me_user_id) { return .Missing }
+    if !item.echo.outbox_scope.is_empty() && item.echo.outbox_scope != store.outbox_scope { return .Missing }
     if item.phase is .Sending || item.phase is .Saving { return .InFlight }
     let _ = items.shift_remove(txn_id)
     let _ = store.remove_local_echo(room_id, txn_id)
@@ -68,11 +69,14 @@ pub fn Send.content(send: Send) -> str {
     matrix.api.message_content(send.body, send.formatted_body, relation(send.target))
 }
 
-/// Single writer. Use enqueue for new sends and the generic outbox transitions
+/// Single writer, one protected MatrixStore per device and queue context.
+/// Load or save before the initial sync. Use save_protected_sqlite for the timeline.
+/// Use enqueue for new sends and the generic outbox transitions
 /// on items. Keep up to 256 drafts and 256 sends, each with up to 32 KiB of
 /// text (including HTML), within a 4 MiB encoded snapshot. Save after edits, cancellations, acknowledgements and retries.
 pub struct Queue {
     priv device: Device
+    priv scope: str
     pub drafts: Vec<Draft> = []
     pub items: Map<str, Entry<Send, ()>> = Map.new()
 }
@@ -106,11 +110,30 @@ pub fn Queue.new(device: Device) -> Queue fails { matrix.types.MatrixError } {
         || !identifier(device.device_id) || !identifier(device.context) {
         fail .Store { message: INVALID }
     }
-    Queue { device: device.clone() }
+    Queue { device: device.clone(), scope: std.enc.hex_32(std.crypto.sha256(binding(device))) }
 }
 
 priv fn binding(device: Device) -> str {
     "matrix/outbox/v1/${std.json.encode(device)}"
+}
+
+/// Bind before syncing a new store. A pre-existing unscoped transaction has
+/// no trustworthy device identity, so it cannot serve as a receipt.
+priv fn check_store(queue: Queue, store: matrix.store.MatrixStore) fails { matrix.types.MatrixError } {
+    if store.me_user_id != queue.device.user_id { fail .Store { message: INVALID } }
+    if !store.outbox_scope.is_empty() {
+        if store.outbox_scope != queue.scope { fail .Store { message: INVALID } }
+        return
+    }
+    for rows in store.timelines.values_view() {
+        for ev in rows {
+            if ev.txn_id.is_empty() { continue }
+            if (!ev.is_local_echo && ev.sender == store.me_user_id)
+                || (ev.is_local_echo && find(queue.items, ev.room_id, ev.txn_id).is_some()) {
+                fail .Store { message: "Use a separate timeline for this outbox" }
+            }
+        }
+    }
 }
 
 priv fn validate_drafts(drafts: [Draft]) fails { matrix.types.MatrixError } {
@@ -128,7 +151,7 @@ priv fn server_event(id: str) -> bool {
     identifier(id) && (try matrix.types.validate_event_id(id)).is_ok()
 }
 
-priv fn echo_for(send: Send, me: str, timestamp: i64) -> matrix.types.TimelineEvent fails { matrix.types.MatrixError } {
+priv fn echo_for(send: Send, queue: Queue, timestamp: i64) -> matrix.types.TimelineEvent fails { matrix.types.MatrixError } {
     let valid_target = match send.target {
         .Room => true
         .Reply(id) => server_event(id)
@@ -142,7 +165,7 @@ priv fn echo_for(send: Send, me: str, timestamp: i64) -> matrix.types.TimelineEv
     if content.len() > 60000u64 { fail .Store { message: INVALID } }
     matrix.types.TimelineEvent {
         event_id: "~local:${send.txn_id}", room_id: send.room_id.clone(), txn_id: send.txn_id.clone()
-        sender: me.clone(), event_type: "m.room.message", origin_server_ts: timestamp
+        sender: queue.device.user_id.clone(), outbox_scope: queue.scope.clone(), event_type: "m.room.message", origin_server_ts: timestamp
         is_local_echo: true, is_encrypted: send.encrypted, relation: relation(send.target)
         body: send.body.clone(), formatted_body: send.formatted_body.clone(), raw_content: move content
     }
@@ -151,7 +174,7 @@ priv fn echo_for(send: Send, me: str, timestamp: i64) -> matrix.types.TimelineEv
 priv fn insert_send(mut queue: Queue, move send: Send, timestamp: i64, saved: Option<Checkpoint>)
     fails { matrix.types.MatrixError } {
     if queue.items.len() >= COUNT || queue.items.contains_str(send.txn_id) { fail .Store { message: INVALID } }
-    let echo = echo_for(send, queue.device.user_id, timestamp)?
+    let echo = echo_for(send, queue, timestamp)?
     let txn = send.txn_id.clone()
     let item = Entry<Send, ()> {
         room_id: send.room_id.clone(), preview: send.body.clone(), echo: move echo, command: move send, metadata: ()
@@ -162,11 +185,13 @@ priv fn insert_send(mut queue: Queue, move send: Send, timestamp: i64, saved: Op
 
 pub fn Queue.enqueue(mut queue: Queue, mut store: matrix.store.MatrixStore, move send: Send, timestamp: i64)
     fails { matrix.types.MatrixError } {
-    if store.me_user_id != queue.device.user_id || delivered(store, send.room_id, send.txn_id)
+    check_store(queue, store)?
+    if delivered(store, send.room_id, send.txn_id)
         || store.find_event_index(send.room_id, "~local:${send.txn_id}").is_some() {
         fail .Store { message: INVALID }
     }
     insert_send(mut queue, move send, timestamp, .None)?
+    store.outbox_scope = queue.scope.clone()
     store.add_local_echo(queue.items.values_view()[queue.items.len() - 1u64].echo.clone())
 }
 
@@ -185,7 +210,7 @@ priv fn publish(queue: Queue, path: str, key: matrix.vault.Key)
         let item = queue.items.values_view()[i]
         let timestamp = item.echo.origin_server_ts
         if queue.items.keys_view()[i] != item.command.txn_id || item.room_id != item.command.room_id
-            || item.echo != echo_for(item.command, queue.device.user_id, timestamp)? {
+            || item.echo != echo_for(item.command, queue, timestamp)? {
             fail .Store { message: INVALID }
         }
         size += std.json.encode(item.command).len()
@@ -206,17 +231,19 @@ priv fn publish(queue: Queue, path: str, key: matrix.vault.Key)
 /// enables newly queued sends. Stop dispatch on error until storage recovers.
 pub fn Queue.save(mut queue: Queue, mut store: matrix.store.MatrixStore, path: str, key: matrix.vault.Key)
     needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
-    if store.me_user_id != queue.device.user_id { fail .Store { message: INVALID } }
+    check_store(queue, store)?
     stage(mut queue.items)
     errdefer finish(mut queue.items, mut store, false)
     publish(queue, path, key)?
+    store.outbox_scope = queue.scope.clone()
     finish(mut queue.items, mut store, true)
 }
 
 /// Call after each successful sync, before dispatch. A server echo can arrive
 /// even after a timeout; remove its local copy and preserve survivor order.
 pub fn Queue.reconcile(mut queue: Queue, mut store: matrix.store.MatrixStore) -> u64 fails { matrix.types.MatrixError } {
-    if store.me_user_id != queue.device.user_id { fail .Store { message: INVALID } }
+    check_store(queue, store)?
+    store.outbox_scope = queue.scope.clone()
     let acknowledged: Vec<str> = []
     for item in queue.items.values_view() {
         let txn = item.echo.txn_id
@@ -251,10 +278,27 @@ pub fn Queue.load(device: Device, mut store: matrix.store.MatrixStore, path: str
             failed: row.failed, retried: row.retried
         }))?
     }
-    // Validate even acknowledged entries before modifying the caller's store.
+    // The protected timeline and queue can be from different commits. Check
+    // ownership and collisions first, then replace the entire owned subset,
+    // including echoes whose cancellation was committed only in the queue.
+    let previous: Vec<(str, str)> = []
+    for i in 0u64..store.timelines.len() {
+        let room = store.timelines.keys_view()[i]
+        let rows = store.timelines.values_view()[i]
+        let local: Set<str> = Set.new()
+        for ev in rows {
+            if !ev.is_local_echo || ev.txn_id.is_empty() { continue }
+            if ev.room_id != room || !local.insert(ev.txn_id.clone()) { fail .Store { message: INVALID } }
+            if ev.outbox_scope == queue.scope && valid_echo(ev, device.user_id) {
+                previous.push((ev.room_id.clone(), ev.txn_id.clone()))
+            } else if find(queue.items, ev.room_id, ev.txn_id).is_some() {
+                fail .Store { message: INVALID }
+            }
+        }
+    }
     let _ = queue.reconcile(mut store)?
+    for (room, txn) in previous { let _ = store.remove_local_echo(room, txn) }
     for item in queue.items.values_view() {
-        let _ = store.remove_local_echo(item.room_id, item.echo.txn_id)
         store.add_local_echo(item.echo.clone())
         if item.phase is .Failed { store.mark_local_echo_failed(item.room_id, item.echo.txn_id) }
     }
