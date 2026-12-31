@@ -72,13 +72,15 @@ static int32_t copy_paths(GVariant *response, uint32_t multiple,
 }
 #endif
 
-int32_t atrium_linux_cancel_portal(void) {
+int32_t atrium_linux_cancel_portal(uint32_t shutdown) {
 #ifdef HAVE_DESKTOP
     G_LOCK(portal_request);
-    shutting_down = TRUE;
+    if (shutdown) shutting_down = TRUE;
     g_autoptr(GCancellable) cancel = active ? g_object_ref(active) : NULL;
     G_UNLOCK(portal_request);
     if (cancel) g_cancellable_cancel(cancel);
+#else
+    (void)shutdown;
 #endif
     return OK;
 }
