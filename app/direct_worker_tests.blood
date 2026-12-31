@@ -181,3 +181,51 @@ test "in-app DM only checks the current account and exact pair without creating 
         }
     }
 }
+
+test "DM creation distinguishes rejected invites from a failed mapping write" {
+    for rejected in [true, false] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let old = r#"{"@c:s":["!c:s"]}"#
+            st.store.apply_direct_rooms(old)
+            http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/createRoom" },
+                if rejected { 403 } else { 200 }, r#"{"room_id":"!r:s"}"#)
+            http.ClientStubCtrl.on(.Get, .Any, 200, old)
+            http.ClientStubCtrl.on(.Put, .Any, 503, "{}")
+            let events = dispatch_stubbed(mut st, .CreateDm { user_id: "@bob:s", session_gen: 7 })
+            if rejected {
+                assert events.len() == 1 && events[0] is .DmCreateFailed { peer: "@bob:s", session_gen: 7, .. }
+                assert http.ClientStubCtrl.request_count() == 1
+            } else {
+                assert events.len() == 2 && events[0] is .SessionError { session_gen: 7, .. }
+                assert events[1] is .RoomCreated { name: "@bob:s", room_id: "!r:s", direct_json: "", is_direct: true, .. }
+                assert http.ClientStubCtrl.request_count() == 3
+            }
+            assert st.store.account_data.get("m.direct")? == old
+        }
+    }
+}
+
+test "acknowledged DM mapping reaches the UI and protected cache before the next sync" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-created-dm-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = std.path.join(tmp.path(), "_alice_srv.sqlite")
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(sess)))?
+        let a = atrium.local.unlock(sess, path)?
+        let st = signed_in_worker()
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        a.commit()?
+        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "before" })
+        http.ClientStubCtrl.on(.Post, .Any, 200, r#"{"room_id":"!r:s"}"#)
+        http.ClientStubCtrl.on(.Get, .Any, 200, r#"{"@c:s":["!c:s"]}"#)
+        http.ClientStubCtrl.on(.Put, .Any, 200, "{}")
+        let events = dispatch_with_storage(mut st, .CreateDm { user_id: "@bob:s", session_gen: 7 })
+        let .RoomCreated { direct_json, .. } = events[0] else { assert false; return }
+        let rooms = std.json.decode<Map<str, Vec<str>>>(direct_json)?
+        assert rooms.get("@bob:s")? == ["!r:s"] && rooms.get("@c:s")? == ["!c:s"]
+        let restored = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+        assert restored.account_data.get("m.direct")? == direct_json && restored.next_batch == "before"
+    }
+}

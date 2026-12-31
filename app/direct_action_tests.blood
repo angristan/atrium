@@ -98,3 +98,90 @@ test "opening a thread cancels a late DM lookup in the same room" {
     receive(mut s, .DmChecked { session_gen, request, verified: true })
     assert s.active_room_id == "!abc:s" && s.active_thread_root_id == "$$root" && s.drawer_tab is .Thread
 }
+
+test "repeated clicks while creating a DM enqueue only one invite per peer" {
+    let s = restored_link_workspace()
+    for peer in ["@dan:s", "@dan:s", "@eve:s", "@dan:s"] {
+        let _ = handle_msg(mut s, .StartDmWith(peer.clone()), ui.Cmds.new<Msg>())
+    }
+    assert s.pending_worker_cmds.len() == 2
+}
+
+test "returning to the original room before sync cannot invite the same peer twice" {
+    let s = restored_link_workspace()
+    let _ = handle_msg(mut s, .StartDmWith("@dan:s"), ui.Cmds.new<Msg>())
+    let _ = s.pending_worker_cmds.pop()?
+    receive(mut s, .RoomCreated { session_gen: 3, room_id: "!new:s", name: "@dan:s", is_direct: true, encrypted: true })
+    let _ = handle_msg(mut s, .SelectRoom("!abc:s"), ui.Cmds.new<Msg>())
+    s.pending_worker_cmds.clear()
+    let _ = handle_msg(mut s, .StartDmWith("@dan:s"), ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.is_empty()
+}
+
+test "only a matching create failure permits retry, independently of other rooms and errors" {
+    let s = restored_link_workspace()
+    for peer in ["@dan:s", "@eve:s"] {
+        let _ = handle_msg(mut s, .StartDmWith(peer.clone()), ui.Cmds.new<Msg>())
+    }
+    s.pending_worker_cmds.clear()
+    receive(mut s, .SessionError { session_gen: 3, message: "Other error" })
+    receive(mut s, .DmCreateFailed { session_gen: 2, peer: "@dan:s", message: "Stale" })
+    receive(mut s, .RoomCreated { session_gen: 2, name: "@dan:s", room_id: "!stale:s", is_direct: true,
+        direct_json: r#"{"@dan:s":["!stale:s"]}"# })
+    assert !s.store.direct_room_ids.contains("!stale:s")
+    let _ = handle_msg(mut s, .StartDmWith("@dan:s"), ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.is_empty()
+    receive(mut s, .DmCreateFailed { session_gen: 3, peer: "@dan:s", message: "Denied" })
+    for peer in ["@eve:s", "@dan:s"] {
+        let _ = handle_msg(mut s, .StartDmWith(peer.clone()), ui.Cmds.new<Msg>())
+    }
+    assert s.pending_worker_cmds.len() == 1 && s.pending_worker_cmds[0] is .CreateDm { user_id: "@dan:s", .. }
+}
+
+test "DM creation keeps full acknowledged data and protects an outstanding invite across sync" {
+    for saved in [true, false] {
+        let s = restored_link_workspace()
+        let old = s.store.account_data.get("m.direct")?
+        let mapping = r#"{"@dan:s":["!new:s"],"@bob:s":["!bob:s"],"@carol:s":["!carol:s"]}"#
+        let _ = handle_msg(mut s, .StartDmWith("@dan:s"), ui.Cmds.new<Msg>())
+        receive(mut s, .RoomCreated {
+            session_gen: 3, room_id: "!new:s", name: "@dan:s", is_direct: true, encrypted: true,
+            direct_json: if saved { mapping.clone() } else { "" }
+        })
+        assert s.store.account_data.get("m.direct")? == (if saved { mapping.clone() } else { old.clone() })
+        assert s.store.direct_room_ids.contains("!new:s") == saved
+        let _ = handle_msg(mut s, .SelectRoom("!abc:s"), ui.Cmds.new<Msg>())
+        for phase in ["before", "invite", "echo", "unmapped", "restored", "joined"] {
+            if phase == "invite" {
+                receive(mut s, .SyncOk { session_gen: 3, is_initial: false, sync: matrix.types.parse_sync_response_json(
+                    r#"{"next_batch":"invite","account_data":{"events":[{"type":"m.direct","content":{"@other:s":["!other:s"]}}]},
+                        "rooms":{"join":{"!new:s":{"summary":{"m.joined_member_count":1,"m.invited_member_count":1},
+                        "state":{"events":[{"type":"m.room.member","sender":"@me:s","state_key":"@dan:s","content":{"membership":"invite"}}]}}}}}"#)? })
+                assert s.store.direct_room_ids.contains("!other:s") && !s.store.direct_room_ids.contains("!new:s")
+            }
+            if phase == "echo" || phase == "restored" {
+                receive(mut s, .SyncOk { session_gen: 3, is_initial: false, sync: matrix.types.SyncResponse {
+                    next_batch: "echo", account_data: [matrix.types.AccountDataEvent { event_type: "m.direct", content_json: mapping.clone() }]
+                } })
+                assert s.store.direct_room_ids.contains("!new:s")
+            }
+            if phase == "unmapped" {
+                receive(mut s, .SyncOk { session_gen: 3, is_initial: false, sync: matrix.types.SyncResponse {
+                    next_batch: "other", account_data: [matrix.types.AccountDataEvent { event_type: "m.direct", content_json: old.clone() }]
+                } })
+                assert s.store.account_data.get("m.direct")? == old
+            }
+            if phase == "joined" {
+                receive(mut s, .SyncOk { session_gen: 3, is_initial: false, sync: matrix.types.parse_sync_response_json(
+                    r#"{"next_batch":"joined","rooms":{"join":{"!new:s":{"summary":{"m.joined_member_count":2,"m.invited_member_count":0},
+                        "state":{"events":[{"type":"m.room.member","sender":"@dan:s","state_key":"@dan:s","content":{"membership":"join"}}]}}}}}"#)? })
+            }
+            s.pending_worker_cmds.clear()
+            let _ = handle_msg(mut s, .StartDmWith("@dan:s"), ui.Cmds.new<Msg>())
+            assert s.active_room_id == "!abc:s"
+            if phase == "joined" {
+                assert s.pending_worker_cmds.len() == 1 && s.pending_worker_cmds[0] is .CheckDm { room_id: "!new:s", .. }
+            } else { assert s.pending_worker_cmds.is_empty() }
+        }
+    }
+}
