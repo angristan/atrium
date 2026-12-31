@@ -1,0 +1,106 @@
+namespace matrix.api
+
+/// Account data PUT replaces a whole document. Express edits as operations on
+/// the latest GET so another device's unrelated edits and extensions survive.
+pub enum EmojiEdit {
+    Recent(Vec<str>)
+    Subscription { room: str, key: str, standard: bool, enable: bool }
+    Rename(str)
+    Add(matrix.types.CustomEmote)
+    Remove { code: str, expected_url: str }
+}
+
+pub fn EmojiEdit.kind(edit: EmojiEdit) -> str {
+    match edit {
+        .Recent(_) => matrix.types.RECENT_EMOJI
+        .Subscription { standard, .. } => if standard { matrix.types.IMAGE_PACK_ROOMS } else { "im.ponies.emote_rooms" }
+        _ => "im.ponies.user_emotes"
+    }
+}
+
+pub struct EmojiUpdate {
+    pub kind: str
+    pub content: str
+    pub saved: bool
+}
+
+pub fn EmojiEdit.apply(edit: EmojiEdit, raw: str) -> str fails { std.json.Bad, std.Malformed } {
+    let _ = std.json.Doc.parse(raw)?
+    match edit {
+        .Recent(glyphs) => {
+            let next = raw.clone()
+            for glyph in glyphs {
+                if !glyph.is_empty() && !glyph.starts_with("mxc://") {
+                    next = matrix.types.record_recent_emoji(next, glyph)?
+                }
+            }
+            next
+        }
+        .Subscription { room, key, enable, .. } => {
+            matrix.types.edit_image_subscription(raw, room, key, enable)?
+        }
+        .Rename(name) => {
+            let meta = matrix.types.object_value(raw, "pack")?
+            let next = matrix.types.edit_object(meta, "display_name", .Some(std.json.encode(name)))?
+            matrix.types.edit_object(raw, "pack", .Some(next))?
+        }
+        .Add(emote) => {
+            let images = matrix.types.object_value(raw, "images")?
+            let pack = matrix.types.EmotePack { id: "user", display_name: "", emotes: [emote.clone()] }
+            let encoded = matrix.types.object_value(matrix.types.encode_emote_pack_json(pack), "images")?
+            let entry = matrix.types.object_value(encoded, emote.shortcode)?
+            let next = matrix.types.edit_object(images, emote.shortcode, .Some(entry))?
+            matrix.types.edit_object(raw, "images", .Some(next))?
+        }
+        .Remove { code, .. } => {
+            let images = matrix.types.object_value(raw, "images")?
+            let next = matrix.types.edit_object(images, code, .None)?
+            matrix.types.edit_object(raw, "images", .Some(next))?
+        }
+    }
+}
+
+/// A failed PUT returns the freshly fetched state for reconciliation. Matrix
+/// has no conditional PUT; concurrent writes after GET can still race.
+pub fn update_emoji(cfg: ClientConfig, user_id: str, edit: EmojiEdit, fallback: str = "{}") -> EmojiUpdate
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    matrix.types.validate_user_id(user_id)?
+    let kind = edit.kind()
+    if edit is .Subscription { room, .. } { matrix.types.validate_room_id(room)? }
+    if edit is .Add(emote) {
+        let _ = matrix.types.parse_mxc(emote.url)?
+        if !matrix.types.valid_image_shortcode(emote.shortcode) { fail .Unsupported { what: "Invalid shortcode" } }
+    }
+    let base = validated_base_url(cfg.homeserver)?
+    let url = "${base}/_matrix/client/v3/user/${matrix.types.url_encode_component(user_id)}/account_data/${kind}"
+    let req = build_request(.Get, url, cfg.access_token, cfg.timeout_ms, 8_388_608u64)?
+    let raw = match try execute_checked(req) {
+        .Ok(resp) => response_text(resp)?
+        .Err(.Http { status: 404u16, errcode: "M_NOT_FOUND", .. }) => if edit is .Recent(_) { fallback.clone() } else { "{}" }
+        .Err(err) => fail err
+    }
+    if edit is .Remove { code, expected_url } {
+        let pack = matrix.types.parse_emote_pack_json("user", "", true, raw)?
+        for e in pack.emotes {
+            if e.shortcode == code && e.url != expected_url { return EmojiUpdate { kind, content: raw, saved: false } }
+        }
+    }
+    if edit is .Add(emote) {
+        let pack = matrix.types.parse_emote_pack_json("user", "", true, raw)?
+        for e in pack.emotes {
+            if e.shortcode == emote.shortcode { return EmojiUpdate { kind, content: raw, saved: e.url == emote.url } }
+        }
+    }
+    if edit is .Subscription { room, key, enable, standard } {
+        let rooms = matrix.types.parse_emote_rooms_json(raw, standard)?
+        let exists = false
+        for (rid, keys) in rooms {
+            if rid == room && keys.contains(key) { exists = true }
+        }
+        if exists == enable { return EmojiUpdate { kind, content: raw, saved: true } }
+    }
+    let next = edit.apply(raw) catch { _ => fail .Parse { message: "Invalid emoji account data" } }
+    if next == raw { return EmojiUpdate { kind, content: raw, saved: true } }
+    let saved = (try put_account_data(cfg, user_id, kind, next)).is_ok()
+    EmojiUpdate { kind, content: if saved { next } else { raw }, saved }
+}
