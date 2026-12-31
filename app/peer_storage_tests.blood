@@ -172,5 +172,86 @@ test "a completed comparison invalidates an open saved list and its old forget b
         assert app.devices.serial == 9
         let _ = atrium.handle_msg(mut app, .Devices(.Forget { generation: 7, id: "C", revision: "previous" }), ui.Cmds.new<atrium.Msg>())
         assert app.pending_worker_cmds.is_empty()
+        app.devices.busy = true
+        app.devices.serial = 1
+        let saved = trust_command(mut st, .Saved)
+        synapse_apply(mut app, saved[0].clone())
+        assert app.devices.devices.len() == 1
+        let revision = a.read_text(PEER_REVISION, 64)?
+        std.sys.Fs.write(a.path(PEERS), [1u8])?
+        app.devices.busy = true
+        let failed = trust_command(mut st, .Forget { id: "B", revision })
+        assert failed[0] is .Devices { reply: .ForgetUncertain, cleared: .Some(_), .. }
+        synapse_apply(mut app, failed[0].clone())
+        assert app.devices.saved_revision.is_none() && !app.devices.loaded && app.compare.phase.is_none()
+    }
+}
+
+test "offline saved and forget overtake renewal and retire held SAS completion before replay" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-peer-offline-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let a = atrium.local.unlock(sess, tmp.join("local.sqlite")?)?
+        a.commit()?
+        st.account = .Some(a.clone())
+        finish_peer_comparison(mut st)?
+        let rev = a.read_text(PEER_REVISION, 64)?
+        let done = peer_comparison_done(mut st)?
+        let old = st.comparisons.panel.request(7, .Confirm)
+        let next = sess.clone()
+        next.access_token = "new"
+        st.pending_refresh = .Some(move next)
+        st.refresh_serial = 4
+        st.refresh_required = true
+        let count = http.ClientStubCtrl.request_count()
+        assert !compare_deliver(mut st, done.clone(), true)
+        assert !compare_deliver(mut st, compare_inbound("held-invite", compare_now()))
+        assert dispatch_with_storage(mut st, .Compare(old.clone())).is_empty()
+        assert trust_command(mut st, .Saved, 6).is_empty()
+        let local = trust_command(mut st, .Saved)
+        assert local.len() == 1 && local[0] is .Devices { reply: .Saved(items, version), .. }
+            && items.len() == 1 && version == rev
+        assert trust_command(mut st, .Forget { id: "B", revision: rev.clone() }, 6).is_empty()
+        let stale = trust_command(mut st, .Forget { id: "B", revision: "stale" })
+        assert stale.len() == 1 && stale[0] is .Devices { reply: .Failed(_), .. } && st.comparisons.live.is_some()
+        let forgotten = trust_command(mut st, .Forget { id: "B", revision: rev.clone() })
+        assert forgotten.len() == 1 && forgotten[0] is .Devices { reply: .Forgotten("B"), cleared: .Some(_), .. }
+        assert st.comparisons.live.is_none() && st.pending_refresh.is_some() && st.refresh_required
+        assert http.ClientStubCtrl.request_count() == count && comparison_status(st, sess, "B") is .Absent
+        let resumed = dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial: 4 })
+        assert resumed.is_empty() && st.comparisons.live.is_none() && st.after_refresh.is_empty()
+        assert !compare_deliver(mut st, done)
+        assert dispatch_with_storage(mut st, .Compare(move old)).is_empty()
+        assert http.ClientStubCtrl.request_count() == count && comparison_status(st, sess, "B") is .Absent
+    }
+}
+
+test "forget withdraws a queued peer selection without unblocking remote device requests" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-peer-selection-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let a = atrium.local.unlock(sess, tmp.join("local.sqlite")?)?
+        a.commit()?
+        st.account = .Some(a.clone())
+        finish_peer_comparison(mut st)?
+        let list = st.comparisons.panel.request(7, .List)
+        let _ = dispatch_with_storage(mut st, .Compare(move list))
+        let select = st.comparisons.panel.request(7, .Select("B"))
+        let count = http.ClientStubCtrl.request_count()
+        st.refresh_required = true
+        assert dispatch_with_storage(mut st, .Compare(move select)).is_empty()
+        assert trust_command(mut st, .Read("B")).is_empty()
+        let forgotten = trust_command(mut st, .Forget { id: "B", revision: a.read_text(PEER_REVISION, 64)? })
+        assert forgotten.len() == 1 && forgotten[0] is .Devices { reply: .Forgotten("B"), cleared: .Some(_), .. }
+        assert http.ClientStubCtrl.request_count() == count
+        st.pending_refresh = .Some(sess.clone())
+        st.refresh_serial = 1
+        let replies = dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial: 1 })
+        assert replies.len() == 1 && replies[0] is .Devices { reply: .Details(_), .. }
+        assert http.ClientStubCtrl.request_count() == count + 1 && st.comparisons.live.is_none()
     }
 }
