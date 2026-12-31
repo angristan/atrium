@@ -69,7 +69,8 @@ int32_t atrium_macos_notify_with_avatar(
     const uint8_t *ident_ptr, size_t ident_len,
     const uint8_t *sender_id_ptr, size_t sender_id_len,
     const uint8_t *sender_name_ptr, size_t sender_name_len,
-    const uint8_t *avatar_path_ptr, size_t avatar_path_len
+    const uint8_t *avatar_path_ptr, size_t avatar_path_len,
+    int32_t play_sound
 ) {
     @autoreleasepool {
         NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
@@ -111,7 +112,7 @@ int32_t atrium_macos_notify_with_avatar(
             mutableContent.subtitle = subtitle;
         }
         mutableContent.body = body;
-        mutableContent.sound = [UNNotificationSound defaultSound];
+        mutableContent.sound = play_sound ? [UNNotificationSound defaultSound] : nil;
         if (ident.length > 0) {
             mutableContent.threadIdentifier = ident;
         }
