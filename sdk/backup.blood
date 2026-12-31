@@ -6,6 +6,8 @@ priv const BACKUP_ALGORITHM: str = "m.megolm_backup.v1.curve25519-aes-sha2"
 @derive(Copy, Eq, Show)
 pub enum BackupError {
     InvalidAccount
+    Checkpoint
+    BackupChanged
     Missing
     AlreadyExists
     UnsupportedAlgorithm
@@ -55,6 +57,7 @@ priv fn backup_request(
         _ => fail .Transport
     }
     if resp.status != 200 { fail .Malformed }
+    signing_response(resp.bytes()) catch { _ => fail .Malformed }
     move resp
 }
 
@@ -136,8 +139,8 @@ pub struct BackupBatch {
 
 pub fn BackupBatch.next_offset(batch: BackupBatch) -> u64 { batch.end }
 
-/// Page through an unchanged machine. Restart at zero after mutation (even
-/// decryption may reorder the map). Advance only after upload succeeds.
+/// Page through an unchanged machine. Restart at zero after a backfill or
+/// use BackupSync for resumable operation. Advance only after upload succeeds.
 pub fn prepare_backup(
     target: BackupVersion, machine: matrix.crypto.CryptoMachine, offset: u64, limit: u64 = 32,
 ) -> Option<BackupBatch> needs { std.sys.Random } fails { BackupError } {
@@ -160,23 +163,29 @@ pub fn prepare_backup(
     .Some(BackupBatch { target: target.clone(), entries: move entries, end })
 }
 
+@derive(Copy)
+priv enum BackupComparison { Absent, Improve, Keep }
+
 // Some servers compare the three metadata fields independently. Avoid offering
 // a worse key even when one lower-priority field would improve. The server
 // still arbitrates concurrent uploads under Matrix's merge rules.
-priv fn improves_backup(
+priv fn compare_backup(
     sess: matrix.types.Session, version: str, entry: BackupEntry,
-) -> bool needs { http.Client } fails { BackupError } {
+) -> BackupComparison needs { http.Client } fails { BackupError } {
     let room = matrix.types.url_encode_component(entry.room)
     let id = matrix.types.url_encode_component(entry.session)
     let resp = backup_request(sess, .Get, "keys/${room}/${id}?version=${version}") catch {
-        BackupError.Missing => return true
+        BackupError.Missing => return .Absent
         e => fail e
     }
     let c = std.json.Cursor.new(resp.bytes())
     let (verified, first, forwarded) = try {
         (c.field("is_verified")?.as_bool()?, c.field("first_message_index")?.as_u64()?, c.field("forwarded_count")?.as_u64()?)
     } catch { _ => fail .Malformed }
-    !verified && (entry.first < first || (entry.first == first && entry.forwarded < forwarded))
+    if !verified && (entry.first < first || (entry.first == first && entry.forwarded < forwarded)) {
+        return .Improve
+    }
+    .Keep
 }
 
 priv fn backup_body(entries: [BackupEntry], selected: [u64]) -> str {
@@ -226,18 +235,36 @@ pub fn upload_backup(
     let v = batch.target
     if sess.homeserver != v.server || sess.user_id != v.user { fail .InvalidAccount }
     let current = check_backup(sess, v.recipient, v.version)?
+    upload_checked_backup(sess, batch, current)?
+}
+
+priv fn upload_checked_backup(
+    sess: matrix.types.Session, batch: BackupBatch, current: BackupVersion,
+) -> BackupStatus needs { http.Client } fails { BackupError } {
+    let v = batch.target
     let version = matrix.types.url_encode_component(v.version)
     let selected: Vec<u64> = []
+    let missing: u64 = 0
     for i in 0..batch.entries.len() {
-        if current.status.count == 0 || improves_backup(sess, version, batch.entries[i])? { selected.push(i) }
+        let comparison = if current.status.count == 0 { BackupComparison.Absent } else {
+            compare_backup(sess, version, batch.entries[i])?
+        }
+        if comparison is .Keep { continue }
+        if comparison is .Absent { missing += 1 }
+        selected.push(i)
     }
-    if selected.is_empty() { return current.status }
+    if selected.is_empty() { return current.status.clone() }
     // A nonempty backup can require several round trips before the PUT.
-    if current.status.count > 0 { let _ = check_backup(sess, v.recipient, v.version)? }
+    if current.status.count > 0 {
+        let fresh = check_backup(sess, v.recipient, v.version)?
+        if fresh.status.etag != current.status.etag || fresh.status.count != current.status.count { fail .BackupChanged }
+    }
     let body = backup_body(batch.entries.view_of(), selected.view_of())
     let resp = backup_request(sess, .Put, "keys?version=${version}", body) catch {
         BackupError.Missing => fail .VersionChanged
         e => fail e
     }
-    backup_status(std.json.Cursor.new(resp.bytes())) catch { _ => fail .Malformed }
+    let status = backup_status(std.json.Cursor.new(resp.bytes())) catch { _ => fail .Malformed }
+    if status.count < current.status.count || status.count - current.status.count < missing { fail .Malformed }
+    move status
 }

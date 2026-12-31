@@ -1,0 +1,175 @@
+namespace matrix.api
+
+priv fn sync_machine() -> matrix.crypto.CryptoMachine {
+    matrix.crypto.CryptoMachine.new(signing_fixture())
+}
+
+priv fn sync_routes(version: str = "1", count: u64 = 0, tag: str = "tag")
+    needs { http.ClientStubCtrl } fails { matrix.types.MatrixError, std.json.Bad } {
+    signing_routes(fixture_query(fixture_record(signing_fixture())?)?)
+    http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture(version, count).replace("\"tag\"", "\"${tag}\""))
+}
+
+priv fn sync_record_path(s: matrix.crypto.InboundGroupSession) -> str {
+    "${KEYS_PATH}/${matrix.types.url_encode_component(s.room_id)}/${matrix.types.url_encode_component(s.session_id)}"
+}
+
+test "backup sync resumes a sealed checkpoint across decryption, append, restart and token refresh" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Live } {
+        let sess = device_test_session()
+        let m = sync_machine()
+        let first = matrix.crypto.OutboundGroupSession.create("!a")?
+        let ct = first.encrypt(r#"{"room_id":"!a","type":"m.room.message","content":{}}"#)?
+        let id = first.session_id.clone()
+        m.set_outbound_session("!a", move first)?
+        m.set_outbound_session("!b", matrix.crypto.OutboundGroupSession.create("!b")?)?
+        let fresh = m.clone()
+        sync_routes()?
+        let target = lookup_backup(sess, TEST_BACKUP_KEY)?
+        let sync = BackupSync.start(sess, m, target)?
+        http.ClientStubCtrl.on_put(KEYS_PATH, 200, r#"{"count":1,"etag":"one"}"#)
+        assert sync.advance(sess, mut m, 1)? == .More
+        let key = matrix.vault.Key.from_bytes([8u8; 32])?
+        let saved = sync.seal(key)?
+        let wrong = matrix.vault.Key.from_bytes([9u8; 32])?
+        assert (try BackupSync.resume(sess, m, wrong, saved.view_of())) is .Err(.Checkpoint)
+        let damaged = saved.clone()
+        damaged[0] = 0
+        assert (try BackupSync.resume(sess, m, key, damaged.view_of())) is .Err(.Checkpoint)
+        assert (try BackupSync.resume(sess, backup_machine(), key, saved.view_of())) is .Err(.InvalidAccount)
+        sess.access_token = "rotated"
+        let resumed = BackupSync.resume(sess, fresh, key, saved.view_of())?
+        let sender = fresh.account.curve25519_key_b64()
+        let _ = fresh.decrypt_room_event("!a", sender, id, ct)?
+        fresh.set_outbound_session("!c", matrix.crypto.OutboundGroupSession.create("!c")?)?
+        for i in 1..3 {
+            sync_routes("1", i, if i == 1 { "one" } else { "two" })?
+            let s = fresh.inbound_sessions.values_view()[i].clone()
+            http.ClientStubCtrl.on_get(sync_record_path(s), 404, r#"{"errcode":"M_NOT_FOUND"}"#)
+            http.ClientStubCtrl.on_put(KEYS_PATH, 200, "{\"count\":${i+1},\"etag\":\"two\"}")
+            let progress = resumed.advance(sess, mut fresh, 1)?
+            assert (progress == .Current) == (i == 2)
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 6
+            assert requests[0].headers.get("Authorization") == .Some("Bearer rotated")
+            assert body_str(requests[5]).contains(s.session_id) && !body_str(requests[5]).contains(id)
+        }
+        sync_routes("1", 3, "two")?
+        assert resumed.advance(sess, mut fresh)? == .Current
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "backup sync reconciles a lost PUT and keeps better server keys without retrying writes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Live } {
+        let sess = device_test_session()
+        let m = sync_machine()
+        m.set_outbound_session("!a", matrix.crypto.OutboundGroupSession.create("!a")?)?
+        sync_routes()?
+        let sync = BackupSync.start(sess, m, lookup_backup(sess, TEST_BACKUP_KEY)?)?
+        http.ClientStubCtrl.on_put(KEYS_PATH, 502, "private response")
+        assert (try sync.advance(sess, mut m)) is .Err(.Http { status: 502, .. })
+        assert sync.saved.offset == 0
+        sync_routes("1", 1, "changed")?
+        let path = sync_record_path(m.inbound_sessions.values_view()[0])
+        http.ClientStubCtrl.on_get(path, 200, r#"{"is_verified":true,"first_message_index":1,"forwarded_count":1}"#)
+        assert sync.advance(sess, mut m)? == .Current
+        assert http.ClientStubCtrl.request_count() == 4
+        for req in http.ClientStubCtrl.requests() { assert req.method != .Put }
+        sync_routes("1", 0, "deleted")?
+        http.ClientStubCtrl.on_put(KEYS_PATH, 200, r#"{"count":1,"etag":"new"}"#)
+        assert sync.advance(sess, mut m)? == .Current
+        assert http.ClientStubCtrl.requests()[3].method == .Put
+    }
+}
+
+test "backup sync rejects version, recipient and remote device changes even when caught up" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Live } {
+        let sess = device_test_session()
+        let m = sync_machine()
+        sync_routes()?
+        let sync = BackupSync.start(sess, m, lookup_backup(sess, TEST_BACKUP_KEY)?)?
+        assert sync.advance(sess, mut m)? == .Current
+        sync_routes("2")?
+        assert (try sync.advance(sess, mut m)) is .Err(.VersionChanged)
+        signing_routes(fixture_query(fixture_record(signing_fixture())?)?)
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture().replace(sync.saved.recipient, "changed"))
+        assert (try sync.advance(sess, mut m)) is .Err(.WrongKey)
+        signing_routes("{}", r#"{"user_id":"@alice:example.org","device_id":"OTHER"}"#)
+        assert (try sync.advance(sess, mut m)) is .Err(.InvalidAccount)
+        assert http.ClientStubCtrl.request_count() == 1
+        let other = matrix.crypto.OlmAccount.from_seeds(sess.user_id, sess.device_id, [1u8; 32], [2u8; 32])
+        signing_routes(fixture_query(fixture_record(other)?)?)
+        assert (try sync.advance(sess, mut m)) is .Err(.InvalidAccount)
+        assert http.ClientStubCtrl.request_count() == 2
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 429, r#"{"errcode":"M_LIMIT_EXCEEDED","retry_after_ms":800}"#)
+        assert (try sync.advance(sess, mut m)) is .Err(.Http { status: 429, retry_after_ms: 800, .. })
+    }
+}
+
+test "backup sync reconsiders an earlier backfill and a reordered restored machine" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Live } {
+        let sess = device_test_session()
+        let m = sync_machine()
+        let out = matrix.crypto.OutboundGroupSession.create("!room")?
+        let early = matrix.crypto.InboundGroupSession.import_session_key("!room", out.session_key_b64())?
+        let _ = out.encrypt("first")?
+        let late = matrix.crypto.InboundGroupSession.import_session_key("!room", out.session_key_b64())?
+        early.sender_claimed_ed25519_key = m.account.ed25519_key_b64()
+        late.sender_claimed_ed25519_key = m.account.ed25519_key_b64()
+        let sender = m.account.curve25519_key_b64()
+        m.import_inbound_session("!room", sender, move late)?
+        sync_routes()?
+        let sync = BackupSync.start(sess, m, lookup_backup(sess, TEST_BACKUP_KEY)?)?
+        http.ClientStubCtrl.on_put(KEYS_PATH, 200, r#"{"count":1,"etag":"tag"}"#)
+        assert sync.advance(sess, mut m)? == .Current
+        assert m.import_inbound_session_backfill("!room", sender, move early)?
+        sync_routes("1", 1)?
+        http.ClientStubCtrl.on_get(sync_record_path(m.inbound_sessions.values_view()[0]), 200, r#"{"is_verified":false,"first_message_index":1,"forwarded_count":0}"#)
+        http.ClientStubCtrl.on_put(KEYS_PATH, 200, r#"{"count":1,"etag":"next"}"#)
+        assert sync.advance(sess, mut m)? == .Current
+        assert body_str(http.ClientStubCtrl.requests()[5]).contains("\"first_message_index\":0")
+        let restored = sync_machine()
+        restored.set_outbound_session("!new", matrix.crypto.OutboundGroupSession.create("!new")?)?
+        restored.import_inbound_session("!room", sender, m.inbound_sessions.values_view()[0].clone())?
+        sync_routes("1", 1, "next")?
+        http.ClientStubCtrl.on_get(sync_record_path(restored.inbound_sessions.values_view()[0]), 404, r#"{"errcode":"M_NOT_FOUND"}"#)
+        http.ClientStubCtrl.on_put(KEYS_PATH, 200, r#"{"count":2,"etag":"last"}"#)
+        assert sync.advance(sess, mut restored, 1)? == .More
+        assert body_str(http.ClientStubCtrl.requests()[5]).contains("!new")
+    }
+}
+
+test "backup sync rebuilds at most 256 saved entries locally and checks malformed receipts" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Live } {
+        let sess = device_test_session()
+        let m = sync_machine()
+        let out = matrix.crypto.OutboundGroupSession.create("!a")?
+        let inbound = matrix.crypto.InboundGroupSession.import_session_key("!a", out.session_key_b64())?
+        inbound.sender_claimed_ed25519_key = m.account.ed25519_key_b64()
+        let sender = m.account.curve25519_key_b64()
+        for i in 0..257 {
+            let item = inbound.clone()
+            item.room_id = "!room${i}"
+            m.import_inbound_session("!room${i}", sender, move item)?
+        }
+        let restored = m.clone()
+        sync_routes()?
+        let sync = BackupSync.start(sess, m, lookup_backup(sess, TEST_BACKUP_KEY)?)?
+        http.ClientStubCtrl.on_put(KEYS_PATH, 200, r#"{"count":0,"etag":"tag"}"#)
+        assert (try sync.advance(sess, mut m, 1)) is .Err(.Malformed)
+        assert sync.saved.offset == 0
+        // Model a checkpoint at the end of a much larger successful upload.
+        assert m.backup_prefix(257)?.is_none()
+        let .Some(digest) = m.backup_prefix(257)? else { assert false; return }
+        sync.saved.prefix = move digest
+        sync.saved.offset = 257
+        sync.saved.count = 257
+        sync_routes("1", 257)?
+        assert sync.advance(sess, mut restored)? == .Checking
+        assert http.ClientStubCtrl.request_count() == 0
+        assert sync.advance(sess, mut restored)? == .Current
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}

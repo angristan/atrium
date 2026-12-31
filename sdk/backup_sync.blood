@@ -1,0 +1,147 @@
+namespace matrix.api
+
+// This is an authorization to encrypt to one particular recipient. Never
+// deserialize it from untrusted preferences or learn a new pin from the server.
+priv const SYNC_CONTEXT: str = "matrix/room-key-backup/v1"
+
+@derive(std.Json)
+priv struct BackupCheckpoint {
+    priv server: str
+    priv user: str
+    priv device: str
+    priv ed: str
+    priv curve: str
+    priv version: str
+    priv recipient: str
+    priv etag: str
+    priv count: u64
+    priv offset: u64
+    priv prefix: str
+}
+
+pub struct BackupSync {
+    priv saved: BackupCheckpoint
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackupProgress {
+    Checking
+    More
+    Current
+}
+
+priv fn check_local_backup_device(
+    sess: matrix.types.Session, machine: matrix.crypto.CryptoMachine, saved: BackupCheckpoint,
+) fails { BackupError } {
+    if sess.homeserver != saved.server || sess.user_id != saved.user || sess.device_id != saved.device
+        || machine.account.ed25519_key_b64() != saved.ed || machine.account.curve25519_key_b64() != saved.curve {
+        fail .InvalidAccount
+    }
+    let base = signing_session(sess, machine.account) catch { _ => fail .InvalidAccount }
+    if base != saved.server { fail .InvalidAccount }
+}
+
+/// Call only after explicit approval of this version and device. Keep the
+/// resulting sealed checkpoint separate from the caller's enable/disable flag.
+pub fn BackupSync.start(
+    sess: matrix.types.Session, machine: matrix.crypto.CryptoMachine, target: BackupVersion,
+) -> BackupSync fails { BackupError } {
+    let saved = BackupCheckpoint {
+        server: target.server.clone(), user: target.user.clone(), device: sess.device_id.clone(),
+        ed: machine.account.ed25519_key_b64(), curve: machine.account.curve25519_key_b64(),
+        version: target.id(), recipient: std.enc.base64_str(target.public_key(), .StandardNoPad),
+        etag: target.status.etag.clone(), count: target.status.count, offset: 0, prefix: ""
+    }
+    check_local_backup_device(sess, machine, saved)?
+    BackupSync { saved: move saved }
+}
+
+/// Atomically replace the last sealed checkpoint after a successful step.
+/// Neither backup private keys nor bearer tokens are needed to resume.
+pub fn BackupSync.seal(
+    sync: BackupSync, key: matrix.vault.Key,
+) -> Vec<u8> needs { std.sys.Random } fails { BackupError } {
+    let raw = std.json.encode(sync.saved)
+    if raw.len() > 65_536 { fail .Checkpoint }
+    matrix.vault.seal(key, SYNC_CONTEXT, raw) catch { _ => fail .Checkpoint }
+}
+
+pub fn BackupSync.resume(
+    sess: matrix.types.Session, machine: matrix.crypto.CryptoMachine, key: matrix.vault.Key, data: [u8],
+) -> BackupSync fails { BackupError } {
+    if data.len > 65_536 + 49 { fail .Checkpoint }
+    let plain = matrix.vault.open(key, SYNC_CONTEXT, data) catch { _ => fail .Checkpoint }
+    let saved = try { std.json.decode<BackupCheckpoint>(std.text.from_utf8_slice(plain.view_of())?)? } catch {
+        _ => fail .Checkpoint
+    }
+    check_local_backup_device(sess, machine, saved)?
+    BackupSync { saved: move saved }
+}
+
+priv fn backup_device_request(
+    sess: matrix.types.Session, path: str, body: str = "",
+) -> http.ClientResponse needs { http.Client } fails { BackupError } {
+    let method = if body.is_empty() { http.Method.Get } else { http.Method.Post }
+    let url = "${sess.homeserver}/_matrix/client/v3/${path}"
+    let req = build_request(method, url, sess.access_token, 12_000, 524_288) catch { _ => fail .InvalidAccount }
+    if !body.is_empty() { req = req.with_json_body(body) }
+    let resp = execute_checked(req) catch {
+        matrix.types.MatrixError.Http { status, retry_after_ms, soft_logout, .. } => fail .Http { status, retry_after_ms, soft_logout }
+        _ => fail .Transport
+    }
+    if resp.status != 200 { fail .Malformed }
+    signing_response(resp.bytes()) catch { _ => fail .Malformed }
+    move resp
+}
+
+priv fn check_backup_device(
+    sess: matrix.types.Session, saved: BackupCheckpoint,
+) needs { http.Client } fails { BackupError } {
+    let who = backup_device_request(sess, "account/whoami")?
+    let me = std.json.Cursor.new(who.bytes())
+    if (me.str_or("user_id", "") ?? "") != saved.user || (me.str_or("device_id", "") ?? "") != saved.device {
+        fail .InvalidAccount
+    }
+    let query = "{\"device_keys\":{${std.json.encode(saved.user)}:[${std.json.encode(saved.device)}]}}"
+    let resp = backup_device_request(sess, "keys/query", query)?
+    let device = matrix.crypto.SasDevice {
+        user_id: saved.user.clone(), device_id: saved.device.clone(), ed25519: saved.ed.clone(), curve25519: saved.curve.clone()
+    }
+    let _ = checked_record(std.json.Cursor.new(resp.bytes()), device) catch { _ => fail .InvalidAccount }
+}
+
+/// At most one bounded batch. Keep the old checkpoint on failure and respect
+/// retry_after_ms. After a lost response the next step rechecks server metadata.
+/// Checking rebuilds the local prefix after restart without any network I/O.
+/// Use CryptoMachine import methods for all changes; never edit the map directly.
+/// Current is a snapshot; call again after imports or at the caller's chosen interval.
+pub fn BackupSync.advance(
+    mut sync: BackupSync, sess: matrix.types.Session, mut machine: matrix.crypto.CryptoMachine, limit: u64 = 8,
+) -> BackupProgress needs { http.Client, std.sys.Random } fails { BackupError } {
+    if limit == 0 || limit > 64 { fail .InvalidRange }
+    let saved = sync.saved
+    check_local_backup_device(sess, machine, saved)?
+    let offset = saved.offset
+    let total = machine.inbound_sessions.len()
+    if offset > total { offset = 0 }
+    if offset > 0 {
+        let .Some(digest) = machine.backup_prefix(offset)? else { return .Checking }
+        if digest != saved.prefix { offset = 0 }
+    }
+    check_backup_device(sess, saved)?
+    let recipient = signing_key(saved.recipient) catch { _ => fail .Checkpoint }
+    let current = check_backup(sess, recipient, saved.version)?
+    if current.status.etag != saved.etag || current.status.count != saved.count { offset = 0 }
+    if offset == 0 { let _ = machine.backup_prefix(0)? }
+    let status = current.status.clone()
+    if prepare_backup(current, machine, offset, limit)? is .Some(batch) {
+        status = upload_checked_backup(sess, batch, current)?
+        offset = batch.next_offset()
+    }
+    let .Some(prefix) = machine.backup_prefix(offset)? else { fail .Checkpoint }
+    sync.saved.prefix = move prefix
+    sync.saved.offset = offset
+    sync.saved.etag = status.etag.clone()
+    sync.saved.count = status.count
+    if offset == total { .Current } else { .More }
+}
