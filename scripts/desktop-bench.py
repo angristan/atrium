@@ -251,26 +251,29 @@ def sync_baseline(read, timeout):
     # Confirm the idle gauge twice, so a response racing a scrape is counted.
     deadline = clock() + timeout
     while True:
-        if not read().active:
+        baseline = read()
+        if not baseline.active:
             baseline = read()
-            if not baseline.active:
-                return baseline
         if clock() >= deadline:
             raise RuntimeError("Previous sync still in flight")
+        if not baseline.active:
+            return baseline
         time.sleep(.25)
 
 
-def observe_sync(read, baseline, client, started, timeout):
+def observe_sync(read, baseline, client, started, timeout, *, calibrating=False):
     # Sample after the visual probe so the metrics request cannot delay it.
+    # Untimed calibration deliberately waits for settled reference pixels.
+    deadline = (clock() if calibrating else started) + timeout
     while True:
         stats = read()
-        elapsed = clock() - started
+        now = clock()
         if client.poll() is not None:
             raise RuntimeError("Client exited before sync")
-        if elapsed > timeout:
+        if now > deadline:
             raise RuntimeError("No timely successful sync after relaunch")
         if stats.completed > baseline.completed:
-            return elapsed * 1000
+            return (now - started) * 1000
         time.sleep(.25)
 
 
@@ -343,7 +346,8 @@ def replay(screen, client, refs, plan, args, started, workspace, sync=None):
     capture("startup", plan["ready"])
     if sync:
         read, baseline = sync
-        samples["sync_observed_ms"] = observe_sync(read, baseline, client, started, args.sync_timeout)
+        samples["sync_observed_ms"] = observe_sync(
+            read, baseline, client, started, args.sync_timeout, calibrating=recording)
     if not recording:
         time.sleep(args.settle)
         if children() - client.previous_children != {client.pid}:
@@ -369,6 +373,7 @@ def replay(screen, client, refs, plan, args, started, workspace, sync=None):
         raise RuntimeError("Client exited unexpectedly")
     if sync:
         samples.update(sync_totals(baseline, read()))
+        samples["sync_window_ms"] = (clock() - started) * 1000
     return samples
 
 

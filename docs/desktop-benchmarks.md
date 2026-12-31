@@ -62,9 +62,9 @@ The built-in `ATRIUM` plan pins the reviewed `expected` fingerprint for 1320 × 
 
 `startup_ms` ends when the cached Amber workspace becomes visible. A client can reach that point while it is still offline. `sync_observed_ms` measures from launch until the harness sees a successful classic `/sync` response from Synapse. The harness starts checking after the visual probe, at 250 ms intervals, so this is an **upper bound**. It does not measure when the client applied the response.
 
-Before each launch, the harness waits for the previous process’s long poll to finish and checks the in-flight gauge twice. `--sync-timeout` (45 seconds by default) bounds that wait and the separate wait for a successful response after launch. A timeout, missing counters or abnormal exit invalidates the run.
+Before each launch, the harness waits for the previous process’s long poll to finish and checks the in-flight gauge twice. `--sync-timeout` (45 seconds by default) bounds that wait and the separate wait for a successful response after launch. During untimed calibration only, the second deadline starts after the reference pixels are captured. A timeout, missing counters or abnormal exit invalidates the run. `forced_exit: 0` records a successful foreground exit. It cannot tell whether every worker finished.
 
-`sync_200` and `sync_errors` count completed classic sync responses by HTTP status (200 and all other statuses). `sync_body_bytes` counts their response bodies, including errors. These counters cover launch through the last interaction, before quit. They exclude requests, headers, other endpoints and unfinished polls. Only one client may use the server at a time.
+`sync_200` and `sync_errors` count completed classic sync responses by HTTP status (200 and all other statuses). `sync_body_bytes` counts their response bodies, including errors. `sync_window_ms` measures the interval from launch through the final counter read after the timeline reset, before quit. The interval varies by client and run. The counters exclude requests, headers, other endpoints and unfinished polls. Only one client may use the server at a time.
 
 ### Compare multiple clients
 

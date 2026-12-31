@@ -136,6 +136,49 @@ if sys.argv[2] == 'True':
         with self.assertRaisesRegex(RuntimeError, "still in flight"):
             bench["sync_baseline"](lambda: active, 0)
 
+    def test_idle_sync_sample_must_arrive_before_the_deadline(self):
+        baseline = bench["sync_baseline"]
+        read = Mock(side_effect=[SyncStats(active=1), SyncStats(), SyncStats()])
+        with patch.dict(baseline.__globals__, clock=Mock(side_effect=[0, 44.9, 45.15])), \
+                patch.object(time, "sleep"), self.assertRaisesRegex(RuntimeError, "still in flight"):
+            baseline(read, 45)
+        self.assertEqual(read.call_count, 3)
+
+    def test_calibration_delay_only_extends_untimed_sync_wait(self):
+        observe = bench["observe_sync"]
+        client = Mock()
+        client.poll.return_value = None
+        read = Mock(return_value=SyncStats(completed=2))
+        with patch.dict(observe.__globals__, clock=Mock(side_effect=[10, 10.25, 10.25])):
+            before = SyncStats(completed=1)
+            self.assertEqual(observe(read, before, client, 0, 5, calibrating=True), 10250)
+            with self.assertRaisesRegex(RuntimeError, "No timely successful sync"):
+                observe(read, before, client, 0, 5)
+
+    def test_live_runs_reject_abnormal_and_forced_shutdown(self):
+        run = bench["run"]
+        client, screen = Mock(), Mock()
+        account = {"sync_stats": Mock(return_value=SyncStats())}
+        args = SimpleNamespace(sync_timeout=5)
+
+        @contextmanager
+        def display(_):
+            yield screen
+
+        @contextmanager
+        def process(*args, **kwargs):
+            yield client
+
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+                run.__globals__, display=display, process=process, replay=Mock(return_value={})):
+            for result, error in [(1, "Abnormal"), (subprocess.TimeoutExpired("test", 10), "clean shutdown")]:
+                client.wait.side_effect = [result]
+                with self.assertRaisesRegex(RuntimeError, error):
+                    run({"binary": "test"}, Path(home), {}, args, {}, account)
+            client.wait.side_effect = [0]
+            row = run({"binary": "test"}, Path(home), {}, args, {}, account)
+            self.assertEqual(row["forced_exit"], 0)
+
     def test_relaunch_waits_for_new_success_before_idle(self):
         observe = bench["observe_sync"]
         client = Mock()
