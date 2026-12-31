@@ -1,0 +1,475 @@
+namespace matrix.api
+
+@derive(Copy, Eq, Show)
+pub enum EnrollmentError {
+    ExistingRecovery
+    Checkpoint
+    WrongKey
+    Generation
+    Discovery
+    Signing { reason: CrossSigningError }
+    Backup { reason: BackupError }
+    Storage { reason: SecretStorageError }
+}
+
+/// Pending creations can only be observed, never submitted again.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EnrollmentPhase {
+    PublishKeys
+    CheckKeys
+    CheckSignatures
+    CreateBackup
+    CheckBackup
+    PrepareStorage
+    StoreSecrets
+    Complete
+}
+
+pub enum EnrollmentProgress {
+    Continue { phase: EnrollmentPhase }
+    PasswordRequired
+    UnsupportedAuth
+    Verified { identity: CrossSigningIdentity, backup: BackupVersion }
+}
+
+pub linear struct RecoveryDraft {
+    priv signing: CrossSigningSetup
+    priv recovery: std.crypto.Secret<[u8; 32]>
+    priv path: str
+}
+
+// The vault authenticates every transition. Only confirmed drafts are persisted.
+// Wrapped holds three signing seeds and the independent backup secret, encrypted
+// again under the saved key. Drop it once the exact storage journal is durable.
+@derive(std.Json)
+priv struct EnrollmentRecord {
+    priv pins: CrossSigningCheckpoint
+    priv recipient: str
+    priv wrapped: Vec<u8>
+    priv phase: EnrollmentPhase
+    priv version: str = ""
+    priv storage_id: str = ""
+}
+
+pub linear struct RecoveryEnrollment {
+    priv path: str
+    priv last: Vec<u8>
+    priv record: EnrollmentRecord
+    priv recovery: std.crypto.Secret<[u8; 32]>
+    priv challenge: Option<str> = .None
+    priv bearer: std.Redacted<str>
+    priv oauth: bool
+    priv verified_journal: Vec<u8> = []
+}
+
+pub fn RecoveryDraft.wipe(move draft: RecoveryDraft) {
+    let RecoveryDraft { signing, recovery, .. } = move draft
+    signing.wipe()
+    recovery.wipe()
+}
+
+pub fn RecoveryEnrollment.wipe(move live: RecoveryEnrollment) {
+    let RecoveryEnrollment { recovery, .. } = move live
+    recovery.wipe()
+}
+
+pub fn RecoveryEnrollment.phase(live: RecoveryEnrollment) -> EnrollmentPhase { live.record.phase }
+
+priv fn enrollment_bytes(bytes: [u8]) -> [u8; 32] {
+    let key = [0u8; 32]
+    for i in 0..32 { key[i] = bytes[i] }
+    key
+}
+
+pub fn RecoveryDraft.display(draft: RecoveryDraft) -> std.Redacted<str> {
+    let key = enrollment_bytes(draft.recovery.expose_bytes())
+    defer std.mem.volatile_zero(mut key)
+    matrix.recovery.format_recovery_key(key)
+}
+
+priv fn enrollment_present(path: str) -> bool needs { std.sys.Fs } fails { EnrollmentError } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Ok(_) => true
+        _ => fail .Checkpoint
+    }
+}
+
+priv fn enrollment_empty(path: str) needs { std.sys.Fs } fails { EnrollmentError } {
+    if path.is_empty() || enrollment_present(path)? || enrollment_present("${path}.storage")? { fail .Checkpoint }
+}
+
+priv fn enrollment_context(sess: matrix.types.Session, olm: matrix.crypto.OlmAccount) -> str fails { EnrollmentError } {
+    let binding = storage_context(sess, olm) catch { e => fail .Storage { reason: e } }
+    "matrix/recovery-enrollment/v1/$binding"
+}
+
+priv fn enrollment_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { EnrollmentError } {
+    read_storage_file(path) catch { _ => fail .Checkpoint }
+}
+
+priv fn enrollment_write(
+    path: str, last: Vec<u8>, key: matrix.vault.Key, context: str, record: EnrollmentRecord,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { EnrollmentError } {
+    let raw = std.json.encode(record)
+    if raw.len() > STORAGE_LIMIT { fail .Checkpoint }
+    let sealed = matrix.vault.seal(key, context, raw) catch { _ => fail .Checkpoint }
+    if last.is_empty() { enrollment_empty(path)? }
+    else if enrollment_read(path)? != last { fail .Checkpoint }
+    std.sys.Fs.write_durable(path, sealed.view_of(), .Stable) catch { _ => fail .Checkpoint }
+    move sealed
+}
+
+priv fn enrollment_step(
+    mut live: RecoveryEnrollment, key: matrix.vault.Key, context: str, phase: EnrollmentPhase,
+) -> EnrollmentProgress needs { std.sys.Fs, std.sys.Random } fails { EnrollmentError } {
+    let next = live.record.clone()
+    next.phase = phase
+    live.last = enrollment_write(live.path, live.last, key, context, next)?
+    live.record = move next
+    .Continue { phase }
+}
+
+priv fn enrollment_device(pins: CrossSigningCheckpoint) -> matrix.crypto.SasDevice {
+    matrix.crypto.SasDevice {
+        user_id: pins.identity.user_id.clone(), device_id: pins.device_id.clone()
+        ed25519: pins.ed25519.clone(), curve25519: pins.curve25519.clone()
+    }
+}
+
+// Include orphan key descriptions, which cannot be discovered by GET of
+// default_key. Never advance the app's sync token or acknowledge to-device data.
+priv fn enrollment_inventory(sess: matrix.types.Session, allowed: Option<StorageSetup>) needs { http.Client } fails { EnrollmentError } {
+    let filter = r#"{"room":{"rooms":[]},"presence":{"types":[]},"account_data":{"types":["m.push_rules","m.secret_storage.*","m.cross_signing.*","m.megolm_backup.*"]}}"#
+    let url = "${sess.homeserver}/_matrix/client/v3/sync?timeout=0&set_presence=offline&filter=${matrix.types.url_encode_component(filter)}"
+    let req = build_request(.Get, url, sess.access_token, 15000, 2_097_152) catch { _ => fail .Discovery }
+    let resp = execute_checked(req) catch { _ => fail .Discovery }
+    if resp.status != 200 { fail .Discovery }
+    signing_response(resp.bytes()) catch { _ => fail .Discovery }
+    let root = std.json.Cursor.new(resp.bytes())
+    let clean = true
+    try {
+        if root.field("next_batch")?.as_str()?.is_empty() { fail .Discovery }
+        let events = root.field("account_data")?.field("events")?
+        while events.next_elem()? is .Some(event) {
+            let name = event.field("type")?.as_str()?
+            if !name.starts_with("m.secret_storage.") && !name.starts_with("m.cross_signing.")
+                && !name.starts_with("m.megolm_backup.") { continue }
+            let found = false
+            if allowed is .Some(setup) {
+                for i in 0..setup.plan.records.len() {
+                    let record = setup.plan.records[i]
+                    if name != record.name { continue }
+                    if i < setup.confirmed || (i == setup.confirmed && setup.write != .Ready) {
+                        let body = record_json(event.field("content")?)?
+                        found = matrix.crypto.canonical_json(body)? == matrix.crypto.canonical_json(record.body)?
+                    }
+                }
+            }
+            if !found { clean = false }
+        }
+    } catch { _ => fail .Discovery }
+    if !clean { fail .ExistingRecovery }
+}
+
+priv fn enrollment_absent(sess: matrix.types.Session, backup: bool) needs { http.Client } fails { EnrollmentError } {
+    if backup {
+        match try backup_request(sess, .Get, "version") {
+            .Err(.Missing) => {}
+            .Err(e) => fail .Backup { reason: e }
+            .Ok(_) => fail .ExistingRecovery
+        }
+    }
+    enrollment_inventory(sess, .None)?
+    let cfg = ClientConfig { homeserver: sess.homeserver.clone(), access_token: sess.access_token.clone() }
+    for name in [DEFAULT_STORAGE_KEY, BACKUP_SECRET, MASTER_SECRET, SELF_SECRET, USER_SECRET] {
+        let data = storage_read(cfg, sess.user_id, name) catch { e => fail .Storage { reason: e } }
+        if data.is_some() { fail .ExistingRecovery }
+    }
+}
+
+/// Read-only. Pass true for any local evidence of prior signing, backup or
+/// secret storage. Reserve path and path.storage for a single device writer.
+pub fn RecoveryDraft.prepare(
+    sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, path: str, known_recovery: bool,
+) -> RecoveryDraft needs { std.sys.Fs, std.sys.Random, http.Client } fails { EnrollmentError } {
+    if known_recovery { fail .ExistingRecovery }
+    enrollment_empty(path)?
+    let _ = enrollment_context(sess, olm)?
+    let signing = CrossSigningSetup.begin(sess, olm, .None) catch { e => fail .Signing { reason: e } }
+    errdefer signing.wipe()
+    enrollment_absent(sess, true)?
+    let generated = matrix.recovery.generate_recovery_key() catch { _ => fail .Generation }
+    let raw = generated.expose().to_owned()
+    defer std.mem.volatile_zero(mut raw)
+    if generated.eq_bytes([0u8; 32]) { fail .Generation }
+    for role in [CrossSigningRole.Master, CrossSigningRole.SelfSigning, CrossSigningRole.UserSigning] {
+        if generated.eq_bytes(signing.seed(role)) { fail .Generation }
+    }
+    RecoveryDraft { signing: move signing, recovery: std.crypto.Secret.from_mut(mut raw), path: path.clone() }
+}
+
+priv fn enrollment_unlock(record: EnrollmentRecord, saved: [u8; 32]) -> Vec<u8> fails { EnrollmentError } {
+    let key = matrix.vault.Key.from_bytes(saved) catch { _ => fail .WrongKey }
+    defer key.clear()
+    let bytes = matrix.vault.open(key, std.json.encode(record.pins), record.wrapped.view_of()) catch { _ => fail .WrongKey }
+    errdefer std.Vec.zeroize(mut bytes)
+    if bytes.len() != 128 { fail .Checkpoint }
+    let pins = record.pins.identity
+    let expected = [pins.master.clone(), pins.self_signing.clone(), pins.user_signing.clone(), record.recipient.clone()]
+    for i in 0..4 {
+        let seed = enrollment_bytes(bytes.view_of()[i * 32..i * 32 + 32])
+        defer std.mem.volatile_zero(mut seed)
+        let public = if i == 3 { std.crypto.x25519_public(seed) } else { std.crypto.ed25519_public(seed) }
+        if signing_b64(public) != expected[i] || std.crypto.ct_eq(seed, [0u8; 32]) || std.crypto.ct_eq(seed, saved) {
+            fail .Checkpoint
+        }
+    }
+    move bytes
+}
+
+/// Call after explicit readback. The first durable record precedes all publication.
+pub fn RecoveryDraft.confirm(
+    draft: RecoveryDraft, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key, saved: [u8; 32],
+) -> RecoveryEnrollment needs { std.sys.Fs, std.sys.Random } fails { EnrollmentError } {
+    if !std.crypto.ct_eq(draft.recovery.expose_bytes(), saved) { fail .WrongKey }
+    let context = enrollment_context(sess, olm)?
+    let pins = draft.signing.checkpoint()
+    if pins.homeserver != sess.homeserver || pins.identity.user_id != sess.user_id || pins.device_id != sess.device_id
+        || pins.ed25519 != olm.ed25519_key_b64() || pins.curve25519 != olm.curve25519_key_b64()
+        || !draft.signing.bearer.eq_str(sess.access_token) { fail .Checkpoint }
+    let backup = matrix.recovery.generate_recovery_key() catch { _ => fail .Generation }
+    if vault.matches([0u8; 32]) || vault.matches(saved) || backup.eq_bytes([0u8; 32])
+        || std.crypto.x25519_public(backup.expose()) == std.crypto.x25519_public(saved) { fail .Generation }
+    let backup_raw = backup.expose().to_owned()
+    defer std.mem.volatile_zero(mut backup_raw)
+    if vault.matches(backup_raw) { fail .Generation }
+    let raw = [0u8; 128]
+    defer std.mem.volatile_zero(mut raw)
+    let offset: u64 = 0
+    for role in [CrossSigningRole.Master, CrossSigningRole.SelfSigning, CrossSigningRole.UserSigning] {
+        let seed = draft.signing.seed(role)
+        if backup.eq_bytes(seed) || vault.matches(seed) { fail .Generation }
+        for i in 0..32 { raw[offset + i] = seed[i] }
+        offset += 32
+    }
+    for i in 0..32 { raw[96 + i] = backup.expose()[i] }
+    let key = matrix.vault.Key.from_bytes(saved) catch { _ => fail .WrongKey }
+    defer key.clear()
+    let wrapped = matrix.vault.seal(key, std.json.encode(pins), raw) catch { _ => fail .Checkpoint }
+    let record = EnrollmentRecord {
+        pins: move pins, recipient: signing_b64(std.crypto.x25519_public(backup.expose()))
+        phase: .PublishKeys, wrapped: move wrapped
+    }
+    let _ = enrollment_write(draft.path, [], vault, context, record)?
+    RecoveryEnrollment.resume(sess, olm, vault, draft.path, saved)?
+}
+
+priv fn enrollment_journal(
+    sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key, path: str,
+    record: EnrollmentRecord, saved: [u8; 32],
+) -> (StorageJournal, StorageSetup) needs { std.sys.Fs } fails { EnrollmentError } {
+    let journal = StorageJournal.resume(sess, olm, vault, path, saved) catch { e => fail .Storage { reason: e } }
+    let context = storage_context(sess, olm) catch { _ => fail .Checkpoint }
+    let setup = open_storage_file(sess, vault, context, journal.last.view_of()) catch { _ => fail .Checkpoint }
+    let .Some(keys) = setup.plan.signing else { fail .Checkpoint }
+    let pins = record.pins.identity
+    if setup.plan.backup.version != record.version || signing_b64(setup.plan.backup.recipient) != record.recipient
+        || signing_b64(keys.master) != pins.master || signing_b64(keys.self_signing) != pins.self_signing
+        || signing_b64(keys.user_signing) != pins.user_signing { fail .Checkpoint }
+    if record.phase == .PrepareStorage {
+        if setup.confirmed != 0 || setup.write != .Ready { fail .Checkpoint }
+    } else if record.storage_id != setup.plan.records[0].name
+        || (record.phase == .Complete && setup.confirmed != setup.plan.records.len()) { fail .Checkpoint }
+    (move journal, move setup)
+}
+
+/// Read-only. A user must supply the original recovery key again. A new
+/// bearer for the same device is allowed; UIA sessions never survive restart.
+pub fn RecoveryEnrollment.resume(
+    sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key, path: str, saved: [u8; 32],
+) -> RecoveryEnrollment needs { std.sys.Fs } fails { EnrollmentError } {
+    let context = enrollment_context(sess, olm)?
+    let last = enrollment_read(path)?
+    let plain = matrix.vault.open(vault, context, last.view_of()) catch { _ => fail .Checkpoint }
+    defer std.Vec.zeroize(mut plain)
+    let raw = std.text.from_utf8_slice(plain.view_of()) catch { _ => fail .Checkpoint }
+    let record = std.json.decode<EnrollmentRecord>(raw) catch { _ => fail .Checkpoint }
+    let pins = record.pins
+    if std.json.encode(record) != raw || pins.homeserver != sess.homeserver || pins.identity.user_id != sess.user_id
+        || pins.device_id != sess.device_id || pins.ed25519 != olm.ed25519_key_b64()
+        || pins.curve25519 != olm.curve25519_key_b64() { fail .Checkpoint }
+    let storage = record.phase == .StoreSecrets || record.phase == .Complete
+    if (storage || record.phase == .PrepareStorage) == record.version.is_empty()
+        || storage == record.storage_id.is_empty() || storage != record.wrapped.is_empty() { fail .Checkpoint }
+    if storage {
+        let _ = enrollment_journal(sess, olm, vault, "${path}.storage", record, saved)?
+    } else {
+        let bytes = enrollment_unlock(record, saved)?
+        std.Vec.zeroize(mut bytes)
+        if record.phase != .PrepareStorage && enrollment_present("${path}.storage")? { fail .Checkpoint }
+    }
+    let copy = saved
+    RecoveryEnrollment {
+        path: path.clone(), last: move last, record: move record, recovery: std.crypto.Secret.from_mut(mut copy)
+        bearer: std.Redacted.new(sess.access_token.clone()), oauth: sess.oauth.is_some()
+    }
+}
+
+priv fn enrollment_seed(bytes: [u8]) -> std.crypto.Secret<[u8; 32]> {
+    let seed = enrollment_bytes(bytes)
+    std.crypto.Secret.from_mut(mut seed)
+}
+
+priv fn enrollment_signing(
+    mut live: RecoveryEnrollment, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key,
+    context: str, bytes: [u8], password: Option<std.Redacted<str>>,
+) -> EnrollmentProgress needs { std.sys.Fs, std.sys.Random, http.Client } fails { EnrollmentError } {
+    let pins = live.record.pins
+    let seeds = CrossSigningSeeds {
+        master: enrollment_seed(bytes[0..32]), self_signing: enrollment_seed(bytes[32..64])
+        user_signing: enrollment_seed(bytes[64..96])
+    }
+    let setup = if live.record.phase == .PublishKeys {
+        // Public resume deliberately requires published keys. Only the authenticated
+        // pre-publication phase can reconstruct Ready with the original seeds.
+        let CrossSigningSeeds { master, self_signing, user_signing } = move seeds
+        CrossSigningSetup {
+            master: move master, self_signing: move self_signing, user_signing: move user_signing
+            server: pins.homeserver.clone(), identity: pins.identity.clone(), device: enrollment_device(pins)
+            bearer: live.bearer.clone(), oauth: live.oauth, challenge: live.challenge.clone()
+        }
+    } else {
+        CrossSigningSetup.resume(sess, olm, pins, move seeds) catch { e => fail .Signing { reason: e } }
+    }
+    defer setup.wipe()
+    enrollment_absent(sess, true)?
+    if live.record.phase == .PublishKeys {
+        let _ = enrollment_step(mut live, vault, context, .CheckKeys)?
+    } else {
+        let _ = enrollment_step(mut live, vault, context, .CheckSignatures)?
+    }
+    let step = setup.advance(sess, olm, password) catch { e => {
+        // Ready means advance failed during the read-only preflight, before
+        // submit_keys could mark its request as potentially committed.
+        if setup.phase is .Ready {
+            let _ = enrollment_step(mut live, vault, context, .PublishKeys)?
+        } else {
+            live.challenge = .None
+        }
+        fail .Signing { reason: e }
+    } }
+    live.challenge = setup.challenge.clone()
+    match step {
+        .PasswordRequired => {
+            let _ = enrollment_step(mut live, vault, context, .PublishKeys)?
+            .PasswordRequired
+        }
+        .UnsupportedAuth => .UnsupportedAuth
+        .KeysSubmitted | .SignaturesSubmitted => .Continue { phase: live.record.phase }
+        .Verified => enrollment_step(mut live, vault, context, .CreateBackup)?
+    }
+}
+
+priv fn enrollment_verified(sess: matrix.types.Session, pins: CrossSigningCheckpoint)
+    needs { http.Client } fails { EnrollmentError } {
+    let query = signing_query(sess, pins.homeserver) catch { e => fail .Signing { reason: e } }
+    verify_own_device(query, pins.identity, enrollment_device(pins)) catch { e => fail .Signing { reason: e } }
+    let valid = try {
+        let master = std.json.Cursor.new(std.bytes.of_str(query)).field("master_keys")?.field(sess.user_id)?
+        signed_by(master, sess.user_id, sess.device_id, pins.ed25519)?
+    } catch { _ => fail .Signing { reason: .IdentityMismatch } }
+    if !valid { fail .Signing { reason: .IdentityMismatch } }
+}
+
+priv fn enrollment_storage(
+    mut live: RecoveryEnrollment, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key,
+    context: str, saved: [u8; 32], backup: BackupVersion, bytes: [u8],
+) -> EnrollmentProgress needs { std.sys.Fs, std.sys.Random } fails { EnrollmentError } {
+    let path = "${live.path}.storage"
+    if !enrollment_present(path)? {
+        let keys = StorageSigningSeeds {
+            master: std.Redacted.new(enrollment_bytes(bytes[0..32]))
+            self_signing: std.Redacted.new(enrollment_bytes(bytes[32..64]))
+            user_signing: std.Redacted.new(enrollment_bytes(bytes[64..96]))
+        }
+        let secret = enrollment_bytes(bytes[96..128])
+        defer std.mem.volatile_zero(mut secret)
+        let plan = prepare_secret_storage(sess, backup, saved, secret, .Some(move keys)) catch { e => fail .Storage { reason: e } }
+        let setup = acknowledge_secret_storage(plan, saved) catch { e => fail .Storage { reason: e } }
+        let _ = StorageJournal.start(sess, olm, vault, path, move setup) catch { e => fail .Storage { reason: e } }
+    }
+    // A crash between the two files can leave a pristine journal. Adopt only
+    // that exact account, signing identity, backup version and recovery key.
+    let (_, setup) = enrollment_journal(sess, olm, vault, path, live.record, saved)?
+    live.record.storage_id = setup.plan.records[0].name.clone()
+    live.record.wrapped = []
+    enrollment_step(mut live, vault, context, .StoreSecrets)?
+}
+
+/// One explicit step, at most one mutating request. Resume on checkpoint
+/// errors. Only set retry_missing for a user-approved missing SSSS PUT.
+pub fn RecoveryEnrollment.advance(
+    mut live: RecoveryEnrollment, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key,
+    password: Option<std.Redacted<str>> = .None, retry_missing: bool = false,
+) -> EnrollmentProgress needs { std.sys.Fs, std.sys.Random, http.Client } fails { EnrollmentError } {
+    live.verified_journal = []
+    let context = enrollment_context(sess, olm)?
+    if !live.bearer.eq_str(sess.access_token) || live.oauth != sess.oauth.is_some() { fail .Signing { reason: .WrongSession } }
+    let phase = live.record.phase
+    if password.is_some() != live.challenge.is_some() || (password.is_some() && phase != .PublishKeys)
+        || (retry_missing && phase != .StoreSecrets) { fail .Signing { reason: .InvalidAuth } }
+    if password is .Some(pw) && pw.expose().is_empty() { fail .Signing { reason: .InvalidAuth } }
+    if enrollment_read(live.path)? != live.last { fail .Checkpoint }
+    let plain = matrix.vault.open(vault, context, live.last.view_of()) catch { _ => fail .Checkpoint }
+    defer std.Vec.zeroize(mut plain)
+    if (std.text.from_utf8_slice(plain.view_of()) ?? "") != std.json.encode(live.record) { fail .Checkpoint }
+    let saved = enrollment_bytes(live.recovery.expose_bytes())
+    defer std.mem.volatile_zero(mut saved)
+    let path = "${live.path}.storage"
+    if phase == .StoreSecrets || phase == .Complete {
+        let (journal, setup) = enrollment_journal(sess, olm, vault, path, live.record, saved)?
+        enrollment_verified(sess, live.record.pins)?
+        enrollment_inventory(sess, .Some(move setup))?
+        let step = journal.advance(sess, olm, vault, retry_missing) catch { e => fail .Storage { reason: e } }
+        if step != .Complete { return .Continue { phase: .StoreSecrets } }
+        let recipient = signing_key(live.record.recipient) catch { _ => fail .Checkpoint }
+        let backup = check_backup(sess, recipient, live.record.version) catch { e => fail .Backup { reason: e } }
+        if phase != .Complete { let _ = enrollment_step(mut live, vault, context, .Complete)? }
+        live.verified_journal = journal.last.clone()
+        return .Verified { identity: live.record.pins.identity.clone(), backup: move backup }
+    }
+    if phase != .PrepareStorage && enrollment_present(path)? { fail .Checkpoint }
+    let bytes = enrollment_unlock(live.record, saved)?
+    defer std.Vec.zeroize(mut bytes)
+    if phase == .PublishKeys || phase == .CheckKeys {
+        return enrollment_signing(mut live, sess, olm, vault, context, bytes.view_of(), password)?
+    }
+    enrollment_verified(sess, live.record.pins)?
+    enrollment_absent(sess, phase == .CheckSignatures || phase == .CreateBackup)?
+    if phase == .CheckSignatures { return enrollment_step(mut live, vault, context, .CreateBackup)? }
+    let secret = enrollment_bytes(bytes.view_of()[96..128])
+    defer std.mem.volatile_zero(mut secret)
+    if phase == .PrepareStorage {
+        let backup = check_backup(sess, std.crypto.x25519_public(secret), live.record.version) catch { e => fail .Backup { reason: e } }
+        return enrollment_storage(mut live, sess, olm, vault, context, saved, backup, bytes.view_of())?
+    }
+    let backup = if phase == .CreateBackup {
+        let _ = enrollment_step(mut live, vault, context, .CheckBackup)?
+        create_first_backup(sess, secret) catch { e => fail .Backup { reason: e } }
+    } else {
+        lookup_backup(sess, secret) catch { e => fail .Backup { reason: e } }
+    }
+    live.record.version = backup.id()
+    enrollment_step(mut live, vault, context, .PrepareStorage)?
+}
+
+/// Only after storing the verified identity elsewhere. Removes the sealed
+/// files belonging to this completed run. Always wipe the handle separately.
+pub fn RecoveryEnrollment.cleanup(live: RecoveryEnrollment) needs { std.sys.Fs } fails { EnrollmentError } {
+    let path = "${live.path}.storage"
+    if live.record.phase != .Complete || live.verified_journal.is_empty()
+        || enrollment_read(live.path)? != live.last || enrollment_read(path)? != live.verified_journal { fail .Checkpoint }
+    std.sys.Fs.remove(path) catch { _ => fail .Checkpoint }
+    std.sys.Fs.remove(live.path) catch { _ => fail .Checkpoint }
+}

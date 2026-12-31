@@ -1,0 +1,263 @@
+namespace matrix.api
+
+priv const ENROLL_FILE: str = "/enroll"
+priv const ENROLL_SYNC: str = "/_matrix/client/v3/sync"
+priv const ENROLL_EMPTY: str = r#"{"next_batch":"x","account_data":{"events":[]}}"#
+priv const ENROLL_MISSING: str = r#"{"errcode":"M_NOT_FOUND"}"#
+
+priv fn enrollment_routes(
+    query: str, version: str = "", inventory: str = ENROLL_EMPTY, existing: str = "",
+) needs { http.ClientStubCtrl } {
+    signing_routes(query)
+    if version.is_empty() { http.ClientStubCtrl.on_get(VERSION_PATH, 404, ENROLL_MISSING) }
+    else { http.ClientStubCtrl.on_get(VERSION_PATH, 200, version) }
+    http.ClientStubCtrl.on_get(ENROLL_SYNC, 200, inventory)
+    for name in [DEFAULT_STORAGE_KEY, BACKUP_SECRET, MASTER_SECRET, SELF_SECRET, USER_SECRET] {
+        if name == existing { http.ClientStubCtrl.on_get(storage_path(name), 200, "{}") }
+        else { http.ClientStubCtrl.on_get(storage_path(name), 404, ENROLL_MISSING) }
+    }
+}
+
+priv fn enrollment_writes() -> u64 needs { http.ClientStubCtrl } {
+    let count: u64 = 0
+    for req in http.ClientStubCtrl.requests() {
+        if req.method != .Get && !req.url.ends_with(SETUP_QUERY) { count += 1 }
+    }
+    count
+}
+
+priv fn enrollment_refused(sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, known: bool = false)
+    -> bool needs { http.Client, std.sys.Fs, std.sys.Random } {
+    let .Ok(draft) = try RecoveryDraft.prepare(sess, olm, ENROLL_FILE, known) else { return true }
+    draft.wipe()
+    false
+}
+
+priv fn enrollment_locked(
+    sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key, saved: [u8; 32],
+) -> bool needs { std.sys.Fs } {
+    let .Ok(live) = try RecoveryEnrollment.resume(sess, olm, vault, ENROLL_FILE, saved) else { return true }
+    live.wipe()
+    false
+}
+
+test "first recovery rejects prior state, partial discovery and missing key custody without publishing" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Random.Live } {
+        let sess = device_test_session()
+        let olm = signing_fixture()
+        let empty = fixture_query(fixture_record(olm)?)?
+        assert enrollment_refused(sess, olm, true)
+        assert http.ClientStubCtrl.request_count() == 0
+        enrollment_routes(empty, backup_fixture())
+        assert enrollment_refused(sess, olm) && enrollment_writes() == 0
+        enrollment_routes(empty.replace("{\"device_keys\"", "{\"master_keys\":{\"@alice:example.org\":{}},\"device_keys\""))
+        assert enrollment_refused(sess, olm) && enrollment_writes() == 0
+        for response in ["{}", ENROLL_EMPTY.replace("[]", r#"[{"type":"m.secret_storage.key.orphan"}]"#)] {
+            enrollment_routes(empty, "", response)
+            assert enrollment_refused(sess, olm) && enrollment_writes() == 0
+        }
+        for name in [DEFAULT_STORAGE_KEY, BACKUP_SECRET, MASTER_SECRET, SELF_SECRET, USER_SECRET] {
+            enrollment_routes(empty, "", ENROLL_EMPTY, name)
+            assert enrollment_refused(sess, olm) && enrollment_writes() == 0
+        }
+        enrollment_routes(empty)
+        let draft = RecoveryDraft.prepare(sess, olm, ENROLL_FILE, false)?
+        defer draft.wipe()
+        let vault = matrix.vault.Key.from_bytes([8u8; 32])?
+        let saved = matrix.recovery.decode_recovery_key(draft.display().expose())?
+        let invalid = try draft.confirm(sess, olm, vault, [0u8; 32])
+        match move invalid {
+            .Ok(live) => {
+                live.wipe()
+                assert false
+            }
+            .Err(e) => { assert e == .WrongKey }
+        }
+        assert !std.sys.Fs.exists(ENROLL_FILE)? && enrollment_writes() == 0
+        let live = draft.confirm(sess, olm, vault, saved)?
+        defer live.wipe()
+        assert (try live.cleanup()) is .Err(.Checkpoint)
+        assert enrollment_writes() == 0 && live.phase() == .PublishKeys
+        assert enrollment_refused(sess, olm)
+        assert enrollment_locked(sess, olm, vault, [0u8; 32])
+        assert enrollment_locked(sess, olm, matrix.vault.Key.from_bytes([9u8; 32])?, saved)
+        let other = matrix.crypto.OlmAccount.from_seeds(sess.user_id, sess.device_id, [1u8; 32], [22u8; 32])
+        assert enrollment_locked(sess, other, vault, saved)
+        let rotated = sess.clone()
+        rotated.device_id = "NEW"
+        assert enrollment_locked(rotated, matrix.crypto.OlmAccount.from_seeds(sess.user_id, "NEW", [11u8; 32], [22u8; 32]), vault, saved)
+        enrollment_routes(empty, "", ENROLL_EMPTY, MASTER_SECRET)
+        assert (try live.advance(sess, olm, vault)) is .Err(.ExistingRecovery)
+        assert enrollment_writes() == 0
+        let data = std.sys.Fs.read(ENROLL_FILE)?
+        let raw = std.text.from_utf8(matrix.vault.open(vault, enrollment_context(sess, olm)?, data.view_of())?)?
+        assert !raw.contains(sess.access_token) && !raw.contains(draft.display().expose())
+        // Even a well-authenticated container needs an intact inner seed set.
+        let record = std.json.decode<EnrollmentRecord>(raw)?
+        let context = enrollment_context(sess, olm)?
+        record.wrapped = []
+        std.sys.Fs.write(ENROLL_FILE, matrix.vault.seal(vault, context, std.json.encode(record))?)?
+        assert enrollment_locked(sess, olm, vault, saved)
+        record = std.json.decode<EnrollmentRecord>(raw)?
+        record.recipient = signing_b64(olm.curve25519_pub)
+        std.sys.Fs.write(ENROLL_FILE, matrix.vault.seal(vault, context, std.json.encode(record))?)?
+        assert enrollment_locked(sess, olm, vault, saved)
+        data[41] = data[41] ^ 1u8
+        std.sys.Fs.write(ENROLL_FILE, data)?
+        assert enrollment_locked(sess, olm, vault, saved)
+        assert (try live.advance(sess, olm, vault)) is .Err(.Checkpoint)
+        assert enrollment_writes() == 0
+    }
+}
+
+test "enrollment UIA stays in memory and an ambiguous identity creation can only be observed" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Random.Live } {
+        let sess = device_test_session()
+        let olm = signing_fixture()
+        let empty = fixture_query(fixture_record(olm)?)?
+        enrollment_routes(empty)
+        let draft = RecoveryDraft.prepare(sess, olm, ENROLL_FILE, false)?
+        defer draft.wipe()
+        let vault = matrix.vault.Key.from_bytes([8u8; 32])?
+        let saved = matrix.recovery.decode_recovery_key(draft.display().expose())?
+        let first = draft.confirm(sess, olm, vault, saved)?
+        defer first.wipe()
+        let pw = Option.Some(std.Redacted.new("fake"))
+        assert (try first.advance(sess, olm, vault, pw)) is .Err(.Signing { reason: .InvalidAuth })
+        let challenge = r#"{"session":"stage","flows":[{"stages":["m.login.password"]}]}"#
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 401, challenge)
+        assert first.advance(sess, olm, vault)? is .PasswordRequired
+        assert enrollment_writes() == 1
+        let requests = http.ClientStubCtrl.requests()
+        let keys = body_str(requests[requests.len() - 1])
+        let live = RecoveryEnrollment.resume(sess, olm, vault, ENROLL_FILE, saved)?
+        defer live.wipe()
+        assert (try live.advance(sess, olm, vault, pw)) is .Err(.Signing { reason: .InvalidAuth })
+        enrollment_routes(empty)
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 401, challenge)
+        assert live.advance(sess, olm, vault)? is .PasswordRequired
+        let again = http.ClientStubCtrl.requests()
+        assert body_str(again[again.len() - 1]) == keys
+        let changed = sess.clone()
+        changed.access_token = "new"
+        assert (try live.advance(changed, olm, vault, pw)) is .Err(.Signing { reason: .WrongSession })
+        enrollment_routes(empty)
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 502, "{}")
+        assert (try live.advance(sess, olm, vault, pw)) is .Err(.Signing { reason: .KeyUploadFailed })
+        assert enrollment_writes() == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert body_str(sent[sent.len() - 1]).contains("\"session\":\"stage\"")
+        let pending = RecoveryEnrollment.resume(changed, olm, vault, ENROLL_FILE, saved)?
+        defer pending.wipe()
+        assert pending.phase() == .CheckKeys
+        enrollment_routes(empty)
+        assert (try pending.advance(changed, olm, vault)).is_err()
+        assert enrollment_writes() == 0
+        enrollment_routes(fixture_query(fixture_record(olm)?, keys)?)
+        http.ClientStubCtrl.on_post(SIGN_DEVICES, 200, "{}")
+        assert pending.advance(changed, olm, vault)? is .Continue { phase: .CheckSignatures }
+        assert enrollment_writes() == 1
+        http.ClientStubCtrl.clear_requests()
+        assert (try pending.advance(changed, olm, vault)).is_err()
+        assert enrollment_writes() == 0
+    }
+}
+
+test "lost backup creation pins the recipient and hands off exactly once to the storage journal" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Random.Live } {
+        let sess = device_test_session()
+        let olm = signing_fixture()
+        let device = fixture_record(olm)?
+        let empty = fixture_query(device)?
+        enrollment_routes(empty)
+        let draft = RecoveryDraft.prepare(sess, olm, ENROLL_FILE, false)?
+        defer draft.wipe()
+        let vault = matrix.vault.Key.from_bytes([8u8; 32])?
+        let saved = matrix.recovery.decode_recovery_key(draft.display().expose())?
+        let first = draft.confirm(sess, olm, vault, saved)?
+        defer first.wipe()
+        let pins = first.record.pins.identity.clone()
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 200, "{}")
+        assert first.advance(sess, olm, vault)? is .Continue { phase: .CheckKeys }
+        let sent = http.ClientStubCtrl.requests()
+        let keys = body_str(sent[sent.len() - 1])
+        let prior = fixture_query(device, keys)?
+        enrollment_routes(prior.replace(pins.master, "changed"))
+        assert (try first.advance(sess, olm, vault)).is_err()
+        assert enrollment_writes() == 0
+        enrollment_routes(prior)
+        http.ClientStubCtrl.on_post(SIGN_DEVICES, 200, "{}")
+        assert first.advance(sess, olm, vault)? is .Continue { phase: .CheckSignatures }
+        let signed = http.ClientStubCtrl.requests()
+        let records = std.json.Cursor.new(std.bytes.of_str(body_str(signed[signed.len() - 1]))).field(sess.user_id)?
+        let master = record_json(records.field(pins.master)?)?
+        let sig = records.field(sess.device_id)?.field("signatures")?.field(sess.user_id)?.field("ed25519:${pins.self_signing}")?.as_str()?
+        let original = std.json.Cursor.new(std.bytes.of_str(device)).field("signatures")?.field(sess.user_id)?.field("ed25519:HERE")?.as_str()?
+        let updated = device.replace("\"$original\"", "\"$original\",\"ed25519:${pins.self_signing}\":\"$sig\"")
+        let full = fixture_query(updated, keys, master)?
+        enrollment_routes(full)
+        assert first.advance(sess, olm, vault)? is .Continue { phase: .CreateBackup }
+        assert enrollment_writes() == 0
+        http.ClientStubCtrl.on_post(VERSION_PATH, 502, "{}")
+        assert (try first.advance(sess, olm, vault)).is_err()
+        assert enrollment_writes() == 1
+        let live = RecoveryEnrollment.resume(sess, olm, vault, ENROLL_FILE, saved)?
+        defer live.wipe()
+        assert live.phase() == .CheckBackup
+        enrollment_routes(full)
+        assert (try live.advance(sess, olm, vault)) is .Err(.Backup { reason: .Missing })
+        assert enrollment_writes() == 0
+        enrollment_routes(full, backup_fixture())
+        assert (try live.advance(sess, olm, vault)) is .Err(.Backup { reason: .WrongKey })
+        assert enrollment_writes() == 0
+        let version = backup_fixture().replace(signing_b64(std.crypto.x25519_public(TEST_BACKUP_KEY)), live.record.recipient)
+        enrollment_routes(full, version)
+        assert live.advance(sess, olm, vault)? is .Continue { phase: .PrepareStorage }
+        assert enrollment_writes() == 0
+        enrollment_routes(full, version.replace("\"version\":\"1\"", "\"version\":\"2\""))
+        assert (try live.advance(sess, olm, vault)) is .Err(.Backup { reason: .VersionChanged })
+        assert enrollment_writes() == 0
+        enrollment_routes(full, version)
+        let before_handoff = std.sys.Fs.read(ENROLL_FILE)?
+        assert live.advance(sess, olm, vault)? is .Continue { phase: .StoreSecrets }
+        assert live.record.wrapped.is_empty() && enrollment_writes() == 0
+        assert enrollment_locked(sess, olm, vault, [0u8; 32])
+        let path = "${ENROLL_FILE}.storage"
+        let data = std.sys.Fs.read(path)?
+        // Restore the exact crash window after writing the storage file but
+        // before replacing the enrollment record. Adopt the same ciphertext.
+        std.sys.Fs.write(ENROLL_FILE, before_handoff)?
+        let reopened = RecoveryEnrollment.resume(sess, olm, vault, ENROLL_FILE, saved)?
+        defer reopened.wipe()
+        assert reopened.advance(sess, olm, vault)? is .Continue { phase: .StoreSecrets }
+        assert std.sys.Fs.read(path)? == data && enrollment_writes() == 0
+        assert (try live.advance(sess, olm, vault)) is .Err(.Checkpoint)
+        let changed_inventory = ENROLL_EMPTY.replace("[]", r#"[{"type":"m.megolm_backup.v1","content":{}}]"#)
+        enrollment_routes(full, version, changed_inventory)
+        assert (try reopened.advance(sess, olm, vault)) is .Err(.ExistingRecovery)
+        assert enrollment_writes() == 0
+        let setup = open_storage_file(sess, vault, storage_context(sess, olm)?, data.view_of())?
+        signing_routes(full)
+        http.ClientStubCtrl.on_get(ENROLL_SYNC, 200, ENROLL_EMPTY)
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, version)
+        storage_state_stub(setup.plan, 0)
+        http.ClientStubCtrl.on_put(storage_path(setup.plan.records[0].name), 502, "{}")
+        assert (try reopened.advance(sess, olm, vault)) is .Err(.Storage { reason: .Unconfirmed })
+        assert enrollment_writes() == 1
+        let pending = RecoveryEnrollment.resume(sess, olm, vault, ENROLL_FILE, saved)?
+        defer pending.wipe()
+        http.ClientStubCtrl.clear_requests()
+        assert (try pending.advance(sess, olm, vault)) is .Err(.Storage { reason: .Unconfirmed })
+        assert enrollment_writes() == 0
+        signing_routes(full)
+        http.ClientStubCtrl.on_get(ENROLL_SYNC, 200, ENROLL_EMPTY)
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, version)
+        storage_state_stub(setup.plan, 1, BACKUP_SECRET)
+        assert (try pending.advance(sess, olm, vault)) is .Err(.Storage { reason: .Conflict })
+        assert enrollment_writes() == 0
+        std.sys.Fs.remove(path)?
+        assert enrollment_locked(sess, olm, vault, saved)
+        assert (try pending.advance(sess, olm, vault)).is_err()
+        assert !std.sys.Fs.exists(path)? && enrollment_writes() == 0
+    }
+}
