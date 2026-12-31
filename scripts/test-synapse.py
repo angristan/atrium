@@ -92,8 +92,10 @@ def run(directory, interop):
             config["rc_message"] = {"per_second": 10, "burst_count": 50}
             # Only the expiry scenario needs short lifetimes. Independent peers
             # restart the server while the desktop's refresh token is on disk.
-            # Six password logins share one loopback address, including the
+            # Eight password logins share one loopback address, including the
             # fresh account before and after the password change.
+            # Two seeded accounts and two independent client registrations.
+            config["rc_registration"] = {"per_second": 1, "burst_count": 5}
             config["rc_login"] = {"address": {"per_second": 1, "burst_count": 10}}
             config.update(refreshable_access_token_lifetime="1s", refresh_token_lifetime="2s")
         if interop == "--interop":
@@ -125,7 +127,8 @@ def run(directory, interop):
         if result.returncode or not result.stdout.endswith(b"passed\n"):
             stage = "startup"
             for marker in result.stdout.splitlines():
-                if marker in (b"login", b"register", b"password", b"join",
+                if marker in (b"login", b"register", b"password", b"signing", b"signing-login", b"signing-keys",
+                              b"signing-device", b"signing-readback", b"signing-uia", b"join",
                               b"origin membership", b"joined state", b"exchange", b"restore",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke",
                               b"guest-register", b"guest-preview", b"guest-history", b"guest-poll",

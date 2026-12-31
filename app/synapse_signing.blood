@@ -1,0 +1,63 @@
+namespace atrium.worker
+
+// Private loopback only. Keep the signing identity independent of the accounts
+// used for backup, device removal, token expiry and federation.
+priv fn synapse_signing(base: str) needs { http.Client, std.sys.Random, std.sys.Stdio } fails { matrix.types.MatrixError } {
+    let failure = matrix.types.MatrixError.Crypto { message: "Cross-signing scenario failed" }
+    synapse_check((try std.sys.Stdio.write_out("signing\n")).is_ok())?
+    let registration = matrix.api.Registration {
+        username: "signer", password: std.Redacted.new(std.enc.hex_32(random_32()?))
+    }
+    synapse_check(run_registration(base, registration, std.Redacted.new("")) is .Ok("@signer:atrium.test"))?
+    synapse_check((try std.sys.Stdio.write_out("signing-login\n")).is_ok())?
+    let login = matrix.api.LoginRequest { user: "signer", password: registration.password.expose().to_owned() }
+    let account = matrix.api.login_password(base, login)?
+    let olm = matrix.crypto.OlmAccount.create(account.user_id, account.device_id)?
+    let _ = matrix.api.upload_keys(make_client_cfg(account), olm.build_keys_upload_json()?)?
+    let device = matrix.crypto.SasDevice {
+        user_id: account.user_id.clone(), device_id: account.device_id.clone(),
+        ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
+    }
+    synapse_check((try std.sys.Stdio.write_out("signing-keys\n")).is_ok())?
+    let setup = publish_signing_keys(account, olm, device, registration.password)?
+    let pins = setup.identity()
+    let saved = setup.checkpoint()
+    let seeds = setup.into_seeds()
+    let resumed = matrix.api.CrossSigningSetup.resume(account, olm, saved, move seeds) catch { _ => fail failure }
+    defer resumed.wipe()
+    synapse_check((try resumed.advance(account, olm, .None)) is .Ok(.SignaturesSubmitted))?
+    synapse_check((try std.sys.Stdio.write_out("signing-readback\n")).is_ok())?
+    synapse_check((try resumed.advance(account, olm, .None)) is .Ok(.Verified))?
+    let second = matrix.api.login_password(base, login)?
+    synapse_check(second.device_id != account.device_id)?
+    matrix.api.check_own_device(second, pins, device) catch { _ => fail failure }
+    let changed = pins.clone()
+    changed.master = olm.curve25519_key_b64()
+    synapse_check((try matrix.api.check_own_device(second, changed, device)) is .Err(.IdentityMismatch))?
+    // Synapse skips UIA for first publication. Require actual password UIA on
+    // this same account when retiring the independent verification login.
+    synapse_check((try std.sys.Stdio.write_out("signing-uia\n")).is_ok())?
+    let challenge = matrix.api.delete_other_device(account, second.device_id, .None)?
+    let .PasswordRequired { session } = challenge else { fail failure }
+    let stage = matrix.api.DevicePassword { session: session.clone(), password: registration.password.clone() }
+    synapse_check(matrix.api.delete_other_device(account, second.device_id, .Some(move stage))? is .Deleted)?
+    matrix.api.check_own_device(account, pins, device) catch { _ => fail failure }
+    matrix.api.logout(make_client_cfg(account))?
+}
+
+priv fn publish_signing_keys(
+    account: matrix.types.Session, olm: matrix.crypto.OlmAccount, device: matrix.crypto.SasDevice, password: std.Redacted<str>,
+) -> matrix.api.CrossSigningSetup needs { http.Client, std.sys.Random, std.sys.Stdio } fails { matrix.types.MatrixError } {
+    let failure = matrix.types.MatrixError.Crypto { message: "Cross-signing publication failed" }
+    let setup = matrix.api.CrossSigningSetup.begin(account, olm, .None) catch { _ => fail failure }
+    errdefer setup.wipe()
+    let pins = setup.identity()
+    let step = setup.advance(account, olm, .None) catch { _ => fail failure }
+    if step is .PasswordRequired {
+        step = setup.advance(account, olm, .Some(password.clone())) catch { _ => fail failure }
+    }
+    synapse_check(step is .KeysSubmitted)?
+    synapse_check((try std.sys.Stdio.write_out("signing-device\n")).is_ok())?
+    synapse_check((try matrix.api.check_own_device(account, pins, device)) is .Err(.WrongDevice))?
+    move setup
+}
