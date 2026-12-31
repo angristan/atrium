@@ -1,0 +1,190 @@
+namespace atrium.voice
+
+/// Provide alongside the desktop host. No callbacks into the Blood runtime.
+pub shareable extern service Native {
+    priv fn open(synthetic: u32) -> u64 = "atrium_voice_open"
+    priv fn send(id: u64, kind: u32, a: [u8], b: [u8], c: [u8]) -> i32 = "atrium_voice_send"
+    priv fn poll(id: u64, mut out: [u8], mut len: u64) -> i32 = "atrium_voice_poll"
+    priv fn test_wait(id: u64) -> i32 = "atrium_voice_test_wait"
+    priv fn close(id: u64) = "atrium_voice_close"
+}
+
+@derive(Copy)
+pub enum Error { Unavailable, InvalidTurn, InvalidCall, MediaFailed }
+
+/// Timestamp matrix.api.turn_server at receipt using std.sys.Clock.now().
+pub struct Relay {
+    pub server: matrix.api.TurnServer
+    pub received_ns: u64
+}
+
+/// Single owner per call. Keep outside persisted state and close on logout,
+/// replacement, hangup or any failure. Never log the signaling payloads.
+pub struct Session {
+    priv handle: u64
+    priv generation: u64
+    priv target: atrium.worker.CallTarget
+    priv incoming: bool
+    priv sent: bool = false
+    priv acknowledged: bool = false
+    priv selected: bool = false
+    priv remote: bool = false
+    priv connected: bool = false
+    priv audio: bool = false
+    priv pending: Vec<matrix.calls.Candidate> = []
+    priv complete: bool = false
+    priv ended: bool = false
+}
+
+pub fn Session.close(mut s: Session) needs { Native } {
+    if s.handle != 0 { Native.close(s.handle) }
+    s.handle = 0
+    s.connected = false
+    s.pending.clear()
+}
+
+priv fn configure(id: u64, relay: Relay, now: u64) -> bool needs { Native } {
+    let server = relay.server
+    if relay.received_ns > now || (now - relay.received_ns) / 1000000000u64 >= server.ttl ||
+        server.uris.is_empty() || server.uris.len() > 16 { return false }
+    for uri in server.uris {
+        if Native.send(id, 1, std.text.ascii_lower_str(uri), server.username, server.password) == 0 { return false }
+    }
+    true
+}
+
+priv fn start(generation: u64, target: atrium.worker.CallTarget, offer: str, relay: Option<Relay>, synthetic: u32)
+    -> Session needs { Native, std.sys.Clock } fails { Error } {
+    let incoming = !offer.is_empty()
+    if incoming != !target.call_id.is_empty() || (incoming && !matrix.calls.valid_id(target.call_id)) ||
+        (try matrix.types.validate_room_id(target.room_id)).is_err() ||
+        (try matrix.types.validate_user_id(target.peer_user_id)).is_err() { fail .InvalidCall }
+    let id = Native.open(synthetic)
+    if id == 0 { fail .Unavailable }
+    errdefer Native.close(id)
+    if relay is .Some(r) && !configure(id, r, std.sys.Clock.now()) { fail .InvalidTurn }
+    if Native.send(id, 2, offer, "", "") == 0 { fail .MediaFailed }
+    Session { handle: id, generation: generation, target: target.clone(), incoming: incoming, remote: incoming }
+}
+
+/// Only after explicit dial in a watched, authorized one-to-one room.
+pub fn dial(generation: u64, room: str, peer: str, relay: Option<Relay> = .None)
+    -> Session needs { Native, std.sys.Clock } fails { Error } {
+    start(generation, atrium.worker.CallTarget { room_id: room.clone(), peer_user_id: peer.clone(), call_id: "" },
+        "", relay, 0)?
+}
+
+/// Only after Accept. Consumes the offer and any accompanying candidates.
+pub fn answer(generation: u64, update: atrium.worker.CallUpdate, relay: Option<Relay> = .None)
+    -> Session needs { Native, std.sys.Clock } fails { Error } {
+    answer_with(generation, update, relay, 0)?
+}
+
+priv fn answer_with(generation: u64, update: atrium.worker.CallUpdate, relay: Option<Relay>, synthetic: u32)
+    -> Session needs { Native, std.sys.Clock } fails { Error } {
+    if !update.polite || update.phase != .PreparingAnswer || update.target.call_id.is_empty() { fail .InvalidCall }
+    let .Some(offer) = update.remote_offer_sdp else { fail .InvalidCall }
+    let s = start(generation, update.target, offer, relay, synthetic)?
+    errdefer s.close()
+    apply_ice(s, update.remote_candidates)?
+    move s
+}
+
+priv fn apply_ice(s: Session, items: [matrix.calls.Candidate]) needs { Native } fails { Error } {
+    if !s.remote && !items.is_empty() { fail .InvalidCall }
+    for item in items {
+        if (item.line ?? 0u64) != 0 { continue }
+        if Native.send(s.handle, 4, item.candidate, item.mid ?? "", "") == 0 { fail .MediaFailed }
+    }
+}
+
+/// Pass subsequent worker updates in order. A replaced call closes this
+/// session, including glare while preparing the local description.
+pub fn Session.apply(mut s: Session, generation: u64, update: atrium.worker.CallUpdate)
+    needs { Native } fails { Error } {
+    errdefer s.close()
+    let target = update.target
+    if s.handle == 0 || s.generation != generation || s.target.room_id != target.room_id ||
+        s.target.peer_user_id != target.peer_user_id || update.polite != s.incoming ||
+        (!s.target.call_id.is_empty() && s.target.call_id != target.call_id) ||
+        !matrix.calls.valid_id(target.call_id) { fail .InvalidCall }
+    match update.phase {
+        .Ended | .Invalid => { s.close(); return }
+        .Offering if !s.incoming && s.sent && !s.selected => {
+            s.target.call_id = target.call_id.clone()
+            s.acknowledged = true
+        }
+        .PreparingAnswer if s.incoming && !s.acknowledged => ()
+        .AwaitingSelection if s.incoming && s.sent && !s.selected => s.acknowledged = true
+        .Selected if s.sent && !s.target.call_id.is_empty() => {
+            if update.remote_answer_sdp is .Some(text) {
+                if s.remote || s.incoming { fail .InvalidCall }
+                if Native.send(s.handle, 3, text, "", "") == 0 { fail .MediaFailed }
+                s.remote = true
+            }
+            if !s.remote { fail .InvalidCall }
+            s.selected = true
+            s.acknowledged = true
+        }
+        _ => fail .InvalidCall
+    }
+    apply_ice(s, update.remote_candidates)?
+}
+
+pub fn Session.connected(s: Session) -> bool { s.selected && s.connected && s.handle != 0 }
+
+@derive(Copy)
+pub struct Devices {
+    pub capture: bool = false
+    pub playback: bool = false
+}
+
+/// Both devices start closed. Pass capture=false to mute and release the mic.
+pub fn Session.devices(mut s: Session, requested: Devices) needs { Native } fails { Error } {
+    if (requested.capture || requested.playback) && !s.connected() { fail .InvalidCall }
+    let flags = (if requested.capture { 1u32 } else { 0u32 }) + (if requested.playback { 2u32 } else { 0u32 })
+    if Native.send(s.handle, 8u32 + flags, "", "", "") == 0 {
+        s.close()
+        fail .MediaFailed
+    }
+}
+
+/// Poll on a short timer, even without sync. Send each returned action once
+/// with its session generation. ICE waits for the worker's SDP acknowledgement.
+pub fn Session.poll(mut s: Session, generation: u64) -> Option<atrium.worker.CallAction>
+    needs { Native } fails { Error } {
+    errdefer s.close()
+    if generation != s.generation || s.handle == 0 { fail .InvalidCall }
+    let buf = Vec.filled<u8>(65536, 0)
+    for _ in 0..32 {
+        let n = 0u64
+        let kind = Native.poll(s.handle, mut buf.items.slice_mut(0, 65536), mut n)
+        if kind == 0 { break }
+        let text = std.text.from_utf8_slice(buf.view_of()[0..n]) catch { _ => fail .MediaFailed }
+        match kind {
+            1 => {
+                if s.sent || text.is_empty() { fail .MediaFailed }
+                s.sent = true
+                if s.incoming {
+                    return .Some(.Answer { target: s.target.clone(), local_answer_sdp: move text })
+                }
+                return .Some(.Dial { room_id: s.target.room_id.clone(), peer_user_id: s.target.peer_user_id.clone(),
+                    local_offer_sdp: move text })
+            }
+            2 => {
+                if s.ended || s.pending.len() >= 255 { fail .MediaFailed }
+                s.pending.push(matrix.calls.Candidate { candidate: move text, line: .Some(0) })
+            }
+            3 => s.complete = true
+            4 => s.connected = true
+            5 => s.audio = true
+            _ => fail .MediaFailed
+        }
+    }
+    if s.acknowledged && !s.ended && (!s.pending.is_empty() || s.complete) {
+        s.ended = s.complete
+        return .Some(.LocalIce { target: s.target.clone(), candidates: std.mem.replace(mut s.pending, []),
+            gathering_complete: s.complete })
+    }
+    .None
+}
