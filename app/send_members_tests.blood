@@ -133,3 +133,58 @@ test "bearer replay checks the original session against freshly joined peers wit
         }
     }
 }
+
+test "manual retry discovers newly published devices after an empty or failed federated key query" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let rooms = st.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        st.crypto = .Some(fixture_identity(storage_session()))
+        st.peer_keys.insert("@alice:srv", [])
+        let app = atrium.AppState {
+            store: st.store.clone(), demo_mode: false, active_room_id: "room", session_gen: 7u64
+            draft: "hello", send_typing_indicators: false
+        }
+        compose_action(mut app, .SendDraft)
+        let txn = app.outgoing.keys_view()[0].clone()
+        let retries: Map<str, u8> = Map.new()
+        let bob = matrix.crypto.OlmAccount.from_seeds("@bob:remote", "B", [3u8; 32], [4u8; 32])
+        bob.add_one_time_key("one", [5u8; 32])
+        let data = std.bytes.of_str(bob.build_keys_upload_json()?)
+        let upload = std.json.Cursor.new(data.view_of())
+        let identity = std.text.from_utf8_slice(upload.field("device_keys")?.raw()?)?
+        let otks = std.text.from_utf8_slice(upload.field("one_time_keys")?.raw()?)?
+        let devices = "{\"@bob:remote\":{\"B\":${identity}}}"
+        for response in [
+            r#"{"failures":{"remote":{"errcode":"M_UNAVAILABLE"}},"device_keys":{}}"#,
+            r#"{"device_keys":{"@bob:remote":{}}}"#,
+            "{\"failures\":{\"remote\":{}},\"device_keys\":${devices}}",
+        ] {
+            http.ClientStubCtrl.clear_routes()
+            peer_send_state()
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200, response)
+            let before = http.ClientStubCtrl.request_count()
+            let failed = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+            assert failed[0] is .SendFailed { txn_id, transient: false, .. } && txn_id == txn
+            for event in move failed { let _ = atrium.apply_worker_event(mut app, move event, 1, mut retries) }
+            compose_action(mut app, .RecoverSend { txn_id: txn.clone(), action: .Retry })
+            assert app.pending_worker_cmds[0] is .SendComposed { recheck: true, encrypted: true, .. }
+            assert http.ClientStubCtrl.request_count() == before + 2
+            assert !st.peer_keys.contains_str("@bob:remote")
+        }
+        http.ClientStubCtrl.clear_routes()
+        peer_send_state()
+        // A failure on another server does not invalidate Bob’s complete result.
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200, "{\"failures\":{\"other\":{}},\"device_keys\":${devices}}")
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/claim", 200, "{\"one_time_keys\":{\"@bob:remote\":{\"B\":${otks}}}}")
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/sendToDevice/m.room.encrypted/td_1", 200, "{}")
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/m.room.encrypted/${txn}", 200, r#"{"event_id":"$sent"}"#)
+        let result = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+        assert result.len() == 1 && result[0] is .SendConfirmed { txn_id, .. } && txn_id == txn
+        let _ = atrium.apply_worker_event(mut app, result.pop()?, 2, mut retries)
+        assert app.outgoing.is_empty()
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 11 && requests[7].url.ends_with("/keys/query") && requests[8].url.ends_with("/keys/claim")
+        assert requests[9].url.contains("/sendToDevice/") && requests[10].url.ends_with("/send/m.room.encrypted/${txn}")
+    }
+}
