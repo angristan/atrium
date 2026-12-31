@@ -86,6 +86,10 @@ def run(directory, interop):
                            "type": "http", "resources": [{"names": ["client"]}]}],
         }
         if not interop:
+            config["allow_guest_access"] = True
+            config["rc_registration"] = {"per_second": 1, "burst_count": 8}
+            # Seed enough public history for a second page.
+            config["rc_message"] = {"per_second": 10, "burst_count": 50}
             # Only the expiry scenario needs short lifetimes. Independent peers
             # restart the server while the desktop's refresh token is on disk.
             # Six password logins share one loopback address, including the
@@ -124,6 +128,8 @@ def run(directory, interop):
                 if marker in (b"login", b"register", b"password", b"join",
                               b"origin membership", b"joined state", b"exchange", b"restore",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke",
+                              b"guest-register", b"guest-preview", b"guest-history", b"guest-poll",
+                              b"guest-hidden", b"guest-join", b"guest-revoke",
                               b"logout", b"refresh-login", b"refresh-rotation", b"refresh-expiry"):
                     stage = marker.decode()
             sys.exit(f"Synapse scenario failed during {stage}.")
