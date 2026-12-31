@@ -1,6 +1,7 @@
 // Included by voice.c to share its plugin gate, device checks and lock.
 // No paths, URIs or pipeline descriptions come from Matrix.
 #ifndef ATRIUM_WEBRTC
+int32_t atrium_voice_note_wait(uint64_t id, uint32_t minimum_ms) { return 0; }
 int32_t atrium_voice_note_supported(void) { return 0; }
 uint64_t atrium_voice_note_open(uint32_t mode, const uint8_t *bytes, size_t len) { return 0; }
 int32_t atrium_voice_note_poll(uint64_t id, uint64_t *ms, uint64_t *size) { return -1; }
@@ -23,6 +24,22 @@ typedef struct {
 } VoiceNote;
 
 static VoiceNote *current_note;
+
+// Synthetic fixtures only. Wait on PCM progress or teardown, never a device.
+int32_t atrium_voice_note_wait(uint64_t id, uint32_t minimum_ms) {
+    gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&lock);
+    VoiceNote *n = current_note;
+    while (n && n->id == id && n->synthetic && !n->status &&
+           (!minimum_ms || (guint)g_atomic_int_get(&n->samples) / (NOTE_RATE / 1000) < minimum_ms)) {
+        if (!g_cond_wait_until(&drained, &lock, deadline)) break;
+        n = current_note;
+    }
+    gboolean ok = n && n->id == id && n->synthetic &&
+        (n->status == 1 || (minimum_ms && (guint)g_atomic_int_get(&n->samples) / (NOTE_RATE / 1000) >= minimum_ms));
+    g_mutex_unlock(&lock);
+    return ok;
+}
 
 static void note_free(gpointer data) {
     VoiceNote *n = data;
@@ -54,6 +71,11 @@ static GstPadProbeReturn note_pcm(GstPad *pad, GstPadProbeInfo *info, gpointer u
             }
         }
         g_atomic_int_set(&n->samples, offset + m.size / 2);
+        if (n->synthetic) {
+            g_mutex_lock(&lock);
+            g_cond_broadcast(&drained);
+            g_mutex_unlock(&lock);
+        }
     }
     gst_buffer_unmap(buf, &m);
     return full ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
@@ -143,6 +165,7 @@ done:
     if (bus) gst_object_unref(bus);
     g_mutex_lock(&lock);
     note_busy = FALSE;
+    g_cond_broadcast(&drained);
     n->status = success && !g_atomic_int_get(&n->failed) && n->data->len &&
         g_atomic_int_get(&n->samples) >= (n->playing ? 1 : NOTE_RATE / 2) ? 1 : -1;
     g_mutex_unlock(&lock);
