@@ -406,16 +406,31 @@ def reopen_saved_profile(binary, env, state, marker):
     with daemon(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as owner:
         launcher = Desktop(owner, env)
         launcher.wait(launcher.login_fields, "Other profile did not start signed out")
-        before = launcher.region("320x120+320+275")
-        launcher.x("key", "ctrl+shift+n")
-        launcher.wait(lambda: launcher.region("320x120+320+275") != before, "Profiles did not open")
-        launcher.type("default")
-        launcher.x("key", "Return")
+
+        def select_default():
+            before = launcher.region("320x120+320+275")
+            launcher.x("key", "ctrl+shift+n")
+            launcher.wait(lambda: launcher.region("320x120+320+275") != before, "Profiles did not open")
+            launcher.type("default")
+            launcher.x("key", "Return")
+
+        select_default()
         # The launcher owns and reaps this child. Observe its window and socket.
         saved = Desktop(owner, env, exclude=launcher.window)
         try:
             saved.x("windowsize", "--sync", saved.window, "960", "720")
             saved.wait(lambda: saved.shows(marker), "Profile switch did not restore the offline timeline")
+
+            # Desktop.__init__ focuses a newly discovered window. Reuse the
+            # original XIDs here so only Atrium can activate the saved one.
+            launcher.x("windowraise", launcher.window, "windowfocus", "--sync", launcher.window)
+            launcher.wait(launcher.login_fields, "Profile launcher did not return to sign-in")
+            select_default()
+            saved.wait(lambda: run("xdotool", "getwindowfocus", "-f", env=env).strip() == saved.window,
+                       "Selecting the running default profile did not focus its window")
+            windows = run("xdotool", "search", "--onlyvisible", "--name", "^Atrium", env=env).splitlines()
+            if set(windows) != {launcher.window, saved.window}:
+                raise RuntimeError("Selecting a running profile changed the open Atrium windows")
         finally:
             saved.x("windowfocus", "--sync", saved.window, "key", "ctrl+q")
         launcher.wait(lambda: not (state / ".matrix.sock").exists(), "Saved profile did not close")
