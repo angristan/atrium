@@ -1,0 +1,240 @@
+namespace atrium
+
+pub fn run_interop() -> u8 needs {
+    ui.desktop.CredentialHost, ui.desktop.MemoryCredentialCtrl, std.sys.Stdio, std.sys.Env, std.sys.Process,
+    std.tasks.Tasks, std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+} {
+    let .Ok(input) = try std.sys.Stdio.read_all_bytes(512u64) else { return 1 }
+    let .Ok(text) = try input.to_str() else { return 1 }
+    let fields = text.split("\n")
+    if fields.len() != 3u64 { return 1 }
+    let parsed: Option<u64> = try std.num.parse_u64(fields[0])
+    let .Some(port) = parsed else { return 1 }
+    if port < 1024u64 || port > 65535u64 { return 1 }
+    let .Ok(first) = try atrium.worker.MatrixWorker.start() else { return 1 }
+    let result: Option<ExchangeHistory> = try exchange_live(first, "http://127.0.0.1:${port}", fields[1], fields[2])
+    if first.shutdown() != 0u8 { return 1 }
+    let .Some(history) = result else { return 1 }
+    if (try std.sys.write_text("closed", "")).is_err() || !peer_signal("offline") { return 1 }
+    let .Ok(second) = try atrium.worker.MatrixWorker.start() else { return 1 }
+    let resumed: Option<()> = try exchange_resume(second, history)
+    if second.shutdown() != 0u8 || resumed.is_none() { return 1 }
+    if ui.desktop.MemoryCredentialCtrl.count() != 0u64 { return 1 }
+    if std.sys.Fs.exists(history.database) ?? true { return 1 }
+    if (try std.sys.Stdio.write_out("passed\n")).is_err() { return 1 }
+    0
+}
+
+priv fn interop_database() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("PWD") ?? ".", "alias.sqlite")
+}
+
+priv fn peer_signal(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..4000u64 {
+        if std.sys.Fs.exists(path) ?? false { return true }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
+priv struct InteropFailure {}
+
+priv struct ExchangeHistory {
+    room: str
+    database: str
+    root: str
+    reply: str
+    hello: str
+}
+
+priv fn exchange_history(store: matrix.store.MatrixStore, h: ExchangeHistory) -> bool {
+    if store.next_batch.is_empty() { return false }
+    let previous = 0u64
+    let .Some(events) = store.timelines.get_view_str(h.room) else { return false }
+    for ev in events {
+        if ev.sender == "@bob:atrium.test" && ev.body.starts_with("history ") {
+            if ev.body != "history ${previous}" { return false }
+            previous += 1u64
+        }
+    }
+    if previous != 26u64 { return false }
+    let thread = store.thread_timeline(h.room, h.root)
+    if thread.len() != 3u64 { return false }
+    let root = thread[0]
+    if root.event.sender != "@bob:atrium.test" || !root.edited || root.event.body != "peer revised" { return false }
+    if root.reactions.len() != 1u64 || !root.reactions[0].me_reacted || root.reactions[0].key != "👍" { return false }
+    if thread[1].event.event_id != h.reply || thread[1].event.sender != "@bob:atrium.test"
+        || thread[1].event.body != "peer reply" { return false }
+    if thread[2].event.sender != "@alice:atrium.test" || thread[2].event.body != "worker reply" { return false }
+    for msg in store.aggregated_timeline(h.room) {
+        if msg.event.event_id == h.hello {
+            return msg.event.sender == "@alice:atrium.test" && msg.edited && msg.event.body == "worker revised"
+                && msg.reactions.len() == 1u64 && msg.reactions[0].key == "🌱"
+                && msg.reactions[0].senders == ["@bob:atrium.test"]
+        }
+    }
+    false
+}
+
+priv fn exchange_live(worker: atrium.worker.MatrixWorker, base: str, password: str, room: str) -> ExchangeHistory
+    needs { ui.desktop.CredentialHost, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, InteropFailure } {
+    let app = AppState { demo_mode: false, session_gen: 1u64 }
+    let retries: Map<str, u8> = Map.new()
+    std.sys.Stdio.write_out("login\n")?
+    if !worker.send(.Login {
+        homeserver: base.clone(), tab: .Password, user: "alice", password: password.clone(), token: ""
+        db_path: interop_database(), allow_local_http: true, session_gen: 1u64
+    }) { fail InteropFailure {} }
+    let joined = false
+    let synced = false
+    let paged = false
+    let sent = false
+    let root = ""
+    let reply = ""
+    let hello = ""
+    let requested = false
+    let loaded = false
+    let confirmed: Set<str> = Set.new()
+    for _ in 0u64..3000u64 {
+        worker.drain_wake()
+        for event in move worker.drain_events() {
+            if event is .UnlockAccount { .. } { std.sys.Stdio.write_out("unlock\n")? }
+            if event is .LoginOk { .. } { std.sys.Stdio.write_out("commit\n")? }
+            if event is .SyncOk { .. } && !joined { std.sys.Stdio.write_out("invite\n")? }
+            if !commit_login(mut app, event, worker) { fail InteropFailure {} }
+            match event {
+                .LoginOk { session, local_state, .. } => {
+                    if session.user_id != "@alice:atrium.test" || local_state.is_none() { fail InteropFailure {} }
+                }
+                .SyncOk { sync, is_initial, .. } => {
+                    if is_initial {
+                        if sync.invited_rooms.len() != 1u64 || sync.invited_rooms[0].room_id != room { fail InteropFailure {} }
+                        std.sys.Stdio.write_out("join\n")?
+                        let _ = handle_msg(mut app, .AcceptInvite(room.clone()), ui.Cmds.new<Msg>())
+                    }
+                    for jr in sync.joined_rooms {
+                        if jr.room_id != room { continue }
+                        synced = true
+                        for ev in jr.timeline_events {
+                            if ev.sender != "@bob:atrium.test" { continue }
+                            if ev.body == "peer original" { root = ev.event_id.clone() }
+                            if ev.body == "peer reply" && ev.relation.kind == .Thread && ev.relation.event_id == root {
+                                reply = ev.event_id.clone()
+                            }
+                        }
+                    }
+                }
+                .HistoryPage { room_id, page, .. } => {
+                    if room_id != room || page.start.is_empty() { fail InteropFailure {} }
+                    for ev in page.chunk {
+                        if ev.sender == "@bob:atrium.test" && ev.body == "history 0" { paged = true }
+                    }
+                    if !paged { fail InteropFailure {} }
+                }
+                .HistoryErr { .. } => fail InteropFailure {}
+                .RoomJoined { room_id, .. } => { joined = room_id == room }
+                .SendConfirmed { room_id, txn_id, event_id, .. } => {
+                    if room_id != room || event_id.is_empty() || !confirmed.insert(txn_id.clone()) { fail InteropFailure {} }
+                    if confirmed.len() == 1u64 { hello = event_id.clone() }
+                }
+                .ThreadRepliesLoaded { request_id, events, error, .. } => {
+                    if request_id == 42u64 && error.is_empty() {
+                        for ev in events {
+                            if ev.event_id == reply && ev.relation.event_id == root { loaded = true }
+                        }
+                    }
+                }
+                .LoginErr { .. } | .SyncErr { .. } | .SendFailed { .. } | .StorageStatus { blocked: true, .. } => fail InteropFailure {}
+                _ => {}
+            }
+            let _ = apply_worker_event(mut app, move event, 1u64, mut retries)
+        }
+        if joined && synced && !sent {
+            if app.active_room_id != room { fail InteropFailure {} }
+            std.sys.Stdio.write_out("exchange\n")?
+            if !request_history(mut app) { fail InteropFailure {} }
+            app.draft = "worker original"
+            let _ = handle_msg(mut app, .SendDraft, ui.Cmds.new<Msg>())
+            sent = true
+        }
+        flush_worker_cmds(mut app, worker)
+        if !requested && !reply.is_empty() && !hello.is_empty() {
+            requested = true
+            std.sys.Stdio.write_out("relations\n")?
+            if !worker.send(.LoadThreadReplies {
+                room_id: room.clone(), root_event_id: root.clone(), need_root: false, session_gen: 1u64, request_id: 42u64
+            }) || !worker.send(.SendComposed {
+                room_id: room.clone(), txn_id: "edit", encrypted: false
+                composed: matrix.format.ComposedMessage { body: "worker revised", formatted_body: "" }
+                mode: .Edit { event_id: hello.clone(), original_body: "worker original" }
+            }) || !worker.send(.ToggleReaction {
+                room_id: room.clone(), txn_id: "react", event_id: root.clone(), key: "👍", remove_event_id: ""
+            }) || !worker.send(.SendThreadReply {
+                room_id: room.clone(), txn_id: "thread", root_event_id: root.clone()
+                body: "worker reply", formatted_body: "", encrypted: false
+            }) { fail InteropFailure {} }
+        }
+        if paged && loaded && confirmed.len() == 4u64 && app.outgoing.is_empty() {
+            let history = ExchangeHistory {
+                room: room.clone(), database: app.db_path.clone()
+                root: root.clone(), reply: reply.clone(), hello: hello.clone()
+            }
+            if exchange_history(app.store, history) && worker.flush_storage() { return move history }
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    fail InteropFailure {}
+}
+
+priv fn exchange_resume(worker: atrium.worker.MatrixWorker, h: ExchangeHistory)
+    needs { ui.desktop.CredentialHost, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, InteropFailure, ui.desktop.CredentialError } {
+    std.sys.Stdio.write_out("restore\n")?
+    let .Some(session) = atrium.overlays.load_session_keychain()? else { fail InteropFailure {} }
+    let app = AppState { demo_mode: false, session_gen: 2u64 }
+    let retries: Map<str, u8> = Map.new()
+    if !worker.send(.StartSession {
+        session: move session, db_path: interop_database(), allow_local_http: true, session_gen: 2u64
+    }) { fail InteropFailure {} }
+    let resumed = false
+    for _ in 0u64..3000u64 {
+        worker.drain_wake()
+        for event in move worker.drain_events() {
+            match event {
+                .LoginOk { cached_store, db_path, .. } => {
+                    let .Some(store) = cached_store else { fail InteropFailure {} }
+                    if db_path != h.database || !exchange_history(store, h) { fail InteropFailure {} }
+                    std.sys.write_text("restored", "")?
+                    if !peer_signal("online") || !commit_login(mut app, event, worker) { fail InteropFailure {} }
+                }
+                .SyncOk { sync, .. } => {
+                    for jr in sync.joined_rooms {
+                        if jr.room_id != h.room { continue }
+                        for ev in jr.timeline_events {
+                            // A resumed incremental sync must not replay the old timeline.
+                            if ev.event_id == h.hello || ev.event_id == h.root { fail InteropFailure {} }
+                            if ev.sender == "@bob:atrium.test" && ev.body == "after restart" { resumed = true }
+                        }
+                    }
+                }
+                .SignedOut { confirmed, session_gen } => {
+                    if !confirmed || session_gen != app.session_gen || !worker.flush_storage() { fail InteropFailure {} }
+                    return
+                }
+                .LoginErr { .. } | .SyncErr { .. } => fail InteropFailure {}
+                _ => {}
+            }
+            let _ = apply_worker_event(mut app, move event, 1u64, mut retries)
+        }
+        flush_worker_cmds(mut app, worker)
+        if resumed && app.session.is_some() {
+            std.sys.Stdio.write_out("logout\n")?
+            let _ = handle_msg(mut app, .SignOut, ui.Cmds.new<Msg>())
+            if !dispatch_sign_out(mut app, worker) { fail InteropFailure {} }
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    fail InteropFailure {}
+}

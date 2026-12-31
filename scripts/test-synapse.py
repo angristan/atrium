@@ -2,9 +2,11 @@
 """Run in a fresh offline Linux network namespace with only loopback up.
 
 Requires Blood with frozen dependencies, Python 3 and matrix-synapse.
+No arguments: encrypted Atrium devices. --interop: threaded Atrium and a
+standalone Python Matrix client, including offline restore and sign-out.
 """
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import http.client
 import json
 import os
@@ -58,9 +60,10 @@ def register(port, name, password):
             sys.exit("Unexpected local account.")
 
 
-def run(directory):
+def run(directory, interop):
+    entry = "atrium.interop.main" if interop else "atrium.worker.main"
     client = directory / "scenario"
-    subprocess.run(["blood", "--frozen", "build", "atrium.worker.main",
+    subprocess.run(["blood", "--frozen", "build", entry,
                     "--dev", "-o", client], cwd=ROOT, check=True,
                    env={**os.environ, "BLOOD_OFFLINE": "1"})
     with socket.socket() as probe:
@@ -80,19 +83,21 @@ def run(directory):
             "listeners": [{"port": port, "bind_addresses": [HOST], "tls": False,
                            "type": "http", "resources": [{"names": ["client"]}]}],
         }
+        if interop:
+            # Seed a full page of history without waiting on the default send limit.
+            config["rc_message"] = {"per_second": 10, "burst_count": 50}
         (directory / "homeserver.yaml").write_text(json.dumps(config))
         command = ["synapse_homeserver", "-c", "homeserver.yaml"]
         subprocess.run([*command, "--generate-keys"], cwd=directory, check=True,
                        timeout=60, **QUIET)
 
-    server = subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL, **QUIET)
-    try:
-        deadline = time.monotonic() + 60
-        while not listening(server, port):
-            if server.poll() is not None or time.monotonic() >= deadline:
-                sys.exit("Local Synapse failed to start.")
-            time.sleep(0.1)
+    if interop:
+        sys.dont_write_bytecode = True
+        from synapse_peer import exchange
+        exchange(directory, client, port, lambda: homeserver(command, directory, port), register)
+        return
 
+    with homeserver(command, directory, port):
         alice, bob = secrets.token_hex(24), secrets.token_hex(24)
         register(port, "alice", alice)
         register(port, "bob", bob)
@@ -107,6 +112,19 @@ def run(directory):
                               b"upload", b"put", b"reconcile", b"leave", b"logout"):
                     stage = marker.decode()
             sys.exit(f"Synapse scenario failed during {stage}.")
+
+
+@contextmanager
+def homeserver(command, directory, port):
+    server = subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL, **QUIET)
+    try:
+        deadline = time.monotonic() + 60
+        while not listening(server, port):
+            if server.poll() is not None or time.monotonic() >= deadline:
+                sys.exit("Local Synapse failed to start.")
+            time.sleep(0.1)
+
+        yield
     finally:
         server.terminate()
         try:
@@ -121,15 +139,15 @@ def interrupted(signum, frame):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 1 or [name for _, name in socket.if_nameindex()] != ["lo"]:
-        sys.exit("Requires an isolated loopback-only network and no arguments.")
+    if sys.argv[1:] not in ([], ["--interop"]) or [name for _, name in socket.if_nameindex()] != ["lo"]:
+        sys.exit("Requires an isolated loopback-only network and optionally --interop.")
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGHUP, interrupted)
     try:
         with tempfile.TemporaryDirectory(prefix="atrium-synapse-") as scratch:
-            run(Path(scratch))
+            run(Path(scratch), "--interop" in sys.argv)
     except subprocess.TimeoutExpired:
         sys.exit("Synapse scenario timed out.")
     except (OSError, subprocess.CalledProcessError, http.client.HTTPException,

@@ -1,0 +1,177 @@
+"""Independent Matrix client for test-synapse.py --interop (stdlib only)."""
+
+from contextlib import closing
+import http.client
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+from urllib.parse import quote, urlencode
+
+ALICE = "@alice:atrium.test"
+BOB = "@bob:atrium.test"
+MESSAGE = "m.room.message"
+
+
+def require(condition, stage):
+    if not condition:
+        sys.exit(f"Interop failed: {stage}.")
+
+
+class Peer:
+    def __init__(self, port, password):
+        self.port = port
+        self.token = None
+        self.since = None
+        self.events = []
+        login = self.request("POST", "/login", {
+            "type": "m.login.password",
+            "identifier": {"type": "m.id.user", "user": "bob"},
+            "password": password,
+        })
+        require(login["user_id"] == BOB, "peer identity")
+        self.token = login["access_token"]
+        self.room = self.request("POST", "/createRoom", {
+            "preset": "private_chat", "name": "Interop", "invite": [ALICE],
+        })["room_id"]
+
+    def request(self, method, path, body=None):
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)) as conn:
+            conn.request(method, "/_matrix/client/v3" + path,
+                         json.dumps(body) if body is not None else None, headers)
+            response = conn.getresponse()
+            require(response.status == 200, f"peer HTTP {response.status}")
+            return json.load(response)
+
+    def sync(self):
+        params = {"timeout": 500}
+        if self.since:
+            params["since"] = self.since
+        data = self.request("GET", "/sync?" + urlencode(params))
+        initial = self.since is None
+        self.since = data["next_batch"]
+        if initial:
+            return  # The seeded history precedes the worker login.
+        timeline = data.get("rooms", {}).get("join", {}).get(self.room, {}).get("timeline", {})
+        require(not timeline.get("limited"), "peer timeline gap")
+        self.events.extend(e for e in timeline.get("events", []) if e["sender"] == ALICE)
+
+    def send(self, txn, content, kind=MESSAGE):
+        path = f"/rooms/{quote(self.room, safe='')}/send/{kind}/{txn}"
+        return self.request("PUT", path, content)["event_id"]
+
+    def respond(self, hello):
+        self.root = self.send("root", text("peer original"))
+        self.send("edit", {
+            **text("* peer revised"), "m.new_content": text("peer revised"),
+            "m.relates_to": {"rel_type": "m.replace", "event_id": self.root},
+        })
+        self.send("react", {"m.relates_to": {
+            "rel_type": "m.annotation", "event_id": hello, "key": "🌱",
+        }}, "m.reaction")
+        self.send("thread", {**text("peer reply"), "m.relates_to": {
+            "rel_type": "m.thread", "event_id": self.root, "is_falling_back": True,
+            "m.in_reply_to": {"event_id": self.root},
+        }})
+
+    def verify(self, hello):
+        require(any(e["type"] == "m.room.member" and e["state_key"] == ALICE
+                    and e["content"]["membership"] == "join" for e in self.events), "join")
+        events = [e for e in self.events if e["type"] in (MESSAGE, "m.reaction")]
+        require(len(events) == 4 and len({e["event_id"] for e in events}) == 4,
+                "worker event count")
+        original, edit, reaction, reply = events
+        require(original["event_id"] == hello and original["content"]["msgtype"] == "m.text",
+                "original message")
+        content = edit["content"]
+        require(edit["type"] == MESSAGE and content["body"] == "* worker revised"
+                and content["m.new_content"]["body"] == "worker revised"
+                and content["m.new_content"]["msgtype"] == "m.text"
+                and content["m.relates_to"] == {"rel_type": "m.replace", "event_id": hello},
+                "edit")
+        require(reaction["type"] == "m.reaction" and reaction["content"]["m.relates_to"] == {
+            "rel_type": "m.annotation", "event_id": self.root, "key": "👍",
+        }, "reaction")
+        require(reply["type"] == MESSAGE and reply["content"]["body"] == "worker reply"
+                and reply["content"]["m.relates_to"] == {
+                    "rel_type": "m.thread", "event_id": self.root, "is_falling_back": True,
+                    "m.in_reply_to": {"event_id": self.root},
+                }, "thread reply")
+
+
+def text(body):
+    return {"msgtype": "m.text", "body": body}
+
+
+def running(client, deadline):
+    if client.poll() is not None:
+        fail_client(client.stdout.read())
+    require(time.monotonic() < deadline, "worker timeout")
+
+
+def fail_client(output):
+    stage = "startup"
+    for marker in output.splitlines():
+        if marker in (b"login", b"unlock", b"commit", b"invite", b"join",
+                      b"exchange", b"relations", b"restore", b"logout"):
+            stage = marker.decode()
+    sys.exit(f"Interop worker failed during {stage}.")
+
+
+def exchange(directory, binary, port, homeserver, register):
+    client = None
+    try:
+        with homeserver():
+            alice, bob = secrets.token_hex(24), secrets.token_hex(24)
+            register(port, "alice", alice)
+            register(port, "bob", bob)
+            peer = Peer(port, bob)
+            # Exceed the worker filter (25) before Alice joins.
+            for i in range(26):
+                peer.send(f"history{i}", text(f"history {i}"))
+            peer.sync()
+            client = subprocess.Popen(
+                [binary], cwd=directory, env={**os.environ, "PWD": str(directory)},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            with client.stdin:
+                client.stdin.write(f"{port}\n{alice}\n{peer.room}".encode())
+            deadline = time.monotonic() + 100
+            hello = None
+            while not (directory / "closed").exists():
+                running(client, deadline)
+                peer.sync()
+                if not hello:
+                    for event in peer.events:
+                        if event["type"] == MESSAGE and event["content"]["body"] == "worker original":
+                            hello = event["event_id"]
+                            peer.respond(hello)
+                            break
+            peer.sync()
+            peer.verify(hello)
+
+        # The server process has exited. Do not start another until a new
+        # MatrixWorker has returned the cached timeline and sync position.
+        (directory / "offline").touch()
+        while not (directory / "restored").exists():
+            running(client, deadline)
+            time.sleep(0.05)
+        with homeserver():
+            peer.send("resume", text("after restart"))
+            (directory / "online").touch()
+            client.wait(timeout=90)
+            output = client.stdout.read()
+            if client.returncode or not output.endswith(b"passed\n"):
+                fail_client(output)
+            peer.request("POST", "/logout", {})
+    finally:
+        if client is not None:
+            if client.poll() is None:
+                client.kill()
+            client.wait()
+            client.stdout.close()
