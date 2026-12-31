@@ -85,3 +85,98 @@ test "thread discovery hides a retracted bundled edit in summaries and drawer pr
     assert store.thread_timeline("room", "root")[0].event.body == "original"
     assert store.search_local_events("changed", .None, 10u64).is_empty()
 }
+
+test "thread review: ignored root stays hidden while replies remain accessible" {
+    let store = MatrixStore.new("@me:s")
+    let ignored: Set<str> = Set.new()
+    let _ = ignored.insert("@ignored:s")
+    store.set_ignored_users(move ignored)
+    let root = make_msg_ev("root", "room", "@ignored:s", 1i64, "hidden body")
+    root.bundled_participated = true
+    root.bundled_thread_count = 3u64
+    let reply = make_msg_ev("reply", "room", "@other:s", 2i64, "visible")
+    reply.relation = matrix.types.EventRelation { kind: .Thread, event_id: "root", reply_to_event_id: "root" }
+    store.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "room", timeline_events: [root, reply],
+    }] })
+    let threads = store.all_active_threads(0u64)
+    assert threads.len() == 1u64 && threads[0].participated && threads[0].unread
+    assert threads[0].root_sender.is_empty() && threads[0].root_body == "[Redacted]"
+    assert threads[0].reply_count == 3u64 && threads[0].latest_body == "visible"
+    let items = store.thread_timeline("room", "root")
+    assert store.aggregated_timeline("room")[0] == items[0]
+    assert items.len() == 2u64 && items[0].redacted && items[0].event.body.is_empty()
+    assert items[0].event.sender.is_empty() && items[1].reply_preview_body.is_empty()
+    let roots: Set<str> = Set.new()
+    let _ = roots.insert("root")
+    assert store.thread_previews("room", roots).get("root")? == items
+}
+
+test "thread review: unthreaded receipts cover replies in server order despite clock skew" {
+    let s = MatrixStore.new("@me:s")
+    let first = make_msg_ev("first", "room", "@other:s", 9000i64, "first")
+    let last = make_msg_ev("last", "room", "@other:s", 1000i64, "last")
+    first.relation = matrix.types.EventRelation { kind: .Thread, event_id: "root" }
+    last.relation = first.relation.clone()
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "room", timeline_events: [
+            make_msg_ev("root", "room", "@me:s", 500i64, "root"), first, last,
+            make_msg_ev("tail", "room", "@other:s", 800i64, "later"),
+        ],
+    }] })
+    s.record_receipt("room", "first", "@me:s", "m.read", "root", 90000i64)
+    s.record_receipt("room", "tail", "@me:s", "m.read", "main", 100000i64)
+    let th = s.all_active_threads(0u64)[0]
+    assert th.latest_other_event_id == "last" && th.unread
+    assert s.receipt_for("room", "@me:s", "").is_none()
+    s.record_receipt("room", "unknown", "@me:s", "m.read.private", "root", 110000i64)
+    assert s.all_active_threads(0u64)[0].unread
+    let cross = s.clone()
+    cross.apply_sync(matrix.types.SyncResponse { next_batch: "c", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "room", receipts: [matrix.types.ReceiptUpdate {
+            user_id: "@me:s", event_id: "tail", receipt_type: "m.read.private", thread_id: "", ts: 1i64,
+        }],
+    }] })
+    assert !cross.all_active_threads(0u64)[0].unread
+    s.record_receipt("room", "last", "@me:s", "m.read", "root", 2i64)
+    s.record_receipt("room", "first", "@me:s", "m.read", "root", 120000i64)
+    assert !s.all_active_threads(0u64)[0].unread
+    assert s.receipt_for_type("room", "@me:s", "root", "m.read") is .Some(rc) && rc.event_id == "last"
+}
+
+test "thread review: normalized SQLite reads older caches and migrates all thread columns on incremental write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("thread-columns-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "cache.sqlite")
+        let s = MatrixStore.new("@me:s")
+        let root = make_msg_ev("root", "room", "@other:s", 123i64, "root")
+        s.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "room", timeline_events: [root.clone()],
+        }] })
+        for scope in ["", "main", "root"] {
+            s.record_receipt("room", "read-${scope}", "@me:s", "m.read", scope, 1i64)
+        }
+        save_to_sqlite(s, path)?
+        for name in ["bundled_edit_id", "thread_listed", "bundled_participated", "bundled_latest_id"] {
+            let _ = cache_probe(path, "ALTER TABLE timeline_events DROP COLUMN ${name}")?
+        }
+        let old = load_from_sqlite(path, "@me:s")?
+        assert old.timelines.get("room")?[0] == root
+        root.bundled_edit_id = "edit"
+        root.bundled_edit_body = "edited"
+        root.bundled_participated = true
+        root.bundled_latest_id = "reply"
+        root.bundled_thread_count = 42u64
+        let bare = make_msg_ev("bare", "room", "@other:s", 456i64, "bare")
+        bare.thread_listed = true
+        assert old.merge_thread_page("room", [root.clone(), bare.clone()])
+        save_incremental_to_sqlite(mut old, path)?
+        let reloaded = load_from_sqlite(path, "@me:s")?
+        let rows = reloaded.timelines.get("room")?
+        assert rows[0] == root && rows[1].thread_listed && rows[1].position == .Detached
+        for scope in ["", "main", "root"] {
+            assert reloaded.receipt_for("room", "@me:s", scope) is .Some(rc) && rc.event_id == "read-${scope}"
+        }
+    }
+}

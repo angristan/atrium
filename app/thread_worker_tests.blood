@@ -56,3 +56,87 @@ test "thread discovery restricts paginated relations to the requested root and r
         assert !malformed.error.is_empty() && malformed.next == "cursor"
     }
 }
+
+test "thread review: cancelled filter pages never survive a protected cache reload" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-thread-review-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = std.path.join(tmp.path(), "_alice_srv.sqlite")
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(sess)))?
+        let a = atrium.local.unlock(sess, path)?
+        let st = signed_in_worker()
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        a.commit()?
+        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "room",
+        }] })
+        let cache = matrix.store.ProtectedWriter.new()
+        defer cache.close()
+        persist_cache(mut st, mut cache)?
+        let app = atrium.AppState {
+            active_room_id: "room", demo_mode: false, session_gen: 7u64, store: st.store.clone(),
+        }
+        let _ = atrium.handle_msg(mut app, .OpenAllThreads, ui.Cmds.new<atrium.Msg>())
+        http.ClientStubCtrl.on(.Get, .Any, 200u16, r#"{"chunk":[{"type":"m.room.message","sender":"@other:s",
+            "event_id":"cancelled","content":{"body":"old page"}}]}"#)
+        let first = dispatch_with_writer(mut st, mut cache, app.pending_worker_cmds.pop()?)
+        let _ = atrium.handle_msg(mut app, .SetAllThreadsFilter(.All), ui.Cmds.new<atrium.Msg>())
+        synapse_apply(mut app, first.pop()?)
+        assert app.pending_worker_cmds.len() == 1u64 && app.pending_worker_cmds[0] is .LoadThreadRoots { participated: false, .. }
+        assert st.store.find_event_index("room", "cancelled").is_none()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Any, 200u16, r#"{"chunk":[{"type":"m.room.message","sender":"@other:s",
+            "event_id":"accepted","content":{"body":"current page"}}]}"#)
+        let next = dispatch_with_writer(mut st, mut cache, app.pending_worker_cmds.pop()?)
+        synapse_apply(mut app, next.pop()?)
+        assert app.pending_worker_cmds.len() == 1u64 && app.pending_worker_cmds[0] is .CacheThreadPage { .. }
+        assert dispatch_with_writer(mut st, mut cache, app.pending_worker_cmds.pop()?).is_empty()
+        cache.reset()
+        let reloaded = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+        assert reloaded.find_event_index("room", "cancelled").is_none()
+        assert reloaded.find_event_index("room", "accepted").is_some()
+        assert reloaded.all_active_threads(0u64) == app.cached_all_threads()
+    }
+}
+
+test "thread review: worker rejects departed rooms and late cache commands after a window reset" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        invalidate_thread_window(mut st, "room")
+        let _ = dispatch_stubbed(mut st, .CacheThreadPage {
+            room_id: "room", session_gen: 7u64, window: 0u64, events: [matrix.types.TimelineEvent {
+                event_id: "stale", room_id: "room", sender: "@b:s", event_type: "m.room.message",
+            }],
+        })
+        assert st.store.find_event_index("room", "stale").is_none()
+        st.store.rooms.insert("room", matrix.types.RoomSummary { room_id: "room", membership: "leave" })
+        let roots = dispatch_stubbed(mut st, .LoadThreadRoots {
+            room_id: "room", participated: false, from_token: "", request_id: 1u64, session_gen: 7u64,
+        })
+        let replies = dispatch_stubbed(mut st, .LoadThreadReplies {
+            room_id: "room", root_event_id: "root", request_id: 2u64, session_gen: 7u64, need_root: true,
+        })
+        assert http.ClientStubCtrl.request_count() == 0u64
+        assert roots[0] is .ThreadRootsLoaded { batch, .. } && batch.failed
+        assert replies[0] is .ThreadRepliesLoaded { error, .. } && !error.is_empty()
+    }
+}
+
+test "thread review: explicit room IDs must match for roots, bundled latest events and replies" {
+    provide { http.Client.Stub(.empty()) } {
+        let stat = WorkerState {}
+        http.ClientStubCtrl.on(.Get, .Any, 200u16, r#"{"chunk":[{"room_id":"other","type":"m.room.message",
+            "event_id":"bad","sender":"@a:s","content":{"m.relates_to":{"rel_type":"m.thread","event_id":"root"}}}]}"#)
+        assert fetch_thread_roots(mut stat, history_config(), "room", false, "").failed
+        assert !fetch_replies(mut stat, history_config(), "room", "root", "", false).error.is_empty()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Any, 200u16, r#"{"chunk":[{"type":"m.room.message","event_id":"root","sender":"@a:s",
+            "content":{"body":"accepted"},"unsigned":{"m.relations":{"m.thread":{"count":1,"latest_event":{
+            "room_id":"other","type":"m.room.message","event_id":"wrong","sender":"@b:s",
+            "content":{"m.relates_to":{"rel_type":"m.thread","event_id":"root"}}}}}}}]}"#)
+        let page = fetch_thread_roots(mut stat, history_config(), "room", false, "")
+        assert !page.failed && page.events.len() == 1u64 && page.events[0].room_id == "room"
+        assert page.events[0].bundled_latest_id.is_empty()
+    }
+}

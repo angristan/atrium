@@ -167,6 +167,7 @@ priv struct WorkerState {
     /// Maps `"${room_id}|${target_event_id}|${norm_key}"` -> confirmed server reaction event ID
     /// so rapid add-then-remove toggles always redact the canonical server event ID.
     pub sent_reaction_ids: Map<str, str> = Map.new()
+    priv thread_windows: Map<str, u64> = Map.new()
     pub loaded_member_rooms: Set<str> = Set.new()
     pub txn_nonce: str = ""
     pub txn_seq: u64 = 1u64
@@ -2643,6 +2644,7 @@ priv fn handle_cmd_http(
             let cfg = make_client_cfg(sess, 15_000u64)
             match try matrix.api.leave_room(cfg, room_id) {
                 .Ok(_) => {
+                    invalidate_thread_window(mut st, room_id)
                     st.store.remove_room(room_id)
                     let _ = st.loaded_member_rooms.remove(room_id)
                     save_store_wal(mut st, mut cache, ev_sink, wake_tx)
@@ -2758,6 +2760,17 @@ priv fn handle_cmd_http(
         }
 
         .SendReadReceipt { room_id, event_id, receipt_type, thread_id } => {
+            if !thread_id.is_empty() && thread_id != "main" {
+                if !joined_thread_room(st, room_id)
+                    || !(st.store.find_event_index(room_id, event_id) is .Some(i)
+                        && st.store.timelines.get_view_str(room_id) is .Some(rows)
+                        && matrix.store.confirmed_thread_reply(rows[i], thread_id)) {
+                    emit_event(ev_sink, wake_tx, .ReceiptFailed {
+                        room_id, event_id, receipt_type, thread_id, session_gen: st.active_session_gen
+                    })
+                    return
+                }
+            }
             if room_id.is_empty() || event_id.is_empty() { return }
             if st.session is .Some(sess) {
                 let cfg = make_client_cfg(sess, 8_000u64)
@@ -3092,34 +3105,37 @@ priv fn handle_cmd_http(
             }
         }
 
+        .CacheThreadPage { room_id, session_gen, window, events } => {
+            if session_gen != st.active_session_gen || !joined_thread_room(st, room_id)
+                || (st.thread_windows.lookup_str(room_id) ?? 0u64) != window { return }
+            if st.store.merge_thread_page(room_id, events.view_of()) {
+                save_store_wal(mut st, mut cache, ev_sink, wake_tx)
+            }
+        }
+
         .LoadThreadRoots { room_id, participated, from_token, request_id, session_gen } => {
             if session_gen != st.active_session_gen { return }
-            let batch = if st.session is .Some(sess) && st.store.rooms.get_view_str(room_id) is .Some(room)
-                && room.membership == "join" {
+            let batch = if st.session is .Some(sess) && joined_thread_room(st, room_id) {
                 fetch_thread_roots(mut st, make_client_cfg(sess, 8_000u64), room_id, participated, from_token)
             } else {
                 atrium.ThreadRoots { failed: true }
             }
-            if st.store.merge_thread_page(room_id, batch.events.view_of()) {
-                save_store_wal(mut st, mut cache, ev_sink, wake_tx)
-            }
+            batch.window = st.thread_windows.lookup_str(room_id) ?? 0u64
             emit_event(ev_sink, wake_tx, .ThreadRootsLoaded { room_id, request_id, session_gen, batch })
         }
 
         .LoadThreadReplies { room_id, root_event_id, need_root, session_gen, from_token, request_id } => {
             if session_gen != st.active_session_gen || room_id.is_empty() || root_event_id.is_empty() { return }
             let batch = match st.session {
-                .Some(sess) => fetch_replies(
+                .Some(sess) if joined_thread_room(st, room_id) => fetch_replies(
                     mut st, make_client_cfg(sess, 15_000u64), room_id, root_event_id, from_token, need_root,
                 )
-                .None => ThreadBatch { next: from_token.clone(), error: "Not signed in" }
+                _ => ThreadBatch { next: from_token.clone(), error: "Room unavailable" }
             }
-            if st.store.merge_thread_page(room_id, batch.events.view_of()) {
-                save_store_wal(mut st, mut cache, ev_sink, wake_tx)
-            }
+            let window = st.thread_windows.lookup_str(room_id) ?? 0u64
             // Even an empty or fully cached batch must settle the request.
             emit_event(ev_sink, wake_tx, .ThreadRepliesLoaded {
-                room_id, root_event_id, session_gen, request_id,
+                room_id, root_event_id, session_gen, request_id, window,
                 events: move batch.events, next_token: move batch.next, error: move batch.error,
             })
         }
@@ -3573,6 +3589,7 @@ priv fn clear_worker_session_state(mut st: WorkerState) {
     st.shared_sessions = Map.new()
     st.unwedged_olm_peers = Set.new()
     st.requested_room_keys = Set.new()
+    st.thread_windows = Map.new()
     st.loaded_member_rooms = Set.new()
     st.deferred_media.clear()
     st.deferred_media_head = 0u64
@@ -3880,7 +3897,13 @@ priv fn apply_sync_done_http(
             }
 
             let (dec_resp, megolm_in, megolm_out, got_new_keys) = process_sync_e2ee(mut st, sess, move resp, is_initial, ev_sink, wake_tx)
-            for left in dec_resp.left_room_ids { let _ = st.loaded_member_rooms.remove(left) }
+            for left in dec_resp.left_room_ids {
+                invalidate_thread_window(mut st, left)
+                let _ = st.loaded_member_rooms.remove(left)
+            }
+            for jr in dec_resp.joined_rooms {
+                if jr.timeline_limited && !jr.timeline_events.is_empty() { invalidate_thread_window(mut st, jr.room_id) }
+            }
             st.store.apply_sync(dec_resp)
             let redec_count: u64 = 0u64
             let redec_room_evs: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []

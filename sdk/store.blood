@@ -191,7 +191,7 @@ pub fn MatrixStore.receipt_for_type(
 }
 
 /// Look up a user's stored receipt for `(room_id, user_id, thread_id)`.
-/// Pass `thread_id = ""` (or `"main"`) for unthreaded receipts or `"$root_id"` for MSC3771 thread receipts.
+/// Pass "" for unthreaded, "main" for main-only or a root ID for thread receipts.
 /// Returns the newer of `"m.read"` and `"m.read.private"` (preferring `"m.read"` on ties).
 pub fn MatrixStore.receipt_for(
     s: MatrixStore,
@@ -202,7 +202,11 @@ pub fn MatrixStore.receipt_for(
     let pub_rc = s.receipt_for_type(room_id, user_id, thread_id, "m.read")
     let priv_rc = s.receipt_for_type(room_id, user_id, thread_id, "m.read.private")
     match (pub_rc, priv_rc) {
-        (.Some(a), .Some(b)) => if b.ts > a.ts { .Some(move b) } else { .Some(move a) }
+        (.Some(a), .Some(b)) => match compare_receipt_targets(s, room_id, b.event_id, a.event_id) {
+            .Some(.Greater) => .Some(move b)
+            .Some(.Less) => .Some(move a)
+            _ => if b.ts > a.ts { .Some(move b) } else { .Some(move a) }
+        }
         (.Some(a), .None) => .Some(move a)
         (.None, .Some(b)) => .Some(move b)
         (.None, .None) => .None
@@ -950,7 +954,11 @@ pub fn MatrixStore.aggregated_timeline(s: MatrixStore, room_id: str) -> Vec<matr
 
     for i in 0u64..events.len() {
         let ev = events[i]
-        if is_hidden_from_main_timeline(ev) || s.ignored_users.contains(ev.sender) {
+        if is_hidden_from_main_timeline(ev) { continue }
+        if s.ignored_users.contains(ev.sender) {
+            if agg.threads.contains_str(ev.event_id) {
+                out.push(thread_root_message(s, room_id, events.view_of(), agg, ev, mut profile_cache))
+            }
             continue
         }
         out.push(build_aggregated_message(s, room_id, events.view_of(), agg, ev, mut profile_cache))
@@ -976,9 +984,7 @@ pub fn MatrixStore.thread_timeline(
 
     if agg.by_id.lookup_str(root_event_id) is .Some(root_idx) {
         let root_ev = events[root_idx]
-        if !s.ignored_users.contains(root_ev.sender) {
-            out.push(build_aggregated_message(s, room_id, events.view_of(), agg, root_ev, mut profile_cache))
-        }
+        out.push(thread_root_message(s, room_id, events.view_of(), agg, root_ev, mut profile_cache))
     }
 
     for i in 0u64..events.len() {
@@ -1324,43 +1330,30 @@ pub fn MatrixStore.all_active_threads(s: MatrixStore, limit: u64) -> Vec<ActiveT
 
             if agg.by_id.lookup_str(root_id) is .Some(root_idx) {
                 let rev = events[root_idx]
-                if s.ignored_users.contains(rev.sender) { continue }
-                root_sender = rev.sender.clone()
-                root_sender_name = resolve_member_name(s, rid, rev.sender)
-                root_sender_avatar = resolve_member_avatar(s, rid, rev.sender)
-                root_ts = rev.origin_server_ts
-                if rev.sender == s.me_user_id {
-                    participated = true
-                }
-                if agg.redacted_ids.contains(rev.event_id) || rev.msgtype == .Redacted {
+                if s.ignored_users.contains(rev.sender) {
+                    root_sender_name = "Hidden message"
                     root_body = "[Redacted]"
-                } else if agg.edits.get_view_str(rev.event_id) is .Some(ed) {
-                    root_body = ed.body.clone()
-                } else if !rev.bundled_edit_body.is_empty() && !agg.redacted_ids.contains(rev.bundled_edit_id) {
-                    root_body = rev.bundled_edit_body.clone()
                 } else {
-                    root_body = rev.body.clone()
+                    root_sender = rev.sender.clone()
+                    root_sender_name = resolve_member_name(s, rid, rev.sender)
+                    root_sender_avatar = resolve_member_avatar(s, rid, rev.sender)
+                    root_ts = rev.origin_server_ts
+                    if rev.sender == s.me_user_id {
+                        participated = true
+                    }
+                    if agg.redacted_ids.contains(rev.event_id) || rev.msgtype == .Redacted {
+                        root_body = "[Redacted]"
+                    } else if agg.edits.get_view_str(rev.event_id) is .Some(ed) {
+                        root_body = ed.body.clone()
+                    } else if !rev.bundled_edit_body.is_empty() && !agg.redacted_ids.contains(rev.bundled_edit_id) {
+                        root_body = rev.bundled_edit_body.clone()
+                    } else {
+                        root_body = rev.body.clone()
+                    }
                 }
             }
 
-            let is_unread = if tsum.latest_other_ts > 0i64
-                && !tsum.latest_other_event_id.is_empty()
-                && tsum.latest_ts <= tsum.latest_other_ts
-            {
-                let rc = s.receipt_for(rid, s.me_user_id, root_id)
-                match rc {
-                    .Some(r) => if r.event_id == tsum.latest_other_event_id {
-                        false
-                    } else if r.ts > 0i64 {
-                        tsum.latest_other_ts > r.ts
-                    } else {
-                        true
-                    }
-                    .None => true
-                }
-            } else {
-                false
-            }
+            let is_unread = s.thread_unread(rid, tsum)
 
             out.push(ActiveThreadEntry {
                 room_id: rid.clone()
@@ -1536,13 +1529,25 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
         "CREATE TABLE IF NOT EXISTS rooms (room_id TEXT PRIMARY KEY, name TEXT NOT NULL, canonical_alias TEXT NOT NULL, topic TEXT NOT NULL, avatar_url TEXT NOT NULL, kind TEXT NOT NULL, membership TEXT NOT NULL, is_encrypted INTEGER NOT NULL, is_favourite INTEGER NOT NULL, is_low_priority INTEGER NOT NULL, unread_count INTEGER NOT NULL, highlight_count INTEGER NOT NULL, last_message_sender TEXT NOT NULL, last_message_body TEXT NOT NULL, last_message_ts INTEGER NOT NULL, parent_spaces_json TEXT NOT NULL, child_rooms_json TEXT NOT NULL, typing_users_json TEXT NOT NULL, member_count INTEGER NOT NULL, joined_member_count INTEGER NOT NULL, invited_member_count INTEGER NOT NULL, heroes_json TEXT NOT NULL, tombstone_body TEXT NOT NULL, tombstone_replacement TEXT NOT NULL, fully_read_event_id TEXT NOT NULL, marked_unread INTEGER NOT NULL, tag_order REAL NOT NULL, pinned_event_ids_json TEXT NOT NULL, prev_batch TEXT NOT NULL)"
     )?
     let _ = d.exec(
-        "CREATE TABLE IF NOT EXISTS timeline_events (room_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, sender TEXT NOT NULL, event_type TEXT NOT NULL, state_key TEXT, origin_server_ts INTEGER NOT NULL, txn_id TEXT NOT NULL, msgtype TEXT NOT NULL, body TEXT NOT NULL, formatted_body TEXT NOT NULL, media_url TEXT NOT NULL, media_info_json TEXT NOT NULL, encrypted_file_json TEXT NOT NULL, relation_kind TEXT NOT NULL, relation_event_id TEXT NOT NULL, relation_key TEXT NOT NULL, relation_falling_back INTEGER NOT NULL, relation_reply_to TEXT NOT NULL, redacts TEXT NOT NULL, is_encrypted INTEGER NOT NULL, decrypted_ok INTEGER NOT NULL, is_local_echo INTEGER NOT NULL, send_failed INTEGER NOT NULL, bundled_edit_body TEXT NOT NULL, bundled_edit_formatted TEXT NOT NULL, bundled_thread_count INTEGER NOT NULL, raw_content TEXT NOT NULL, provisional_order INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (room_id, event_id))"
+        "CREATE TABLE IF NOT EXISTS timeline_events (room_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, sender TEXT NOT NULL, event_type TEXT NOT NULL, state_key TEXT, origin_server_ts INTEGER NOT NULL, txn_id TEXT NOT NULL, msgtype TEXT NOT NULL, body TEXT NOT NULL, formatted_body TEXT NOT NULL, media_url TEXT NOT NULL, media_info_json TEXT NOT NULL, encrypted_file_json TEXT NOT NULL, relation_kind TEXT NOT NULL, relation_event_id TEXT NOT NULL, relation_key TEXT NOT NULL, relation_falling_back INTEGER NOT NULL, relation_reply_to TEXT NOT NULL, redacts TEXT NOT NULL, is_encrypted INTEGER NOT NULL, decrypted_ok INTEGER NOT NULL, is_local_echo INTEGER NOT NULL, send_failed INTEGER NOT NULL, bundled_edit_body TEXT NOT NULL, bundled_edit_formatted TEXT NOT NULL, bundled_thread_count INTEGER NOT NULL, raw_content TEXT NOT NULL, provisional_order INTEGER NOT NULL DEFAULT 0, bundled_edit_id TEXT NOT NULL DEFAULT '', thread_listed INTEGER NOT NULL DEFAULT 0, bundled_participated INTEGER NOT NULL DEFAULT 0, bundled_latest_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (room_id, event_id))"
     )?
     if !has_cache_column(mut d, "rooms", "policy_json")? {
         let _ = d.exec("ALTER TABLE rooms ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'")?
     }
     if !has_cache_column(mut d, "timeline_events", "provisional_order")? {
         let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN provisional_order INTEGER NOT NULL DEFAULT 0")?
+    }
+    if !has_cache_column(mut d, "timeline_events", "bundled_edit_id")? {
+        let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN bundled_edit_id TEXT NOT NULL DEFAULT ''")?
+    }
+    if !has_cache_column(mut d, "timeline_events", "thread_listed")? {
+        let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN thread_listed INTEGER NOT NULL DEFAULT 0")?
+    }
+    if !has_cache_column(mut d, "timeline_events", "bundled_participated")? {
+        let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN bundled_participated INTEGER NOT NULL DEFAULT 0")?
+    }
+    if !has_cache_column(mut d, "timeline_events", "bundled_latest_id")? {
+        let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN bundled_latest_id TEXT NOT NULL DEFAULT ''")?
     }
     let _ = d.exec(
         "CREATE INDEX IF NOT EXISTS idx_timeline_room_seq ON timeline_events(room_id, seq)"
@@ -1886,9 +1891,13 @@ priv fn upsert_timeline_event_row(
             .Detached => 2i64
         }),
         bsqlite.OwnedVal.text(std.json.encode(ev.bundled_mentions)),
+        bsqlite.OwnedVal.text(ev.bundled_edit_id),
+        bsqlite.OwnedVal.bool(ev.thread_listed),
+        bsqlite.OwnedVal.bool(ev.bundled_participated),
+        bsqlite.OwnedVal.text(ev.bundled_latest_id),
     ]
     let _ = d.exec_params(
-        "INSERT OR REPLACE INTO timeline_events (room_id, event_id, seq, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, provisional_order, bundled_mentions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO timeline_events (room_id, event_id, seq, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, provisional_order, bundled_mentions, bundled_edit_id, thread_listed, bundled_participated, bundled_latest_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
@@ -2182,8 +2191,12 @@ priv fn load_inside_db(
 
     let mention_column = if has_cache_column(mut db, "timeline_events", "bundled_mentions")? { "bundled_mentions" } else { "'{}'" }
     let position_column = if has_cache_column(mut db, "timeline_events", "provisional_order")? { "provisional_order" } else { "0" }
+    let bundled_edit_id = if has_cache_column(mut db, "timeline_events", "bundled_edit_id")? { "bundled_edit_id" } else { "''" }
+    let thread_listed = if has_cache_column(mut db, "timeline_events", "thread_listed")? { "thread_listed" } else { "0" }
+    let bundled_participated = if has_cache_column(mut db, "timeline_events", "bundled_participated")? { "bundled_participated" } else { "0" }
+    let bundled_latest_id = if has_cache_column(mut db, "timeline_events", "bundled_latest_id")? { "bundled_latest_id" } else { "''" }
     let ev_rows = db.query(
-        "SELECT room_id, event_id, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, ${position_column}, ${mention_column} FROM timeline_events ORDER BY room_id, seq ASC"
+        "SELECT room_id, event_id, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, ${position_column}, ${mention_column}, ${bundled_edit_id}, ${thread_listed}, ${bundled_participated}, ${bundled_latest_id} FROM timeline_events ORDER BY room_id, seq ASC"
     )?
     for r in 0u64..ev_rows.len() {
         let rid = col_str(ev_rows, r, 0u64)
@@ -2227,6 +2240,10 @@ priv fn load_inside_db(
             bundled_edit_formatted: col_str(ev_rows, r, 24u64)
             bundled_thread_count: col_u64(ev_rows, r, 25u64)
             raw_content: col_str(ev_rows, r, 26u64)
+            bundled_edit_id: col_str(ev_rows, r, 29u64)
+            thread_listed: col_bool(ev_rows, r, 30u64)
+            bundled_participated: col_bool(ev_rows, r, 31u64)
+            bundled_latest_id: col_str(ev_rows, r, 32u64)
             position: if local || hint == 1i64 { .AwaitingSync } else if hint == 2i64 { .Detached } else { .Ordered }
         }
         s.timelines.push_entry(rid, move ev)
@@ -2279,7 +2296,7 @@ priv fn load_inside_db(
     for r in 0u64..rc_rows.len() {
         let rid = col_str(rc_rows, r, 0u64)
         let uid = col_str(rc_rows, r, 1u64)
-        let tid = normalize_receipt_thread_id(col_str(rc_rows, r, 2u64))
+        let tid = col_str(rc_rows, r, 2u64)
         let eid = col_str(rc_rows, r, 3u64)
         let rtype = col_str(rc_rows, r, 4u64)
         let ts = col_i64(rc_rows, r, 5u64)
@@ -2332,10 +2349,6 @@ priv fn sat_add_u64(a: u64, b: u64) -> u64 {
     if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
 }
 
-priv fn normalize_receipt_thread_id(thread_id: str) -> str {
-    if thread_id == "main" { "" } else { thread_id.clone() }
-}
-
 priv fn normalize_reaction_key(key: str) -> str {
     if key.starts_with("mxc://") || key.is_empty() {
         return key.clone()
@@ -2358,8 +2371,7 @@ priv fn normalize_reaction_key(key: str) -> str {
 
 priv fn receipt_key(user_id: str, thread_id: str, receipt_type: str) -> str {
     let rtype = if receipt_type.is_empty() { "m.read" } else { receipt_type }
-    let norm_tid = normalize_receipt_thread_id(thread_id)
-    "${user_id}|${norm_tid}|${rtype}"
+    "${user_id}|${thread_id}|${rtype}"
 }
 
 priv fn persisted_event_id(ev: matrix.types.TimelineEvent, seq: u64) -> str {
@@ -3260,19 +3272,20 @@ priv fn recompute_last_message(mut s: MatrixStore, room_id: str) {
     }
 }
 
-/// Record a read receipt with MSC3771 thread scope, receipt type separation, and timestamp monotonicity.
-/// Never regresses a user's receipt in a given `(thread_id, receipt_type)` scope to an older timestamp.
+/// Advance each receipt scope independently. Prefer server order to the
+/// issuer's clock, retaining timestamp ordering for unknown targets.
 priv fn record_receipt(mut s: MatrixStore, room_id: str, rc: matrix.types.ReceiptUpdate) {
     if rc.user_id.is_empty() || rc.event_id.is_empty() {
         return
     }
     let rtype = if rc.receipt_type.is_empty() { "m.read" } else { rc.receipt_type.clone() }
-    let norm_tid = normalize_receipt_thread_id(rc.thread_id)
-    let key = receipt_key(rc.user_id, norm_tid, rtype)
+    let key = receipt_key(rc.user_id, rc.thread_id, rtype)
     if s.receipts.get_view_str(room_id) is .Some(rmap) {
         if rmap.get_view_str(key) is .Some(existing) {
-            if rc.ts > 0i64 && existing.ts > 0i64 && rc.ts < existing.ts {
-                return
+            match compare_receipt_targets(s, room_id, rc.event_id, existing.event_id) {
+                .Some(.Less) => return
+                .Some(.Greater) => {}
+                _ => if rc.ts > 0i64 && existing.ts > 0i64 && rc.ts < existing.ts { return }
             }
         }
     }
@@ -3281,7 +3294,7 @@ priv fn record_receipt(mut s: MatrixStore, room_id: str, rc: matrix.types.Receip
         event_id: rc.event_id.clone()
         user_id: rc.user_id.clone()
         receipt_type: rtype
-        thread_id: norm_tid
+        thread_id: rc.thread_id.clone()
         ts: rc.ts
     }
     let _ = s.dirty_receipts.insert(room_id.clone())
@@ -3669,7 +3682,8 @@ priv fn build_aggregation_state(
     let threads: Map<str, matrix.types.ThreadSummary> = Map.new()
     for i in 0u64..events.len() {
         let ev = events[i]
-        if ev.send_failed || ev.relation.kind != .Thread || ev.relation.event_id.is_empty() {
+        if ev.send_failed || ev.relation.kind != .Thread || ev.relation.event_id.is_empty()
+            || ev.relation.event_id == ev.event_id {
             continue
         }
         if !ev.event_id.is_empty() && redacted_ids.contains(ev.event_id) {
@@ -3685,23 +3699,23 @@ priv fn build_aggregation_state(
         if threads.index_of_str_opt(root_id) is .Some(slot) {
             let vals = threads.values_view_mut()
             vals[slot].reply_count += 1u64
-            if ev.origin_server_ts >= vals[slot].latest_ts {
-                let eff_body = match edits.get_view_str(ev.event_id) {
-                    .Some(ed) => ed.body.clone()
-                    .None => if !ev.bundled_edit_body.is_empty() && !redacted_ids.contains(ev.bundled_edit_id) {
-                        ev.bundled_edit_body.clone()
-                    } else {
-                        ev.body.clone()
-                    }
+            // Iteration follows the same order as the drawer, including clock skew.
+            let eff_body = match edits.get_view_str(ev.event_id) {
+                .Some(ed) => ed.body.clone()
+                .None => if !ev.bundled_edit_body.is_empty() && !redacted_ids.contains(ev.bundled_edit_id) {
+                    ev.bundled_edit_body.clone()
+                } else {
+                    ev.body.clone()
                 }
-                vals[slot].latest_ts = ev.origin_server_ts
-                vals[slot].latest_sender = resolve_member_name(s, room_id, ev.sender)
-                vals[slot].latest_body = move eff_body
             }
+            vals[slot].latest_ts = ev.origin_server_ts
+            vals[slot].latest_sender = resolve_member_name(s, room_id, ev.sender)
+            vals[slot].latest_body = move eff_body
             if is_me {
                 vals[slot].participated = true
             }
-            if is_other_confirmed && ev.origin_server_ts >= vals[slot].latest_other_ts {
+            if !ev.is_local_echo && !ev.event_id.is_empty() { vals[slot].last_confirmed_own = is_me }
+            if is_other_confirmed {
                 vals[slot].latest_other_ts = ev.origin_server_ts
                 vals[slot].latest_other_event_id = ev.event_id.clone()
             }
@@ -3725,6 +3739,7 @@ priv fn build_aggregation_state(
                 latest_body: move eff_body
                 latest_ts: ev.origin_server_ts
                 participated: is_me
+                last_confirmed_own: is_me && !ev.is_local_echo && !ev.event_id.is_empty()
                 latest_other_event_id: if is_other_confirmed { ev.event_id.clone() } else { "" }
                 latest_other_ts: if is_other_confirmed { ev.origin_server_ts } else { 0i64 }
                 participant_ids: [ev.sender.clone()]
@@ -3832,7 +3847,7 @@ priv fn build_aggregated_message(
     let reply_sender = ""
     let reply_body = ""
     if !reply_target.is_empty() {
-        if agg.by_id.lookup_str(reply_target) is .Some(tidx) {
+        if agg.by_id.lookup_str(reply_target) is .Some(tidx) && !s.ignored_users.contains(events[tidx].sender) {
             let tev = events[tidx]
             let (rs_name, _) = resolve_member_profile_cached(s, room_id, tev.sender, mut profile_cache)
             reply_sender = move rs_name
