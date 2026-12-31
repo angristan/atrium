@@ -287,9 +287,9 @@ fn focus_target_expected(s: AppState, target: FocusTarget) -> bool {
     match target {
         .None => false
         .LoginInput => s.screen is .Login
-        .Composer => (s.screen is .Workspace) && (s.main_pane is .Room) && (s.modal is .None) && !s.picker_open && !s.active_room_id.is_empty() && !s.room_upgraded()
+        .Composer => (s.screen is .Workspace) && (s.main_pane is .Room) && (s.modal is .None) && !s.picker_open && !s.active_room_id.is_empty() && !s.room_read_only()
         .Switcher => (s.screen is .Workspace) && (s.modal is .QuickSwitcher)
-        .ThreadComposer => (s.screen is .Workspace) && (s.main_pane is .Room) && (s.modal is .None) && !s.picker_open && (s.drawer_tab is .Thread) && !s.active_thread_root_id.is_empty() && !s.room_upgraded()
+        .ThreadComposer => (s.screen is .Workspace) && (s.main_pane is .Room) && (s.modal is .None) && !s.picker_open && (s.drawer_tab is .Thread) && !s.active_thread_root_id.is_empty() && !s.room_read_only()
         .RoomSearch => (s.screen is .Workspace) && (s.modal is .None) && !s.picker_open && (s.drawer_tab is .Search)
         .PickerSearch => (s.screen is .Workspace) && (s.modal is .None) && s.picker_open
         .CreateRoomName => (s.screen is .Workspace) && (s.modal is .CreateJoinRoom) && (s.create_join_tab is .Create)
@@ -691,7 +691,7 @@ priv fn stop_live_typing(mut s: AppState) {
 /// A local marker changes immediately. Track transport separately so a
 /// failed receipt or fully-read marker can be retried on the next visit.
 priv fn queue_receipt(mut s: AppState, room_id: str, event_id: str, thread_id: str, rtype: str) {
-    if s.demo_mode || !s.send_read_receipts { return }
+    if s.demo_mode || !s.send_read_receipts || s.pending_upgrades.contains_str(room_id) { return }
     let key = "${rtype}:${thread_id}"
     if s.sent_receipts.get_view_str(room_id) is .Some(room)
         && room.get_view_str(key) is .Some(sent) && sent == event_id { return }
@@ -904,6 +904,7 @@ priv fn select_replacement_room(mut s: AppState, now: u64) {
 priv fn detach_room(mut s: AppState, room_id: str) {
     forget_pending_notifications(mut s, room_id)
     let _ = s.writes.flags.remove(room_id)
+    let _ = s.pending_upgrades.remove(room_id)
     let _ = s.pending_visibility.remove(room_id)
     if room_id == s.active_room_id { s.policy_panel = PolicyPanel {} }
     let _ = s.awaiting_room_state.remove(room_id)
@@ -1088,7 +1089,7 @@ priv fn space_pill_target_y(s: AppState) -> f32 {
 pub fn AppState.reaction_room_available(s: AppState, room_id: str) -> bool {
     if room_id != s.active_room_id && !(s.main_pane is .AllThreads) { return false }
     let .Some(room) = s.store.rooms.get_view_str(room_id) else { return false }
-    room.membership == "join" && room.kind != .Space && !room.upgraded()
+    room.membership == "join" && room.kind != .Space && !room.upgraded() && !s.pending_upgrades.contains_str(room_id)
         && !s.leaving_rooms.contains_str(room_id) && !s.awaiting_room_state.contains_str(room_id)
 }
 
@@ -1133,7 +1134,7 @@ priv fn accept_picker_choice(mut s: AppState, target: PickerTarget, now: u64) ->
     if target is .Reaction { room_id, event_id } {
         return reaction_target_available(s, room_id, event_id)
     }
-    !s.room_upgraded()
+    !s.room_read_only()
 }
 
 /// Finds the current user's active (non-redacted) `m.reaction` event ID for `(room_id, target_event_id, key)`
@@ -1803,7 +1804,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         | .StartReply { .. } | .StartEdit { .. } | .EditLastOwnMessage | .StartThreadReplyTo { .. }
         | .InsertComposerEmote(_)
         | .ToggleEmojiPicker | .OpenThreadEmojiPicker | .ToggleStudioSticker(_)
-        | .RequestDeleteMessage { .. } | .TogglePinMessage { .. }) && s.room_upgraded() {
+        | .RequestDeleteMessage { .. } | .TogglePinMessage { .. }) && s.room_read_only() {
         return move cmds
     }
 
@@ -3967,6 +3968,7 @@ fn apply_worker_event(
             s.outgoing.clear()
             s.loaded_members_rooms = Set.new()
             s.policy_panel = PolicyPanel {}
+            s.pending_upgrades = Map.new()
             s.pending_visibility = Map.new()
             s.awaiting_room_state = Set.new()
             s.leaving_rooms = Set.new()
@@ -4108,16 +4110,8 @@ fn apply_worker_event(
             }
             reconcile_policy(mut s)
             reconcile_visibility(mut s, sync)
-            preserve_upgraded_edit(mut s)
-            if s.room_upgraded() {
-                if !s.typing_sent_room.is_empty() { stop_live_typing(mut s) }
-                if s.modal is .ConfirmDelete { .. } { s.modal = .None }
-                s.mention_menu = MentionMenu {}
-                s.shortcode_suggestions = []
-                s.shortcode_query = .None
-                s.picker_open = false
-                s.studio_sticker = .None
-            }
+            reconcile_upgrades(mut s.pending_upgrades, s.store, sync)
+            protect_read_only_room(mut s)
             if thread_list_visible(s) && !s.discovery.started { begin_thread_list(mut s) }
             // Check for a missing root against the replacement window.
             if refresh_thread { request_thread_replies(mut s, false) }
@@ -4461,6 +4455,7 @@ fn apply_worker_event(
             if room_id == s.active_room_id { s.push_toast("Pinned messages could not be updated.", true, now_ns) }
         }
         .VisibilityUncertain(req) => visibility_uncertain(mut s, req)
+        .UpgradeUncertain(req) => upgrade_result(mut s, req, .Uncertain, "", now_ns)
         .UpgradeReviewed { req, plan } => upgrade_reviewed(mut s, move req, move plan)
         .PolicyResult { req, error, event_id } => policy_result(mut s, req, event_id, error, now_ns)
         .RoomJoined { room_id, direct_json, session_gen } => {
@@ -4796,5 +4791,18 @@ fn dispatch_profile_avatar(mut app: AppState, path: str, now_ns: u64) needs { st
         .Err(err) => {
             app.push_toast("Could not read avatar file: ${err}", true, now_ns)
         }
+    }
+}
+
+priv fn protect_read_only_room(mut s: AppState) {
+    preserve_upgraded_edit(mut s)
+    if s.room_read_only() {
+        if !s.typing_sent_room.is_empty() { stop_live_typing(mut s) }
+        if s.modal is .ConfirmDelete { .. } { s.modal = .None }
+        s.mention_menu = MentionMenu {}
+        s.shortcode_suggestions = []
+        s.shortcode_query = .None
+        s.picker_open = false
+        s.studio_sticker = .None
     }
 }

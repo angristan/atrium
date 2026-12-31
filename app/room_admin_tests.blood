@@ -33,7 +33,7 @@ test "upgrade settings require a matching live review and wait for sync without 
     let .ApplyPolicy(write) = s.pending_worker_cmds[1].clone() else { assert false; return }
     assert write.action == .Upgrade(plan)
     receive(mut s, .PolicyResult { req: write, error: "" })
-    assert s.policy_panel.syncing && s.active_room_id == "!a:srv" && s.store.rooms.len() == 1
+    assert s.room_read_only() && s.active_room_id == "!a:srv" && s.store.rooms.len() == 1
     assert !s.room_upgraded() && s.pending_visibility.is_empty()
 }
 
@@ -59,4 +59,130 @@ test "cancelled, stale and non-joined room upgrades cannot submit" {
     reconcile_policy(mut s)
     policy_click(mut s, .CheckUpgrade)
     assert s.pending_worker_cmds.len() == 2 && s.policy_panel.review.is_none() && s.policy_panel.pending.is_none()
+}
+
+priv fn request_upgrade(mut s: AppState) -> PolicyRequest {
+    s.sync_phase = .Live { megolm_in: 0, megolm_out: 0 }
+    let rooms = s.store.rooms.values_view_mut()
+    rooms[0].policy = matrix.types.RoomPolicy { create_id: "$$first", version: "11" }
+    let plan = matrix.UpgradePlan { create_id: "$$first", levels_id: "$$pl", current: "11", target: "12" }
+    policy_click(mut s, .CheckUpgrade)
+    let .Some(req) = s.policy_panel.pending.clone() else {
+        assert false
+        return PolicyRequest { session_gen: 0, room_id: "", history_id: "", action: .Cancel }
+    }
+    receive(mut s, .UpgradeReviewed { req: req.clone(), plan: plan.clone() })
+    req.action = .Upgrade(plan)
+    policy_action(mut s, req.clone(), 1)
+    req.request_id = s.policy_request_id
+    req
+}
+
+priv fn upgrade_snapshot(mut s: AppState, full: bool, moved: bool) {
+    let events: Vec<matrix.types.TimelineEvent> = [matrix.types.TimelineEvent {
+        room_id: "!a:srv", sender: "@me:srv", event_id: "$$first", state_key: .Some("")
+        event_type: "m.room.create", raw_content: r#"{"room_version":"11"}"#
+    }]
+    if moved {
+        events.push(matrix.types.TimelineEvent {
+            room_id: "!a:srv", sender: "@me:srv", event_id: "$$moved", state_key: .Some("")
+            event_type: "m.room.tombstone", raw_content: r#"{"replacement_room":"!next"}"#
+        })
+    }
+    receive(mut s, .SyncOk {
+        session_gen: 7, is_initial: false
+        sync: matrix.types.SyncResponse { next_batch: "after", full_state: full
+            joined_rooms: [matrix.types.JoinedRoomSync { room_id: "!a:srv", state_events: events }]
+        }
+    })
+}
+
+test "upgrade guard follows its room across navigation, stale outcomes, dismissal and sync" {
+    let s = live_room()
+    s.draft = "keep"
+    let _ = handle_msg(mut s, .StartEdit { event_id: "$$original", body: "old" }, ui.Cmds.new<Msg>())
+    s.draft = "unsent edit"
+    let req = request_upgrade(mut s)
+    assert s.room_read_only() && s.draft == "keep" && s.interrupted_edits.get("!a:srv")? == "unsent edit"
+    upgrade_snapshot(mut s, true, false)
+    assert s.room_read_only()
+    s.store.rooms.insert("!b", replacement())
+    activate_room(mut s, "!b", 2)
+    assert !s.room_read_only()
+    let stale = req.clone()
+    stale.session_gen = 6
+    receive(mut s, .PolicyResult { req: stale, error: "stale" })
+    receive(mut s, .UpgradeUncertain(req.clone()))
+    receive(mut s, .PolicyResult { req, error: "duplicate" })
+    assert s.pending_upgrades.get("!a:srv")?.status == .Uncertain
+    activate_room(mut s, "!a:srv", 3)
+    policy_click(mut s, .Cancel)
+    policy_click(mut s, .History)
+    let count = s.pending_worker_cmds.len()
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .TogglePinMessage { room_id: "!a:srv", event_id: "$$x" }, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == count && s.policy_panel.review.is_none() && s.draft == "keep"
+    assert !s.reaction_room_available("!a:srv") && !s.send_block_reason().is_empty()
+    upgrade_snapshot(mut s, false, false)
+    assert s.room_read_only()
+    s.refresh_derived_cache()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(2048u64, WIN_W, WIN_H)
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let chat = ui.Id.root().child("atrium-root").child("workspace").child("chat-pane")
+    assert w.rect_of(chat.child("room-policy").child("upgrade-status-0")).is_some()
+    assert w.rect_of(chat.child("composer-z")).is_none()
+    upgrade_snapshot(mut s, true, false)
+    assert !s.room_read_only() && s.draft == "keep"
+}
+
+test "acknowledged upgrades stay blocked until the tombstone; rejected upgrades release queued drafts" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        s.draft = "queued"
+        let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+        save_test_journal(mut s)?
+        let req = request_upgrade(mut s)
+        let count = s.pending_worker_cmds.len()
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.len() == count
+        receive(mut s, .PolicyResult { req, error: "Denied" })
+        dispatch_saved(mut s)
+        assert !s.room_read_only() && s.pending_worker_cmds.len() == count + 1
+        let accepted = request_upgrade(mut s)
+        receive(mut s, .PolicyResult { req: accepted, error: "" })
+        policy_click(mut s, .Cancel)
+        upgrade_snapshot(mut s, true, false)
+        assert s.room_read_only() && !s.room_upgraded()
+        upgrade_snapshot(mut s, false, true)
+        assert s.pending_upgrades.is_empty() && s.room_upgraded()
+    }
+}
+
+test "full room state must distinguish a new removed tombstone from a replay or malformed state" {
+    let s = live_room()
+    let req = request_upgrade(mut s)
+    receive(mut s, .PolicyResult { req, error: "" })
+    let guards = s.pending_upgrades.values_view_mut()
+    guards[0].previous_redaction = "$$old"
+    for id in ["$$old", "$$invalid", "$$removed"] {
+        receive(mut s, .SyncOk {
+            session_gen: 7, is_initial: false
+            sync: matrix.types.SyncResponse { next_batch: id.clone(), full_state: true
+                joined_rooms: [matrix.types.JoinedRoomSync { room_id: "!a:srv", state_events: [
+                    matrix.types.TimelineEvent {
+                        room_id: "!a:srv", sender: "@me:srv", event_id: "$$first", state_key: .Some("")
+                        event_type: "m.room.create", raw_content: r#"{"room_version":"11"}"#
+                    },
+                    matrix.types.TimelineEvent {
+                        room_id: "!a:srv", sender: "@me:srv", event_id: id.clone(), state_key: .Some("")
+                        event_type: "m.room.tombstone", msgtype: .Redacted
+                        raw_content: if id == "$$invalid" { r#"{"replacement_room":"!other"}"# } else { "{ }" }
+                    },
+                ] }]
+            }
+        })
+        assert s.room_read_only() == (id != "$$removed")
+    }
 }

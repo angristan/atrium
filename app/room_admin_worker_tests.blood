@@ -54,8 +54,68 @@ test "upgrade timeout requests state without replaying the POST or fabricating a
         upgrade_routes(upgrade_state())
         http.ClientStubCtrl.on_error(.Post, .Exact { path: "/_matrix/client/v3/rooms/%21r/upgrade" }, .Timeout { phase: .Header })
         let result = dispatch_stubbed(mut st, .ApplyPolicy(req))
-        assert result[0] is .PolicyResult { error, .. } && error.contains("unknown")
+        assert result[0] is .UpgradeUncertain(_)
         assert st.force_sync_now && st.refresh_visibility && http.ClientStubCtrl.request_count() == 3
         assert !st.store.rooms.get("!r")?.upgraded()
+    }
+}
+
+test "worker blocks queued room writes after success or timeout until authoritative room state" {
+    provide { http.Client.Stub(.empty()), std.sys.Host } {
+        for accepted in [true, false] {
+            let st = signed_in_worker()
+            st.has_initial_sync = true
+            st.sync_in_flight_gen = .Some(7)
+            st.store.rooms.insert("!r", matrix.types.RoomSummary {
+                room_id: "!r", policy: matrix.types.RoomPolicy { create_id: "$$create", version: "11" }
+            })
+            let plan = matrix.UpgradePlan { create_id: "$$create", levels_id: "$$pl", current: "11", target: "12" }
+            let req = atrium.PolicyRequest { room_id: "!r", history_id: "", session_gen: 7, action: .Upgrade(plan) }
+            upgrade_routes(upgrade_state())
+            let path = "/_matrix/client/v3/rooms/%21r/upgrade"
+            if accepted {
+                http.ClientStubCtrl.on(.Post, .Exact { path }, 200u16, r#"{"replacement_room":"!next"}"#)
+            } else {
+                http.ClientStubCtrl.on_error(.Post, .Exact { path }, .Timeout { phase: .Header })
+            }
+            let _ = dispatch_stubbed(mut st, .ApplyPolicy(req.clone()))
+            assert !finish_sync(mut st, 7) && st.pending_upgrades.contains("!r")
+            let count = http.ClientStubCtrl.request_count()
+            let send = atrium.WorkerCmd.SendUploadedAttachment { room_id: "!r", txn_id: "t", content_json: "{}", encrypted: false }
+            let commands: Vec<atrium.WorkerCmd> = [
+                send.clone(), .ApplyPolicy(req.clone()), .SetPinnedEvents { room_id: "!r", pinned_ids: ["$$x"] },
+                .RedactEvent { room_id: "!r", event_id: "$$x", txn_id: "d" },
+                .ToggleReaction { room_id: "!r", event_id: "$$x", txn_id: "r", key: "x", remove_event_id: "" },
+                .SendReadReceipt { room_id: "!r", event_id: "$$x", thread_id: "" }, safety_cmd(.Moderate(.Kick)),
+            ]
+            for cmd in move commands { assert dispatch_stubbed(mut st, move cmd).len() == 1 }
+            assert dispatch_stubbed(mut st, .SendTyping { room_id: "!r", typing: true }).is_empty()
+            assert http.ClientStubCtrl.request_count() == count
+            let cache = matrix.store.ProtectedWriter.new()
+            let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+            let wake = std.sync.Channel.unbounded<u8>()
+            let tx = events.sink()
+            let pulse = wake.sink()
+            defer { cache.close(); tx.release(); pulse.release(); events.release(); wake.release() }
+            let state: Vec<matrix.types.TimelineEvent> = [matrix.types.TimelineEvent {
+                room_id: "!r", sender: "@alice:srv", event_id: "$$create", state_key: .Some("")
+                event_type: "m.room.create", raw_content: r#"{"room_version":"11"}"#
+            }]
+            if accepted {
+                state.push(matrix.types.TimelineEvent {
+                    room_id: "!r", sender: "@alice:srv", event_id: "$$t", state_key: .Some("")
+                    event_type: "m.room.tombstone", raw_content: r#"{"replacement_room":"!next"}"#
+                })
+            }
+            st.sync_in_flight_gen = .Some(7)
+            apply_sync_done_http(mut st, mut cache, SyncDone {
+                session_gen: 7, is_initial: false, was_manual: true
+                outcome: .Ok { filter_id: "", resp: matrix.types.SyncResponse {
+                    next_batch: "after", full_state: true
+                    joined_rooms: [matrix.types.JoinedRoomSync { room_id: "!r", state_events: state }]
+                } }
+            }, tx, pulse)
+            assert st.pending_upgrades.is_empty() && check_outgoing(st, send).is_some() == accepted
+        }
     }
 }

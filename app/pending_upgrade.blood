@@ -1,0 +1,86 @@
+namespace atrium
+
+@derive(Copy, Eq, Show)
+pub enum UpgradeStatus { Submitting, Accepted, Uncertain }
+
+/// Shared by the UI and worker, scoped to one signed-in session. A pending
+/// upgrade blocks writes but never supplies a replacement link or membership.
+pub struct PendingUpgrade {
+    pub request_id: u64
+    pub create_id: str
+    pub previous_redaction: str
+    pub status: UpgradeStatus
+}
+
+pub fn track_upgrade(
+    mut pending: Map<str, PendingUpgrade>, store: matrix.store.MatrixStore, req: PolicyRequest, status: UpgradeStatus,
+) {
+    let .Upgrade(plan) = req.action else { return }
+    let .Some(room) = store.rooms.get_view_str(req.room_id) else { return }
+    pending.insert(req.room_id.clone(), PendingUpgrade {
+        request_id: req.request_id, create_id: plan.create_id.clone(), status
+        previous_redaction: room.policy.redacted_tombstone_id.clone()
+    })
+}
+
+pub fn AppState.room_read_only(s: AppState) -> bool {
+    s.pending_upgrades.contains_str(s.active_room_id) || s.room_upgraded()
+}
+
+priv fn upgrade_result(mut s: AppState, req: PolicyRequest, status: UpgradeStatus, error: str, now: u64) {
+    if req.session_gen != s.session_gen || !(req.action is .Upgrade(_)) { return }
+    let .Some(slot) = s.pending_upgrades.index_of_str_opt(req.room_id) else { return }
+    let rows = s.pending_upgrades.values_view_mut()
+    if rows[slot].request_id != req.request_id || rows[slot].status != .Submitting { return }
+    let name = matrix.store.room_display_name(s.store, req.room_id)
+    if !error.is_empty() {
+        let _ = s.pending_upgrades.remove(req.room_id)
+        s.push_toast("${name}: ${error}", true, now)
+    } else if s.store.rooms.get_view_str(req.room_id) is .Some(room) && room.upgraded() {
+        let _ = s.pending_upgrades.remove(req.room_id)
+    } else {
+        rows[slot].status = status
+        if status == .Uncertain {
+            s.push_toast("${name}: Upgrade outcome unknown. Checking room state.", true, now)
+        } else if req.room_id != s.active_room_id {
+            s.push_toast("${name}: Upgrade accepted. Waiting for room state.", false, now)
+        }
+    }
+    bump_store_rev(mut s)
+}
+
+/// Ignore polls that preceded the result. The worker invalidates any such
+/// in-flight poll before requesting current state. A timeout can be resolved
+/// by a full snapshot of this room; an acknowledged upgrade needs its
+/// tombstone or evidence that the tombstone has since been redacted.
+pub fn reconcile_upgrades(
+    mut pending: Map<str, PendingUpgrade>, store: matrix.store.MatrixStore, sync: matrix.types.SyncResponse,
+) {
+    if pending.is_empty() { return }
+    for id in sync.left_room_ids { let _ = pending.remove(id) }
+    for jr in sync.joined_rooms {
+        let .Some(item) = pending.get_view_str(jr.room_id) else { continue }
+        if item.status == .Submitting { continue }
+        let .Some(room) = store.rooms.get_view_str(jr.room_id) else { continue }
+        if room.upgraded() {
+            let _ = pending.remove(jr.room_id)
+            continue
+        }
+        if !sync.full_state || room.policy.create_id != item.create_id { continue }
+        let removed = false
+        let ambiguous = false
+        for events in [jr.state_events.view_of(), jr.timeline_events.view_of()] {
+            for ev in events {
+                if ev.event_type != "m.room.tombstone" || (ev.state_key is .Some(key) && !key.is_empty()) { continue }
+                let c = std.json.Cursor.new(std.bytes.of_str(ev.raw_content))
+                if (ev.room_id.is_empty() || ev.room_id == jr.room_id) && ev.state_key == .Some("")
+                    && ev.msgtype == .Redacted && (try c.next_field()) is .Ok(.None)
+                    && c.at_end() && ev.event_id == room.policy.redacted_tombstone_id
+                    && (try matrix.types.validate_event_id(ev.event_id)).is_ok() {
+                    if ev.event_id != item.previous_redaction { removed = true }
+                } else { ambiguous = true }
+            }
+        }
+        if !ambiguous && (removed || item.status == .Uncertain) { let _ = pending.remove(jr.room_id) }
+    }
+}
