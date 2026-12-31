@@ -91,6 +91,7 @@ priv linear struct SyncWorkerLaunch {
 
 /// Linear launch bundle moved into the dedicated Matrix OS worker thread.
 priv linear struct WorkerLaunch {
+    login_gate: LoginGate
     cmd_ch: std.sync.Channel<WorkerInput>
     cmd_self_sink: std.sync.Sink<WorkerInput>
     ev_sink: std.sync.Sink<atrium.WorkerEvent>
@@ -104,6 +105,7 @@ priv linear struct WorkerLaunch {
 /// Blocking `/sync` long-polling runs on its own dedicated `atrium-sync` thread so
 /// interactive sends, reactions, pagination, threads, and verification never stall.
 pub linear struct MatrixWorker {
+    priv login_gate: LoginGate
     priv writer: Writer
     priv cmd_sink: std.sync.Sink<WorkerInput>
     priv urgent_media_sink: std.sync.Sink<MediaWork>
@@ -383,7 +385,9 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         }
     }
 
+    let login_gate = new_login_gate()
     let launch = WorkerLaunch {
+        login_gate: share_login_gate(login_gate)
         cmd_ch: move cmd_ch
         cmd_self_sink: cmd_sink.share()
         ev_sink: move ev_sink
@@ -397,10 +401,12 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         .Ok(t) => move t
         .Err(err) => {
             let _ = stop_writer(move writer)
-            let WorkerLaunch { cmd_ch: c, cmd_self_sink: cs, ev_sink: e, wake_tx: ws, done_sink: ds } = move err.arg
+            let WorkerLaunch { login_gate: gate, cmd_ch: c, cmd_self_sink: cs, ev_sink: e, wake_tx: ws, done_sink: ds } = move err.arg
             urgent_sink.close()
             urgent_sink.release()
             let _ = std.sys.Thread.join(move urgent_media_thread)
+            release_login_gate(move gate)
+            release_login_gate(move login_gate)
             ds.release()
             done_ch.release()
             cs.release()
@@ -417,6 +423,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     }
 
     MatrixWorker {
+        login_gate: move login_gate
         writer: move writer
         cmd_sink: move cmd_sink
         urgent_media_sink: move urgent_sink
@@ -483,14 +490,16 @@ pub fn MatrixWorker.drain_wake(w: MatrixWorker) needs { std.sys.Net } {
 
 /// Shuts down the background worker thread and releases channels/descriptors.
 /// When `max_wait_ms` is `.None`, joins threads synchronously (used in tests).
-/// When `max_wait_ms` is `.Some(limit)`, waits up to `limit` ms for the worker to signal exit
-/// and terminates the process promptly if in-flight sockets are still blocked so Cmd+Q never hangs.
+/// With a deadline, only an unfinished new-device login extends the ordinary wait.
+/// Long polls and media downloads never earn a longer grace period.
 pub fn MatrixWorker.shutdown(
     move w: MatrixWorker,
     max_wait_ms: Option<u64> = .None,
     exit_code: u8 = 0u8,
 ) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
-    let MatrixWorker { writer, cmd_sink, urgent_media_sink, ev_ch, done_ch, wake_rx, thread, urgent_media_thread, waker_thread } = move w
+    let MatrixWorker { login_gate, writer, cmd_sink, urgent_media_sink, ev_ch, done_ch, wake_rx, thread, urgent_media_thread, waker_thread } = move w
+    close_login_gate(login_gate)
+    defer release_login_gate(move login_gate)
     let status = if stop_writer(move writer) { exit_code } else { 5u8 }
     let _ = cmd_sink.send(.Cmd(.Shutdown))
     cmd_sink.close()
@@ -500,21 +509,8 @@ pub fn MatrixWorker.shutdown(
     wake_rx.close()
     ev_ch.release()
 
-    if max_wait_ms is .Some(limit_ms) {
-        let exited = false
-        let waited: u64 = 0u64
-        let step_ms: u64 = 10u64
-        while waited < limit_ms {
-            if done_ch.try_recv().is_ok() || done_ch.is_closed() {
-                exited = true
-                break
-            }
-            std.sys.Clock.sleep(std.time.millis(step_ms.to_i64()))
-            waited += step_ms
-        }
-        if !exited {
-            std.sys.Process.exit(status)
-        }
+    if max_wait_ms is .Some(limit_ms) && !shutdown_wait(done_ch, login_gate, limit_ms) {
+        std.sys.Process.exit(status)
     }
 
     let _ = std.sys.Thread.join(move thread)
@@ -2306,6 +2302,7 @@ priv fn activate_session_http(
 }
 
 priv fn handle_cmd_http(
+    login_gate: LoginGate,
     mut st: WorkerState,
     mut cache: matrix.store.ProtectedWriter,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
@@ -2313,6 +2310,8 @@ priv fn handle_cmd_http(
     move cmd: atrium.WorkerCmd,
     use_local: bool,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+    let watch = st.uncommitted_login.is_some() || (cmd is .Login { tab: .Password, .. })
+    defer { if watch && st.uncommitted_login.is_none() { finish_login_gate(login_gate) } }
     if (st.keys_dirty || st.storage_blocked) && !(cmd is .SignOut { .. }) && !(cmd is .StopSession { .. }) {
         save_store_wal(mut st, mut cache, ev_sink, wake_tx)
     }
@@ -2338,6 +2337,9 @@ priv fn handle_cmd_http(
         .Login { homeserver, tab, user, password, token, db_path, session_gen, .. } => {
             cache.reset()
             clear_worker_session_state(mut st)
+            // Supersession has finished revoking the old device. Discovery
+            // for the next attempt must not prolong shutdown.
+            if watch { finish_login_gate(login_gate) }
             st.active_session_gen = session_gen
             let raw_base = if use_local {
                 normalize_local_homeserver(homeserver)
@@ -2356,6 +2358,7 @@ priv fn handle_cmd_http(
                 emit_event(ev_sink, wake_tx, .LoginErr { message, session_gen })
                 return
             }
+            if (tab is .Password) && !begin_login_gate(login_gate) { return }
             match try atrium.overlays.live_login(base, tab, user, password, token) {
                 .Ok(sess) => match tab {
                     .Password => accept_new_login(mut st, ev_sink, wake_tx, sess, db_path, use_local)
@@ -2388,6 +2391,7 @@ priv fn handle_cmd_http(
             if session_gen != st.active_session_gen { return }
             let .Some(pending) = move st.pending_session.take() else { return }
             st.uncommitted_login = .None
+            finish_login_gate(login_gate)
             publish_keys(mut st, pending.session, pending.upload)
             st.session = .Some(move pending.session)
             if st.keys_dirty { save_store_wal(mut st, mut cache, ev_sink, wake_tx) }
@@ -3729,6 +3733,7 @@ priv fn hashed_attachment_path(
 
 /// Selects local loopback (`LiteralLookup`) vs the outer persistent keep-alive `http.Client.Reactor`.
 priv fn dispatch_cmd(
+    login_gate: LoginGate,
     mut st: WorkerState,
     mut cache: matrix.store.ProtectedWriter,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
@@ -3750,10 +3755,10 @@ priv fn dispatch_cmd(
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         } {
-            handle_cmd_http(mut st, mut cache, ev_sink, wake_tx, move cmd, true)
+            handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, true)
         }
     } else {
-        handle_cmd_http(mut st, mut cache, ev_sink, wake_tx, move cmd, false)
+        handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, false)
     }
 }
 
@@ -4038,6 +4043,7 @@ priv fn retry_profile(mut st: WorkerState, session_gen: u64, retry_at_ns: u64) {
 
 /// Processes a single `WorkerInput` item (prioritizing interactive commands, deferring media).
 priv fn handle_single_input(
+    login_gate: LoginGate,
     mut st: WorkerState,
     mut cache: matrix.store.ProtectedWriter,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
@@ -4056,7 +4062,7 @@ priv fn handle_single_input(
                     st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only, crop_square })
                 }
                 other => {
-                    dispatch_cmd(mut st, mut cache, ev_sink, wake_tx, move other)
+                    dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move other)
                 }
             }
         }
@@ -4071,6 +4077,7 @@ priv fn handle_single_input(
 /// completed `/sync` responses and deferring low-priority `.DownloadMedia` downloads into
 /// `st.deferred_media` so avatars and emotes never head-of-line block sends, history, or shutdown.
 priv fn drain_priority_inputs(
+    login_gate: LoginGate,
     mut st: WorkerState,
     mut cache: matrix.store.ProtectedWriter,
     cmd_ch: std.sync.Channel<WorkerInput>,
@@ -4104,7 +4111,7 @@ priv fn drain_priority_inputs(
         }
     }
     for cmd in move urgent {
-        dispatch_cmd(mut st, mut cache, ev_sink, wake_tx, move cmd)
+        dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
         if st.should_stop { return }
     }
     for done in move syncs {
@@ -4592,7 +4599,8 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
-    let WorkerLaunch { cmd_ch, cmd_self_sink, ev_sink, wake_tx, done_sink } = move launch
+    let WorkerLaunch { login_gate, cmd_ch, cmd_self_sink, ev_sink, wake_tx, done_sink } = move launch
+    defer release_login_gate(move login_gate)
 
     // Spawn dedicated `/sync` long-poll thread so blocking `/sync` calls never stall
     // interactive commands (send, react, history, thread load, verification, sign out).
@@ -4646,7 +4654,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     } {
         while !st.should_stop {
             // 1. Drain and run ALL interactive commands immediately, then apply completed `/sync` responses.
-            drain_priority_inputs(mut st, mut cache, cmd_ch, ev_sink, wake_tx, mut batch)
+            drain_priority_inputs(login_gate, mut st, mut cache, cmd_ch, ev_sink, wake_tx, mut batch)
             if st.should_stop { break }
             if cmd_ch.is_closed() {
                 st.should_stop = true
@@ -4654,7 +4662,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             if move st.browser_login.take() is .Some(req) {
-                run_browser_login(mut st, req, cmd_ch, mut batch, ev_sink, wake_tx)
+                run_browser_login(login_gate, mut st, req, cmd_ch, mut batch, ev_sink, wake_tx)
                 continue
             }
 
@@ -4684,11 +4692,12 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             // 4. Block at 0% CPU until either the UI sends an interactive command or `atrium-sync`
             //    posts a completed `/sync` response.
             match move (try cmd_ch.recv()) {
-                .Ok(item) => handle_single_input(mut st, mut cache, ev_sink, wake_tx, move item)
+                .Ok(item) => handle_single_input(login_gate, mut st, mut cache, ev_sink, wake_tx, move item)
                 .Err(_) => { st.should_stop = true }
             }
         }
         revoke_uncommitted_login(mut st)
+        finish_login_gate(login_gate)
     }
 
     cache.close()

@@ -1,0 +1,158 @@
+namespace atrium.worker
+
+test "login shutdown budget applies only to uncommitted devices and never waits on unrelated work" {
+    provide { std.sys.Clock.Test } {
+        // Leave the worker completion channel open to model a blocked sync join.
+        let done = std.sync.Channel.unbounded<u8>()
+        let tx = done.sink()
+        defer done.release()
+        defer tx.release()
+        let gate = new_login_gate()
+        defer release_login_gate(move gate)
+        assert !shutdown_wait(done, gate, 120)
+        assert std.sys.Clock.now() == 120_000_000
+        assert begin_login_gate(gate)
+        close_login_gate(gate)
+        assert !begin_login_gate(gate)
+        assert !shutdown_wait(done, gate, 120)
+        assert std.sys.Clock.now() == 6_120_000_000
+        finish_login_gate(gate)
+        assert !shutdown_wait(done, gate, 120)
+        assert std.sys.Clock.now() == 6_240_000_000
+    }
+}
+
+priv linear struct DelayedServer {
+    listener: std.os.Fd
+    signals: std.sync.Sink<u8>
+    phase: QuitDuring
+}
+
+/// This fixture serves only the small GET/POSTs emitted by login and logout.
+/// A signal marks receipt of each request before the delayed response.
+priv fn serve_delayed(move server: DelayedServer) needs { std.sys.Net, std.sys.Clock } {
+    let DelayedServer { listener, signals, phase } = move server
+    defer signals.release()
+    defer { let _ = try std.sys.Net.close(move listener) }
+    let deadline = std.sys.Clock.now() + 8_000_000_000u64
+    let first: u64 = if (phase is .Browser) || (phase is .Exchange) { 0 } else { 1 }
+    for step in first..3 {
+        let discovery = step == 0
+        let peer = loop {
+            if std.sys.Clock.now() >= deadline { return }
+            if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(socket) { break move socket }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        defer { let _ = try std.sys.Net.close(move peer) }
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            if bytes.len() >= 8192 || std.sys.Clock.now() >= deadline { return }
+            let n = std.sys.Net.recv_upto(peer, mut bytes, 8192 - bytes.len()) catch {
+                err => {
+                    if err.kind != .WouldBlock { return }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                }
+            }
+            if n == 0 { return }
+            let request = bytes.to_str() ?? ""
+            if !request.contains("\r\n\r\n") || (!discovery && !request.ends_with("}")) { continue }
+            if discovery {
+                assert request.starts_with("GET /_matrix/client/v3/login ")
+            } else if step == 1 {
+                assert request.starts_with("POST /_matrix/client/v3/login ")
+                if phase is .Exchange { assert request.contains("m.login.token") }
+            } else {
+                assert request.starts_with("POST /_matrix/client/v3/logout ")
+                assert std.text.ascii_lower_str(request).contains("authorization: bearer created")
+            }
+            break
+        }
+        let _ = signals.send(step.to_u8())
+        if !discovery { std.sys.Clock.sleep(std.time.millis(220)) }
+        let body = if discovery { r#"{"flows":[{"type":"m.login.sso"}]}"# }
+            else if step == 1 { r#"{"user_id":"@alice:localhost","access_token":"created","device_id":"test"}"# }
+            else { "{}" }
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        assert (try std.sys.Net.send(peer, response)).is_ok()
+        if phase is .Browser { return }
+    }
+}
+
+@derive(Copy)
+priv enum QuitDuring { Creation, Handoff, Revocation, Browser, Exchange }
+
+test "bounded quit lets delayed login and logout finish, and cancels a waiting SSO listener" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        for phase in [QuitDuring.Creation, .Handoff, .Revocation, .Browser, .Exchange] {
+            let browser = (phase is .Browser) || (phase is .Exchange)
+            let signals = std.sync.Channel.unbounded<u8>()
+            defer signals.release()
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let port = std.sys.Net.local_port(listener) catch { err => {
+                let _ = try std.sys.Net.close(move listener)
+                fail err
+            } }
+            std.sys.Net.set_nonblocking(listener, true) catch { err => {
+                let _ = try std.sys.Net.close(move listener)
+                fail err
+            } }
+            let launch = DelayedServer { listener: move listener, signals: signals.sink(), phase }
+            let thread = match std.sys.Thread.spawn(move launch, std.sys.Thread.Options {}, { move arg =>
+                serve_delayed(move arg)
+            }) {
+                .Ok(t) => move t
+                .Err(err) => {
+                    let DelayedServer { listener: sock, signals: tx, .. } = move err.arg
+                    tx.release()
+                    let _ = try std.sys.Net.close(move sock)
+                    fail err.error
+                }
+            }
+            defer { let _ = std.sys.Thread.join(move thread) }
+            let worker = MatrixWorker.start()?
+            defer { let _ = worker.shutdown() }
+            let origin = "http://127.0.0.1:${port}"
+            let cmd: atrium.WorkerCmd = if browser {
+                .BrowserLogin { origin, session_gen: 1, db_path: "/data/test.sqlite" }
+            } else {
+                credential_command(.Password, 1, "/data/test.sqlite", origin)
+            }
+            assert worker.send(move cmd)
+            let first: u8 = if browser { 0 } else { 1 }
+            assert signals.recv_timeout(3_000_000_000) is .Ok(step) && step == first
+            let callback: u16 = 0
+            if browser {
+                let .Ok(.BrowserReady { port: bound, nonce, .. }) = worker.ev_ch.recv_timeout(3_000_000_000) else { assert false; return }
+                callback = bound
+                if phase is .Exchange {
+                    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(callback), .None)?
+                    defer { let _ = try std.sys.Net.close(move peer) }
+                    std.sys.Net.send(peer, "GET /atrium/${nonce}?loginToken=synthetic HTTP/1.1\r\nHost: 127.0.0.1:${callback}\r\n\r\n")?
+                    assert signals.recv_timeout(3_000_000_000) is .Ok(1)
+                }
+            } else if !(phase is .Creation) {
+                assert worker.ev_ch.recv_timeout(3_000_000_000) is .Ok(.UnlockAccount { fresh_login: true, .. })
+                if phase is .Revocation {
+                    assert worker.send(.AbandonLogin { session_gen: 1 })
+                    assert signals.recv_timeout(3_000_000_000) is .Ok(2)
+                }
+            }
+            assert pending_login_gate(worker.login_gate) == !(phase is .Browser)
+            // Use the production wait without terminating the test runner.
+            close_login_gate(worker.login_gate)
+            assert worker.send(.Shutdown)
+            worker.cmd_sink.close()
+            let _ = shutdown_wait(worker.done_ch, worker.login_gate, 120)
+            assert !pending_login_gate(worker.login_gate)
+            if phase is .Browser {
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(callback), .None)) is .Ok(peer) {
+                    let _ = try std.sys.Net.close(move peer)
+                    assert false
+                }
+            } else if !(phase is .Revocation) {
+                assert signals.try_recv() is .Ok(2)
+            }
+        }
+    }
+}
