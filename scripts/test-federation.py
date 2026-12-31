@@ -8,6 +8,7 @@ temporary TLS certificates. Only the local client API uses plain HTTP.
 
 from contextlib import ExitStack, closing, contextmanager
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -72,7 +73,12 @@ def synapse(directory, client, federation, peer, peer_directory):
         "report_stats": False,
         "trusted_key_servers": [],
         "federation_domain_whitelist": [peer],
-        "ip_range_whitelist": [f"{HOST}/32"],
+        # Synapse's literal-IP federation agent checks only the blocklist.
+        # Exclude precisely the peer's loopback address from the IPv4 block.
+        "federation_ip_range_blacklist": [
+            "::/0", *map(str, ipaddress.ip_network("0.0.0.0/0").address_exclude(
+                ipaddress.ip_network(f"{HOST}/32"))),
+        ],
         "tls_certificate_path": "tls.crt",
         "tls_private_key_path": "tls.key",
         "federation_custom_ca_list": [str(peer_directory / "tls.crt")],
