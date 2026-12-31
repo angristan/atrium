@@ -186,3 +186,27 @@ int32_t atrium_macos_notify_with_avatar(
         return 1;
     }
 }
+
+// Preserve the original authority and encoding. Reading NSURL.path would
+// discard the host and resolving file references could touch the file.
+int32_t atrium_macos_file_offer(uint8_t *out, size_t capacity) {
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        @try {
+            NSPasteboard *board = NSPasteboard.generalPasteboard;
+            NSInteger change = board.changeCount;
+            NSArray<NSPasteboardItem *> *items = board.pasteboardItems;
+            if (items.count != 1) return 0;
+            NSPasteboardItem *item = items.firstObject;
+            if (![item.types containsObject:NSPasteboardTypeFileURL]) return 0;
+            NSString *url = [item stringForType:NSPasteboardTypeFileURL];
+            if (!url || [url rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) return 0;
+            NSData *data = [url dataUsingEncoding:NSUTF8StringEncoding];
+            if (!data.length || data.length > capacity || data.length > INT32_MAX || change != board.changeCount) return 0;
+            [data getBytes:out length:data.length];
+            return (int32_t)data.length;
+        } @catch (__unused NSException *exception) {
+            return 0;
+        }
+    }
+}
