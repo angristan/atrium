@@ -109,7 +109,7 @@ int32_t atrium_linux_credential(int32_t op, const uint8_t *service, uint64_t ser
     memcpy(acct, account, account_len);
     // Both editions see the desktop keyring but have separate profile locks
     // and device files. A login or logout must only change its own entries.
-    if (g_strcmp0(g_getenv("FLATPAK_ID"), "dev.atrium.matrix") == 0) {
+    if (atrium_is_flatpak()) {
         g_autofree char *scoped = g_strconcat(svc, ".flatpak", NULL);
         return operate(op, scoped, acct, input, len, out, cap, size);
     }

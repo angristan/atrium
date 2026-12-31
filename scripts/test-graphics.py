@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -89,7 +90,7 @@ def render(binary):
 
 def x11(binary):
     def find():
-        return subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "Atrium"],
+        return subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Atrium .* Matrix$"],
                               stdout=subprocess.PIPE, timeout=3).stdout.splitlines()
 
     with process(binary, "--demo", "--dark", "--width", "960", "--height", "640") as app:
@@ -129,8 +130,18 @@ def wayland(binary):
                  "--socket", socket, "--width=1200", "--height=800", "--log=weston.log") as server:
         wait_for(server, lambda: Path("runtime", socket).is_socket(), "Weston failed to start")
         # Blood sends EV_QUIT after a successful swapchain presentation.
-        run(binary, "--demo", "--light", "--frames", "1",
-            env={**os.environ, "WAYLAND_DISPLAY": socket})
+        # Keep only the app IDs from the synthetic client's protocol trace.
+        for flatpak, expected in [(None, b"atrium"), ("org.example.Other", b"atrium"),
+                                  ("dev.atrium.matrix", b"dev.atrium.matrix")]:
+            env = {**os.environ, "WAYLAND_DISPLAY": socket, "WAYLAND_DEBUG": "client"}
+            if flatpak:
+                env["FLATPAK_ID"] = flatpak
+            result = subprocess.run([binary, "--demo", "--light", "--frames", "1"],
+                                    env=env, stderr=subprocess.PIPE, timeout=30, check=True)
+            ids = re.findall(rb'xdg_toplevel[#@]\d+\.set_app_id\("([^"]*)"\)', result.stderr)
+            if ids != [expected]:
+                raise RuntimeError(f"Expected Wayland app ID {expected!r}, received {ids!r}")
+            print(f"Wayland: set_app_id({expected.decode()})")
     print("Wayland: window, swapchain presentation and shutdown")
 
 
@@ -143,11 +154,13 @@ def main():
     binary = args.binary.resolve(strict=True)
     if args.x11_child:
         x11(binary)
+        os.environ["FLATPAK_ID"] = "dev.atrium.matrix"
+        x11(binary)
         return
     with tempfile.TemporaryDirectory(prefix="atrium-graphics-") as tmp:
         base = Path(tmp).resolve()
         os.chdir(base)
-        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"):
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "FLATPAK_ID"):
             os.environ.pop(key, None)
         os.environ.update(HOME=str(base), XDG_STATE_HOME=str(base / "state"),
                           XDG_RUNTIME_DIR=str(base / "runtime"), XDG_CONFIG_HOME=str(base / "config"),

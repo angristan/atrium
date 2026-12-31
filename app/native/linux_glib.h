@@ -3,6 +3,12 @@
 #pragma once
 #include <gio/gio.h>
 
+#define ATRIUM_FLATPAK_ID "dev.atrium.matrix"
+
+static inline gboolean atrium_is_flatpak(void) {
+    return g_strcmp0(g_getenv("FLATPAK_ID"), ATRIUM_FLATPAK_ID) == 0;
+}
+
 typedef struct {
     GMainContext *context;
     GSource *timeout;

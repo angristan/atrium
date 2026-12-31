@@ -37,7 +37,7 @@ def respond(conn, call, code, urls):
     conn.send(response)
 
 
-def desktop(conn, proc, directory):
+def desktop(conn, proc, directory, entry):
     choices = iter([
         ("OpenFile", 0, ["file:///tmp/test%20image.png"]),
         ("OpenFile", 0, ["file:///tmp/one", "file:///tmp/r%C3%A9sum%C3%A9.pdf"]),
@@ -65,7 +65,8 @@ def desktop(conn, proc, directory):
         if name == "Notify":
             check(interface == NOTIFY and args[0] == "Atrium" and args[3] == "Test room", "heading")
             check(args[4] == "Robin: cats &amp; &lt;b&gt;dogs&lt;/b&gt;", "escaped message")
-            check(args[6]["desktop-entry"] == ("s", "atrium"), "desktop entry")
+            check(args[2] == entry, "notification icon")
+            check(args[6]["desktop-entry"] == ("s", entry), "desktop entry")
             conn.send(new_method_return(call, "u", (123,)))
             notifications += 1
         elif interface == NOTIFY and name == "CloseNotification":
@@ -298,8 +299,12 @@ def main():
                 for name in (PORTAL, NOTIFY):
                     result = conn.send_and_get_reply(message_bus.RequestName(name), timeout=3)
                     check(result.body == (1,), "could not claim private service")
-                with BUS["daemon"]([client], cwd=directory, env=env) as proc:
-                    desktop(conn, proc, directory)
+                env.pop("FLATPAK_ID", None)
+                for flatpak, entry in [(None, "atrium"), ("org.example.Other", "atrium"),
+                                       ("dev.atrium.matrix", "dev.atrium.matrix")]:
+                    probe_env = {**env, "FLATPAK_ID": flatpak} if flatpak else env
+                    with BUS["daemon"]([client], cwd=directory, env=probe_env) as proc:
+                        desktop(conn, proc, directory, entry)
             alerts(client, env, directory)
             activation(client, env, directory)
             subprocess.run(["xvfb-run", "-a", sys.executable, "-PB", __file__, "--clipboard", client],

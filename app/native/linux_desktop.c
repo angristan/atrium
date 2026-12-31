@@ -254,9 +254,10 @@ static void notify_done(GObject *source, GAsyncResult *result, gpointer data) {
 static void send_alert(Alert *a) {
     if (!alerts.owner || a->pending || !a->next) return;
     AlertCommand *cmd = g_steal_pointer(&a->next);
+    const char *entry = atrium_is_flatpak() ? ATRIUM_FLATPAK_ID : "atrium";
     GVariantBuilder hints;
     g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
-    g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string("atrium"));
+    g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string(entry));
     g_variant_builder_add(&hints, "{sv}", "category", g_variant_new_string("im.received"));
     if (cmd->audible)
         g_variant_builder_add(&hints, "{sv}", "sound-name", g_variant_new_string("message-new-instant"));
@@ -267,7 +268,7 @@ static void send_alert(Alert *a) {
     a->epoch = alerts.epoch;
     alerts.pending++;
     g_dbus_connection_call(alerts.bus, alerts.owner, NOTIFY_PATH, NOTIFICATIONS, "Notify",
-        g_variant_new("(susss^asa{sv}i)", "Atrium", a->id, "atrium", cmd->title, cmd->body,
+        g_variant_new("(susss^asa{sv}i)", "Atrium", a->id, entry, cmd->title, cmd->body,
                       actions, &hints, -1),
         G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000, alerts.cancel, notify_done, a);
     free_command(cmd);
