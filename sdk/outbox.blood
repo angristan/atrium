@@ -15,17 +15,20 @@ pub struct Entry<C, M> {
     // A held or recovered send needs fresh room state before delivery.
     pub recheck: bool = false
     pub retried: bool = false
+    // Keep the room reserved until this transaction settles or fails permanently.
+    pub started: bool = false
 }
 
-/// Only a durable failure and the retry budget survive restart. An interrupted
+/// Preserve the room head, durable failure and retry budget. An interrupted
 /// send waits for reconciliation with sync before replaying its transaction.
 @derive(Copy)
-pub struct Checkpoint { pub failed: bool, pub retried: bool }
+pub struct Checkpoint { pub failed: bool, pub retried: bool, pub started: bool = false }
 
 pub fn restore<C, M>(mut item: Entry<C, M>, saved: Checkpoint) {
     item.phase = if saved.failed { .Failed } else { .Waiting }
     item.recheck = true
     item.retried = saved.retried
+    item.started = saved.started && !saved.failed
 }
 
 pub fn valid_echo(ev: matrix.types.TimelineEvent, me: str) -> bool {
@@ -70,34 +73,46 @@ pub fn finish<C, M>(mut items: Map<str, Entry<C, M>>, mut store: matrix.store.Ma
     for item in mut entries {
         if !(item.phase is .Saving) { continue }
         item.phase = if ok { .Waiting } else { .Failed }
-        if !ok { store.mark_local_echo_failed(item.room_id, item.echo.txn_id) }
+        if !ok {
+            item.started = false
+            store.mark_local_echo_failed(item.room_id, item.echo.txn_id)
+        }
     }
 }
 
-/// Call after successful sync. The first nonfailed entry reserves its room
-/// even while saving an upload result or waiting for a network response.
+/// Call after successful sync. Resume each outstanding transaction first,
+/// otherwise take the first nonfailed entry in its room.
 /// Consume the returned slots before inserting or removing entries.
 pub fn dispatch<C, M>(
     mut items: Map<str, Entry<C, M>>, blocked: (str) -> bool,
 ) -> Vec<u64> {
     let ready: Vec<u64> = []
-    let seen: Set<str> = Set.new()
-    // Retrying an earlier failure can put a waiting entry ahead of a live PUT.
-    for item in items.values_view() {
-        if item.phase is .Sending { let _ = seen.insert(item.room_id.clone()) }
+    // A manual retry can precede a later transaction that already started.
+    // Reserve that transaction even after restart or between upload and PUT.
+    let heads: Map<str, u64> = Map.new()
+    for i in 0u64..items.len() {
+        let item = items.values_view()[i]
+        if item.phase is .Sending || (item.started && item.phase != .Failed && !heads.contains_str(item.room_id)) {
+            heads.insert(item.room_id.clone(), i)
+        }
     }
     let entries = items.values_view_mut()
     for i in 0u64..entries.len() {
         if entries[i].phase is .Failed || entries[i].phase is .Sending { continue }
-        if !seen.insert(entries[i].room_id.clone()) {
-            entries[i].recheck = true
-            continue
+        if heads.lookup_str(entries[i].room_id) is .Some(head) {
+            if head != i {
+                entries[i].recheck = true
+                continue
+            }
+        } else {
+            heads.insert(entries[i].room_id.clone(), i)
         }
         if !(entries[i].phase is .Waiting) { continue }
         if blocked(entries[i].room_id) {
             entries[i].recheck = true
             continue
         }
+        entries[i].started = true
         entries[i].phase = .Sending
         ready.push(i)
     }
@@ -123,6 +138,7 @@ pub fn send_failed<C, M>(mut item: Entry<C, M>, failure: Failure) -> bool {
         item.phase = .Pending
         return true
     }
+    item.started = false
     item.phase = .Failed
     false
 }
