@@ -1,0 +1,186 @@
+namespace matrix.api
+
+priv const VERSION_PATH: str = "/_matrix/client/v3/room_keys/version"
+priv const KEYS_PATH: str = "/_matrix/client/v3/room_keys/keys"
+priv const TEST_BACKUP_KEY: [u8; 32] = [77u8; 32]
+
+priv fn backup_account() -> matrix.types.Session {
+    matrix.types.Session { homeserver: "https://example.org", user_id: "@alice:example.org", device_id: "A", access_token: "fixture" }
+}
+
+priv fn backup_fixture(version: str = "1", count: u64 = 0) -> str {
+    let key = std.enc.base64_str(std.crypto.x25519_public(TEST_BACKUP_KEY), .StandardNoPad)
+    "{\"version\":\"${version}\",\"algorithm\":\"${BACKUP_ALGORITHM}\",\"auth_data\":{\"public_key\":\"${key}\"},\"count\":${count},\"etag\":\"tag\"}"
+}
+
+priv fn backup_machine() -> matrix.crypto.CryptoMachine {
+    matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(backup_account().user_id, "A", [1u8; 32], [2u8; 32]))
+}
+
+test "backup creation requires explicit Matrix absence and confirms POST by reading back" {
+    let sess = backup_account()
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(VERSION_PATH, 404, "{}")
+        assert (try create_first_backup(sess, TEST_BACKUP_KEY)) is .Err(.Http { status: 404, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(VERSION_PATH, 404, r#"{"errcode":"M_NOT_FOUND"}"#)
+        http.ClientStubCtrl.on(.Post, .Exact { path: VERSION_PATH }, 200, r#"{"version":"1"}"#)
+        assert (try create_first_backup(sess, TEST_BACKUP_KEY)) is .Err(.VersionChanged)
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        for req in reqs { assert req.headers.get("Authorization") == .Some("Bearer fixture") }
+        let key = std.enc.base64_str(std.crypto.x25519_public(TEST_BACKUP_KEY), .StandardNoPad)
+        assert body_str(reqs[1]) == "{\"algorithm\":\"${BACKUP_ALGORITHM}\",\"auth_data\":{\"public_key\":\"${key}\"}}"
+    }
+}
+
+test "backup lookup rejects untrusted or malformed versions without writing" {
+    let sess = backup_account()
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture())
+        assert (try create_first_backup(sess, TEST_BACKUP_KEY)) is .Err(.AlreadyExists)
+        assert (try lookup_backup(sess, [8u8; 32])) is .Err(.WrongKey)
+        let anonymous = backup_account()
+        anonymous.access_token = ""
+        assert (try lookup_backup(anonymous, TEST_BACKUP_KEY)) is .Err(.InvalidAccount)
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture().replace(BACKUP_ALGORITHM, "other"))
+        assert (try lookup_backup(sess, TEST_BACKUP_KEY)) is .Err(.UnsupportedAlgorithm)
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture(""))
+        assert (try lookup_backup(sess, TEST_BACKUP_KEY)) is .Err(.Malformed)
+    }
+}
+
+test "backup pages retain earliest index and forwarded provenance through server recovery" {
+    provide { std.sys.Random.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let sess = backup_account()
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture("a/b&c"))
+        http.ClientStubCtrl.on(.Put, .Url { url: "https://example.org/_matrix/client/v3/room_keys/keys?version=a%2Fb%26c" }, 200, r#"{"count":2,"etag":"new"}"#)
+        let target = lookup_backup(sess, TEST_BACKUP_KEY)?
+        let machine = backup_machine()
+        assert prepare_backup(target, machine, 0)?.is_none()
+        assert (try prepare_backup(target, machine, 0, 65)) is .Err(.InvalidRange)
+        let room = "!a:example.org"
+        let sender = matrix.crypto.OlmAccount.create("@bob:example.org", "B")?
+        let out = matrix.crypto.OutboundGroupSession.create(room)?
+        let _ = out.encrypt("before")?
+        let incoming = matrix.crypto.InboundGroupSession.import_session_key(room, out.session_key_b64())?
+        let earliest = incoming.export_session_key_b64(1)?
+        incoming.sender_claimed_ed25519_key = sender.ed25519_key_b64()
+        incoming.forwarding_curve25519_key_chain = [machine.account.curve25519_key_b64()]
+        let message = out.encrypt("history")?
+        let _ = incoming.decrypt(message)?
+        let _ = incoming.decrypt(out.encrypt("later")?)?
+        machine.import_inbound_session(room, sender.curve25519_key_b64(), move incoming)?
+        machine.set_outbound_session(room, matrix.crypto.OutboundGroupSession.create(room)?)?
+        machine.set_outbound_session("!other", matrix.crypto.OutboundGroupSession.create("!other")?)?
+        let .Some(batch) = prepare_backup(target, machine, 0, 2)? else { assert false; return }
+        assert batch.next_offset() == 2
+        let .Some(last) = prepare_backup(target, machine, batch.next_offset(), 2)? else { assert false; return }
+        assert last.next_offset() == 3 && prepare_backup(target, machine, 3)?.is_none()
+        let .Some(again) = prepare_backup(target, machine, 0, 1)? else { assert false; return }
+        assert batch.entries[0].data.ephemeral != again.entries[0].data.ephemeral
+        assert batch.entries[0].data.ephemeral != batch.entries[1].data.ephemeral
+        let status = upload_backup(sess, batch)?
+        assert status.count == 2 && status.etag == "new"
+        let body = body_str(http.ClientStubCtrl.requests()[2])
+        assert !body.contains(earliest) && !body.contains(sender.curve25519_key_b64())
+        let entry = std.json.Cursor.new(std.bytes.of_str(body)).field("rooms")?.field(room)?.field("sessions")?.field(out.session_id)?
+        assert entry.field("first_message_index")?.as_u64()? == 1
+        assert entry.field("forwarded_count")?.as_u64()? == 1
+        assert !entry.field("is_verified")?.as_bool()?
+        let (keys, failed, _) = matrix.recovery.decrypt_backup_keys_response(TEST_BACKUP_KEY, body)
+        assert failed == 0 && keys.len() == 2
+        assert keys[0].session_key == earliest && keys[0].sender_key == sender.curve25519_key_b64()
+        assert keys[0].sender_claimed_ed25519_key == sender.ed25519_key_b64()
+        assert keys[0].forwarding_chain == [machine.account.curve25519_key_b64()]
+        let restored = backup_machine()
+        assert matrix.recovery.import_keys_into_crypto(mut restored, keys.view_of()) == 2
+        let recovered = restored.inbound_sessions.values_view()[0].clone()
+        let (index, plain) = recovered.decrypt(message)?
+        assert index == 1 && plain == "history"
+    }
+}
+
+test "backup retries preserve the ciphertext and refuse changes of account, key or version" {
+    let sess = backup_account()
+    let batch = provide { std.sys.Random.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture())
+        let target = lookup_backup(sess, TEST_BACKUP_KEY)?
+        let machine = backup_machine()
+        machine.set_outbound_session("!room", matrix.crypto.OutboundGroupSession.create("!room")?)?
+        let .Some(page) = prepare_backup(target, machine, 0)? else { assert false; return }
+        move page
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let other = backup_account()
+        other.user_id = "@bob:example.org"
+        assert (try upload_backup(other, batch)) is .Err(.InvalidAccount)
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture("2"))
+        assert (try upload_backup(sess, batch)) is .Err(.VersionChanged)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let target = std.enc.base64_str(std.crypto.x25519_public(TEST_BACKUP_KEY), .StandardNoPad)
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture().replace(target, "different"))
+        assert (try upload_backup(sess, batch)) is .Err(.WrongKey)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture())
+        http.ClientStubCtrl.on(.Put, .Exact { path: KEYS_PATH }, 403, r#"{"errcode":"M_WRONG_ROOM_KEYS_VERSION"}"#)
+        assert (try upload_backup(sess, batch)) is .Err(.VersionChanged)
+    }
+    let previous = provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture())
+        http.ClientStubCtrl.on(.Put, .Exact { path: KEYS_PATH }, 429, r#"{"errcode":"M_LIMIT_EXCEEDED","retry_after_ms":800,"error":"private"}"#)
+        assert (try upload_backup(sess, batch)) is .Err(.Http { status: 429, retry_after_ms: 800, .. })
+        body_str(http.ClientStubCtrl.requests()[1])
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture())
+        http.ClientStubCtrl.on(.Put, .Exact { path: KEYS_PATH }, 200, r#"{"count":1,"etag":"x"}"#)
+        assert upload_backup(sess, batch)?.count == 1
+        assert body_str(http.ClientStubCtrl.requests()[1]) == previous
+    }
+}
+
+test "backup only offers strict improvements and rejects incomplete local provenance" {
+    let sess = backup_account()
+    provide { std.sys.Random.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture("1", 3))
+        let target = lookup_backup(sess, TEST_BACKUP_KEY)?
+        let machine = backup_machine()
+        let existing = [
+            r#"{"is_verified":true,"first_message_index":5,"forwarded_count":2}"#,
+            r#"{"is_verified":false,"first_message_index":0,"forwarded_count":0}"#,
+            r#"{"is_verified":false,"first_message_index":0,"forwarded_count":1}"#
+        ]
+        for i in 0..3 {
+            let room = "!${i}:example.org"
+            let out = matrix.crypto.OutboundGroupSession.create(room)?
+            let path = "${KEYS_PATH}/%21${i}%3Aexample.org/${matrix.types.url_encode_component(out.session_id)}"
+            http.ClientStubCtrl.on_get(path, 200, existing[i])
+            machine.set_outbound_session(room, move out)?
+        }
+        let .Some(batch) = prepare_backup(target, machine, 0)? else { assert false; return }
+        http.ClientStubCtrl.on(.Put, .Exact { path: KEYS_PATH }, 200, r#"{"count":3,"etag":"better"}"#)
+        assert upload_backup(sess, batch)?.etag == "better"
+        let body = body_str(http.ClientStubCtrl.requests()[6])
+        assert body.contains("!2:example.org") && !body.contains("!0:example.org") && !body.contains("!1:example.org")
+        let .Some(skip) = prepare_backup(target, machine, 0, 2)? else { assert false; return }
+        assert upload_backup(sess, skip)?.etag == "tag"
+        assert http.ClientStubCtrl.request_count() == 10
+        let out = matrix.crypto.OutboundGroupSession.create("!unknown")?
+        let incoming = matrix.crypto.InboundGroupSession.import_session_key("!unknown", out.session_key_b64())?
+        machine.import_inbound_session("!unknown", machine.account.curve25519_key_b64(), move incoming)?
+        assert (try prepare_backup(target, machine, 3)) is .Err(.InvalidSession)
+    }
+}

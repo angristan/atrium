@@ -1,0 +1,243 @@
+namespace matrix.api
+
+priv const BACKUP_ALGORITHM: str = "m.megolm_backup.v1.curve25519-aes-sha2"
+
+/// No server-controlled messages, URLs or key material in failures.
+@derive(Copy, Eq, Show)
+pub enum BackupError {
+    InvalidAccount
+    Missing
+    AlreadyExists
+    UnsupportedAlgorithm
+    WrongKey
+    VersionChanged
+    Malformed
+    InvalidRange
+    InvalidSession
+    Encryption
+    Transport
+    Http { status: u16, retry_after_ms: u64, soft_logout: bool }
+}
+
+pub struct BackupStatus {
+    pub count: u64
+    pub etag: str
+}
+
+/// Bound to a trusted local private key, account and server. Retains only the public key.
+pub struct BackupVersion {
+    priv server: str
+    priv user: str
+    priv version: str
+    priv recipient: [u8; 32]
+    pub status: BackupStatus
+}
+
+pub fn BackupVersion.id(v: BackupVersion) -> str { v.version.clone() }
+
+pub fn BackupVersion.public_key(v: BackupVersion) -> [u8; 32] { v.recipient }
+
+priv fn backup_request(
+    sess: matrix.types.Session, method: http.Method, path: str, body: str = "",
+) -> http.ClientResponse needs { http.Client } fails { BackupError } {
+    if sess.access_token.is_empty() || sess.user_id.is_empty() { fail .InvalidAccount }
+    let base = validated_base_url(sess.homeserver) catch { _ => fail .InvalidAccount }
+    let req = build_request(method, "${base}/_matrix/client/v3/room_keys/${path}", sess.access_token, 30_000, 524_288) catch {
+        _ => fail .InvalidAccount
+    }
+    if !body.is_empty() { req = req.with_json_body(body) }
+    let resp = execute_checked(req) catch {
+        matrix.types.MatrixError.Http { status, errcode, retry_after_ms, soft_logout, .. } => {
+            if errcode == "M_WRONG_ROOM_KEYS_VERSION" { fail .VersionChanged }
+            if status == 404 && errcode == "M_NOT_FOUND" { fail .Missing }
+            fail .Http { status, retry_after_ms, soft_logout }
+        }
+        _ => fail .Transport
+    }
+    if resp.status != 200 { fail .Malformed }
+    move resp
+}
+
+priv fn backup_status(c: std.json.Cursor) -> BackupStatus fails { std.json.Bad } {
+    BackupStatus { count: c.field("count")?.as_u64()?, etag: c.field("etag")?.as_str()? }
+}
+
+priv fn check_backup(
+    sess: matrix.types.Session, recipient: [u8; 32], expected: str,
+) -> BackupVersion needs { http.Client } fails { BackupError } {
+    let resp = backup_request(sess, .Get, "version") catch {
+        BackupError.Missing if !expected.is_empty() => fail .VersionChanged
+        e => fail e
+    }
+    let c = std.json.Cursor.new(resp.bytes())
+    let (version, algorithm) = try {
+        (c.field("version")?.as_str()?, c.field("algorithm")?.as_str()?)
+    } catch { _ => fail .Malformed }
+    if version.is_empty() { fail .Malformed }
+    if !expected.is_empty() && version != expected { fail .VersionChanged }
+    if algorithm != BACKUP_ALGORITHM { fail .UnsupportedAlgorithm }
+    let (key, status) = try {
+        (c.field("auth_data")?.field("public_key")?.as_str()?, backup_status(c)?)
+    } catch { _ => fail .Malformed }
+    if key != std.enc.base64_str(recipient, .StandardNoPad) { fail .WrongKey }
+    BackupVersion {
+        server: sess.homeserver.clone(), user: sess.user_id.clone(), version: move version,
+        recipient, status: move status
+    }
+}
+
+/// Supply the private m.megolm_backup.v1 key (e.g. from resolve_backup_private_key),
+/// never the Secret Storage passphrase or wrapping key.
+pub fn lookup_backup(
+    sess: matrix.types.Session, private_key: [u8; 32],
+) -> BackupVersion needs { http.Client } fails { BackupError } {
+    check_backup(sess, std.crypto.x25519_public(private_key), "")?
+}
+
+/// Explicit first setup only. Securely retain the private key before calling.
+/// Matrix has no atomic create-if-absent. After an ambiguous POST, call lookup_backup.
+pub fn create_first_backup(
+    sess: matrix.types.Session, private_key: [u8; 32],
+) -> BackupVersion needs { http.Client } fails { BackupError } {
+    match try backup_request(sess, .Get, "version") {
+        .Ok(_) => fail .AlreadyExists
+        .Err(.Missing) => {}
+        .Err(e) => fail e
+    }
+    let recipient = std.crypto.x25519_public(private_key)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("algorithm", BACKUP_ALGORITHM)
+    w.key("auth_data")
+    w.begin_object()
+    w.field_str("public_key", std.enc.base64_str(recipient, .StandardNoPad))
+    w.end_object()
+    w.end_object()
+    let resp = backup_request(sess, .Post, "version", w.finish())?
+    let version = try { std.json.Cursor.new(resp.bytes()).field("version")?.as_str()? } catch { _ => fail .Malformed }
+    if version.is_empty() { fail .Malformed }
+    check_backup(sess, recipient, version)?
+}
+
+priv struct BackupEntry {
+    priv room: str
+    priv session: str
+    priv first: u64
+    priv forwarded: u64
+    priv data: matrix.crypto.EncryptedBackupSession
+}
+
+/// Safe to retain for retry. Contains no access token, private key or plaintext session.
+pub struct BackupBatch {
+    priv target: BackupVersion
+    priv entries: Vec<BackupEntry>
+    priv end: u64
+}
+
+pub fn BackupBatch.next_offset(batch: BackupBatch) -> u64 { batch.end }
+
+/// Page through an unchanged machine. Restart at zero after mutation (even
+/// decryption may reorder the map). Advance only after upload succeeds.
+pub fn prepare_backup(
+    target: BackupVersion, machine: matrix.crypto.CryptoMachine, offset: u64, limit: u64 = 32,
+) -> Option<BackupBatch> needs { std.sys.Random } fails { BackupError } {
+    if machine.account.user_id != target.user { fail .InvalidAccount }
+    let sessions = machine.inbound_sessions.values_view()
+    if limit == 0 || limit > 64 || offset > sessions.len { fail .InvalidRange }
+    if offset == sessions.len { return .None }
+    let end = offset + std.num.min(limit, sessions.len - offset)
+    let entries: Vec<BackupEntry> = []
+    for s in sessions[offset..end] {
+        for entry in entries {
+            if entry.room == s.room_id && entry.session == s.session_id { fail .InvalidSession }
+        }
+        entries.push(BackupEntry {
+            room: s.room_id.clone(), session: s.session_id.clone(),
+            first: s.first_index.to_u64(), forwarded: s.forwarding_curve25519_key_chain.len(),
+            data: matrix.crypto.encrypt_backup_session(target, s)?
+        })
+    }
+    .Some(BackupBatch { target: target.clone(), entries: move entries, end })
+}
+
+// Some servers compare the three metadata fields independently. Avoid offering
+// a worse key even when one lower-priority field would improve. The server
+// still arbitrates concurrent uploads under Matrix's merge rules.
+priv fn improves_backup(
+    sess: matrix.types.Session, version: str, entry: BackupEntry,
+) -> bool needs { http.Client } fails { BackupError } {
+    let room = matrix.types.url_encode_component(entry.room)
+    let id = matrix.types.url_encode_component(entry.session)
+    let resp = backup_request(sess, .Get, "keys/${room}/${id}?version=${version}") catch {
+        BackupError.Missing => return true
+        e => fail e
+    }
+    let c = std.json.Cursor.new(resp.bytes())
+    let (verified, first, forwarded) = try {
+        (c.field("is_verified")?.as_bool()?, c.field("first_message_index")?.as_u64()?, c.field("forwarded_count")?.as_u64()?)
+    } catch { _ => fail .Malformed }
+    !verified && (entry.first < first || (entry.first == first && entry.forwarded < forwarded))
+}
+
+priv fn backup_body(entries: [BackupEntry], selected: [u64]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("rooms")
+    w.begin_object()
+    let seen = Set.new<str>()
+    for i in selected {
+        let room = entries[i].room
+        if !seen.insert(room.clone()) { continue }
+        w.key(room)
+        w.begin_object()
+        w.key("sessions")
+        w.begin_object()
+        for j in selected {
+            let e = entries[j]
+            if e.room != room { continue }
+            w.key(e.session)
+            w.begin_object()
+            w.field_u64("first_message_index", e.first)
+            w.field_u64("forwarded_count", e.forwarded)
+            // CryptoMachine has no durable verification evidence for the sender.
+            w.field_bool("is_verified", false)
+            w.key("session_data")
+            w.begin_object()
+            w.field_str("ephemeral", e.data.ephemeral)
+            w.field_str("ciphertext", e.data.ciphertext)
+            w.field_str("mac", e.data.mac)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Rechecks the current version and recipient on every attempt. Retry the
+/// same batch on transport errors, 5xx or 429 (respect retry_after_ms).
+/// The returned count is the server total, including keys it chose to keep.
+pub fn upload_backup(
+    sess: matrix.types.Session, batch: BackupBatch,
+) -> BackupStatus needs { http.Client } fails { BackupError } {
+    let v = batch.target
+    if sess.homeserver != v.server || sess.user_id != v.user { fail .InvalidAccount }
+    let current = check_backup(sess, v.recipient, v.version)?
+    let version = matrix.types.url_encode_component(v.version)
+    let selected: Vec<u64> = []
+    for i in 0..batch.entries.len() {
+        if current.status.count == 0 || improves_backup(sess, version, batch.entries[i])? { selected.push(i) }
+    }
+    if selected.is_empty() { return current.status }
+    // A nonempty backup can require several round trips before the PUT.
+    if current.status.count > 0 { let _ = check_backup(sess, v.recipient, v.version)? }
+    let body = backup_body(batch.entries.view_of(), selected.view_of())
+    let resp = backup_request(sess, .Put, "keys?version=${version}", body) catch {
+        BackupError.Missing => fail .VersionChanged
+        e => fail e
+    }
+    backup_status(std.json.Cursor.new(resp.bytes())) catch { _ => fail .Malformed }
+}
