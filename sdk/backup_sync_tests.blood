@@ -31,6 +31,11 @@ test "backup sync resumes a sealed checkpoint across decryption, append, restart
         assert sync.advance(sess, mut m, 1)? == .More
         let key = matrix.vault.Key.from_bytes([8u8; 32])?
         let saved = sync.seal(key)?
+        let legacy = std.json.encode(sync.saved).replace(",\"recheck\":false", "")
+        assert !legacy.contains("recheck")
+        let legacy_data = matrix.vault.seal(key, SYNC_CONTEXT, legacy)?
+        let old = BackupSync.resume(sess, m, key, legacy_data.view_of())?
+        assert old.saved.offset == 1 && !old.saved.recheck
         let wrong = matrix.vault.Key.from_bytes([9u8; 32])?
         assert (try BackupSync.resume(sess, m, wrong, saved.view_of())) is .Err(.Checkpoint)
         let damaged = saved.clone()
@@ -174,6 +179,62 @@ test "backup sync rebuilds at most 256 saved entries locally and checks malforme
     }
 }
 
+test "backup pages reach later sessions during concurrent uploads and revisit earlier deletions" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Live } {
+        let sess = device_test_session()
+        let m = sync_machine()
+        let key = matrix.vault.Key.from_bytes([8u8; 32])?
+        for i in 0..12 {
+            let room = "!room${i}"
+            m.set_outbound_session(room, matrix.crypto.OutboundGroupSession.create(room)?)?
+        }
+        let sessions = m.inbound_sessions.values_view().to_vec()
+        for background in [true, false] {
+            sync_routes("1", 8)?
+            let sync = BackupSync.start(sess, m, lookup_backup(sess, TEST_BACKUP_KEY)?)?
+            for step in 0..6 {
+                // The second page sees two additions and one deletion.
+                // For the background case change only the ETag again on
+                // page three. The other path must remember the deletion
+                // through a sealed restart with no further remote change.
+                let count = if step == 0 { 8 } else if step < 3 { 9 } else if step == 3 { 13 } else { 14 }
+                let tag = if step == 0 { "tag" } else if step == 1 || (step == 2 && !background) { "other" } else if step == 2 { "busy" }
+                    else if step == 3 { "tail" } else { "repaired" }
+                sync_routes("1", count, tag)?
+                for i in 0..12 {
+                    if (step <= 2 && i >= 8) || (step == 3 && i == 0) {
+                        http.ClientStubCtrl.on_get(sync_record_path(sessions[i]), 404, r#"{"errcode":"M_NOT_FOUND"}"#)
+                    } else {
+                        http.ClientStubCtrl.on_get(sync_record_path(sessions[i]), 200,
+                            r#"{"is_verified":true,"first_message_index":0,"forwarded_count":0}"#)
+                    }
+                }
+                if step == 2 { http.ClientStubCtrl.on_put(KEYS_PATH, 200, r#"{"count":13,"etag":"tail"}"#) }
+                if step == 3 { http.ClientStubCtrl.on_put(KEYS_PATH, 200, r#"{"count":14,"etag":"repaired"}"#) }
+                let result = if background {
+                    let .Some(work) = sync.prepare_transfer(sess, mut m, 4)? else { assert false; return }
+                    let (next, progress) = work.send(sess, || -> bool { true })?
+                    sync = move next
+                    progress
+                } else { sync.advance(sess, mut m, 4)? }
+                assert result == (if step == 5 { .Current } else { .More })
+                if step == 2 { assert sync.saved.offset == 0 }
+                let writes = http.ClientStubCtrl.requests().filter { r => r.method == .Put }
+                if step == 2 || step == 3 {
+                    assert writes.len() == 1
+                    let body = body_str(writes[0])
+                    for i in 0..12 {
+                        assert body.contains(sessions[i].session_id) == (if step == 2 { i >= 8 } else { i == 0 })
+                    }
+                } else { assert writes.is_empty() }
+                let checkpoint = sync.seal(key)?
+                sync = BackupSync.resume(sess, m, key, checkpoint.view_of())?
+                if step == 1 { assert sync.saved.recheck }
+            }
+        }
+    }
+}
+
 test "off-thread backup rechecks the pinned device, cancellation and server snapshot before PUT" {
     provide { http.Client.Stub(.empty()), std.sys.Random.Live } {
         let sess = device_test_session()
@@ -187,11 +248,20 @@ test "off-thread backup rechecks the pinned device, cancellation and server snap
         assert http.ClientStubCtrl.request_count() == 0
         sync_routes("2")?
         assert (try work.send(sess, || -> bool { true })) is .Err(.VersionChanged)
-        sync_routes("1", 0, "new")?
-        let (reset, again) = work.send(sess, || -> bool { true })?
+        // The previously empty backup now contains a better key. The
+        // already encrypted page must use the live count before writing.
+        sync_routes("1", 1, "new")?
+        let path = sync_record_path(m.inbound_sessions.values_view()[0])
+        http.ClientStubCtrl.on_get(path, 200, r#"{"is_verified":true,"first_message_index":0,"forwarded_count":0}"#)
+        let (kept, current) = work.send(sess, || -> bool { true })?
+        assert current == .Current && kept.saved.offset == 1 && http.ClientStubCtrl.request_count() == 4
+        for req in http.ClientStubCtrl.requests() { assert req.method != .Put }
+        let .Some(idle) = kept.prepare_transfer(sess, mut m)? else { assert false; return }
+        sync_routes("1", 0, "gone")?
+        let (reset, again) = idle.send(sess, || -> bool { true })?
         assert again == .More && reset.saved.offset == 0 && http.ClientStubCtrl.request_count() == 3
         let .Some(fresh) = reset.prepare_transfer(sess, mut m)? else { assert false; return }
-        sync_routes("1", 0, "new")?
+        sync_routes("1", 0, "gone")?
         http.ClientStubCtrl.on_put(KEYS_PATH, 200, r#"{"count":1,"etag":"uploaded"}"#)
         let (next, done) = fresh.send(sess, || -> bool { true })?
         assert done == .Current && next.saved.offset == 1

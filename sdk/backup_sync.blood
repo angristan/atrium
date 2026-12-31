@@ -17,6 +17,9 @@ priv struct BackupCheckpoint {
     priv count: u64
     priv offset: u64
     priv prefix: str
+    // Absent in older checkpoints. The server changed after we had
+    // already checked a prefix; revisit it once the tail is safe.
+    priv recheck: bool = false
 }
 
 pub struct BackupSync {
@@ -115,6 +118,7 @@ priv fn check_backup_device(
 pub struct BackupTransfer {
     priv checkpoint: BackupCheckpoint
     priv page: Option<BackupBatch>
+    priv start: u64
     priv total: u64
 }
 
@@ -148,7 +152,7 @@ pub fn BackupSync.prepare_transfer(
     let next = saved.clone()
     next.prefix = move prefix
     next.offset = end
-    .Some(BackupTransfer { checkpoint: move next, page: move page, total: machine.inbound_sessions.len() })
+    .Some(BackupTransfer { checkpoint: move next, page: move page, start: offset, total: machine.inbound_sessions.len() })
 }
 
 priv fn current_backup(sess: matrix.types.Session, saved: BackupCheckpoint, allowed: () -> bool)
@@ -161,29 +165,41 @@ priv fn current_backup(sess: matrix.types.Session, saved: BackupCheckpoint, allo
     check_backup(sess, recipient, saved.version)?
 }
 
-/// Revalidate the device and recipient before sending. A changed server snapshot
-/// discards the prepared page and restarts reconciliation at zero.
+priv fn BackupCheckpoint.changed(saved: BackupCheckpoint, current: BackupStatus) -> bool {
+    current.etag != saved.etag || current.count != saved.count
+}
+
+// Each page compares its keys against a fresh server snapshot. Moving the
+// cursor back on every unrelated upload would starve the end of the store.
+// Only report Current after one pass without an unexpected remote change.
+priv fn BackupCheckpoint.finish_page(
+    mut next: BackupCheckpoint, start: u64, total: u64, changed: bool, move status: BackupStatus,
+) -> BackupProgress {
+    next.etag = move status.etag
+    next.count = status.count
+    next.recheck = start > 0 && (changed || next.recheck)
+    if next.offset < total { return .More }
+    if !next.recheck { return .Current }
+    next.offset = 0
+    next.prefix = ""
+    next.recheck = false
+    .More
+}
+
+/// Revalidate the device, version and recipient before sending. Compare
+/// against the current backup even if another device just uploaded keys.
 pub fn BackupTransfer.send(
     work: BackupTransfer, sess: matrix.types.Session, allowed: () -> bool,
 ) -> (BackupSync, BackupProgress) needs { http.Client } fails { BackupError } {
     if !allowed() { fail .InvalidAccount }
     let saved = work.checkpoint
     let current = current_backup(sess, saved, allowed)?
-    if current.status.etag != saved.etag || current.status.count != saved.count {
-        let next = saved.clone()
-        next.offset = 0
-        next.prefix = ""
-        next.etag = move current.status.etag
-        next.count = current.status.count
-        return (BackupSync { saved: move next }, .More)
-    }
+    let changed = saved.changed(current.status)
     let status = if work.page is .Some(batch) {
         upload_checked_backup(sess, batch, current, allowed)?
     } else { current.status.clone() }
     let next = work.checkpoint.clone()
-    next.etag = move status.etag
-    next.count = status.count
-    let progress = if next.offset == work.total { BackupProgress.Current } else { BackupProgress.More }
+    let progress = next.finish_page(work.start, work.total, changed, move status)
     (BackupSync { saved: move next }, progress)
 }
 
@@ -197,7 +213,10 @@ pub fn BackupSync.advance(
 ) -> BackupProgress needs { http.Client, std.sys.Random } fails { BackupError } {
     let .Some(offset) = sync.local_offset(sess, mut machine, limit)? else { return .Checking }
     let current = current_backup(sess, sync.saved, || -> bool { true })?
-    if current.status.etag != sync.saved.etag || current.status.count != sync.saved.count { offset = 0 }
+    let changed = sync.saved.changed(current.status)
+    let total = machine.inbound_sessions.len()
+    if changed && offset == total { offset = 0 }
+    let start = offset
     if offset == 0 { let _ = machine.backup_prefix(0)? }
     let status = current.status.clone()
     if prepare_backup(current, machine, offset, limit)? is .Some(batch) {
@@ -207,7 +226,5 @@ pub fn BackupSync.advance(
     let .Some(prefix) = machine.backup_prefix(offset)? else { fail .Checkpoint }
     sync.saved.prefix = move prefix
     sync.saved.offset = offset
-    sync.saved.etag = status.etag.clone()
-    sync.saved.count = status.count
-    if offset == machine.inbound_sessions.len() { .Current } else { .More }
+    sync.saved.finish_page(start, total, changed, move status)
 }
