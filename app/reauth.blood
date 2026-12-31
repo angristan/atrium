@@ -1,0 +1,85 @@
+namespace atrium
+
+/// A soft logout can span restarts. Store just the identity of the protected
+/// device in a separate credential item; it can never resume a session.
+@derive(std.Json, Eq)
+pub struct ReauthDevice {
+    pub homeserver: str
+    pub user_id: str
+    pub device_id: str
+}
+
+priv const REAUTH_ACCOUNT: str = "soft-logout-device"
+
+priv fn reauth_device(sess: matrix.types.Session) -> ReauthDevice {
+    ReauthDevice {
+        homeserver: sess.homeserver.clone(), user_id: sess.user_id.clone(), device_id: sess.device_id.clone()
+    }
+}
+
+priv fn saved_reauth() -> Option<ReauthDevice> needs { ui.desktop.CredentialHost } {
+    let .Ok(raw) = try ui.desktop.CredentialHost.get(atrium.overlays.KEYCHAIN_SERVICE, REAUTH_ACCOUNT) else { return .None }
+    defer std.Vec.zeroize(mut raw)
+    let .Ok(text) = try std.text.from_utf8(raw) else { return .None }
+    let .Ok(d) = try std.json.decode<ReauthDevice>(text) else { return .None }
+    if matrix.api.login_origin(d.homeserver) != .Some(d.homeserver.clone())
+        || (try matrix.types.split_user_id(d.user_id)).is_err() || d.device_id.trim().is_empty() { return .None }
+    .Some(move d)
+}
+
+priv fn reauth_available(app: AppState) -> bool needs { ui.desktop.CredentialHost } {
+    app.reauth.is_some() && saved_reauth() == app.reauth
+        && (try atrium.overlays.load_session_keychain()) is .Ok(.None)
+}
+
+priv fn remember_reauth(sess: matrix.types.Session) -> bool needs { ui.desktop.CredentialHost } {
+    let d = reauth_device(sess)
+    (try ui.desktop.CredentialHost.set(atrium.overlays.KEYCHAIN_SERVICE, REAUTH_ACCOUNT, std.json.encode(d))).is_ok()
+        && saved_reauth() == .Some(d.clone())
+}
+
+priv fn clear_reauth() -> bool needs { ui.desktop.CredentialHost } {
+    match try ui.desktop.CredentialHost.delete(atrium.overlays.KEYCHAIN_SERVICE, REAUTH_ACCOUNT) {
+        .Ok(_) | .Err(.NotFound) => true
+        .Err(_) => false
+    }
+}
+
+priv fn offer_reauth(mut app: AppState, d: ReauthDevice) {
+    app.login_homeserver = d.homeserver.clone()
+    app.login_user = d.user_id.clone()
+    app.reauth = .Some(d.clone())
+    app.login_op = .Failed("Session expired. Enter your password to reopen this device. Local data was kept.")
+}
+
+priv fn reauth_id(app: AppState) -> str {
+    let .Some(d) = app.reauth else { return "" }
+    if app.login_tab is .Password && app.login_user.trim() == d.user_id
+        && app.login_homeserver.trim() == d.homeserver { return d.device_id.clone() }
+    ""
+}
+
+/// A refresh is durable before first use (Matrix v1.20, refreshing access
+/// tokens). On storage failure leave the previous pair available for retry.
+priv fn save_refresh(previous: matrix.types.Session, replacement: matrix.types.Session) -> bool
+    needs { ui.desktop.CredentialHost } {
+    if reauth_device(previous) != reauth_device(replacement) || !matrix.api.valid_device_session(replacement) {
+        return false
+    }
+    let .Ok(.Some(saved)) = try atrium.overlays.load_session_keychain() else { return false }
+    if saved != previous { return false }
+    atrium.overlays.save_session_keychain(replacement)
+}
+
+priv fn commit_refresh(mut app: AppState, worker: atrium.worker.MatrixWorker, ev: WorkerEvent) -> bool
+    needs { ui.desktop.CredentialHost } {
+    let .RefreshReady { session_gen, serial, previous, replacement } = ev else { return false }
+    if session_gen != app.session_gen || app.demo_mode || app.session != .Some(previous.clone()) { return true }
+    if save_refresh(previous, replacement) && worker.send(.RefreshSaved { session_gen, serial }) {
+        app.session = .Some(replacement.clone())
+        return true
+    }
+    let _ = worker.send(.StopSession { session_gen })
+    let _ = save_for_quit(mut app, worker)
+    false
+}

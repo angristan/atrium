@@ -513,6 +513,8 @@ priv const R_MEDIA_THUMB: u32 = 7u32
 priv const R_LOGOUT: u32 = 8u32
 priv const R_KEYS_QUERY: u32 = 9u32
 priv const R_PROFILE: u32 = 10u32
+priv const R_REFRESH: u32 = 11
+priv const R_WHOAMI: u32 = 12
 
 priv struct MockMatrixState {
     pub sync_seq: u64 = 0u64
@@ -544,7 +546,23 @@ priv fn mock_json(status: u16, body: str) -> http.Response {
 priv fn mock_handle(mut st: MockMatrixState, req: http.Request) -> http.Response {
     let rid = req.route_id
     if rid == R_LOGIN {
-        return mock_json(200u16, r#"{"user_id":"@alex:127.0.0.1","access_token":"tok_live_rt","device_id":"DEV_RT"}"#)
+        let c = std.json.Cursor.new(req.body_bytes())
+        if !(c.bool_or("refresh_token", false) ?? false) { return mock_json(400, "{}") }
+        if (c.str_or("device_id", "") ?? "") == "DEV_RT" {
+            return mock_json(200, r#"{"user_id":"@alex:127.0.0.1","access_token":"reopened","device_id":"DEV_RT"}"#)
+        }
+        return mock_json(200, r#"{"user_id":"@alex:127.0.0.1","access_token":"tok_live_rt","device_id":"DEV_RT","refresh_token":"initial","expires_in_ms":0}"#)
+    }
+    if rid == R_WHOAMI && (req.header("Authorization") ?? "") == "Bearer reopened" {
+        return mock_json(200, r#"{"user_id":"@alex:127.0.0.1","device_id":"DEV_RT"}"#)
+    }
+    if rid == R_REFRESH {
+        let c = std.json.Cursor.new(req.body_bytes())
+        if req.header("Authorization").is_some() { return mock_json(400, "{}") }
+        if (c.str_or("refresh_token", "") ?? "") == "initial" {
+            return mock_json(200, r#"{"access_token":"renewed","refresh_token":"rotated"}"#)
+        }
+        return mock_json(401, r#"{"errcode":"M_UNKNOWN_TOKEN","soft_logout":true}"#)
     }
     if rid == R_PROFILE { return mock_json(200u16, r#"{"displayname":"Alex"}"#) }
     if rid == R_KEYS_QUERY {
@@ -568,6 +586,11 @@ priv fn mock_handle(mut st: MockMatrixState, req: http.Request) -> http.Response
         return mock_json(200u16, w.finish())
     }
     if rid == R_SYNC {
+        let auth = req.header("Authorization") ?? ""
+        if auth == "Bearer tok_live_rt" { return mock_json(403, "{}") }
+        if auth != "Bearer renewed" && auth != "Bearer reopened" {
+            return mock_json(401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        }
         st.sync_seq += 1u64
         let batch = "b_${st.sync_seq}"
         let w = std.json.Writer.new()
@@ -683,6 +706,8 @@ priv layer MockMatrixApp(png_bytes: Vec<u8>): http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let enc = http.RoutePolicy { encoding: http.ParamEncoding.Encoded }
         b.add(.Post, "/_matrix/client/v3/login", R_LOGIN)?
+        b.add(.Post, "/_matrix/client/v3/refresh", R_REFRESH)?
+        b.add(.Get, "/_matrix/client/v3/account/whoami", R_WHOAMI)?
         b.add(.Post, "/_matrix/client/v3/keys/query", R_KEYS_QUERY)?
         b.add(.Post, "/_matrix/client/v3/keys/upload", R_KEYS_UPLOAD)?
         b.add(.Post, "/_matrix/client/v3/user/{userId}/filter", R_FILTER, enc)?
@@ -812,10 +837,15 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
             for ev in move evs {
                 assert commit_login(mut app, ev, worker)
                 match ev {
+                    .RefreshReady { .. } => {
+                        assert commit_refresh(mut app, worker, ev)
+                        continue
+                    }
                     .JournalSaved { ok, .. } => { assert ok; got_durable = true }
                     .LoginOk { session, device_fingerprint, device_curve25519, session_gen, .. } => {
                         assert session.user_id == "@alex:127.0.0.1"
                         assert session.access_token == "tok_live_rt"
+                        assert session.expires_at_ms.is_some()
                         assert !device_fingerprint.is_empty()
                         assert !device_curve25519.is_empty()
                         assert session_gen == 1u64
@@ -901,6 +931,8 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
         assert worker.flush_storage()
         assert worker.shutdown() == 0u8
         let .Some(session) = atrium.overlays.load_session_keychain()? else { assert false; return }
+        assert session.access_token == "renewed" && session.refresh_token == .Some("rotated")
+        assert session.expires_at_ms.is_none()
         let a = atrium.local.unlock(session, alias)?
         assert a.ready && a.database() == app.db_path
         assert !std.sys.Fs.exists(alias)?
@@ -909,6 +941,7 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
         assert restored.outgoing.is_empty() && restored.drafts.active.text == "last copy"
         let cached = matrix.store.load_protected_sqlite(app.db_path, session.user_id, a.key)?
         assert cached.find_event_index("!live:127.0.0.1", "$$echo_1").is_some()
+        check_loopback_reauth(session, alias, app.device_fingerprint)?
     }
 }
 

@@ -1,0 +1,52 @@
+namespace atrium.worker
+
+/// A sign-out can overtake an expired poll. Retry only an explicit bearer
+/// rejection, once, and never persist or publish the replacement.
+priv fn logout_session(sess: matrix.types.Session) -> bool needs { http.Client } {
+    let cfg = make_client_cfg(sess, 5_000)
+    match try matrix.api.logout(cfg) {
+        .Ok(_) => true
+        .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. }) => {
+            let .Ok(fresh) = try matrix.api.refresh_session(sess) else { return false }
+            cfg.access_token = move fresh.access_token
+            (try matrix.api.logout(cfg)).is_ok()
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn verified_relogin(sess: matrix.types.Session, base: str, user: str, device: str) -> bool needs { http.Client } {
+    if !matrix.api.valid_device_session(sess) || sess.homeserver != base || sess.user_id != user
+        || sess.device_id != device { return false }
+    let .Ok((owner, id)) = try matrix.api.whoami(make_client_cfg(sess, 10_000)) else { return false }
+    owner == user && id == device
+}
+
+priv fn stamp_expiry(mut sess: matrix.types.Session, now_ms: i64) {
+    sess.expires_at_ms = .None
+    let .Some(ttl) = sess.expires_in_ms else { return }
+    let now = std.num.max(0i64, now_ms).to_u64()
+    sess.expires_at_ms = .Some(now + std.num.min(ttl, std.u64.MAX - now))
+}
+
+/// Allow for the next long poll, capped at 10% of short token lifetimes.
+priv fn refresh_due(sess: matrix.types.Session, now_ms: i64) -> bool {
+    let .Some(end) = sess.expires_at_ms else { return false }
+    let lead = std.num.min(10_000u64, (sess.expires_in_ms ?? 0) / 10)
+    sess.refresh_token.is_some() && end <= std.num.max(0i64, now_ms).to_u64() + lead
+}
+
+/// Serialize refresh with logout in the Matrix actor. No other request lane
+/// rotates credentials. Never forward a refresh response body to the UI.
+priv fn renew(sess: matrix.types.Session) -> SyncOutcome needs { http.Client, std.sys.Clock } {
+    let now = atrium.overlays.wall_time_ms()
+    let next = matrix.api.refresh_session(sess) catch {
+        matrix.types.MatrixError.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", soft_logout, .. } =>
+            return .UnknownToken { soft_logout }
+        matrix.types.MatrixError.Http { retry_after_ms, .. } =>
+            return .Err { message: "Could not refresh session", retry_after_ms }
+        _ => return .Err { message: "Could not refresh session", retry_after_ms: 0 }
+    }
+    stamp_expiry(mut next, now)
+    .Refreshed(move next)
+}

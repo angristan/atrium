@@ -1,0 +1,136 @@
+namespace atrium.worker
+
+priv fn renewable() -> matrix.types.Session {
+    matrix.types.Session {
+        homeserver: "https://example.org", user_id: "@alice:srv", device_id: "A",
+        access_token: "first", refresh_token: .Some("original"), expires_in_ms: .Some(50_000)
+    }
+}
+
+priv fn finish_poll(mut st: WorkerState, move outcome: SyncOutcome, gen: u64 = 7) -> Vec<atrium.WorkerEvent>
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    let cache = matrix.store.ProtectedWriter.new()
+    defer { cache.close(); tx.release(); pulse.release(); events.release(); wake.release() }
+    apply_sync_done_http(mut st, mut cache, SyncDone {
+        session_gen: gen, is_initial: false, was_manual: false, outcome: move outcome
+    }, tx, pulse)
+    let out: Vec<atrium.WorkerEvent> = []
+    let _ = events.drain(mut out)
+    move out
+}
+
+test "refresh survives membership changes, waits for durable rotation and ignores stale replies" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let sess = renewable()
+        stamp_expiry(mut sess, 1000)
+        assert !refresh_due(sess, 45999) && refresh_due(sess, 46000)
+        st.session = .Some(sess.clone())
+        st.sync_in_flight_gen = .Some(7)
+        membership_changed(mut st)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200,
+            r#"{"access_token":"second","refresh_token":"rotated","expires_in_ms":50000}"#)
+        assert finish_poll(mut st, .UnknownToken { soft_logout: true }, 6).is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+        let events = finish_poll(mut st, .UnknownToken { soft_logout: false })
+        let .RefreshReady { serial, previous, replacement, .. } = events[0] else { assert false; return }
+        assert previous == sess && replacement.refresh_token == .Some("rotated") && replacement.expires_at_ms.is_some()
+        assert st.session == .Some(sess.clone()) && st.pending_refresh.is_some()
+        let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 6, serial })
+        let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: serial + 1 })
+        assert st.session == .Some(sess.clone())
+        let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial })
+        assert st.session == .Some(replacement.clone()) && st.pending_refresh.is_none()
+        assert st.force_sync_now && st.store.rooms.contains("room")
+        st.sync_in_flight_gen = .Some(7)
+        assert finish_poll(mut st, .UnknownToken { soft_logout: false })[0] is .SyncErr { .. }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "refresh retries transient failures without exposing bodies and follows the refresh rejection's soft flag" {
+    provide { std.sys.Host } {
+        for status in [401u16, 429u16, 503u16] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = signed_in_worker()
+                st.session = .Some(renewable())
+                st.sync_in_flight_gen = .Some(7)
+                http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", status,
+                    r#"{"errcode":"M_UNKNOWN_TOKEN","soft_logout":true,"error":"private","retry_after_ms":3000}"#)
+                let events = finish_poll(mut st, .UnknownToken { soft_logout: false })
+                if status == 401 {
+                    assert events[0] is .SessionExpired { soft_logout: true, .. } && st.session.is_none()
+                } else {
+                    assert events[0] is .SyncErr { message: "Could not refresh session", retry_after_ms: 3000, .. }
+                    assert st.session.is_some() && st.pending_refresh.is_none()
+                }
+            }
+        }
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+            assert renew(renewable()) is .UnknownToken { soft_logout: false }
+        }
+    }
+}
+
+test "logout consumes the newest bearer before credential acknowledgement and an omitted refresh token is retained" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.session = .Some(renewable())
+        st.sync_in_flight_gen = .Some(7)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"second"}"#)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/logout", 200, "{}")
+        let events = finish_poll(mut st, .RefreshDue)
+        let .RefreshReady { serial, replacement, .. } = events[0] else { assert false; return }
+        assert replacement.refresh_token == .Some("original") && replacement.expires_at_ms.is_none()
+        let _ = dispatch_stubbed(mut st, .SignOut { session_gen: 8 })
+        let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial })
+        assert st.session.is_none() && st.pending_refresh.is_none()
+        assert http.ClientStubCtrl.requests()[1].headers.get("Authorization") == .Some("Bearer second")
+    }
+}
+
+test "same-device login checks both login and whoami before unlocking and never revokes an existing device" {
+    for mode in 0..4 {
+        provide { http.Client.Stub(.empty()) } {
+            let st = WorkerState {}
+            let body = if mode == 0 { r#"{"user_id":"@wrong:srv","device_id":"A","access_token":"new"}"# }
+                else if mode == 1 { r#"{"user_id":"@alice:srv","device_id":"B","access_token":"new"}"# }
+                else { r#"{"user_id":"@alice:srv","device_id":"A","access_token":"new"}"# }
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/login", 200, body)
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200,
+                if mode == 2 { r#"{"user_id":"@alice:srv","device_id":"B"}"# }
+                else { r#"{"user_id":"@alice:srv","device_id":"A"}"# })
+            let out = dispatch_stubbed(mut st, .Login {
+                homeserver: "https://example.org", tab: .Password, user: "@alice:srv", password: "example",
+                device_id: "A", token: "", db_path: "/data/test.sqlite", allow_local_http: false, session_gen: 1
+            })
+            if mode == 3 {
+                assert out[0] is .UnlockAccount { .. }
+                let _ = dispatch_stubbed(mut st, .AbandonLogin { session_gen: 1 })
+            } else { assert out[0] is .LoginErr { .. } }
+            assert st.uncommitted_login.is_none() && st.session.is_none()
+            assert http.ClientStubCtrl.request_count() == (if mode < 2 { 1 } else { 2 })
+        }
+    }
+}
+
+test "a rejected sign-out refreshes once and retries only logout without committing the new bearer" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/logout", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"new"}"#)
+        let st = signed_in_worker()
+        st.session = .Some(renewable())
+        assert dispatch_stubbed(mut st, .SignOut { session_gen: 6 }).is_empty()
+        assert st.session.is_some() && http.ClientStubCtrl.request_count() == 0
+        let events = dispatch_stubbed(mut st, .SignOut { session_gen: 8 })
+        assert events[0] is .SignedOut { confirmed: false, .. }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[2].headers.get("Authorization") == .Some("Bearer new")
+        assert st.session.is_none() && st.pending_refresh.is_none()
+    }
+}

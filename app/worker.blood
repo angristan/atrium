@@ -63,6 +63,8 @@ priv struct SyncReq {
 }
 
 priv enum SyncOutcome {
+    RefreshDue
+    Refreshed(matrix.types.Session)
     UnknownToken { soft_logout: bool }
     Ok { resp: matrix.types.SyncResponse, filter_id: str }
     Err { message: str, retry_after_ms: u64 }
@@ -134,6 +136,10 @@ priv enum ProfileLookup {
 /// Internal worker-thread state owned exclusively by the background OS thread.
 priv struct WorkerState {
     pub sync_presence: matrix.types.Presence = .Offline
+    priv reauthenticating: bool = false
+    priv pending_refresh: Option<matrix.types.Session> = .None
+    priv refresh_serial: u64 = 0
+    priv refreshed_since_sync: bool = false
     priv uncommitted_login: Option<matrix.types.Session> = .None
     priv browser_login: Option<BrowserLogin> = .None
     pub account: Option<atrium.local.Account> = .None
@@ -2212,6 +2218,8 @@ priv fn activate_session_http(
         device_id: sess.device_id.clone()
         access_token: sess.access_token.clone()
         refresh_token: sess.refresh_token.clone()
+        expires_in_ms: sess.expires_in_ms
+        expires_at_ms: sess.expires_at_ms
     }
 
     if !db_path.is_empty() && account.is_none() {
@@ -2293,6 +2301,7 @@ priv fn handle_cmd_http(
     wake_tx: std.sync.Sink<u8>,
     move cmd: atrium.WorkerCmd,
     use_local: bool,
+    now_ms: i64 = 0,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
     let watch = st.uncommitted_login.is_some() || (cmd is .Login { tab: .Password, .. })
     defer { if watch && st.uncommitted_login.is_none() { finish_login_gate(login_gate) } }
@@ -2318,7 +2327,7 @@ priv fn handle_cmd_http(
             st.active_session_gen = session_gen
             st.browser_login = .Some(BrowserLogin { origin, db_path, session_gen })
         }
-        .Login { homeserver, tab, user, password, token, db_path, session_gen, .. } => {
+        .Login { homeserver, device_id, tab, user, password, token, db_path, session_gen, .. } => {
             cache.reset()
             clear_worker_session_state(mut st)
             // Supersession has finished revoking the old device. Discovery
@@ -2343,9 +2352,18 @@ priv fn handle_cmd_http(
                 return
             }
             if (tab is .Password) && !begin_login_gate(login_gate) { return }
-            match try atrium.overlays.live_login(base, tab, user, password, token) {
+            let reuse: Option<str> = if device_id.is_empty() { .None } else { .Some(device_id.clone()) }
+            match try atrium.overlays.live_login(base, tab, user, password, token, reuse) {
                 .Ok(sess) => match tab {
-                    .Password => accept_new_login(mut st, ev_sink, wake_tx, sess, db_path, use_local)
+                    .Password => {
+                        if reuse.is_some() && !verified_relogin(sess, base, user, device_id) {
+                            emit_event(ev_sink, wake_tx, .LoginErr {
+                                message: "Could not verify the original account and device. Check your sign-in details.", session_gen
+                            })
+                            return
+                        }
+                        accept_new_login(mut st, ev_sink, wake_tx, sess, db_path, use_local, now_ms, reuse.is_some())
+                    }
                     .Token => activate_session_http(mut st, ev_sink, wake_tx, sess, db_path, use_local)
                 }
                 .Err(_) => emit_event(ev_sink, wake_tx, .LoginErr {
@@ -2371,10 +2389,18 @@ priv fn handle_cmd_http(
             activate_session_http(mut st, ev_sink, wake_tx, session, db_path, use_local, move account, fresh_login)
         }
 
+        .RefreshSaved { session_gen, serial } => {
+            if st.active_session_gen != session_gen || serial != st.refresh_serial { return }
+            let .Some(next) = move st.pending_refresh.take() else { return }
+            st.session = .Some(move next)
+            st.refreshed_since_sync = true
+            st.force_sync_now = true
+        }
         .SessionCommitted { session_gen } => {
             if session_gen != st.active_session_gen { return }
             let .Some(pending) = move st.pending_session.take() else { return }
             st.uncommitted_login = .None
+            st.reauthenticating = false
             finish_login_gate(login_gate)
             publish_keys(mut st, pending.session, pending.upload)
             st.session = .Some(move pending.session)
@@ -3627,16 +3653,19 @@ priv fn handle_cmd_http(
         }
 
         .StopSession { session_gen } => {
+            if session_gen < st.active_session_gen { return }
             cache.reset()
             st.active_session_gen = session_gen
             clear_worker_session_state(mut st)
         }
 
         .SignOut { session_gen } => {
+            if session_gen < st.active_session_gen { return }
             cache.reset()
             st.active_session_gen = session_gen
+            if st.pending_refresh.is_some() { st.session = st.pending_refresh.take() }
             let confirmed = if st.session is .Some(sess) {
-                (try matrix.api.logout(make_client_cfg(sess, 5_000u64))).is_ok()
+                logout_session(sess)
             } else { false }
             clear_worker_session_state(mut st)
             emit_event(ev_sink, wake_tx, .SignedOut { session_gen, confirmed })
@@ -3650,6 +3679,8 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     st.browser_login = .None
     st.session = .None
     st.pending_session = .None
+    st.pending_refresh = .None
+    st.refreshed_since_sync = false
     st.profile = .AfterSync(0u64)
     st.retry_keys_at_ns = .None
     st.last_sync_errored = false
@@ -3744,10 +3775,10 @@ priv fn dispatch_cmd(
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         } {
-            handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, true)
+            handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, true, atrium.overlays.wall_time_ms())
         }
     } else {
-        handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, false)
+        handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, false, atrium.overlays.wall_time_ms())
     }
 }
 
@@ -3867,7 +3898,7 @@ priv fn maybe_launch_sync(
     sync_req_sink: std.sync.Sink<SyncReq>,
 ) needs { std.sys.Clock } {
     let .Some(sess) = st.session.clone() else { return }
-    if st.storage_blocked || is_sync_in_flight_for_current(st) { return }
+    if st.storage_blocked || st.pending_refresh.is_some() || is_sync_in_flight_for_current(st) { return }
     let now_ns = std.sys.Clock.now()
     if !st.force_sync_now && st.next_sync_allowed_ns > now_ns { return }
 
@@ -3924,7 +3955,23 @@ priv fn apply_sync_done_http(
     let was_manual = done.was_manual
     let was_errored = st.last_sync_errored
 
-    match move done.outcome {
+    let outcome = if (done.outcome is .RefreshDue)
+        || ((done.outcome is .UnknownToken { .. }) && sess.refresh_token.is_some()) {
+        if st.refreshed_since_sync {
+            // Throttle servers repeatedly issuing unusable credentials.
+            st.refreshed_since_sync = false
+            SyncOutcome.Err { message: "Refreshed session was rejected", retry_after_ms: 0 }
+        } else { renew(sess) }
+    } else { move done.outcome }
+    match move outcome {
+        .RefreshDue => {}
+        .Refreshed(replacement) => {
+            st.refresh_serial += 1
+            st.pending_refresh = .Some(replacement.clone())
+            emit_event(ev_sink, wake_tx, .RefreshReady {
+                session_gen: done.session_gen, serial: st.refresh_serial, previous: move sess, replacement
+            })
+        }
         .UnknownToken { soft_logout } => {
             cache.reset()
             clear_worker_session_state(mut st)
@@ -3932,6 +3979,7 @@ priv fn apply_sync_done_http(
         }
         .Ok { resp, filter_id } => {
             if resp.full_state { st.refresh_visibility = false }
+            st.refreshed_since_sync = false
             st.filter_attempted = true
             if !filter_id.is_empty() {
                 st.filter_id = move filter_id
@@ -4677,12 +4725,22 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             // 3. When logged in and no `/sync` is in flight for the current session, dispatch one on `atrium-sync`.
-            if st.session is .Some && !st.storage_blocked && !is_sync_in_flight_for_current(st) {
+            if st.session is .Some(sess) && st.pending_refresh.is_none() && !st.storage_blocked && !is_sync_in_flight_for_current(st) {
                 let now_ns = std.sys.Clock.now()
                 if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
                     let rem_ns = st.next_sync_allowed_ns - now_ns
                     let slice_ms = if rem_ns > 50_000_000u64 { 50u64 } else { (rem_ns / 1_000_000u64) + 1u64 }
                     std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
+                    continue
+                }
+                if !st.refreshed_since_sync && refresh_due(sess, atrium.overlays.wall_time_ms()) {
+                    st.sync_in_flight_gen = .Some(st.active_session_gen)
+                    st.force_sync_now = false
+                    let due = SyncDone {
+                        session_gen: st.active_session_gen, is_initial: !st.has_initial_sync,
+                        was_manual: false, outcome: .RefreshDue
+                    }
+                    apply_sync_done(mut st, mut cache, move due, ev_sink, wake_tx)
                     continue
                 }
                 maybe_launch_sync(mut st, sync_req_sink)

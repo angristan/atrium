@@ -1,0 +1,119 @@
+namespace atrium
+
+test "a saved soft logout offers the original device only for the exact password account" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        let session = journal_session()
+        assert remember_reauth(session)
+        assert atrium.overlays.load_session_keychain()?.is_none()
+        let .Some(d) = saved_reauth() else { assert false; return }
+        let app = init_login_state()
+        offer_reauth(mut app, d)
+        assert reauth_id(app) == "A"
+        app.login_homeserver = "https://other"
+        assert reauth_id(app).is_empty()
+        app.login_homeserver = "https://srv"
+        app.login_user = "me"
+        assert reauth_id(app).is_empty()
+        app.login_user = "@me:srv"
+        app.login_tab = .Token
+        assert reauth_id(app).is_empty()
+        app.login_tab = .Password
+        app.login_password = "example"
+        let _ = handle_msg(mut app, .SubmitLogin, ui.Cmds.new<Msg>())
+        assert app.pending_worker_cmds[0] is .Login { device_id: "A", user: "@me:srv", .. }
+        assert clear_reauth() && saved_reauth().is_none()
+    }
+}
+
+test "refresh compares exact credentials and never switches devices or replaces a newer login" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        let old = journal_session()
+        old.refresh_token = .Some("first")
+        let next = old.clone()
+        next.access_token = "second"
+        next.refresh_token = .Some("rotated")
+        next.expires_at_ms = .Some(1234)
+        assert !save_refresh(old, next)
+        assert atrium.overlays.save_session_keychain(old)
+        let other = next.clone()
+        other.device_id = "B"
+        assert !save_refresh(old, other)
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert !save_refresh(old, next)
+        assert atrium.overlays.load_session_keychain()? == .Some(old.clone())
+        assert save_refresh(old, next)
+        assert !save_refresh(old, old)
+        assert atrium.overlays.load_session_keychain()? == .Some(next.clone())
+    }
+}
+
+/// Restore the same encrypted account after a restart. The server rejects
+/// both credentials, granting soft logout only on the refresh response.
+priv fn check_loopback_reauth(session: matrix.types.Session, alias: str, fingerprint: str)
+    needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Threads, std.sys.Unix, std.sys.Process,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let expired = session.clone()
+    expired.access_token = "expired"
+    assert atrium.overlays.save_session_keychain(expired)
+    let app = init_startup_state(LaunchOptions {}, .Some(expired.clone()))
+    let worker = atrium.worker.MatrixWorker.start()?
+    defer { assert worker.shutdown() == 0 }
+    assert worker.send(.StartSession {
+        session: expired.clone(), db_path: alias.clone(), allow_local_http: true, session_gen: app.session_gen
+    })
+    let reauth = false
+    for _ in 0..200 {
+        for ev in move worker.drain_events() {
+            assert commit_login(mut app, ev, worker)
+            if ev is .LoginOk { session: current, .. } {
+                assert current.device_id == session.device_id
+                if reauth {
+                    assert current.access_token == "reopened" && saved_reauth().is_none()
+                    receive(mut app, move ev)
+                    assert app.device_fingerprint == fingerprint && app.draft == "unsent before expiry"
+                    return
+                }
+                receive(mut app, move ev)
+                assert app.draft == "last copy"
+                app.draft = "unsent before expiry"
+                continue
+            }
+            if ev is .SessionExpired { soft_logout, .. } {
+                assert soft_logout && !reauth
+                assert retire_session(mut app, worker, true)
+                receive(mut app, move ev)
+                assert reauth_id(app) == session.device_id
+                app.login_password = "example"
+                let _ = handle_msg(mut app, .SubmitLogin, ui.Cmds.new<Msg>())
+                let .Ok(.Login { homeserver, tab, user, password, device_id, session_gen, .. }) =
+                    move (try app.pending_worker_cmds.pop()) else { assert false; return }
+                // Keep the synthetic account inside the temporary test directory.
+                app.pending_worker_cmds.push(.Login {
+                    homeserver, tab, user, password, device_id, token: "", session_gen,
+                    db_path: alias.clone(), allow_local_http: true
+                })
+                reauth = true
+                continue
+            }
+            receive(mut app, move ev)
+        }
+        flush_worker_cmds(mut app, worker)
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    assert false
+}
+
+test "soft logout never creates replacement device files or claims a concurrent login" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.MemFs, std.sys.Random.Fixed } {
+        let session = journal_session()
+        assert (try atrium.local.unlock(session, "/me.sqlite", true)).is_err()
+        assert ui.desktop.MemoryCredentialCtrl.count() == 0
+        assert remember_reauth(session)
+        let app = init_login_state()
+        offer_reauth(mut app, reauth_device(session))
+        assert reauth_available(app)
+        assert atrium.overlays.save_session_keychain(session)
+        assert !reauth_available(app)
+    }
+}
