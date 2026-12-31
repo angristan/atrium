@@ -2303,13 +2303,11 @@ priv fn handle_cmd_http(
     wake_tx: std.sync.Sink<u8>,
     move cmd: atrium.WorkerCmd,
     use_local: bool,
-    now_ms: i64 = 0,
-) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    let now_ms = atrium.overlays.wall_time_ms()
     // Login, logout and shutdown must always be able to cancel the queue.
     // Preserve each command intact, including transaction IDs and uploads.
-    if requires_bearer(cmd) && (st.pending_refresh.is_some() || st.refresh_required
-        || (!st.refreshed_since_sync && !is_sync_in_flight_for_current(st)
-            && st.session is .Some(sess) && refresh_due(sess, now_ms))) {
+    if requires_bearer(cmd) && bearer_blocked(st, now_ms) {
         st.refresh_required = true
         st.after_refresh.push(move cmd)
         return
@@ -2409,7 +2407,7 @@ priv fn handle_cmd_http(
             st.force_sync_now = true
             let held = std.mem.replace(mut st.after_refresh, [])
             for queued in move held {
-                handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move queued, use_local, now_ms)
+                handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move queued, use_local)
             }
         }
         .SessionCommitted { session_gen } => {
@@ -3793,10 +3791,10 @@ priv fn dispatch_cmd(
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         } {
-            handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, true, atrium.overlays.wall_time_ms())
+            handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, true)
         }
     } else {
-        handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, false, atrium.overlays.wall_time_ms())
+        handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, false)
     }
 }
 
@@ -3980,7 +3978,7 @@ priv fn apply_sync_done_http(
         if st.refreshed_since_sync {
             // Throttle servers repeatedly issuing unusable credentials.
             st.refreshed_since_sync = false
-            SyncOutcome.Err { message: "Refreshed session was rejected", retry_after_ms: 0 }
+            SyncOutcome.Err { message: "Refreshed session expired or was rejected", retry_after_ms: 0 }
         } else { renew(sess) }
     } else { move done.outcome }
     match move outcome {
@@ -4742,7 +4740,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             // 2. Hand off interactive media to `atrium-media` and background disk warming/pruning to `atrium-bg-cache`.
-            if !st.refresh_required && st.pending_refresh.is_none()
+            if !bearer_blocked(st, atrium.overlays.wall_time_ms())
                 && ((st.profile is .Queued) || !st.deferred_media.is_empty() || !st.pending_cache_prune_dir.is_empty())
                 && st.session is .Some {
                 dispatch_deferred_media_to_pool(
@@ -4755,7 +4753,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             // 3. When logged in and no `/sync` is in flight for the current session, dispatch one on `atrium-sync`.
-            if st.session is .Some(sess) && st.pending_refresh.is_none() && !st.storage_blocked && !is_sync_in_flight_for_current(st) {
+            if st.session.is_some() && st.pending_refresh.is_none() && !st.storage_blocked && !is_sync_in_flight_for_current(st) {
                 let now_ns = std.sys.Clock.now()
                 if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
                     let rem_ns = st.next_sync_allowed_ns - now_ns
@@ -4763,13 +4761,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                     std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
                     continue
                 }
-                if st.refresh_required || (!st.refreshed_since_sync && refresh_due(sess, atrium.overlays.wall_time_ms())) {
-                    st.sync_in_flight_gen = .Some(st.active_session_gen)
-                    st.force_sync_now = false
-                    let due = SyncDone {
-                        session_gen: st.active_session_gen, is_initial: !st.has_initial_sync,
-                        was_manual: false, outcome: .RefreshDue
-                    }
+                if begin_refresh(mut st, atrium.overlays.wall_time_ms()) is .Some(due) {
                     apply_sync_done(mut st, mut cache, move due, ev_sink, wake_tx)
                     continue
                 }

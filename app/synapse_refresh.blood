@@ -1,0 +1,44 @@
+namespace atrium.worker
+
+/// Advance only the local deadline. Synapse still issues and validates the
+/// actual credentials, without a race to hit a narrow pre-expiry window.
+priv fn synapse_rotate(session: matrix.types.Session) -> matrix.types.Session
+    needs { ui.desktop.CredentialHost, http.Client, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock }
+    fails { matrix.types.MatrixError } {
+    let due = session.clone()
+    due.expires_at_ms = .Some(0)
+    let st = WorkerState { session: .Some(due.clone()), active_session_gen: 1, allow_local_http: true }
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    let gate = new_login_gate()
+    let cache = matrix.store.ProtectedWriter.new()
+    defer {
+        cache.close()
+        release_login_gate(move gate)
+        tx.release()
+        pulse.release()
+        events.release()
+        wake.release()
+    }
+    handle_cmd_http(gate, mut st, mut cache, tx, pulse, .Devices {
+        session_gen: 1, serial: 2, request: .Read(session.device_id.clone())
+    }, true)
+    let out: Vec<atrium.WorkerEvent> = []
+    synapse_check(events.drain(mut out) == 0 && st.after_refresh.len() == 1)?
+    let .Some(work) = begin_refresh(mut st, atrium.overlays.wall_time_ms()) else {
+        fail .Store { message: "Expected refresh" }
+    }
+    apply_sync_done_http(mut st, mut cache, move work, tx, pulse)
+    synapse_check(events.drain(mut out) == 1)?
+    let .RefreshReady { serial, previous, replacement, .. } = out[0] else {
+        fail .Store { message: "Expected rotated session" }
+    }
+    synapse_check(previous == due && st.session == .Some(due.clone()))?
+    synapse_check(atrium.overlays.save_session_keychain(replacement))?
+    let reply = synapse_dispatch(mut st, .RefreshSaved { session_gen: 1, serial })?
+    synapse_check(reply is .Devices { serial: 2, reply: .Details(d), .. } && d.device_id == session.device_id)?
+    synapse_check(st.after_refresh.is_empty() && st.session == .Some(replacement.clone()))?
+    replacement.clone()
+}

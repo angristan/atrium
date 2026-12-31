@@ -194,3 +194,78 @@ test "logout and session replacement discard queued sends even if the old acknow
         }
     }
 }
+
+priv fn expired_poll() -> WorkerState {
+    let st = signed_in_worker()
+    let sess = renewable()
+    sess.expires_at_ms = .Some(0)
+    st.session = .Some(move sess)
+    st.sync_in_flight_gen = .Some(7)
+    st
+}
+
+test "an expired bearer holds sends through a successful outstanding poll and a slow credential save" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = expired_poll()
+        st.refreshed_since_sync = true
+        assert dispatch_stubbed(mut st, held_send("pending")).is_empty()
+        assert begin_refresh(mut st, 1).is_none() && st.after_refresh.len() == 1
+        assert http.ClientStubCtrl.request_count() == 0
+        let _ = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "next" }, filter_id: "" })
+        assert st.store.next_batch == "next" && st.refresh_required
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"replacement"}"#)
+        let .Some(due) = begin_refresh(mut st, 1) else { assert false; return }
+        let ready = finish_poll(mut st, due.outcome)
+        let .RefreshReady { serial, replacement, .. } = ready[0] else { assert false; return }
+        assert begin_refresh(mut st, 1).is_none()
+        // The replacement itself expired while awaiting acknowledgement.
+        let stale = replacement.clone()
+        stale.expires_at_ms = .Some(0)
+        st.pending_refresh = .Some(move stale)
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial }).is_empty()
+        assert st.after_refresh.len() == 1 && http.ClientStubCtrl.request_count() == 1
+        let .Some(retry) = begin_refresh(mut st, 1) else { assert false; return }
+        assert finish_poll(mut st, retry.outcome)[0] is .SyncErr { .. }
+        assert st.refresh_required && st.after_refresh.len() == 1 && !st.force_sync_now
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"newest"}"#)
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/rooms/room/send/m.room.message/pending" },
+            200, r#"{"event_id":"$sent"}"#)
+        let _ = dispatch_stubbed(mut st, .ManualSync)
+        let .Some(next) = begin_refresh(mut st, 1) else { assert false; return }
+        let accepted = finish_poll(mut st, next.outcome)
+        let .RefreshReady { serial: last, .. } = accepted[0] else { assert false; return }
+        let sent = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: last })
+        assert sent.len() == 1 && sent[0] is .SendConfirmed { txn_id: "pending", .. }
+        assert st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == 3
+        assert http.ClientStubCtrl.requests()[2].headers.get("Authorization") == .Some("Bearer newest")
+    }
+}
+
+test "stop and permanent expiry cancel sends held during a poll" {
+    for stop in [true, false] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = expired_poll()
+            assert dispatch_stubbed(mut st, held_send("cancel")).is_empty()
+            if stop { let _ = dispatch_stubbed(mut st, .StopSession { session_gen: 7 }) }
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 403, r#"{"errcode":"M_FORBIDDEN"}"#)
+            let events = finish_poll(mut st, .UnknownToken { soft_logout: true })
+            if stop { assert events.is_empty() && http.ClientStubCtrl.request_count() == 0 }
+            else { assert events[0] is .SessionExpired { .. } && http.ClientStubCtrl.request_count() == 1 }
+            assert st.session.is_none() && st.after_refresh.is_empty() && !st.refresh_required
+        }
+    }
+}
+
+test "a pending poll still allows sends with a current bearer" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.session = .Some(renewable())
+        st.sync_in_flight_gen = .Some(7)
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/rooms/room/send/m.room.message/current" },
+            200, r#"{"event_id":"$sent"}"#)
+        let events = dispatch_stubbed(mut st, held_send("current"))
+        assert events[0] is .SendConfirmed { txn_id: "current", .. }
+        assert is_sync_in_flight_for_current(st) && st.after_refresh.is_empty()
+    }
+}
