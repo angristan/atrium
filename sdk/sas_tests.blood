@@ -1,0 +1,308 @@
+namespace matrix.crypto
+
+priv const SAS_NOW: u64 = 1000000
+
+priv fn sas_fixture(device: str, seed: u8) -> OlmAccount {
+    OlmAccount.from_seeds("@alice:example.org", device, [seed; 32], [seed + 1; 32])
+}
+
+priv fn sas_target(a: OlmAccount) -> SasTarget fails { matrix.types.MatrixError, std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(a.build_keys_upload_json()?)
+    let record = std.text.from_utf8_slice(std.json.Cursor.new(bytes.view_of()).field("device_keys")?.raw()?)?
+    SasTarget { user_id: a.user_id.clone(), device_id: a.device_id.clone(), record }
+}
+
+priv fn sas_invite(content: str) -> matrix.types.ToDeviceEvent {
+    matrix.types.ToDeviceEvent {
+        sender: "@alice:example.org", event_type: "m.key.verification.request", content_json: content.clone()
+    }
+}
+
+priv fn SasVerification.deliver(mut s: SasVerification, m: SasMessage) -> Vec<SasMessage> {
+    let sender = s.peer.user_id.clone()
+    s.step(.Receive(matrix.types.ToDeviceEvent {
+        sender, event_type: m.event_type.clone(), content_json: m.content.clone()
+    }), SAS_NOW)
+}
+
+priv fn sas_pair() -> (SasVerification, SasVerification)
+    needs { std.sys.Random } fails { matrix.types.MatrixError, std.json.Bad, std.Malformed } {
+    let a = sas_fixture("A", 10)
+    let b = sas_fixture("B", 20)
+    let (alice, request) = SasVerification.request(a, sas_target(b)?, SAS_NOW)?
+    assert request.event_type == "m.key.verification.request"
+    assert request.device_id == "B"
+    let bytes = std.bytes.of_str(request.payload())
+    let cur = std.json.Cursor.new(bytes.view_of()).field("messages")?.field(a.user_id)?.field("B")?
+    assert cur.field("transaction_id")?.as_str()? == alice.transaction_id()
+    let .Some(bob) = SasVerification.incoming(b, sas_target(a)?, sas_invite(request.content), SAS_NOW)? else {
+        fail matrix.types.MatrixError.Crypto { message: "Expected invitation" }
+    }
+    assert bob.phase() is .Invited
+    assert bob.deliver(request).is_empty()
+    assert bob.step(.Confirm, SAS_NOW).is_empty()
+    (move alice, move bob)
+}
+
+priv fn sas_exchange(mut alice: SasVerification, mut bob: SasVerification) -> SasMessage {
+    let ready = bob.step(.Approve, SAS_NOW)
+    let start = alice.deliver(ready[0])
+    assert alice.deliver(ready[0]).is_empty()
+    let accept = bob.deliver(start[0])
+    assert bob.deliver(start[0]).is_empty()
+    let first = alice.deliver(accept[0])
+    assert alice.display().is_none()
+    let second = bob.deliver(first[0])
+    assert bob.deliver(first[0]).is_empty()
+    second[0].clone()
+}
+
+test "SAS two devices require comparison, both MACs and done in either confirmation order" {
+    provide { std.sys.Random.Live } {
+        let (alice, bob) = sas_pair()?
+        let key = sas_exchange(mut alice, mut bob)
+        assert alice.deliver(key).is_empty()
+        assert alice.display() == bob.display()
+        assert alice.display() is .Some(_)
+        if alice.display() is .Some(d) {
+            assert d.emojis.len() == 7
+            assert d.decimal.is_some()
+        }
+        let first = alice.step(.Confirm, SAS_NOW)
+        assert first.len() == 1
+        assert alice.step(.Confirm, SAS_NOW).is_empty()
+        assert alice.phase() is .WaitingMac
+        assert bob.deliver(first[0]).is_empty()
+        assert bob.deliver(first[0]).is_empty()
+        assert bob.phase() is .Comparing
+        assert bob.verified_device().is_none()
+        let second = bob.step(.Confirm, SAS_NOW)
+        assert second.len() == 2
+        let done = alice.deliver(second[0])
+        assert alice.verified_device().is_none()
+        assert bob.verified_device().is_none()
+        assert alice.deliver(second[1]).is_empty()
+        assert bob.deliver(done[0]).is_empty()
+        assert alice.phase() is .Verified
+        assert bob.phase() is .Verified
+        assert alice.verified_device() == .Some(bob.local.clone())
+        assert bob.verified_device() == .Some(alice.local.clone())
+        assert bob.display().is_none()
+        assert bob.step(.Cancel, SAS_NOW).is_empty()
+        assert bob.deliver(first[0]).is_empty()
+        assert bob.phase() is .Verified
+    }
+}
+
+test "SAS declines, remote cancellation and human mismatch are final" {
+    provide { std.sys.Random.Live } {
+        let (a, b) = sas_pair()?
+        let reject = b.step(.Cancel, SAS_NOW)
+        assert a.deliver(reject[0]).is_empty()
+        assert a.phase() == .Cancelled { code: "m.user" }
+        assert a.step(.Confirm, SAS_NOW).is_empty()
+        let (alice, bob) = sas_pair()?
+        let key = sas_exchange(mut alice, mut bob)
+        let _ = alice.deliver(key)
+        let mac = bob.step(.Confirm, SAS_NOW)
+        let _ = alice.deliver(mac[0])
+        let cancel = alice.step(.Mismatch, SAS_NOW)
+        assert bob.deliver(cancel[0]).is_empty()
+        assert bob.phase() == .Cancelled { code: "m.mismatched_sas" }
+        assert alice.display().is_none()
+        assert alice.verified_device().is_none()
+        assert alice.step(.Confirm, SAS_NOW).is_empty()
+    }
+}
+
+test "SAS checks sender, transaction, device, conflicting duplicates and sequence" {
+    provide { std.sys.Random.Live } {
+        let (alice, bob) = sas_pair()?
+        let ready = bob.step(.Approve, SAS_NOW)
+        let r = ready[0]
+        assert alice.step(.Receive(matrix.types.ToDeviceEvent {
+            sender: "@other:example.org", event_type: r.event_type.clone(), content_json: r.content.clone()
+        }), SAS_NOW).is_empty()
+        let wrong = r.clone()
+        wrong.content = r.content.replace(alice.transaction_id(), "other")
+        assert alice.deliver(wrong).is_empty()
+        assert alice.phase() is .Requested
+        let _ = alice.deliver(r)
+        wrong.content = r.content.replace("m.sas.v1", "other")
+        assert alice.deliver(wrong).len() == 1
+        assert alice.phase() == .Cancelled { code: "m.unexpected_message" }
+        let (a, b) = sas_pair()?
+        let msg = b.step(.Approve, SAS_NOW)
+        msg[0].content = msg[0].content.replace("\"B\"", "\"C\"")
+        let _ = a.deliver(msg[0])
+        assert a.phase() == .Cancelled { code: "m.user_mismatch" }
+        let early = msg[0].clone()
+        early.event_type = "m.key.verification.done"
+        assert b.deliver(early).len() == 1
+        assert b.phase() == .Cancelled { code: "m.unexpected_message" }
+    }
+}
+
+test "SAS rejects altered commitment, key MAC and key list MAC" {
+    provide { std.sys.Random.Live } {
+        let (alice, bob) = sas_pair()?
+        let key = sas_exchange(mut alice, mut bob)
+        key.content = key.content.replace(bob.public_key, alice.public_key)
+        let _ = alice.deliver(key)
+        assert alice.phase() == .Cancelled { code: "m.mismatched_commitment" }
+        assert alice.display().is_none()
+        for field in ["keys", "ed25519:A"] {
+            let (a, b) = sas_pair()?
+            let k = sas_exchange(mut a, mut b)
+            let _ = a.deliver(k)
+            let m = a.step(.Confirm, SAS_NOW)
+            m[0].content = m[0].content.replace("\"$field\":\"", "\"$field\":\"X")
+            assert b.deliver(m[0]).len() == 1
+            assert b.phase() == .Cancelled { code: "m.key_mismatch" }
+            assert b.verified_device().is_none()
+        }
+    }
+}
+
+test "SAS refuses substituted signed device records and mismatched pinned Ed25519" {
+    provide { std.sys.Random.Live } {
+        let alice = sas_fixture("A", 10)
+        let bob = sas_fixture("B", 20)
+        let other = sas_fixture("B", 30)
+        let target = sas_target(bob)?
+        let wrong = sas_target(other)?
+        target.record = target.record.replace(bob.curve25519_key_b64(), other.curve25519_key_b64())
+        assert (try SasVerification.request(alice, target, SAS_NOW)) is .Err(_)
+        wrong.device_id = "C"
+        assert (try SasVerification.request(alice, wrong, SAS_NOW)) is .Err(_)
+        let (a, request) = SasVerification.request(alice, sas_target(other)?, SAS_NOW)?
+        let .Some(b) = SasVerification.incoming(bob, sas_target(alice)?, sas_invite(request.content), SAS_NOW)? else {
+            fail matrix.types.MatrixError.Crypto { message: "Expected invitation" }
+        }
+        let k = sas_exchange(mut a, mut b)
+        let _ = a.deliver(k)
+        assert a.display() == b.display()
+        let m = b.step(.Confirm, SAS_NOW)
+        let _ = a.deliver(m[0])
+        assert a.phase() == .Cancelled { code: "m.key_mismatch" }
+    }
+}
+
+test "SAS rejects stale invitations and expires pending and active sessions" {
+    provide { std.sys.Random.Live } {
+        let a = sas_fixture("A", 10)
+        let b = sas_fixture("B", 20)
+        let (s, r) = SasVerification.request(a, sas_target(b)?, SAS_NOW)?
+        let target = sas_target(a)?
+        assert SasVerification.incoming(b, target, sas_invite(r.content), SAS_NOW + 600001)?.is_none()
+        assert SasVerification.incoming(b, target, sas_invite(r.content), SAS_NOW - 300001)?.is_none()
+        assert s.step(.Tick, SAS_NOW + 600000).len() == 1
+        assert s.phase() == .Cancelled { code: "m.timeout" }
+        let (x, y) = sas_pair()?
+        assert y.step(.Tick, SAS_NOW + 119999).is_empty()
+        let timeout = y.step(.Approve, SAS_NOW + 120000)
+        assert x.deliver(timeout[0]).is_empty()
+        assert x.phase() == .Cancelled { code: "m.timeout" }
+        let (alice, bob) = sas_pair()?
+        let key = sas_exchange(mut alice, mut bob)
+        let _ = alice.deliver(key)
+        assert alice.step(.Confirm, SAS_NOW + 600000).len() == 1
+        assert alice.phase() == .Cancelled { code: "m.timeout" }
+        assert alice.display().is_none()
+        assert alice.step(.Tick, SAS_NOW + 700000).is_empty()
+    }
+}
+
+priv fn sas_wire_mac(prk: [u8; 32], info: str, data: str) -> str fails { std.crypto.HkdfError } {
+    let context = std.bytes.of_str(info)
+    let key = std.crypto.hkdf_sha256_expand(prk, context.view_of(), 32)?
+    let input = std.bytes.of_str(data)
+    std.enc.base64_str(std.crypto.hmac_sha256(key.view_of(), input.view_of()), .StandardNoPad)
+}
+
+test "SAS v1.20 transcript uses initiator order, decimal bits, sender MAC order and sorted IDs" {
+    provide { std.sys.Random.Live } {
+        let (a, b) = sas_pair()?
+        let ready = b.step(.Approve, SAS_NOW)
+        let start = a.deliver(ready[0])
+        let accept = b.deliver(start[0])
+        let encoded = std.bytes.of_str(accept[0].content)
+        let commitment = std.json.Cursor.new(encoded.view_of()).field("commitment")?.as_str()?
+        let input = std.bytes.Bytes.new()
+        input.push_str(b.public_key)
+        input.push_str(canonical_json(start[0].content)?)
+        assert commitment == std.enc.base64_str(std.crypto.sha256(input.view_of()), .StandardNoPad)
+        let first = a.deliver(accept[0])
+        let shared = std.crypto.x25519_shared(a.secret, std.crypto.x25519_public(b.secret))?
+        let second = b.deliver(first[0])
+        let _ = a.deliver(second[0])
+        let salt: [u8; 32] = [0; 32]
+        let prk = std.crypto.hkdf_sha256_extract(salt, shared)
+        let txn = a.transaction_id()
+        let info = std.bytes.of_str("MATRIX_KEY_VERIFICATION_SAS|@alice:example.org|A|${a.public_key}|@alice:example.org|B|${b.public_key}|$txn")
+        let bytes = std.crypto.hkdf_sha256_expand(prk, info.view_of(), 5)?
+        let bits: u64 = 0
+        for byte in bytes { bits = (bits << 8) | byte.to_u64() }
+        let numbers: [u64; 3] = [1000 + (bits >> 27), 1000 + ((bits >> 14) & 8191), 1000 + ((bits >> 1) & 8191)]
+        assert a.display().is_some()
+        if a.display() is .Some(d) { assert d.decimal == .Some(numbers) }
+        let response = b.step(.Confirm, SAS_NOW)
+        let mac = std.json.decode<SasMac>(response[0].content)?
+        let prefix = "MATRIX_KEY_VERIFICATION_MAC@alice:example.orgB@alice:example.orgA$txn"
+        assert mac.keys == sas_wire_mac(prk, "${prefix}KEY_IDS", "ed25519:B")?
+        assert mac.mac.get("ed25519:B")? == sas_wire_mac(prk, "${prefix}ed25519:B", b.local.ed25519)?
+        // A self-named additional key participates in the MAC, never the result.
+        let extra = sas_fixture("EXTRA", 40).ed25519_key_b64()
+        let id = "ed25519:$extra"
+        mac.mac.insert(id.clone(), sas_wire_mac(prk, "$prefix$id", extra)?)
+        let ids = if id < "ed25519:B" { "$id,ed25519:B" } else { "ed25519:B,$id" }
+        mac.keys = sas_wire_mac(prk, "${prefix}KEY_IDS", ids)?
+        response[0].content = std.json.encode(mac)
+        assert a.deliver(response[0]).is_empty()
+        let reply = a.step(.Confirm, SAS_NOW)
+        let done = b.deliver(reply[0])
+        let _ = a.deliver(done[0])
+        assert a.verified_device() == .Some(b.local.clone())
+    }
+}
+
+test "SAS unsupported requests wait for rejection and legacy MAC negotiation cancels" {
+    provide { std.sys.Random.Live } {
+        let a = sas_fixture("A", 10)
+        let b = sas_fixture("B", 20)
+        let (alice, r) = SasVerification.request(a, sas_target(b)?, SAS_NOW)?
+        let target = sas_target(a)?
+        let unsupported = r.content.replace("m.sas.v1", "unknown")
+        let .Some(s) = SasVerification.incoming(b, target, sas_invite(unsupported), SAS_NOW)? else {
+            fail matrix.types.MatrixError.Crypto { message: "Expected unsupported request" }
+        }
+        assert s.phase() is .Unsupported
+        assert s.step(.Approve, SAS_NOW).is_empty()
+        assert s.step(.Cancel, SAS_NOW).len() == 1
+        let .Some(bob) = SasVerification.incoming(b, target, sas_invite(r.content), SAS_NOW)? else {
+            fail matrix.types.MatrixError.Crypto { message: "Expected invitation" }
+        }
+        let ready = bob.step(.Approve, SAS_NOW)
+        let start = alice.deliver(ready[0])
+        start[0].content = start[0].content.replace("hkdf-hmac-sha256.v2", "hkdf-hmac-sha256")
+        assert bob.deliver(start[0]).len() == 1
+        assert bob.phase() == .Cancelled { code: "m.unknown_method" }
+    }
+}
+
+test "SAS simultaneous starts resolve by device ID and preserve commitment order" {
+    provide { std.sys.Random.Live } {
+        let (a, b) = sas_pair()?
+        let ready = b.step(.Approve, SAS_NOW)
+        let from_b = b.step(.Start, SAS_NOW)
+        let from_a = a.deliver(ready[0])
+        assert a.deliver(from_b[0]).is_empty()
+        assert a.phase() is .WaitingAccept
+        let accept = b.deliver(from_a[0])
+        let first = a.deliver(accept[0])
+        let second = b.deliver(first[0])
+        let _ = a.deliver(second[0])
+        assert a.display().is_some()
+        assert a.display() == b.display()
+    }
+}

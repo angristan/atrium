@@ -1,0 +1,483 @@
+namespace matrix.crypto
+
+// https://spec.matrix.org/v1.20/client-server-api/#short-authentication-string-sas-verification
+// Single-device, request-based verification. Keep one live instance per peer;
+// never serialize, log or fork it. Route by outer sender and transaction_id.
+// The router owns unknown-transaction replies, cancellation of concurrent
+// attempts with the same device, and replay suppression for at least 10 min
+// after last use. Discard sessions on logout or any participant key change.
+
+/// Expected sender and device, with its raw /keys/query device_keys[user][device].
+pub struct SasTarget {
+    pub user_id: str
+    pub device_id: str
+    pub record: str
+}
+
+@derive(Eq)
+pub struct SasDevice {
+    pub user_id: str
+    pub device_id: str
+    pub ed25519: str
+    pub curve25519: str
+}
+
+@derive(Eq)
+pub enum SasPhase {
+    Requested
+    Invited
+    Unsupported
+    WaitingStart
+    WaitingAccept
+    WaitingKey
+    Comparing
+    WaitingMac
+    WaitingDone
+    Verified
+    Cancelled { code: str }
+}
+
+pub enum SasAction {
+    Receive(matrix.types.ToDeviceEvent)
+    Approve
+    Start
+    Confirm
+    Mismatch
+    Cancel
+    Tick
+}
+
+pub struct SasMessage {
+    pub user_id: str
+    pub device_id: str
+    pub event_type: str
+    pub content: str
+}
+
+/// Use a fresh HTTP transaction ID per message, stable across retries.
+/// Send each batch in order with matrix.api.send_to_device.
+pub fn SasMessage.payload(m: SasMessage) -> str {
+    let user = std.json.encode(m.user_id)
+    let device = std.json.encode(m.device_id)
+    "{\"messages\":{${user}:{${device}:${m.content}}}}"
+}
+
+@derive(Eq)
+pub struct SasDisplay {
+    pub decimal: Option<[u64; 3]>
+    /// Empty unless negotiated. Map each index with sas_emoji_label.
+    pub emojis: Vec<u8>
+}
+
+pub struct SasVerification {
+    priv local: SasDevice
+    priv peer: SasDevice
+    priv txn: str
+    priv timestamp: u64
+    priv created: u64
+    priv phase: SasPhase
+    priv secret: [u8; 32]
+    priv public_key: str
+    priv start: str = ""
+    priv commitment: str = ""
+    priv decimal: bool = true
+    priv emoji: bool = false
+    priv display: Option<SasDisplay> = .None
+    priv peer_mac: bool = false
+    priv seen: Map<str, str> = Map.new()
+}
+
+pub fn SasVerification.phase(s: SasVerification) -> SasPhase { s.phase.clone() }
+pub fn SasVerification.transaction_id(s: SasVerification) -> str { s.txn.clone() }
+pub fn SasVerification.display(s: SasVerification) -> Option<SasDisplay> { s.display.clone() }
+
+/// Compare with the current device record before use. This only certifies the
+/// pinned Ed25519 key and its signed Curve25519 binding for this device.
+pub fn SasVerification.verified_device(s: SasVerification) -> Option<SasDevice> {
+    if s.phase is .Verified { return .Some(s.peer.clone()) }
+    .None
+}
+
+@derive(std.Json)
+priv struct SasRecord {
+    user_id: str
+    device_id: str
+    keys: Map<str, str>
+    signatures: Map<str, Map<str, str>>
+}
+
+priv fn sas_key(text: str) -> [u8; 32] fails { matrix.types.MatrixError } {
+    let key = slice_to_32(b64_decode_standard(text)?)?
+    if b64_encode_standard(key) != text {
+        fail .Crypto { message: "Invalid SAS key encoding" }
+    }
+    key
+}
+
+priv fn sas_session(
+    account: OlmAccount, target: SasTarget, txn: str,
+    timestamp: u64, now: u64, move phase: SasPhase
+) -> SasVerification needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let user = target.user_id.clone()
+    let device = target.device_id.clone()
+    let record = canonical_json(target.record)?
+    let .Ok(d) = try std.json.decode<SasRecord>(record) else {
+        fail .Crypto { message: "Invalid signed device record" }
+    }
+    if d.user_id != user || d.device_id != device || user.is_empty() || device.is_empty() ||
+        account.user_id.is_empty() || account.device_id.is_empty() || txn.is_empty() ||
+        (account.user_id == user && account.device_id == device) {
+        fail .Crypto { message: "Invalid SAS participants or transaction" }
+    }
+    let id = "ed25519:$device"
+    let ed = d.keys.lookup(id) ?? ""
+    let curve = d.keys.lookup("curve25519:$device") ?? ""
+    let _ = sas_key(curve)?
+    let signatures = d.signatures.lookup(user) ?? Map.new()
+    if !verify_json_signature(record, sas_key(ed)?, signatures.lookup(id) ?? "")? {
+        fail .Crypto { message: "Invalid SAS device signature" }
+    }
+    let secret = random_bytes_32()?
+    SasVerification {
+        local: SasDevice {
+            user_id: account.user_id.clone(), device_id: account.device_id.clone(),
+            ed25519: account.ed25519_key_b64(), curve25519: account.curve25519_key_b64()
+        }
+        peer: SasDevice { user_id: user.clone(), device_id: device.clone(), ed25519: ed, curve25519: curve }
+        txn: txn.clone(), timestamp, created: now, phase: move phase,
+        secret, public_key: b64_encode_standard(std.crypto.x25519_public(secret))
+    }
+}
+
+priv fn SasVerification.message(s: SasVerification, kind: str, move content: str) -> SasMessage {
+    SasMessage {
+        user_id: s.peer.user_id.clone(), device_id: s.peer.device_id.clone(),
+        event_type: "m.key.verification.$kind", content: move content
+    }
+}
+
+@derive(std.Json)
+priv struct SasRequest {
+    from_device: str
+    transaction_id: str
+    methods: Vec<str>
+    timestamp: u64
+}
+
+@derive(std.Json)
+priv struct SasReady {
+    from_device: str
+    transaction_id: str
+    methods: Vec<str>
+}
+
+/// All times are Unix milliseconds. Pass the current time on every action.
+pub fn SasVerification.request(
+    account: OlmAccount, target: SasTarget, now: u64
+) -> (SasVerification, SasMessage) needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let txn = b64_encode_url(random_bytes_32()?)
+    let s = sas_session(account, target, txn, now, now, .Requested)?
+    let request = s.message("request", std.json.encode(SasRequest {
+        from_device: account.device_id.clone(), transaction_id: txn, methods: ["m.sas.v1"], timestamp: now
+    }))
+    (move s, move request)
+}
+
+priv fn sas_elapsed(now: u64, then: u64, limit: u64) -> bool {
+    now >= then && now - then >= limit
+}
+
+/// Only for m.key.verification.request. target.user_id must be the outer sender.
+/// Ignore stale/future requests. Unsupported requests wait for manual rejection.
+pub fn SasVerification.incoming(
+    account: OlmAccount, target: SasTarget, event: matrix.types.ToDeviceEvent, now: u64
+) -> Option<SasVerification> needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    if event.event_type != "m.key.verification.request" || event.sender != target.user_id { return .None }
+    let .Ok(canon) = try canonical_json(event.content_json) else { return .None }
+    let .Ok(r) = try std.json.decode<SasRequest>(canon) else { return .None }
+    if r.from_device != target.device_id || sas_elapsed(now, r.timestamp, 600000) ||
+        sas_elapsed(r.timestamp, now, 300001) { return .None }
+    let phase: SasPhase = if r.methods.contains("m.sas.v1") { .Invited } else { .Unsupported }
+    let s = sas_session(account, target, r.transaction_id, r.timestamp, now, move phase)?
+    s.seen.insert("m.key.verification.request", move canon)
+    .Some(move s)
+}
+
+@derive(std.Json)
+priv struct SasStart {
+    transaction_id: str
+    from_device: str
+    method: str
+    hashes: Vec<str>
+    key_agreement_protocols: Vec<str>
+    message_authentication_codes: Vec<str>
+    short_authentication_string: Vec<str>
+}
+
+@derive(std.Json)
+priv struct SasAccept {
+    transaction_id: str
+    commitment: str
+    hash: str
+    key_agreement_protocol: str
+    message_authentication_code: str
+    short_authentication_string: Vec<str>
+}
+
+@derive(std.Json)
+priv struct SasMac {
+    transaction_id: str
+    keys: str
+    mac: Map<str, str>
+}
+
+@derive(std.Json)
+priv struct SasCancel {
+    transaction_id: str
+    code: str
+    reason: str
+}
+
+priv const SAS_DH: str = "curve25519-hkdf-sha256"
+priv const SAS_MAC: str = "hkdf-hmac-sha256.v2"
+
+priv fn sas_commit(key: str, start: str) -> str {
+    let bytes = std.bytes.of_str("$key$start")
+    b64_encode_standard(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn SasVerification.finish(mut s: SasVerification, move phase: SasPhase) {
+    s.phase = move phase
+    s.secret = [0u8; 32]
+    s.display = .None
+    s.seen.clear()
+}
+
+priv fn SasVerification.cancel(mut s: SasVerification, code: str) -> Vec<SasMessage> {
+    s.finish(.Cancelled { code: code.clone() })
+    [s.message("cancel", std.json.encode(SasCancel {
+        transaction_id: s.txn.clone(), code: code.clone(), reason: "Verification cancelled ($code)"
+    }))]
+}
+
+priv fn SasVerification.send_key(s: SasVerification) -> SasMessage {
+    s.message("key", "{\"transaction_id\":${std.json.encode(s.txn)},\"key\":\"${s.public_key}\"}")
+}
+
+priv fn SasVerification.begin(mut s: SasVerification, content: str) -> Vec<SasMessage> {
+    let .Ok(r) = try std.json.decode<SasReady>(content) else { return s.cancel("m.invalid_message") }
+    if r.from_device != s.peer.device_id { return s.cancel("m.user_mismatch") }
+    if !r.methods.contains("m.sas.v1") { return s.cancel("m.unknown_method") }
+    s.send_start()
+}
+
+priv fn SasVerification.send_start(mut s: SasVerification) -> Vec<SasMessage> {
+    let start = std.json.encode(SasStart {
+        transaction_id: s.txn.clone(), from_device: s.local.device_id.clone(), method: "m.sas.v1",
+        hashes: ["sha256"], key_agreement_protocols: [SAS_DH], message_authentication_codes: [SAS_MAC],
+        short_authentication_string: ["decimal", "emoji"]
+    })
+    let .Ok(canon) = try canonical_json(start) else { return s.cancel("m.invalid_message") }
+    s.start = move canon
+    s.phase = .WaitingAccept
+    [s.message("start", move start)]
+}
+
+priv fn SasVerification.accept_start(mut s: SasVerification, canon: str) -> Vec<SasMessage> {
+    let .Ok(r) = try std.json.decode<SasStart>(canon) else { return s.cancel("m.invalid_message") }
+    if r.from_device != s.peer.device_id { return s.cancel("m.user_mismatch") }
+    if s.phase is .WaitingAccept {
+        if r.method != "m.sas.v1" { return s.cancel("m.unexpected_message") }
+        if s.local.user_id < s.peer.user_id ||
+            (s.local.user_id == s.peer.user_id && s.local.device_id < s.peer.device_id) { return [] }
+    }
+    if r.method != "m.sas.v1" || !r.hashes.contains("sha256") || !r.key_agreement_protocols.contains(SAS_DH) ||
+        !r.message_authentication_codes.contains(SAS_MAC) || !r.short_authentication_string.contains("decimal") {
+        return s.cancel("m.unknown_method")
+    }
+    s.emoji = r.short_authentication_string.contains("emoji")
+    s.phase = .WaitingKey
+    [s.message("accept", std.json.encode(SasAccept {
+        transaction_id: s.txn.clone(), commitment: sas_commit(s.public_key, canon),
+        hash: "sha256", key_agreement_protocol: SAS_DH, message_authentication_code: SAS_MAC,
+        short_authentication_string: if s.emoji { ["decimal", "emoji"] } else { ["decimal"] }
+    }))]
+}
+
+priv fn SasVerification.receive_accept(mut s: SasVerification, content: str) -> Vec<SasMessage> {
+    let .Ok(a) = try std.json.decode<SasAccept>(content) else { return s.cancel("m.invalid_message") }
+    if a.hash != "sha256" || a.key_agreement_protocol != SAS_DH || a.message_authentication_code != SAS_MAC ||
+        a.short_authentication_string.is_empty() { return s.cancel("m.unknown_method") }
+    for method in a.short_authentication_string {
+        if method != "decimal" && method != "emoji" { return s.cancel("m.unknown_method") }
+    }
+    if (try sas_key(a.commitment)) is .Err(_) { return s.cancel("m.invalid_message") }
+    s.commitment = a.commitment.clone()
+    s.decimal = a.short_authentication_string.contains("decimal")
+    s.emoji = a.short_authentication_string.contains("emoji")
+    s.phase = .WaitingKey
+    [s.send_key()]
+}
+
+priv fn sas_expand(shared: [u8; 32], info: str) -> [u8; 32] fails { std.crypto.HkdfError } {
+    let salt: [u8; 32] = [0u8; 32]
+    let prk = std.crypto.hkdf_sha256_extract(salt, shared)
+    let bytes = std.bytes.of_str(info)
+    let out: [u8; 32] = [0u8; 32]
+    std.crypto.hkdf_sha256_expand_into(prk, bytes.view_of(), mut out)?
+    out
+}
+
+priv fn SasVerification.receive_key(mut s: SasVerification, content: str) -> Vec<SasMessage> {
+    let bytes = std.bytes.of_str(content)
+    let .Ok(key) = try { std.json.Cursor.new(bytes.view_of()).field("key")?.as_str()? } else {
+        return s.cancel("m.invalid_message")
+    }
+    let .Ok(pk) = try sas_key(key) else { return s.cancel("m.invalid_message") }
+    let initiator = !s.commitment.is_empty()
+    if initiator && sas_commit(key, s.start) != s.commitment { return s.cancel("m.mismatched_commitment") }
+    let .Ok(shared) = try std.crypto.x25519_shared(s.secret, pk) else { return s.cancel("m.invalid_message") }
+    let local = "${s.local.user_id}|${s.local.device_id}|${s.public_key}"
+    let peer = "${s.peer.user_id}|${s.peer.device_id}|$key"
+    let order = if initiator { "$local|$peer" } else { "$peer|$local" }
+    let info = "MATRIX_KEY_VERIFICATION_SAS|$order|${s.txn}"
+    let .Ok(b) = try sas_expand(shared, info) else { return s.cancel("m.invalid_message") }
+    let decimal: [u64; 3] = [
+        1000 + ((b[0].to_u64() << 5) | (b[1].to_u64() >> 3)),
+        1000 + (((b[1].to_u64() & 7) << 10) | (b[2].to_u64() << 2) | (b[3].to_u64() >> 6)),
+        1000 + (((b[3].to_u64() & 63) << 7) | (b[4].to_u64() >> 1))
+    ]
+    s.secret = shared
+    s.display = .Some(SasDisplay { decimal: if s.decimal { .Some(decimal) } else { .None },
+        emojis: if s.emoji { sas_emojis_from_shared_secret(shared, info) } else { [] } })
+    s.phase = .Comparing
+    if initiator { return [] }
+    [s.send_key()]
+}
+
+priv fn sas_mac_value(secret: [u8; 32], info: str, text: str) -> str fails { std.crypto.HkdfError } {
+    let key = sas_expand(secret, info)?
+    let bytes = std.bytes.of_str(text)
+    b64_encode_standard(std.crypto.hmac_sha256(key, bytes.view_of()))
+}
+
+priv fn sas_mac_info(sender: SasDevice, receiver: SasDevice, txn: str) -> str {
+    "MATRIX_KEY_VERIFICATION_MAC${sender.user_id}${sender.device_id}${receiver.user_id}${receiver.device_id}$txn"
+}
+
+priv fn SasVerification.local_mac(s: SasVerification) -> SasMessage fails { std.crypto.HkdfError } {
+    let info = sas_mac_info(s.local, s.peer, s.txn)
+    let id = "ed25519:${s.local.device_id}"
+    let mac: Map<str, str> = Map.new()
+    mac.insert(id.clone(), sas_mac_value(s.secret, "$info$id", s.local.ed25519)?)
+    s.message("mac", std.json.encode(SasMac {
+        transaction_id: s.txn.clone(), keys: sas_mac_value(s.secret, "${info}KEY_IDS", id)?, mac
+    }))
+}
+
+priv fn sas_equal(left: str, right: str) -> bool {
+    let a = std.bytes.of_str(left)
+    let b = std.bytes.of_str(right)
+    std.crypto.ct_eq(a.view_of(), b.view_of())
+}
+
+priv fn SasVerification.valid_mac(s: SasVerification, m: SasMac) -> bool fails { std.crypto.HkdfError } {
+    let info = sas_mac_info(s.peer, s.local, s.txn)
+    let id = "ed25519:${s.peer.device_id}"
+    if !m.mac.contains(id) { return false }
+    let ids = m.mac.keys_view().to_vec()
+    ids.sort()
+    let keys = sas_mac_value(s.secret, "${info}KEY_IDS", std.text.join(ids, ","))?
+    if !sas_equal(m.keys, keys) { return false }
+    for name in ids {
+        let expected = if name == id {
+            sas_mac_value(s.secret, "$info$name", s.peer.ed25519)?
+        } else {
+            // Cross-signing key IDs contain their base64 public key. Check
+            // the MAC for completeness; never grant or return account trust.
+            if !name.starts_with("ed25519:") { return false }
+            let key: view str = name[8..name.len()]
+            if (try sas_key(key)) is .Err(_) { return false }
+            sas_mac_value(s.secret, "$info$name", key)?
+        }
+        if !sas_equal(m.mac.lookup(name) ?? "", expected) { return false }
+    }
+    true
+}
+
+priv fn SasVerification.done(mut s: SasVerification) -> SasMessage {
+    s.phase = .WaitingDone
+    s.secret = [0u8; 32]
+    s.message("done", "{\"transaction_id\":${std.json.encode(s.txn)}}")
+}
+
+priv fn SasVerification.receive_mac(mut s: SasVerification, content: str) -> Vec<SasMessage> {
+    let .Ok(m) = try std.json.decode<SasMac>(content) else { return s.cancel("m.invalid_message") }
+    if !((try s.valid_mac(m)).ok() ?? false) { return s.cancel("m.key_mismatch") }
+    s.peer_mac = true
+    if s.phase is .WaitingMac { return [s.done()] }
+    []
+}
+
+priv fn SasVerification.receive(mut s: SasVerification, sender: str, kind: str, raw: str) -> Vec<SasMessage> {
+    if sender != s.peer.user_id || !kind.starts_with("m.key.verification.") { return [] }
+    let .Ok(content) = try canonical_json(raw) else { return [] }
+    let bytes = std.bytes.of_str(content)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(txn) = try { cur.field("transaction_id")?.as_str()? } else { return [] }
+    if txn != s.txn { return [] }
+    if kind == "m.key.verification.cancel" {
+        if (try std.json.decode<SasCancel>(content)) is .Ok(c) {
+            s.finish(.Cancelled { code: c.code.clone() })
+        }
+        return []
+    }
+    if s.seen.lookup(kind) is .Some(prior) {
+        if prior == content { return [] }
+        return s.cancel("m.unexpected_message")
+    }
+    s.seen.insert(kind.clone(), content.clone())
+    match kind {
+        "m.key.verification.ready" if s.phase is .Requested => s.begin(content)
+        "m.key.verification.start" if s.phase is .WaitingStart || s.phase is .WaitingAccept => s.accept_start(content)
+        "m.key.verification.accept" if s.phase is .WaitingAccept => s.receive_accept(content)
+        "m.key.verification.key" if s.phase is .WaitingKey => s.receive_key(content)
+        "m.key.verification.mac" if s.phase is .Comparing || s.phase is .WaitingMac => s.receive_mac(content)
+        "m.key.verification.done" if s.phase is .WaitingDone => {
+            s.finish(.Verified)
+            []
+        }
+        _ => s.cancel("m.unexpected_message")
+    }
+}
+
+/// Drive Tick even while idle. Approve only accepts the incoming invitation.
+/// Start selects SAS if the requester waits for us to start after approval.
+/// Confirm requires a separate, explicit human comparison of the displayed SAS
+/// for this transaction. Terminal states absorb every subsequent action.
+pub fn SasVerification.step(mut s: SasVerification, move action: SasAction, now: u64) -> Vec<SasMessage> {
+    if s.phase is .Cancelled { .. } || s.phase is .Verified { return [] }
+    let pending = s.phase is .Invited || s.phase is .Unsupported
+    if sas_elapsed(now, s.timestamp, 600000) || sas_elapsed(now, s.created, 600000) ||
+        (pending && sas_elapsed(now, s.created, 120000)) { return s.cancel("m.timeout") }
+    match move action {
+        .Receive(event) => s.receive(event.sender, event.event_type, event.content_json)
+        .Start if s.phase is .WaitingStart => s.send_start()
+        .Cancel => s.cancel("m.user")
+        .Mismatch if s.phase is .Comparing => s.cancel("m.mismatched_sas")
+        .Approve if s.phase is .Invited => {
+            s.phase = .WaitingStart
+            [s.message("ready", std.json.encode(SasReady {
+                transaction_id: s.txn.clone(), from_device: s.local.device_id.clone(), methods: ["m.sas.v1"]
+            }))]
+        }
+        .Confirm if s.phase is .Comparing => {
+            let .Ok(mac) = try s.local_mac() else { return s.cancel("m.invalid_message") }
+            s.display = .None
+            if s.peer_mac { return [move mac, s.done()] }
+            s.phase = .WaitingMac
+            [move mac]
+        }
+        _ => []
+    }
+}
