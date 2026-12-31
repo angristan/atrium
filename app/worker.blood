@@ -2220,6 +2220,7 @@ priv fn activate_session_http(
         device_id: sess.device_id.clone()
         access_token: sess.access_token.clone()
         refresh_token: sess.refresh_token.clone()
+        oauth: sess.oauth.clone()
         expires_in_ms: sess.expires_in_ms
         expires_at_ms: sess.expires_at_ms
     }
@@ -2341,11 +2342,11 @@ priv fn handle_cmd_http(
     match move cmd {
         .Shutdown => { st.should_stop = true }
 
-        .BrowserLogin { origin, db_path, session_gen } => {
+        .BrowserLogin { origin, db_path, session_gen, method } => {
             cache.reset()
             clear_worker_session_state(mut st)
             st.active_session_gen = session_gen
-            st.browser_login = .Some(BrowserLogin { origin, db_path, session_gen })
+            st.browser_login = .Some(BrowserLogin { origin, db_path, session_gen, method })
         }
         .Login { homeserver, device_id, tab, user, password, token, db_path, session_gen, .. } => {
             cache.reset()
@@ -3805,14 +3806,21 @@ priv fn dispatch_cmd(
     tls.Tls,
     http.Client,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Fs,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
     let use_local = match cmd {
         .Login { homeserver, allow_local_http, .. } => should_use_local_http(homeserver, allow_local_http)
         .StartSession { session, allow_local_http, .. } => should_use_local_http(session.homeserver, allow_local_http)
         _ => st.allow_local_http
     }
-    if use_local {
+    // Keep issuer requests out of the general Matrix connection pool,
+    // including revocation on cancellation or storage failure.
+    if (st.uncommitted_login is .Some(pending) && pending.oauth.is_some())
+        || ((cmd is .SignOut { .. }) && st.session is .Some(active) && active.oauth.is_some()) {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
+            handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, use_local, atrium.overlays.wall_time_ms())
+        }
+    } else if use_local {
         provide {
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
@@ -4114,9 +4122,14 @@ priv fn apply_sync_done(
     tls.Tls,
     http.Client,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Fs,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
-    if st.allow_local_http {
+    if st.session is .Some(sess) && sess.oauth.is_some()
+        && ((done.outcome is .RefreshDue) || (done.outcome is .UnknownToken { .. })) {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
+            apply_sync_done_http(mut st, mut cache, move done, ev_sink, wake_tx)
+        }
+    } else if st.allow_local_http {
         provide {
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
@@ -4822,7 +4835,13 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                 .Err(_) => { st.should_stop = true }
             }
         }
-        revoke_uncommitted_login(mut st)
+        if st.uncommitted_login is .Some(pending) && pending.oauth.is_some() {
+            provide { http.ClientFetch(http.ClientFetchConfig {}) } {
+                revoke_uncommitted_login(mut st)
+            }
+        } else {
+            revoke_uncommitted_login(mut st)
+        }
         finish_login_gate(login_gate)
     }
 

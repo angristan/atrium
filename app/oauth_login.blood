@@ -1,0 +1,40 @@
+namespace atrium.worker
+
+priv fn oauth_discovery(raw: str, generation: u64) -> atrium.WorkerEvent needs { http.Client } {
+    if login_discovery_error(raw) is .Some(message) {
+        return .LoginErr { message, session_gen: generation }
+    }
+    if matrix.api.login_origin(raw) is .Some(base) && (try matrix.api.discover_oauth(base)) is .Ok(metadata) {
+        return .OAuthProvider { issuer: metadata.issuer, session_gen: generation }
+    }
+    .LoginErr { message: "This server did not return supported OAuth settings.", session_gen: generation }
+}
+
+priv fn oauth_session(
+    login_gate: LoginGate, req: BrowserLogin, issuer: str,
+    cmd_ch: std.sync.Channel<WorkerInput>, mut deferred: Vec<WorkerInput>,
+    ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
+) -> Result<matrix.types.Session, str> needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    // Re-check the approved issuer before sending any registration request.
+    let .Ok(m) = try matrix.api.discover_oauth(req.origin) else { return .Err("Cannot verify OAuth settings.") }
+    if m.issuer != issuer { return .Err("The sign-in provider changed. Start again.") }
+    if browser_cancelled(cmd_ch, mut deferred, req.session_gen) { return .Err("OAuth sign-in cancelled.") }
+    let .Ok(a) = try matrix.api.register_oauth(req.origin, m, "Atrium", "https://github.com/angristan/atrium") else {
+        return .Err("The provider could not register Atrium as a native OAuth client.")
+    }
+    let deadline = std.sys.Clock.now() + 180_000_000_000u64
+    let .Some((target, port)) = await_browser(cmd_ch, mut deferred, ev_sink, wake_tx, req.session_gen, deadline, .Some(a.clone())) else {
+        return .Err("OAuth sign-in expired or was interrupted. Try again.")
+    }
+    if target.is_empty() || browser_cancelled(cmd_ch, mut deferred, req.session_gen) || !begin_login_gate(login_gate) {
+        return .Err("OAuth sign-in cancelled.")
+    }
+    let .Ok(session) = try matrix.api.exchange_oauth(move a, port, target) else {
+        return .Err("Could not verify the OAuth session and Matrix device.")
+    }
+    if browser_cancelled(cmd_ch, mut deferred, req.session_gen) {
+        let _ = matrix.api.revoke_oauth(session)
+        return .Err("OAuth sign-in cancelled.")
+    }
+    .Ok(move session)
+}

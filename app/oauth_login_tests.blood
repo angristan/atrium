@@ -1,0 +1,111 @@
+namespace atrium.worker
+
+priv fn oauth_browser(move browser: TestBrowser) needs { std.sys.Net } {
+    let TestBrowser { events, commands, cancel } = move browser
+    defer events.release()
+    defer commands.release()
+    let .Ok(.OAuthReady { session_gen, url }) = events.recv_timeout(3_000_000_000) else { return }
+    if cancel {
+        let _ = commands.send(.Cmd(.StopSession { session_gen }))
+        return
+    }
+    let raw = url.split("redirect_uri=")[1].split("&")[0]
+    let redirect = ""
+    if (try std.url.decode_component(raw, mut redirect)).is_err() { return }
+    let state = url.split("&state=")[1].split("&")[0]
+    let port = std.num.parse_u64(redirect.split(":")[2].split("/")[0]) ?? 0
+    let path = "/atrium/oauth/${redirect.split("/oauth/")[1]}"
+    for wrong in [true, false] {
+        let .Ok(peer) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None) else { return }
+        defer { let _ = try std.sys.Net.close(move peer) }
+        let value = if wrong { "other" } else { state }
+        let request = "GET ${path}?state=${value}&code=once HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n"
+        assert (try std.sys.Net.send(peer, request)).is_ok()
+        let reply = std.bytes.Bytes.new()
+        assert (std.sys.Net.recv_upto(peer, mut reply, 4096) ?? 0) > 0
+        let text = reply.to_str() ?? ""
+        assert !text.contains("once") && !text.contains(state) && text.contains("no-store")
+        assert text.starts_with(if wrong { "HTTP/1.1 400" } else { "HTTP/1.1 200" })
+    }
+}
+
+test "OAuth checks approval before registration and closes a real loopback listener on cancellation" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        for cancel in [true, false] {
+            provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+                let origin = "https://matrix.example"
+                let issuer = "https://id.example"
+                let metadata = r#"{"issuer":"https://id.example","authorization_endpoint":"https://id.example/auth","registration_endpoint":"https://id.example/reg","token_endpoint":"https://id.example/token","revocation_endpoint":"https://id.example/revoke","grant_types_supported":["authorization_code","refresh_token"],"response_modes_supported":["query","fragment"],"response_types_supported":["code"],"code_challenge_methods_supported":["S256"]}"#
+                http.ClientStubCtrl.on_get("/_matrix/client/v1/auth_metadata", 200, metadata)
+                assert oauth_discovery(origin, 6) is .OAuthProvider { issuer: "https://id.example", .. }
+                let reg = r#"{"client_id":"test","redirect_uris":["http://127.0.0.1/atrium/oauth/PATH"],"token_endpoint_auth_method":"none","application_type":"native","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}"#
+                http.ClientStubCtrl.on_post("/reg", 201, reg.replace("PATH", std.enc.hex_32(std.crypto.sha256(issuer))))
+                http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"at","refresh_token":"rt","expires_in":300,"token_type":"Bearer"}"#)
+                let device = std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad)
+                http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200,
+                    r#"{"user_id":"@alice:example","device_id":"DEVICE"}"#.replace("DEVICE", device))
+                http.ClientStubCtrl.on_post("/revoke", 200, "")
+                let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+                let commands = std.sync.Channel.unbounded<WorkerInput>()
+                let wake = std.sync.Channel.unbounded<u8>()
+                let tx = events.sink()
+                let pulse = wake.sink()
+                defer commands.release()
+                defer tx.release()
+                defer pulse.release()
+                defer wake.release()
+                let browser = TestBrowser { events: move events, commands: commands.sink(), cancel }
+                let thread = match std.sys.Thread.spawn(move browser, std.sys.Thread.Options {}, { move arg =>
+                    oauth_browser(move arg)
+                }) {
+                    .Ok(t) => move t
+                    .Err(err) => {
+                        let TestBrowser { events: rx, commands: sink, .. } = move err.arg
+                        rx.release()
+                        sink.release()
+                        fail err.error
+                    }
+                }
+                let req = BrowserLogin { method: .OAuth("https://changed.example"), origin, session_gen: 7, db_path: "" }
+                let deferred: Vec<WorkerInput> = []
+                let gate = new_login_gate()
+                defer release_login_gate(move gate)
+                assert browser_session(gate, req, commands, mut deferred, tx, pulse).is_err()
+                assert http.ClientStubCtrl.request_count() == 2
+                req.method = .OAuth(issuer)
+                let result = browser_session(gate, req, commands, mut deferred, tx, pulse)
+                let _ = std.sys.Thread.join(move thread)
+                if cancel {
+                    assert result.is_err() && http.ClientStubCtrl.request_count() == 4
+                } else {
+                    let .Ok(session) = move result else { assert false; return }
+                    assert session.oauth.is_some() && session.device_id == device
+                    let st = WorkerState { uncommitted_login: .Some(session.clone()) }
+                    revoke_uncommitted_login(mut st)
+                    revoke_uncommitted_login(mut st)
+                    let calls = http.ClientStubCtrl.requests()
+                    assert calls.len() == 8
+                    assert calls[6].url == "https://id.example/revoke" && calls[7].url == calls[6].url
+                }
+            }
+        }
+    }
+}
+
+test "OAuth refresh rejects invalid grants without sending legacy refresh or logout" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let s = renewable()
+        s.oauth = .Some(matrix.types.OAuthBinding {
+            homeserver: s.homeserver.clone(), issuer: "https://id.example", client_id: "native"
+            token_endpoint: "https://id.example/token", revocation_endpoint: "https://id.example/revoke"
+        })
+        http.ClientStubCtrl.on_post("/token", 400, r#"{"error":"invalid_grant","error_description":"private"}"#)
+        http.ClientStubCtrl.on_post("/revoke", 200, "")
+        assert matrix.api.delete_other_device(s, "other", .None)? is .UnsupportedAuth
+        assert renew(s) is .UnknownToken { soft_logout: true }
+        assert logout_session(s)
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3 && calls[0].url == "https://id.example/token"
+        assert calls[1].url == "https://id.example/revoke" && calls[2].url == calls[1].url
+    }
+}
