@@ -134,7 +134,8 @@ def fail_client(output):
     stage = "startup"
     for marker in output.splitlines():
         if marker in (b"login", b"unlock", b"commit", b"invite", b"join",
-                      b"exchange", b"relations", b"thread", b"restore", b"logout"):
+                      b"exchange", b"relations", b"thread", b"sync-echoes", b"live-history",
+                      b"restore", b"cache", b"restart", b"resume", b"replay", b"logout"):
             stage = marker.decode()
     sys.exit(f"Interop worker failed during {stage}.")
 

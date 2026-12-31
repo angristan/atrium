@@ -64,7 +64,8 @@ priv struct ExchangeHistory {
     root: str
     reply: str
     hello: str
-    prior: Set<str> = Set.new()
+    prior: Set<str>
+    sent_ids: Set<str>
 }
 
 priv fn exchange_history(store: matrix.store.MatrixStore, h: ExchangeHistory) -> bool {
@@ -72,6 +73,11 @@ priv fn exchange_history(store: matrix.store.MatrixStore, h: ExchangeHistory) ->
     let previous = 0u64
     let peer_messages = 0u64
     let .Some(events) = store.timelines.get_view_str(h.room) else { return false }
+    for id in h.sent_ids.items_view() {
+        let .Some(index) = store.find_event_index(h.room, id) else { return false }
+        if index >= events.len() || events[index].event_id != id || events[index].sender != "@alice:atrium.test"
+            || events[index].is_local_echo || events[index].position != .Ordered { return false }
+    }
     for ev in events {
         if ev.sender != "@bob:atrium.test" { continue }
         if ev.event_type == "m.room.message" {
@@ -127,6 +133,9 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
     let loaded = false
     let confirmed: Set<str> = Set.new()
     let prior: Set<str> = Set.new()
+    let sent_ids: Set<str> = Set.new()
+    let synced_ids: Set<str> = Set.new()
+    let awaiting_sync = false
     for _ in 0u64..3000u64 {
         worker.drain_wake()
         for event in move worker.drain_events() {
@@ -149,6 +158,7 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
                         synced = true
                         for ev in jr.timeline_events {
                             let _ = prior.insert(ev.event_id.clone())
+                            if ev.sender == "@alice:atrium.test" { let _ = synced_ids.insert(ev.event_id.clone()) }
                             if ev.sender != "@bob:atrium.test" { continue }
                             if ev.body == "peer original" { root = ev.event_id.clone() }
                             if ev.body == "peer reply" && ev.relation.kind == .Thread && ev.relation.event_id == root {
@@ -169,7 +179,7 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
                 .RoomJoined { room_id, .. } => { joined = room_id == room }
                 .SendConfirmed { room_id, txn_id, event_id, .. } => {
                     if room_id != room || event_id.is_empty() || !confirmed.insert(txn_id.clone()) { fail InteropFailure {} }
-                    let _ = prior.insert(event_id.clone())
+                    if !sent_ids.insert(event_id.clone()) { fail InteropFailure {} }
                     if confirmed.len() == 1u64 { hello = event_id.clone() }
                 }
                 .ThreadRepliesLoaded { request_id, room_id, root_event_id, session_gen, error, next_token, .. } => {
@@ -236,14 +246,23 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
         }
         flush_worker_cmds(mut app, worker)
         if (encrypted || paged) && loaded && confirmed.len() == 4u64 && app.outgoing.is_empty() {
+            // A successful PUT settles the outbox and gives the local echo a
+            // server ID. Only /sync writes that event to the worker's cache.
+            if !awaiting_sync {
+                std.sys.Stdio.write_out("sync-echoes\n")?
+                awaiting_sync = true
+            }
+        }
+        if awaiting_sync && (sent_ids.items_view().all { id => synced_ids.contains(id) }) {
             let history = ExchangeHistory {
                 room: room.clone(), encrypted, database: app.db_path.clone()
                 root: root.clone(), reply: reply.clone(), hello: hello.clone()
+                prior: move prior, sent_ids: move sent_ids
             }
-            if exchange_history(app.store, history) && worker.flush_storage() {
-                history.prior = move prior
-                return move history
-            }
+            std.sys.Stdio.write_out("live-history\n")?
+            if !exchange_history(app.store, history) || !save_for_quit(mut app, worker)
+                || !worker.flush_storage() { fail InteropFailure {} }
+            return move history
         }
         std.sys.Clock.sleep(std.time.millis(20i64))
     }
@@ -267,11 +286,14 @@ priv fn exchange_resume(worker: atrium.worker.MatrixWorker, dir: str, h: Exchang
         for event in move worker.drain_events() {
             match event {
                 .LoginOk { cached_store, db_path, .. } => {
+                    std.sys.Stdio.write_out("cache\n")?
                     let .Some(store) = cached_store else { fail InteropFailure {} }
                     if db_path != h.database || !exchange_history(store, h) { fail InteropFailure {} }
+                    std.sys.Stdio.write_out("restart\n")?
                     marker(std.path.join(dir, "restored"))?
                     if !peer_signal(std.path.join(dir, "online")) { fail InteropFailure {} }
                     expected = std.sys.Fs.read_text(std.path.join(dir, "event")) catch { _ => fail InteropFailure {} }
+                    std.sys.Stdio.write_out("resume\n")?
                     if expected.is_empty() || !commit_login(mut app, event, worker) { fail InteropFailure {} }
                 }
                 .SyncOk { sync, .. } => {
@@ -279,7 +301,10 @@ priv fn exchange_resume(worker: atrium.worker.MatrixWorker, dir: str, h: Exchang
                         if jr.room_id != h.room { continue }
                         for ev in jr.timeline_events {
                             // A resumed incremental sync must not replay the old timeline.
-                            if h.prior.contains(ev.event_id) { fail InteropFailure {} }
+                            if h.prior.contains(ev.event_id) {
+                                std.sys.Stdio.write_out("replay\n")?
+                                fail InteropFailure {}
+                            }
                             if ev.sender == "@bob:atrium.test" && ev.body == "after restart" {
                                 if ev.event_id != expected || ev.is_encrypted != h.encrypted || !ev.decrypted_ok { fail InteropFailure {} }
                                 resumed = true
