@@ -55,6 +55,12 @@ def difference(a, b):
 
 
 def render(binary):
+    for flags in (["--headless-render", "unsafe.png"], ["--headless-daemon"],
+                  ["--room", "--headless-render", "unsafe.png"]):
+        result = subprocess.run([binary, *flags, "--frames", "1"], capture_output=True, timeout=5)
+        if result.returncode != 2 or b"--screenshot" not in result.stderr or Path("unsafe.png").exists():
+            raise RuntimeError("Raw headless flags must be refused before opening an account")
+
     def capture(name, *args, scale=1):
         path = Path(name + ".png")
         run(binary, *args, "--width", "960", "--height", "640", "--frames", "4",

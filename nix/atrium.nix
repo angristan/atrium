@@ -8,6 +8,7 @@
   freetype,
   glib,
   harfbuzz,
+  libportal,
   libsecret,
   libxcb,
   libxkbcommon,
@@ -16,6 +17,8 @@
   runCommand,
   runtimeShell,
   wayland,
+  wl-clipboard,
+  xclip,
   xdg-utils,
 }:
 let
@@ -38,6 +41,7 @@ let
       "${lib.getDev glib}/include/glib-2.0"
       "${lib.getLib glib}/lib/glib-2.0/include"
       "${lib.getDev libsecret}/include/libsecret-1"
+      "${lib.getDev libportal}/include"
     ];
   cc = runCommand "atrium-clang" { } ''
     mkdir -p "$out"/{bin,include,lib,lib64}
@@ -90,6 +94,7 @@ blood.buildBloodPackage {
     blood-ui
     dbus
     glib
+    libportal
     libsecret
   ];
   env = {
@@ -119,7 +124,13 @@ blood.buildBloodPackage {
     # Blood uses the executable basename for X11 WM_CLASS.
     mkdir -p "$out/libexec"
     mv "$out/bin/atrium" "$out/libexec/atrium"
-    makeWrapper "$out/libexec/atrium" "$out/bin/atrium" --suffix PATH : ${lib.makeBinPath [ xdg-utils ]}
+    makeWrapper "$out/libexec/atrium" "$out/bin/atrium" --suffix PATH : ${
+      lib.makeBinPath [
+        xdg-utils
+        xclip
+        wl-clipboard
+      ]
+    }
   '';
 
   meta = {

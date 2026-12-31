@@ -27,7 +27,7 @@ def daemon(command, **kwargs):
 
 
 @contextmanager
-def private_keyring(directory):
+def private_bus(directory):
     """Provide an isolated desktop environment, including data and control sockets."""
     root = Path(directory).resolve()
     runtime = root / "runtime"
@@ -55,6 +55,13 @@ def private_keyring(directory):
         if not address.startswith("unix:"):
             raise RuntimeError("Missing private session bus")
         env["DBUS_SESSION_BUS_ADDRESS"] = address
+        yield env
+
+
+@contextmanager
+def private_keyring(directory):
+    with private_bus(directory) as env:
+        runtime = env["XDG_RUNTIME_DIR"]
         with daemon(["gnome-keyring-daemon", "--foreground", "--components=secrets", "--unlock",
                      f"--control-directory={runtime}/keyring"], env=env,
                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as service:

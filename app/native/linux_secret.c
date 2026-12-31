@@ -6,7 +6,9 @@
 enum { OK, MISSING, DENIED, UNSUPPORTED, FAILED };
 enum { READ, WRITE, DELETE };
 
-#if defined(ATRIUM_LINUX_DESKTOP) || __has_include(<libsecret/secret.h>)
+#if defined(ATRIUM_LINUX_DESKTOP) || (__has_include(<libsecret/secret.h>) && \
+    __has_include(<gio/gio.h>) && __has_include(<glibconfig.h>))
+#define HAVE_SECRET_SERVICE 1
 #include <libsecret/secret.h>
 #include "linux_glib.h"
 
@@ -76,7 +78,7 @@ int32_t atrium_linux_credential(int32_t op, const uint8_t *service, uint64_t ser
                                const uint8_t *input, uint64_t len, uint8_t *out, uint64_t cap,
                                uint64_t *size) {
     *size = 0;
-#if defined(ATRIUM_LINUX_DESKTOP) || __has_include(<libsecret/secret.h>)
+#ifdef HAVE_SECRET_SERVICE
     if (service_len == 0 || service_len > 256 || account_len == 0 || account_len > 256 ||
         memchr(service, 0, service_len) || memchr(account, 0, account_len)) return FAILED;
     char svc[257] = {0}, acct[257] = {0};

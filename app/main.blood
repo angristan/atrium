@@ -53,6 +53,15 @@ pub fn LaunchOptions.surface(opts: LaunchOptions) -> ui.SurfaceMode {
     .Standard { unified_toolbar: true, min_w_pt: 960.0, min_h_pt: 640.0 }
 }
 
+// Blood parses the raw argv separately, including values consumed as another
+// flag's argument. Only Atrium's --screenshot path has an isolated profile.
+priv fn uses_raw_headless(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--headless-render" || arg == "--headless-daemon" { return true }
+    }
+    false
+}
+
 fn parse_launch_options(args: [str]) -> LaunchOptions {
     let opts = LaunchOptions {}
     let i: u64 = 0u64
@@ -1560,6 +1569,7 @@ priv fn restore_error() -> str {
 /// Runs the native Atrium desktop application.
 fn run_app(opts: LaunchOptions) -> u8 needs {
     ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, atrium.platform.MacosNotify, std.tasks.Tasks,
+    atrium.platform.LinuxShell,
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock,
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process,
 } {
@@ -1656,6 +1666,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         return 3u8
     }
 
+    let desktop_jobs: Vec<std.sys.Thread<DesktopReply>> = []
     let fd_wake = sh.watch_fd(worker.wake_fd(), 0u32)
 
     if move restored_session is .Some(sess) {
@@ -1689,6 +1700,14 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
 
         worker.drain_wake()
         let watching = match fd_wake { .Some(fw) => fw.rearm(), .None => false }
+
+        if !desktop_jobs.is_empty() && desktop_jobs[0].is_finished() {
+            if move (try desktop_jobs.pop()) is .Ok(job) {
+                let reply = std.sys.Thread.join(move job)
+                apply_desktop_reply(mut app, move reply, now_ns)
+                w.invalidate()
+            }
+        }
 
         let history_anchor: Option<(str, f32)> = .None
         let worker_evs = worker.drain_events()
@@ -1736,6 +1755,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         flush_worker_cmds(mut app, worker)
 
         let idle_ms = if !presented_first { 0u64 } else { compute_idle_wait_ms(app, w, now_ns) }
+        if !desktop_jobs.is_empty() { idle_ms = std.num.min(idle_ms, 16u64) }
         let wait_ms = atrium.platform.worker_wait_ms(idle_ms, worker.wake_fd(), watching)
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
@@ -1803,7 +1823,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 }
             }
 
-            for action in std.mem.take(mut app.pending_host_actions) {
+            for action in move std.mem.take(mut app.pending_host_actions) {
                 match action {
                     .ResumeSession => {
                         atrium.media.release_all_images(mut app, mut sh)
@@ -1816,67 +1836,40 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                     .WriteClipboard(clip_text) => {
                         let _ = sh.clipboard_write(clip_text)
                     }
-                    .OpenUrl(url) => {
-                        atrium.overlays.open_url_safely(url)
-                    }
-                    .OpenLocalFile(fpath) => {
-                        if !atrium.platform.open_file(fpath, .Attachment) {
-                            app.push_toast("Could not open or reveal the attachment.", true, post_ns)
-                            w.invalidate()
-                        }
-                    }
-                    .OpenVideoPlayer(vpath) => {
-                        if !atrium.platform.open_file(vpath, .Video) {
-                            app.push_toast("Could not open or reveal the video.", true, post_ns)
-                            w.invalidate()
-                        }
-                    }
-                    .PickAttachment => {
-                        if atrium.overlays.pick_attachment_path() is .Some(path) {
-                            match try read_attachment(path, upload_space(app)) {
-                                .Ok(.None) => { upload_too_large(mut app, post_ns); w.invalidate() }
-                                .Ok(.Some(bytes)) => {
-                                    let fname = atrium.overlays.file_basename(path)
-                                    let (mime, is_img) = atrium.overlays.guess_mime_and_is_image(fname, bytes.view_of())
-                                    dispatch_attachment(mut app, fname, mime, move bytes, is_img, post_ns)
-                                    w.invalidate()
+                    _ => {
+                        let linux = std.os.target() is .Linux
+                        let paste = action is .PasteClipboardPng
+                        // A helper waiting for our own X11 selection would block
+                        // the event loop. Let the native shell serve text itself.
+                        if linux && paste && sh.clipboard_read() is .Some(text_clip) && !text_clip.is_empty() {
+                            paste_text(mut app, move text_clip)
+                        } else if linux {
+                            if !desktop_jobs.is_empty() {
+                                app.push_toast("Finish the current desktop action first.", false, post_ns)
+                            } else {
+                                let req = DesktopRequest {
+                                    action: move action, target: desktop_target(app), limit: upload_space(app)
+                                    // Blood reports panel positioning only on X11,
+                                    // including fallback from an unavailable compositor.
+                                    wayland: !sh.has_cap(ui.CAP_PANEL_ORIGIN)
                                 }
-                                .Err(err) => { app.push_toast("Could not read file: ${err}", true, post_ns); w.invalidate() }
-                            }
-                        }
-                    }
-                    .PickAvatar => {
-                        if atrium.overlays.pick_avatar_path() is .Some(path) {
-                            dispatch_profile_avatar(mut app, path, post_ns)
-                            w.invalidate()
-                        }
-                    }
-                    .PickKeyFile => {
-                        if atrium.overlays.pick_key_file_path() is .Some(path) {
-                            app.unlock_file_path = move path
-                            if !(app.recovery_op is .Recovering) { app.recovery_op = .Idle }
-                            app.pending_focus = .UnlockKeyInput
-                            w.invalidate()
-                        }
-                    }
-                    .PasteClipboardPng => {
-                        if atrium.overlays.read_clipboard_png() is .Some(png_bytes) {
-                            dispatch_attachment(mut app, "clipboard-${app.wall_time_ms}.png", "image/png", move png_bytes, true, post_ns)
-                            w.invalidate()
-                        } else if sh.clipboard_read() is .Some(clip_txt) {
-                            if !clip_txt.is_empty() {
-                                if app.thread_composer_focused {
-                                    let sel = thread_draft_sel_clamped(app)
-                                    let first_line = app.thread_composer_scroll_line
-                                    let _ = handle_msg(mut app, .ThreadComposer { first_line, op: .Replace { start: sel.lo(), end: sel.hi(), text: move clip_txt } }, ui.Cmds.new<Msg>())
+                                if move launch_linux_request(move req) is .Some(thread) {
+                                    desktop_jobs.push(move thread)
                                 } else {
-                                    let sel = draft_sel_clamped(app)
-                                    let first_line = app.composer_scroll_line
-                                    let _ = handle_msg(mut app, .Composer { first_line, op: .Replace { start: sel.lo(), end: sel.hi(), text: move clip_txt } }, ui.Cmds.new<Msg>())
+                                    app.push_toast("Could not start the desktop action.", true, post_ns)
                                 }
-                                w.invalidate()
+                            }
+                        } else {
+                            // macOS file pickers run on the application thread.
+                            let target = desktop_target(app)
+                            let result = desktop_operation(move action, upload_space(app))
+                            if paste && result is .Done && sh.clipboard_read() is .Some(clip) {
+                                paste_text(mut app, move clip)
+                            } else {
+                                apply_desktop_reply(mut app, DesktopReply { target, result: move result }, post_ns)
                             }
                         }
+                        w.invalidate()
                     }
                 }
             }
@@ -1944,6 +1937,8 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         atrium.overlays.save_user_prefs(user_prefs_from_state(app))
     }
 
+    if !desktop_jobs.is_empty() { atrium.platform.cancel_portal() }
+    std.Vec.drain_with(move desktop_jobs, { move job => let _ = std.sys.Thread.join(move job) })
     if std.mem.replace(mut fd_wake, .None) is .Some(fw) {
         fw.close()
     }
@@ -1956,25 +1951,30 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
 pub fn main() -> u8 {
     provide {
         ui.WindowHost,
-        ui.desktop.Host.Live,
         atrium.platform.MacosNotify,
+        atrium.platform.LinuxShell,
         std.sys.Host,
         std.sys.Threads.Live,
         std.tasks.PoolTasks,
     } {
         if std.os.target() is .Linux {
-            provide { atrium.platform.LinuxCredentials } { return desktop_main() }
+            provide { atrium.platform.LinuxCredentials, atrium.platform.LinuxDesktop(false) } { return desktop_main() }
         }
-        provide { ui.desktop.CredentialHost.Live } { desktop_main() }
+        provide { ui.desktop.CredentialHost.Live, ui.desktop.Host.Live } { desktop_main() }
     }
 }
 
 priv fn desktop_main() -> u8 needs {
     ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, atrium.platform.MacosNotify, std.tasks.Tasks,
+    atrium.platform.LinuxShell,
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio,
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process,
 } {
     let args = std.os.args()
+    if uses_raw_headless(args.view_of()) {
+        std.sys.Stdio.eprintln("Use --screenshot FILE with --demo or --login for isolated captures.")
+        return 2u8
+    }
     let opts = parse_launch_options(args.view_of())
     if !opts.screenshot_path.is_empty() { return run_app(opts) }
     let .Some(dir) = atrium.platform.app_dir(.State) else { return run_app(opts) }
