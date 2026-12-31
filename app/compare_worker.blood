@@ -6,7 +6,12 @@ priv struct Comparisons {
     panel: atrium.ComparePanel = atrium.ComparePanel {}
     live: Option<matrix.crypto.SasVerification> = .None
     retired: Map<str, u64> = Map.new()
+    waiting: Vec<matrix.types.ToDeviceEvent> = []
+    recheck: bool = false
 }
+
+@derive(Copy)
+priv enum ComparisonQueryError { Unauthorized, Unavailable }
 
 priv fn compare_now() -> u64 needs { std.sys.Clock } {
     let ms = std.sys.Clock.wall().ns / 1000000
@@ -221,7 +226,7 @@ priv fn compare_decline(
 priv fn Comparisons.receive(
     mut c: Comparisons, cfg: matrix.api.ClientConfig, account: matrix.crypto.OlmAccount,
     event: matrix.types.ToDeviceEvent
-) -> bool needs { http.Client, std.sys.Random, std.sys.Clock } {
+) -> bool needs { http.Client, std.sys.Random, std.sys.Clock } fails { ComparisonQueryError } {
     if event.sender != account.user_id || !event.event_type.starts_with("m.key.verification.") { return false }
     let .Ok(content) = try matrix.crypto.canonical_json(event.content_json) else { return false }
     let bytes = std.bytes.of_str(content)
@@ -260,7 +265,10 @@ priv fn Comparisons.receive(
         }
         return false
     }
-    let .Some(records) = checked_records(cfg, account) else { return false }
+    let records = compare_records(cfg, account) catch {
+        matrix.types.MatrixError.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } => fail .Unauthorized
+        _ => fail .Unavailable
+    }
     let .Some(target) = records.lookup(from) else { return false }
     let .Ok(device) = try target.checked_device() else { return false }
     let .Ok(.Some(flow)) = try matrix.crypto.SasVerification.incoming(account, target, event, now) else { return false }
@@ -273,8 +281,51 @@ priv fn compare_sync(
     sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
 ) needs { http.Client, std.sys.Random, std.sys.Clock } {
     if resp.to_device_events.is_empty() && st.comparisons.panel.revision == 0 { return }
+    let recheck = resp.changed_device_lists.contains(sess.user_id) || resp.left_device_lists.contains(sess.user_id)
+    compare_batch(mut st, sess, resp.to_device_events.view_of(), recheck, false, sink, wake)
+}
+
+// A successful long poll can consume an invitation just as its token
+// expires. Keep only verification messages for our own account, in order.
+// The session reset drops them along with the active comparison.
+priv fn Comparisons.hold(mut c: Comparisons, user: str, events: [matrix.types.ToDeviceEvent]) -> bool
+    needs { std.sys.Clock } {
+    for event in events {
+        if event.sender != user || !event.event_type.starts_with("m.key.verification.") { continue }
+        if c.waiting.len() >= 64 || event.content_json.len() > 65536 {
+            c.waiting.clear()
+            c.recheck = false
+            c.reset("Too many pending verification messages. Start again.")
+            return false
+        }
+        c.waiting.push(event.clone())
+    }
+    true
+}
+
+priv fn resume_comparisons(
+    mut st: WorkerState, sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
+) needs { http.Client, std.sys.Random, std.sys.Clock } {
+    if st.comparisons.waiting.is_empty() && !st.comparisons.recheck { return }
+    if bearer_blocked(st, atrium.overlays.wall_time_ms()) { return }
+    let .Some(sess) = st.session.clone() else { return }
+    let events = std.mem.replace(mut st.comparisons.waiting, [])
+    let recheck = std.mem.replace(mut st.comparisons.recheck, false)
+    compare_batch(mut st, sess, events.view_of(), recheck, true, sink, wake)
+}
+
+priv fn compare_batch(
+    mut st: WorkerState, sess: matrix.types.Session, events: [matrix.types.ToDeviceEvent], recheck: bool, retried: bool,
+    sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
+) needs { http.Client, std.sys.Random, std.sys.Clock } {
     let .Some(cm) = st.crypto else { return }
     if cm.account.user_id != sess.user_id || cm.account.device_id != sess.device_id { return }
+    if bearer_blocked(st, atrium.overlays.wall_time_ms()) {
+        st.refresh_required = true
+        st.comparisons.recheck = st.comparisons.recheck || recheck
+        if !st.comparisons.hold(sess.user_id, events) { st.comparisons.publish(st.active_session_gen, sink, wake) }
+        return
+    }
     let c = std.mem.replace(mut st.comparisons, Comparisons {})
     let cfg = make_client_cfg(sess, 8000)
     let changed = false
@@ -282,7 +333,7 @@ priv fn compare_sync(
         c.advance(cfg, cm.account, .Tick)
         changed = true
     }
-    if resp.changed_device_lists.contains(sess.user_id) || resp.left_device_lists.contains(sess.user_id) {
+    if recheck {
         if c.panel.peer is .Some(peer) && (c.live.is_some() || c.panel.phase is .Some(.Verified)) {
             if compare_current(cfg, cm.account, peer).is_none() {
                 c.advance(cfg, cm.account, .Cancel)
@@ -294,8 +345,20 @@ priv fn compare_sync(
             changed = true
         }
     }
-    for event in resp.to_device_events {
-        if c.receive(cfg, cm.account, event) { changed = true }
+    for i in 0..events.len {
+        match try c.receive(cfg, cm.account, events[i]) {
+            .Ok(updated) => if updated { changed = true }
+            .Err(.Unauthorized) if !retried && sess.refresh_token.is_some() => {
+                st.refresh_required = true
+                if !c.hold(sess.user_id, events[i..events.len]) { changed = true }
+                break
+            }
+            .Err(_) => {
+                c.reset("Could not check signed device keys. Refresh devices.")
+                changed = true
+                break
+            }
+        }
     }
     if changed { c.publish(st.active_session_gen, sink, wake) }
     st.comparisons = move c
