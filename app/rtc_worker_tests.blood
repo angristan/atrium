@@ -1,0 +1,79 @@
+namespace atrium.worker
+
+test "MatrixRTC decrypts sticky-only joins and leaves with immediate or late keys" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        defer { tx.release(); pulse.release(); events.release(); wake.release() }
+        let rid = "!rtc:srv"
+        for timeline in [false, true] {
+            for late in [false, true] {
+                let st = signed_in_worker()
+                let receiver = fixture_identity(storage_session())
+                let sender = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+                    "@bob:srv", "B", [3u8; 32], [4u8; 32]
+                ))
+                let _ = sender.ensure_outbound_session(rid)?
+                let .Some(session) = sender.outbound_sessions.get_view_str(rid) else { assert false; return }
+                let key = session.session_key_from_start()
+                if !late {
+                    receiver.import_inbound_session(rid, sender.account.curve25519_key_b64(),
+                        matrix.crypto.InboundGroupSession.import_session_key(rid, key)?)?
+                }
+                st.crypto = .Some(move receiver)
+                let initial = matrix.types.parse_sync_response_json("""
+                    {"next_batch":"a","rooms":{"join":{"!rtc:srv":{"state":{"events":[
+                      {"type":"m.room.encryption","state_key":"","sender":"@bob:srv","event_id":"$10",
+                       "content":{"algorithm":"m.megolm.v1.aes-sha2"}},
+                      {"type":"m.room.member","state_key":"@bob:srv","sender":"@bob:srv","event_id":"$11",
+                       "content":{"membership":"join"}},
+                      {"type":"m.rtc.slot","state_key":"org.example.call#default","sender":"@bob:srv","event_id":"$12",
+                       "content":{"application":{"type":"org.example.call"},"status":"open","encryption":{"type":"m.per_member"}}}
+                    ]}}}}}
+                    """)?
+                st.store.apply_sync(initial, 1000)
+                for join in [true, false] {
+                    let content = if join {
+                        r#"{"slot_id":"org.example.call#default","sticky_key":"A","member":{"id":"A","membership":"join"},"application":{"type":"org.example.call"}}"#
+                    } else {
+                        r#"{"slot_id":"org.example.call#default","sticky_key":"A","member":{"id":"A","membership":"leave"}}"#
+                    }
+                    let payload = sender.encrypt_room_event(rid, "m.rtc.member", content)?
+                    let ev = matrix.types.TimelineEvent {
+                        event_id: if join { "$13" } else { "$14" }, sender: "@bob:srv", room_id: rid.clone(),
+                        event_type: "m.room.encrypted", is_encrypted: true, decrypted_ok: false,
+                        origin_server_ts: if join { 400 } else { 500 }, sticky_duration_ms: .Some(60000),
+                        sticky_remaining_ms: .Some(300), raw_content: payload, msgtype: .Encrypted
+                    }
+                    let jr = matrix.types.JoinedRoomSync { room_id: rid.clone() }
+                    if timeline { jr.timeline_events.push(ev) } else { jr.sticky_events.push(ev) }
+                    let raw = matrix.types.SyncResponse { next_batch: "b", joined_rooms: [jr] }
+                    let (sync, _, _, _) = process_sync_e2ee(mut st, storage_session(), move raw, true, tx, pulse)
+                    st.store.apply_sync(sync, if join { 1100 } else { 1200 })
+                    if late && join {
+                        assert st.store.rtc_sessions(rid, 1100).is_empty()
+                        let ui = st.store.clone()
+                        let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { assert false; return }
+                        crypto.import_inbound_session(rid, sender.account.curve25519_key_b64(),
+                            matrix.crypto.InboundGroupSession.import_session_key(rid, key)?)?
+                        let (count, updates) = redecrypt_store_events(mut crypto, mut st.store)
+                        assert count == 1 && updates.len() == 1
+                        for (room, unlocked) in move updates {
+                            assert ui.apply_decrypted_events(room, move unlocked).len() == 1
+                        }
+                        assert ui.has_active_rtc_call(rid, "org.example.call", 1399)
+                        assert ui.rtc_sessions(rid, 1400).is_empty()
+                        let (again, _) = redecrypt_store_events(mut crypto, mut st.store)
+                        assert again == 0
+                        st.crypto = .Some(move crypto)
+                    }
+                    assert st.store.has_active_rtc_call(rid, "org.example.call", 1399) == join
+                    assert st.store.rtc_sessions(rid, 1400).is_empty()
+                    if !timeline { assert st.store.find_event_index(rid, if join { "$13" } else { "$14" }).is_none() }
+                }
+            }
+        }
+    }
+}
