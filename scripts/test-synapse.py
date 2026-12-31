@@ -129,7 +129,9 @@ def run(directory, interop):
             for marker in result.stdout.splitlines():
                 if marker in (b"login", b"register", b"password", b"signing", b"signing-login", b"signing-keys",
                               b"signing-device", b"signing-readback", b"signing-uia", b"join",
-                              b"origin membership", b"joined state", b"exchange", b"restore",
+                              b"origin membership", b"tablet sync", b"joining device sync", b"joined room",
+                              b"joining device membership", b"joined encryption", b"direct echo",
+                              b"origin roster", b"exchange", b"restore",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke",
                               b"guest-register", b"guest-preview", b"guest-history", b"guest-poll",
                               b"guest-hidden", b"guest-join", b"guest-revoke",
