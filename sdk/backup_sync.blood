@@ -95,19 +95,96 @@ priv fn backup_device_request(
 }
 
 priv fn check_backup_device(
-    sess: matrix.types.Session, saved: BackupCheckpoint,
+    sess: matrix.types.Session, saved: BackupCheckpoint, allowed: () -> bool,
 ) needs { http.Client } fails { BackupError } {
     let who = backup_device_request(sess, "account/whoami")?
     let me = std.json.Cursor.new(who.bytes())
     if (me.str_or("user_id", "") ?? "") != saved.user || (me.str_or("device_id", "") ?? "") != saved.device {
         fail .InvalidAccount
     }
+    if !allowed() { fail .InvalidAccount }
     let query = "{\"device_keys\":{${std.json.encode(saved.user)}:[${std.json.encode(saved.device)}]}}"
     let resp = backup_device_request(sess, "keys/query", query)?
     let device = matrix.crypto.SasDevice {
         user_id: saved.user.clone(), device_id: saved.device.clone(), ed25519: saved.ed.clone(), curve25519: saved.curve.clone()
     }
     let _ = checked_record(std.json.Cursor.new(resp.bytes()), device) catch { _ => fail .InvalidAccount }
+}
+
+/// An encrypted page for off-thread transfer. No machine, bearer or private key.
+pub struct BackupTransfer {
+    priv checkpoint: BackupCheckpoint
+    priv page: Option<BackupBatch>
+    priv total: u64
+}
+
+priv fn BackupSync.local_offset(
+    sync: BackupSync, sess: matrix.types.Session, mut machine: matrix.crypto.CryptoMachine, limit: u64,
+) -> Option<u64> fails { BackupError } {
+    if limit == 0 || limit > 64 { fail .InvalidRange }
+    let saved = sync.saved
+    check_local_backup_device(sess, machine, saved)?
+    if saved.offset == 0 || saved.offset > machine.inbound_sessions.len() { return .Some(0) }
+    let .Some(digest) = machine.backup_prefix(saved.offset)? else { return .None }
+    .Some(if digest == saved.prefix { saved.offset } else { 0 })
+}
+
+/// None means another bounded local prefix check is needed. Serialize transfers
+/// and commit the returned checkpoint only if the caller still authorizes it.
+pub fn BackupSync.prepare_transfer(
+    sync: BackupSync, sess: matrix.types.Session, mut machine: matrix.crypto.CryptoMachine, limit: u64 = 8,
+) -> Option<BackupTransfer> needs { std.sys.Random } fails { BackupError } {
+    let .Some(offset) = sync.local_offset(sess, mut machine, limit)? else { return .None }
+    let saved = sync.saved
+    let target = BackupVersion {
+        server: saved.server.clone(), user: saved.user.clone(), version: saved.version.clone(),
+        recipient: signing_key(saved.recipient) catch { _ => fail .Checkpoint },
+        status: BackupStatus { etag: saved.etag.clone(), count: saved.count }
+    }
+    if offset == 0 { let _ = machine.backup_prefix(0)? }
+    let page = prepare_backup(target, machine, offset, limit)?
+    let end = if page is .Some(batch) { batch.next_offset() } else { offset }
+    let .Some(prefix) = machine.backup_prefix(end)? else { fail .Checkpoint }
+    let next = saved.clone()
+    next.prefix = move prefix
+    next.offset = end
+    .Some(BackupTransfer { checkpoint: move next, page: move page, total: machine.inbound_sessions.len() })
+}
+
+priv fn current_backup(sess: matrix.types.Session, saved: BackupCheckpoint, allowed: () -> bool)
+    -> BackupVersion needs { http.Client } fails { BackupError } {
+    if sess.homeserver != saved.server || sess.user_id != saved.user || sess.device_id != saved.device
+        || !valid_device_session(sess) { fail .InvalidAccount }
+    check_backup_device(sess, saved, allowed)?
+    if !allowed() { fail .InvalidAccount }
+    let recipient = signing_key(saved.recipient) catch { _ => fail .Checkpoint }
+    check_backup(sess, recipient, saved.version)?
+}
+
+/// Revalidate the device and recipient before sending. A changed server snapshot
+/// discards the prepared page and restarts reconciliation at zero.
+pub fn BackupTransfer.send(
+    work: BackupTransfer, sess: matrix.types.Session, allowed: () -> bool,
+) -> (BackupSync, BackupProgress) needs { http.Client } fails { BackupError } {
+    if !allowed() { fail .InvalidAccount }
+    let saved = work.checkpoint
+    let current = current_backup(sess, saved, allowed)?
+    if current.status.etag != saved.etag || current.status.count != saved.count {
+        let next = saved.clone()
+        next.offset = 0
+        next.prefix = ""
+        next.etag = move current.status.etag
+        next.count = current.status.count
+        return (BackupSync { saved: move next }, .More)
+    }
+    let status = if work.page is .Some(batch) {
+        upload_checked_backup(sess, batch, current, allowed)?
+    } else { current.status.clone() }
+    let next = work.checkpoint.clone()
+    next.etag = move status.etag
+    next.count = status.count
+    let progress = if next.offset == work.total { BackupProgress.Current } else { BackupProgress.More }
+    (BackupSync { saved: move next }, progress)
 }
 
 /// At most one bounded batch. Keep the old checkpoint on failure and respect
@@ -118,24 +195,13 @@ priv fn check_backup_device(
 pub fn BackupSync.advance(
     mut sync: BackupSync, sess: matrix.types.Session, mut machine: matrix.crypto.CryptoMachine, limit: u64 = 8,
 ) -> BackupProgress needs { http.Client, std.sys.Random } fails { BackupError } {
-    if limit == 0 || limit > 64 { fail .InvalidRange }
-    let saved = sync.saved
-    check_local_backup_device(sess, machine, saved)?
-    let offset = saved.offset
-    let total = machine.inbound_sessions.len()
-    if offset > total { offset = 0 }
-    if offset > 0 {
-        let .Some(digest) = machine.backup_prefix(offset)? else { return .Checking }
-        if digest != saved.prefix { offset = 0 }
-    }
-    check_backup_device(sess, saved)?
-    let recipient = signing_key(saved.recipient) catch { _ => fail .Checkpoint }
-    let current = check_backup(sess, recipient, saved.version)?
-    if current.status.etag != saved.etag || current.status.count != saved.count { offset = 0 }
+    let .Some(offset) = sync.local_offset(sess, mut machine, limit)? else { return .Checking }
+    let current = current_backup(sess, sync.saved, || -> bool { true })?
+    if current.status.etag != sync.saved.etag || current.status.count != sync.saved.count { offset = 0 }
     if offset == 0 { let _ = machine.backup_prefix(0)? }
     let status = current.status.clone()
     if prepare_backup(current, machine, offset, limit)? is .Some(batch) {
-        status = upload_checked_backup(sess, batch, current)?
+        status = upload_checked_backup(sess, batch, current, || -> bool { true })?
         offset = batch.next_offset()
     }
     let .Some(prefix) = machine.backup_prefix(offset)? else { fail .Checkpoint }
@@ -143,5 +209,5 @@ pub fn BackupSync.advance(
     sync.saved.offset = offset
     sync.saved.etag = status.etag.clone()
     sync.saved.count = status.count
-    if offset == total { .Current } else { .More }
+    if offset == machine.inbound_sessions.len() { .Current } else { .More }
 }
