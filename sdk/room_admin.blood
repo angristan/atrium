@@ -1,0 +1,159 @@
+namespace matrix
+
+priv struct Authority {
+    version: str
+    create_id: str
+    levels_id: str
+    raw_levels: str
+    pl: matrix.power.Levels
+    creator: bool
+    membership: str
+}
+
+priv fn Authority.can_send(a: Authority, actor: str, kind: str) -> bool {
+    a.creator || a.pl.level_for(actor) >= (a.pl.events.lookup_str(kind) ?? a.pl.state_default)
+}
+
+/// Only a joined actor with complete current state can administer a room.
+/// For member operations exclude peers and all v12 creator targets.
+priv fn authority(
+    state: [matrix.types.TimelineEvent], actor: str, target: str,
+) -> Option<Authority> fails { std.json.Bad } {
+    if actor == target || (try matrix.types.validate_user_id(actor)).is_err()
+        || (!target.is_empty() && (try matrix.types.validate_user_id(target)).is_err()) { return .None }
+    let joined = false
+    let membership = ""
+    let create = ""
+    let create_id = ""
+    let founder = ""
+    let levels = ""
+    let levels_id = ""
+    for ev in state {
+        if ev.event_type == "m.room.tombstone" {
+            let .Some(key) = ev.state_key else { return .None }
+            if !key.is_empty() { continue }
+            // /state retains the redacted state slot. Empty content alone is
+            // ambiguous, and a content.msgtype must not fake a redaction.
+            if ev.msgtype != .Redacted { return .None }
+            let content = std.json.Cursor.new(std.bytes.of_str(ev.raw_content))
+            if content.next_field()?.is_some() || !content.at_end() { return .None }
+            continue
+        }
+        let .Some(key) = ev.state_key else { continue }
+        if ev.event_type == "m.room.member" && (key == actor || (!target.is_empty() && key == target)) {
+            let c = std.json.Cursor.new(std.bytes.of_str(ev.raw_content))
+            let status = c.field("membership")?.as_str()?
+            if key == actor {
+                if joined || status != "join" { return .None }
+                joined = true
+            } else {
+                if !membership.is_empty() { return .None }
+                membership = status
+            }
+        } else if key.is_empty() && ev.event_type == "m.room.create" {
+            if !create.is_empty() || ev.msgtype == .Redacted { return .None }
+            create = ev.raw_content.clone()
+            create_id = ev.event_id.clone()
+            founder = ev.sender.clone()
+        } else if key.is_empty() && ev.event_type == "m.room.power_levels" {
+            if !levels.is_empty() || ev.msgtype == .Redacted { return .None }
+            levels = ev.raw_content.clone()
+            levels_id = ev.event_id.clone()
+        }
+    }
+    if !joined || (try matrix.types.validate_user_id(founder)).is_err()
+        || (!target.is_empty() && membership.is_empty()) { return .None }
+    let .Some(version) = matrix.power.room_version(create) else { return .None }
+    let .Some(pl) = matrix.power.parse(levels, version) else { return .None }
+    let creator = false
+    if version == "12" {
+        if founder == target { return .None }
+        creator = founder == actor
+        let creation = std.json.Cursor.new(std.bytes.of_str(create))
+        if creation.get_field("additional_creators")? is .Some(extra) {
+            let list = extra
+            loop {
+                let .Some(item) = list.next_elem()? else { break }
+                let id = item.as_str()?
+                if id == target || (try matrix.types.validate_user_id(id)).is_err() { return .None }
+                if id == actor { creator = true }
+            }
+        }
+    }
+    if !target.is_empty() && !creator && pl.level_for(actor) <= pl.level_for(target) { return .None }
+    .Some(Authority { version, create_id, levels_id, raw_levels: levels, pl, creator, membership })
+}
+
+@derive(Eq, Show)
+pub struct UpgradePlan {
+    pub create_id: str
+    pub levels_id: str
+    pub current: str
+    pub target: str
+}
+
+/// Offer only understood, newer, stable homeserver defaults.
+pub fn review_upgrade(
+    state: [matrix.types.TimelineEvent], actor: str, versions: matrix.api.RoomVersions,
+) -> Option<UpgradePlan> {
+    let .Some(a) = (authority(state, actor, "") ?? .None) else { return .None }
+    let target = versions.default_version
+    if !a.can_send(actor, "m.room.tombstone") || versions.available.lookup_str(target) != .Some("stable")
+        || !matrix.power.supported_version(target)
+        || (std.num.parse_u64(target) ?? 0u64) <= (std.num.parse_u64(a.version) ?? 0u64)
+        || (try matrix.types.validate_event_id(a.create_id)).is_err()
+        || (try matrix.types.validate_event_id(a.levels_id)).is_err() { return .None }
+    .Some(UpgradePlan { create_id: a.create_id, levels_id: a.levels_id, current: a.version, target: target.clone() })
+}
+
+/// Preserve all other values, including legacy encodings and extension keys.
+priv fn change_user(raw: str, target: str, level: i64) -> str fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    loop {
+        let .Some(field) = root.next_field()? else { break }
+        if !field.key_eq("users") { w.field_raw(field.key_str()?, std.text.from_utf8_slice(field.value.raw()?)?)? }
+    }
+    w.key("users")
+    w.begin_object()
+    let content = std.json.Cursor.new(std.bytes.of_str(raw))
+    if content.get_field("users")? is .Some(users) {
+        let fields = users
+        loop {
+            let .Some(entry) = fields.next_field()? else { break }
+            let key = entry.key_str()?
+            if key != target { w.field_raw(key, std.text.from_utf8_slice(entry.value.raw()?)?)? }
+        }
+    }
+    w.field_i64(target, level)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Recheck the reviewed power event immediately before writing. Matrix state
+/// PUT has no compare-and-swap; another admin can still race the final write.
+pub fn set_member_power(
+    cfg: matrix.api.ClientConfig, room_id: str, actor: str, target: str, level: i64, expected_levels_id: str,
+) -> str needs { http.Client } fails { matrix.types.MatrixError } {
+    matrix.types.validate_room_id(room_id)?
+    matrix.types.validate_user_id(actor)?
+    matrix.types.validate_user_id(target)?
+    matrix.types.validate_event_id(expected_levels_id)?
+    let (me, _) = matrix.api.whoami(cfg)?
+    if me != actor { fail .Unsupported { what: "Account changed" } }
+    let state = matrix.api.get_room_state(cfg, room_id)?
+    let .Some(a) = (authority(state, actor, target) ?? .None) else {
+        fail .Unsupported { what: "Member power change unavailable" }
+    }
+    if a.membership != "join" || expected_levels_id != a.levels_id || !a.can_send(actor, "m.room.power_levels")
+        || (!a.creator && level > a.pl.level_for(actor)) || level == a.pl.level_for(target)
+        || level < -9007199254740991 || level > 9007199254740991 {
+        fail .Unsupported { what: "Stale or unauthorized member power change" }
+    }
+    let content = change_user(a.raw_levels, target, level) catch { _ => fail .Parse { message: "Invalid power levels" } }
+    let id = matrix.api.put_room_state(cfg, room_id, "m.room.power_levels", "", content)?
+    matrix.types.validate_event_id(id)?
+    id
+}
