@@ -1,0 +1,83 @@
+namespace atrium
+
+test "ignore hides cached and late previews without falling through to a legacy quote" {
+    let s = live_room()
+    let msg = matrix.types.AggregatedMessage { event: inbox_event("reply") }
+    msg.event.relation = matrix.types.EventRelation { kind: .Reply, event_id: "parent" }
+    msg.event.body = "> <@alias:srv> secret\n\nvisible"
+    let preview = WorkerEvent.EventPreviewFetched {
+        room_id: "!a:srv", event_id: "parent", sender: "@blocked:srv", body: "secret", session_gen: 7u64,
+    }
+    receive(mut s, preview.clone())
+    assert atrium.timeline.resolve_reply_quote(s, msg) == ("parent", "@blocked:srv", "secret")
+    let _ = s.writes.changing_ignore.insert("@blocked:srv")
+    receive(mut s, .IgnoreResult { uid: "@blocked:srv", session_gen: 7u64, ignore: true, saved: true,
+        content: r#"{"ignored_users":{"@blocked:srv":{}}}"# })
+    assert atrium.timeline.resolve_reply_quote(s, msg) == ("", "", "")
+    receive(mut s, move preview)
+    let cached = s.fetched_reply_previews.get("parent")?
+    assert cached.sender_id == "@blocked:srv" && cached.display.is_empty() && cached.body.is_empty()
+    assert atrium.timeline.resolve_reply_quote(s, msg) == ("", "", "")
+    queue_reply_preview(mut s, msg)
+    assert s.pending_worker_cmds.is_empty()
+    s.store.apply_ignore_list(r#"{"ignored_users":{}}"#)
+    queue_reply_preview(mut s, msg)
+    assert s.pending_worker_cmds.len() == 1u64
+}
+
+test "ignored reply fallbacks suppress room and thread preview requests even without a local parent" {
+    let s = live_room()
+    s.store.apply_ignore_list(r#"{"ignored_users":{"@blocked:srv":{}}}"#)
+    let m = matrix.types.AggregatedMessage { event: inbox_event("reply") }
+    for prefix in ["> <", "> * <"] {
+        m.event.body = "${prefix}@blocked:srv> secret\n\nvisible"
+        for kind in [matrix.types.RelationKind.Reply, matrix.types.RelationKind.Thread] {
+            m.event.relation = matrix.types.EventRelation { kind, event_id: "root", reply_to_event_id: "missing" }
+            assert atrium.timeline.resolve_reply_quote(s, m) == ("", "", "")
+            queue_reply_preview(mut s, m)
+        }
+    }
+    assert s.pending_worker_cmds.is_empty()
+    m.event.body = "> <@other:srv> allowed\n\nvisible"
+    assert atrium.timeline.resolve_reply_quote(s, m) == ("missing", "@other:srv", "allowed")
+    queue_reply_preview(mut s, m)
+    assert s.pending_worker_cmds[0] is .FetchEventPreview { event_id: "missing", .. }
+}
+
+test "ignoring a local reply target hides old and refreshed quotes and clears composer previews" {
+    let s = live_room()
+    let parent = inbox_event("parent")
+    parent.sender = "@blocked:srv"
+    let child = inbox_event("child")
+    child.relation = matrix.types.EventRelation { kind: .Reply, event_id: "parent" }
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "n", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!a:srv", timeline_events: [parent, child],
+    }] })
+    let old = s.store.aggregated_timeline("!a:srv")[1].clone()
+    assert old.reply_preview_sender_id == "@blocked:srv" && !old.reply_preview_body.is_empty()
+    inbox_msg(mut s, .StartReply { event_id: "parent", sender: "Alias", preview: "secret" })
+    s.active_thread_root_id = "root"
+    inbox_msg(mut s, .StartThreadReplyTo { event_id: "parent", sender: "Alias", preview: "secret" })
+    assert s.composer_mode is .Reply { .. } && s.thread_reply_to.is_some()
+    s.store.apply_ignore_list(r#"{"ignored_users":{"@blocked:srv":{}}}"#)
+    bump_store_rev(mut s)
+    assert s.composer_mode is .Normal && s.thread_reply_to.is_none()
+    assert atrium.timeline.resolve_reply_quote(s, old) == ("", "", "")
+    let fresh = s.store.aggregated_timeline("!a:srv")[0].clone()
+    assert atrium.timeline.resolve_reply_quote(s, fresh) == ("", "", "")
+    queue_reply_preview(mut s, fresh)
+    assert s.pending_worker_cmds.is_empty()
+}
+
+test "Mark All Read supersedes a pending unread PUT for an already read room" {
+    for saved in [true, false] {
+        let s = live_room()
+        inbox_msg(mut s, .MarkRoomUnread("!a:srv"))
+        inbox_msg(mut s, .MarkAllRead)
+        assert !s.writes.flags.get("!a:srv")?.desired
+        receive(mut s, .FlagResult { room_id: "!a:srv", unread: true, session_gen: 7u64, request: 1u64, saved })
+        assert s.pending_worker_cmds[s.pending_worker_cmds.len() - 1u64] is .WriteFlag { unread: false, request: 2u64, .. }
+        receive(mut s, .FlagResult { room_id: "!a:srv", unread: false, session_gen: 7u64, request: 2u64, saved: true })
+        assert s.writes.flags.is_empty() && !s.store.rooms.get("!a:srv")?.marked_unread
+    }
+}
