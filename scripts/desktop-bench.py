@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Measure a desktop client on private Xvfb. See docs/desktop-benchmarks.md."""
+
+import argparse
+from contextlib import contextmanager
+import ctypes as C
+import hashlib
+import json
+import math
+import mmap
+import os
+from pathlib import Path
+import platform
+import resource
+import select
+import shutil
+import signal
+import socket
+import statistics
+import struct
+import subprocess as sp
+import tempfile
+import time
+
+clock = time.monotonic
+QUIET = dict(stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+WIDTH, HEIGHT = 1320, 840
+
+
+@contextmanager
+def process(command, **kwargs):
+    proc = sp.Popen(command, start_new_session=True, **QUIET, **kwargs)
+    try:
+        yield proc
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=2)
+        except (ProcessLookupError, sp.TimeoutExpired):
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=2)
+
+
+@contextmanager
+def display(directory):
+    reader, writer = os.pipe()
+    cmd = ["Xvfb", "-displayfd", str(writer), "-nolisten", "tcp", "-screen", "0",
+           f"{WIDTH}x{HEIGHT}x24", "-fbdir", str(directory)]
+    with os.fdopen(reader, "rb") as ready, os.fdopen(writer, "wb") as notify, \
+            process(cmd, pass_fds=(writer,)) as server:
+        notify.close()
+        if not select.select([ready], [], [], 10)[0]:
+            raise RuntimeError("Xvfb timeout")
+        number = int(ready.readline())
+        os.environ["DISPLAY"] = f":{number}"
+        with (directory / "Xvfb_screen0").open("rb") as f, \
+                mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as pixels:
+            h = struct.unpack(">25I", pixels[:100])
+            if (h[1:6] != (7, 2, 24, WIDTH, HEIGHT) or h[11:13] != (32, WIDTH * 4)):
+                raise RuntimeError("Unsupported XWD framebuffer")
+            screen = Screen(pixels, h[0] + h[19] * 12, server)
+            try:
+                yield screen
+            finally:
+                screen.x.XCloseDisplay(screen.conn)
+
+
+def library(name, version):
+    try:
+        return C.CDLL(f"lib{name}.so.{version}")
+    except OSError:
+        # Nix keeps the XTest dependencies of xdotool off the loader path.
+        matches = list(Path("/nix/store").glob(f"*-lib{name.lower()}-*/lib/lib{name}.so.{version}"))
+        if len(matches) != 1:
+            raise
+        return C.CDLL(str(matches[0]))
+
+
+class Screen:
+    def __init__(self, pixels, offset, server):
+        self.pixels, self.offset, self.server = pixels, offset, server
+        self.x, self.xt = library("X11", 6), library("Xtst", 6)
+        self.x.XOpenDisplay.restype = C.c_void_p
+        self.conn = C.c_void_p(self.x.XOpenDisplay(None))
+        if not self.conn:
+            raise RuntimeError("Cannot connect to private display")
+
+    def crop(self, rect):
+        x, y, w, h = rect
+        if not (0 <= x < x+w <= WIDTH and 0 <= y < y+h <= HEIGHT):
+            raise ValueError("Invalid probe")
+        start = self.offset + (y * WIDTH + x) * 4
+        return b"".join(self.pixels[i:i+w*4]
+                        for i in range(start, start + h*WIDTH*4, WIDTH*4))
+
+    def event(self, action):
+        if isinstance(action, list):
+            x, y, button = action
+            self.xt.XTestFakeMotionEvent(self.conn, 0, x, y, 0)
+            if button:
+                for down in (1, 0):
+                    self.xt.XTestFakeButtonEvent(self.conn, button, down, 0)
+        else:
+            codes = [self.x.XKeysymToKeycode(self.conn, self.x.XStringToKeysym(k.encode()))
+                     for k in action.split("+")]
+            if not all(codes):
+                raise ValueError("Unmapped key")
+            for code in codes:
+                self.xt.XTestFakeKeyEvent(self.conn, code, 1, 0)
+            for code in reversed(codes):
+                self.xt.XTestFakeKeyEvent(self.conn, code, 0, 0)
+        self.x.XFlush(self.conn)
+
+
+def snapshot(pid):
+    # Include renderer/utility descendants even when they change process group.
+    children = {}
+    stats = {}
+    for entry in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = entry.read_text().rsplit(")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        if fields[0] != "Z":
+            child = int(entry.parent.name)
+            children.setdefault(int(fields[1]), []).append(child)
+            stats[child] = (int(fields[19]), int(fields[11]) + int(fields[12]))
+    pending = [pid]
+    ticks = {}
+    totals = {"Rss:": 0, "Pss:": 0}
+    while pending:
+        p = pending.pop()
+        pending.extend(children.get(p, []))
+        start, cpu = stats[p]
+        ticks[p, start] = cpu
+        for line in Path(f"/proc/{p}/smaps_rollup").read_text().splitlines():
+            key, *rest = line.split()
+            if key in totals:
+                totals[key] += int(rest[0])
+    return ticks, totals["Rss:"], totals["Pss:"]
+
+
+def idle(pid, seconds):
+    start = clock()
+    before, _, _ = snapshot(pid)
+    time.sleep(seconds)
+    stop = clock()
+    after, rss, pss = snapshot(pid)
+    if before.keys() != after.keys():
+        raise RuntimeError("Unstable process tree during idle")
+    ticks = sum(after.values()) - sum(before.values())
+    return dict(cpu_percent=100*ticks/os.sysconf("SC_CLK_TCK")/(stop-start),
+                rss_KiB=rss, pss_KiB=pss, processes=len(after))
+
+
+def summary(samples):
+    result = {}
+    for key in samples[0]:
+        values = sorted(row[key] for row in samples)
+        result[key] = dict(n=len(values), median=statistics.median(values),
+                           p95=values[math.ceil(0.95 * len(values)) - 1])
+    return result
+
+
+DEMO = {
+    "name": "atrium-demo",
+    "args": ["--demo", "--dark"],
+    "ready": [[402, 8, 118, 18], [412, 145, 250, 58], [410, 785, 144, 18]],
+    "scroll": [700, 400, 4], "scrolled": [[420, 230, 220, 80]],
+    "composer": [600, 790, 1], "typed": [[402, 786, 7, 16]],
+    "search": "Control_L+k", "query": "p", "results": [[451, 180, 90, 30]],
+    "room": [160, 475, 1], "switched": [[402, 8, 126, 18], [402, 676, 245, 17]],
+}
+
+
+def replay(screen, client, refs, plan, args, started):
+    recording = not refs
+    samples = {}
+
+    def capture(name, regions, action=None):
+        def read():
+            return [screen.crop(r) for r in regions]
+
+        before = read()
+        if action is not None:
+            start = clock()
+            screen.event(action)
+        else:
+            start = started
+
+        if recording:
+            time.sleep(args.calibrate if action is None else .75)
+            refs[name] = read()
+            if args.frames:
+                sp.run(["magick", "import", "-window", "root",
+                        args.frames / f"{plan['name']}-{name}.png"], timeout=5, check=True)
+            for original, target in zip(before, refs[name]):
+                if len(set(target[::4])) < 4 or (action is not None and original == target):
+                    raise RuntimeError(f"Blank or unchanged {name} probe; check calibration")
+            hashes = [hashlib.sha256(region).hexdigest() for region in refs[name]]
+            print(json.dumps(dict(client=plan["name"], probe=name, sha256=hashes)), flush=True)
+            return
+
+        if action is not None and any(a == b for a, b in zip(before, refs[name])):
+            raise RuntimeError(f"Already at {name} target")
+        while read() != refs[name]:
+            if client.poll() is not None or screen.server.poll() is not None:
+                raise RuntimeError(f"Process exited during {name}")
+            if clock() - start > args.timeout:
+                raise RuntimeError(f"Timeout waiting for {name} pixels")
+            time.sleep(.001)
+        elapsed = clock() - start
+        if elapsed > args.timeout:
+            raise RuntimeError(f"Late {name} match")
+        samples[name + "_ms"] = elapsed * 1000
+
+    def prepare(action):
+        screen.event(action)
+        time.sleep(.35)
+
+    capture("startup", plan["ready"])
+    if not recording:
+        time.sleep(args.settle)
+        samples.update(idle(client.pid, args.idle))
+    prepare([*plan["scroll"][:2], 0])
+    capture("scroll", plan["scrolled"], plan["scroll"])
+    prepare(plan["composer"])
+    capture("input", plan["typed"], "x")
+    prepare("BackSpace")
+    prepare(plan["search"])
+    capture("search", plan["results"], plan["query"])
+    prepare("Escape")
+    capture("room", plan["switched"], plan["room"])
+    if "reset" in plan:
+        for action in plan["reset"]:
+            prepare(action)
+        if [screen.crop(r) for r in plan["ready"]] != refs["startup"]:
+            raise RuntimeError("Failed to restore initial timeline")
+    if client.poll() is not None:
+        raise RuntimeError("Client exited unexpectedly")
+    return samples
+
+
+def environment(home):
+    home.mkdir(exist_ok=True)
+    env = dict(os.environ, HOME=str(home), TZ="UTC", LIBGL_ALWAYS_SOFTWARE="1",
+               XDG_RUNTIME_DIR=str(home / "runtime"), TMPDIR=str(home / "tmp"))
+    for name in ("runtime", "tmp"):
+        (home / name).mkdir(mode=0o700, exist_ok=True)
+    for name in ("CACHE", "CONFIG", "DATA", "STATE"):
+        env["XDG_" + name + "_HOME"] = str(home / name.lower())
+    return env
+
+
+def login(actions, screen, account):
+    """Untimed, version-specific UI setup. Keep synthetic credentials off argv."""
+    for action in actions:
+        if isinstance(action, (int, float)):
+            time.sleep(action)
+        elif isinstance(action, str) and action in account:
+            sp.run(["xdotool", "type", "--delay", "12", "--file", "-"],
+                   input=account[action].encode(), timeout=10, check=True,
+                   stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        else:
+            screen.event(action)
+
+
+def run(plan, home, refs, args, account=None, setup=False):
+    with tempfile.TemporaryDirectory() as fb, display(Path(fb)) as screen:
+        env = environment(home)
+        command = [plan["binary"], *plan.get("args", [])]
+        started = clock()
+        with process(command, env=env, cwd=home) as client:
+            if setup:
+                login(plan["login"], screen, account)
+                samples = {}
+            else:
+                samples = replay(screen, client, refs, plan, args, started)
+            screen.event(plan.get("quit", "Control_L+q"))
+            try:
+                status = client.wait(timeout=.5 if not account else 10)
+                if status:
+                    raise RuntimeError("Abnormal client exit")
+                samples["forced_exit"] = 0
+            except sp.TimeoutExpired:
+                if account:
+                    raise RuntimeError("Live profile requires clean shutdown")
+                samples["forced_exit"] = 1
+            return samples
+
+
+def benchmark(root, plans, args, accounts):
+    refs = {p["name"]: {} for p in plans}
+    results = {name: {"cold": [], "warm": []} for name in refs}
+    for i in range(args.runs + 1):
+        for p in plans[i % len(plans):] + plans[:i % len(plans)]:
+            name = p["name"]
+            account = accounts.get(name)
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                home = Path(tmp)
+                if account:
+                    run(p, home, refs[name], args, account, setup=True)
+                    # Preserve the signed-in profile. Drop only the XDG cache.
+                    cache = home / "cache"
+                    if cache.exists():
+                        shutil.rmtree(cache)
+                for mode in (["calibrate"] if i == 0 else ["cold", "warm"]):
+                    row = run(p, home, refs[name], args, account)
+                    if i:
+                        results[name][mode].append(row)
+                        print(json.dumps(dict(client=name, pair=i, mode=mode, **row)), flush=True)
+    for name, modes in results.items():
+        for mode, rows in modes.items():
+            print(json.dumps(dict(client=name, mode=mode, summary=summary(rows))))
+
+
+def validate(plans):
+    names = {p["name"] for p in plans}
+    if not plans or len(names) != len(plans) or not names <= {"atrium", "element", "cinny", "nheko"}:
+        raise ValueError("Expected unique client names")
+    for p in plans:
+        p["binary"] = str(Path(p["binary"]).resolve(strict=True))
+        if not isinstance(p["login"], list) or not all(
+                key in p["login"] for key in ("homeserver", "username", "password")):
+            raise ValueError("Expected synthetic sign-in steps")
+        if not p["reset"] or p["scroll"][2] != 4:
+            raise ValueError("Expected wheel-up and timeline reset actions")
+        for key, count in (("ready", 3), ("scrolled", 1), ("typed", 1),
+                           ("results", 1), ("switched", 2)):
+            if len(p[key]) < count:
+                raise ValueError(f"Missing {key} probe")
+        p["query"] = "b"
+    return sorted(names)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--demo", type=Path, help="release Atrium executable")
+    source.add_argument("--live", type=Path, help="JSON array of approved launch plans")
+    source.add_argument("--check-fixture", action="store_true", help="seed and verify four readers only")
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--idle", type=float, default=5)
+    parser.add_argument("--settle", type=float, default=2)
+    parser.add_argument("--calibrate", type=float, default=3)
+    parser.add_argument("--timeout", type=float, default=15)
+    parser.add_argument("--frames", type=Path, help="new directory for demo calibration PNGs")
+    args = parser.parse_args()
+    if [name for _, name in socket.if_nameindex()] != ["lo"]:
+        parser.error("Requires isolated loopback-only networking")
+    if min(args.runs, args.idle, args.settle, args.calibrate, args.timeout) <= 0:
+        parser.error("Durations and pair count must be positive")
+    if args.frames:
+        if not args.demo:
+            parser.error("Calibration screenshots are demo-only")
+        args.frames.mkdir(mode=0o700)
+    keep = {"PATH", "LD_LIBRARY_PATH", "FONTCONFIG_FILE", "FONTCONFIG_PATH",
+            "XDG_DATA_DIRS", "VK_DRIVER_FILES", "VK_ICD_FILENAMES", "LP_NUM_THREADS",
+            "LANG", "LC_ALL", "LOCALE_ARCHIVE", "XKB_CONFIG_ROOT", "NIX_XDG_DESKTOP_PORTAL_DIR"}
+    for key in list(os.environ):
+        if key not in keep:
+            del os.environ[key]
+    if args.demo:
+        plans = [dict(DEMO, binary=str(args.demo.resolve(strict=True)))]
+    elif args.check_fixture:
+        plans = []
+        names = ["atrium", "cinny", "element", "nheko"]
+    else:
+        plans = json.loads(args.live.read_text())
+        names = validate(plans)
+    for p in plans:
+        with open(p["binary"], "rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        recipe = hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()
+        print(json.dumps(dict(client=p["name"], sha256=digest, plan_sha256=recipe,
+                              kernel=platform.release(),
+                              machine=platform.machine(), cpus=len(os.sched_getaffinity(0)),
+                              python=platform.python_version(), idle_s=args.idle,
+                              settle_s=args.settle, pairs=args.runs, size=[WIDTH, HEIGHT],
+                              icd=Path(os.getenv("VK_DRIVER_FILES", "")).name,
+                              lp_threads=os.getenv("LP_NUM_THREADS"))), flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        os.environ.update(environment(root / "harness"))
+        if not args.demo:
+            from desktop_fixture import synapse
+            with synapse(root / "server", names, process) as accounts:
+                if args.check_fixture:
+                    print("Verified four readers × eight rooms × 80 messages")
+                    return
+                benchmark(root, plans, args, accounts)
+        else:
+            benchmark(root, plans, args, {})
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGHUP, signal.default_int_handler)
+    main()
