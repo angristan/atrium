@@ -1,0 +1,88 @@
+namespace matrix.store
+
+pub fn MatrixStore.set_marked_unread(mut s: MatrixStore, room_id: str, unread: bool) {
+    let .Some(slot) = s.rooms.index_of_str_opt(room_id) else { return }
+    let rooms = s.rooms.values_view_mut()
+    rooms[slot].marked_unread = unread
+    mark_room_dirty(mut s, room_id)
+}
+
+pub struct PersonalActivity {
+    pub event_id: str
+    pub thread_root: str
+    pub sender: str
+    pub preview: str
+    pub timestamp: i64
+    pub mention: bool
+    pub reply: bool
+}
+
+/// Only aggregate a bounded tail of the local window. A reply can point
+/// further back, so resolve its parent through the full room's ID index.
+pub fn MatrixStore.recent_activity(s: MatrixStore, rid: str) -> Vec<PersonalActivity> {
+    let results: Vec<PersonalActivity> = []
+    let .Some(room) = s.rooms.get_view_str(rid) else { return [] }
+    if room.membership != "join" || room.kind == .Space || s.me_user_id.is_empty() { return [] }
+    let .Some(rows) = s.timelines.get_view_str(rid) else { return [] }
+    let start = if rows.len() > 96u64 { rows.len() - 96u64 } else { 0u64 }
+    let events = rows.view_of()[start..rows.len()]
+    let agg = build_aggregation_state(s, rid, events)
+    for ev in events {
+        if ev.room_id != rid || ev.event_id.is_empty() || ev.sender.is_empty() || ev.sender == s.me_user_id
+            || ev.is_local_echo || ev.send_failed || ev.state_key.is_some() || ev.msgtype == .Redacted
+            || ev.relation.kind == .Replace || ev.relation.kind == .Annotation
+            || (ev.event_type != "m.room.message" && ev.event_type != "m.sticker")
+            || (ev.is_encrypted && !ev.decrypted_ok) || s.is_user_ignored(ev.sender)
+            || agg.redacted_ids.contains_str(ev.event_id) || redaction_known(s, rid, ev.event_id) { continue }
+        let rel = ev.relation
+        let target = if rel.kind == .Reply && rel.reply_to_event_id.is_empty() { rel.event_id }
+            else { rel.reply_to_event_id }
+        let reply = false
+        if !rel.is_falling_back && !target.is_empty() && s.find_event_index(rid, target) is .Some(i)
+            && i < rows.len() && rows[i].sender == s.me_user_id && rows[i].room_id == rid
+            && rows[i].msgtype != .Redacted && !agg.redacted_ids.contains_str(target)
+            && !redaction_known(s, rid, target) { reply = true }
+        let edit = agg.edits.get_view_str(ev.event_id)
+        let bundled = (!ev.bundled_edit_body.is_empty() || !ev.bundled_edit_formatted.is_empty())
+            && !agg.redacted_ids.contains_str(ev.bundled_edit_id) && !redaction_known(s, rid, ev.bundled_edit_id)
+        let mention = if edit is .Some(ed) { s.mentions_me(ev, ed.mentions) }
+            else if bundled { s.mentions_me(ev, ev.bundled_mentions) }
+            else { s.mentions_me(ev, matrix.types.content_mentions(ev.raw_content)) }
+        if !mention && !reply { continue }
+        let body: view str = match edit {
+            .Some(ed) => ed.body
+            .None => if bundled && !ev.bundled_edit_body.is_empty() { ev.bundled_edit_body } else { ev.body }
+        }
+        let plain = matrix.format.strip_reply_fallback_body(body)
+        let end = plain.floor_char_boundary(std.num.min(plain.len(), 320u64))
+        results.push(PersonalActivity {
+            event_id: ev.event_id.clone(), timestamp: ev.origin_server_ts, mention, reply,
+            sender: resolve_member_name(s, rid, ev.sender),
+            preview: plain[0u64..end].clone().replace("\n", " ").replace("\r", " "),
+            thread_root: if rel.kind == .Thread { rel.event_id.clone() } else { "" },
+        })
+    }
+    move results
+}
+
+/// Explicit room-wide suppression, including the override used by clients
+/// to silence mentions too. Other event-specific notification rules do not
+/// remove conversations from a user's inbox.
+pub fn MatrixStore.room_muted(s: MatrixStore, rid: str) -> bool {
+    for rule in s.push_rules {
+        if !rule.enabled || rule.is_default { continue }
+        if (rule.kind == .Room && rule.rule_id == rid)
+            || (rule.kind == .Override && ((try room_only(rule.conditions_json, rid)).ok() ?? false)) {
+            if (try push_actions(rule)) is .Ok(actions) { return !actions.notify }
+        }
+    }
+    false
+}
+
+priv fn room_only(json: str, rid: str) -> bool fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let list = std.json.Cursor.new(bytes)
+    let .Some(cond) = list.next_elem()? else { return false }
+    cond.str_or("kind", "")? == "event_match" && cond.str_or("key", "")? == "room_id"
+        && cond.str_or("pattern", "")? == rid && list.next_elem()?.is_none()
+}
