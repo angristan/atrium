@@ -1,0 +1,120 @@
+{
+  lib,
+  blood,
+  blood-ui,
+  copyDesktopItems,
+  dbus,
+  fontconfig,
+  freetype,
+  harfbuzz,
+  libxcb,
+  libxkbcommon,
+  makeDesktopItem,
+  makeWrapper,
+  runCommand,
+  runtimeShell,
+  wayland,
+  xdg-utils,
+}:
+let
+  # Blood 0.0.28 accepts native headers for external packages only under
+  # compiler-owned roots. Drop the copies once stock Clang with buildInputs
+  # passes the graphical smoke test: https://github.com/anomalyco/blood/issues/1775
+  headers =
+    map (pkg: "${lib.getDev pkg}/include") [
+      blood-ui
+      fontconfig
+      freetype
+      harfbuzz
+      libxcb
+      libxkbcommon
+      wayland
+    ]
+    ++ [
+      "${lib.getDev dbus}/include/dbus-1.0"
+      "${lib.getLib dbus}/lib/dbus-1.0/include"
+    ];
+  cc = runCommand "atrium-clang" { } ''
+    mkdir -p "$out"/{bin,include,lib,lib64}
+    ln -s ${blood.cc}/lib/clang "$out/lib/clang"
+    ln -s ${blood.cc}/include "$out/lib64/clang"
+    for dir in ${lib.escapeShellArgs headers}; do
+      cp -RL --no-preserve=mode "$dir/." "$out/include/"
+    done
+    cat > "$out/bin/clang" <<EOF
+    #!${runtimeShell}
+    exec ${blood.cc}/bin/clang -isystem "$out/include" \
+      -isystem "$out/include/freetype2" -isystem "$out/include/harfbuzz" \
+      -DUI_LINUX_HAS_SHELL=1 -DUI_LINUX_HAS_TEXT=1 -DUI_LINUX_HAS_WGPU=1 "\$@"
+    EOF
+    chmod +x "$out/bin/clang"
+  '';
+in
+blood.buildBloodPackage {
+  pname = "atrium";
+  version = "0.1.0";
+  entry = "atrium.main";
+  src = lib.cleanSourceWith {
+    src = ../.;
+    filter =
+      path: type:
+      if type == "directory" then
+        lib.elem (baseNameOf path) [
+          "app"
+          "native"
+          "sdk"
+          "bench"
+        ]
+      else
+        type == "regular"
+        && (
+          lib.hasSuffix ".blood" path
+          || lib.hasSuffix ".c" path
+          || lib.hasSuffix ".h" path
+          || lib.hasSuffix ".m" path
+          || baseNameOf path == "package.lock"
+        );
+  };
+
+  nativeBuildInputs = [
+    copyDesktopItems
+    makeWrapper
+  ];
+  buildInputs = [
+    blood-ui
+    dbus
+  ];
+  env = {
+    BLOOD_CC = "${cc}/bin/clang";
+    BLOOD_CPU = "generic";
+    BLOOD_DIRECT_LD = "0";
+    BLOOD_CALLS = "off";
+  };
+
+  desktopItems = [
+    (makeDesktopItem {
+      name = "atrium";
+      desktopName = "Atrium";
+      genericName = "Matrix Client";
+      exec = "atrium";
+      icon = "atrium";
+      categories = [
+        "Network"
+        "InstantMessaging"
+        "Chat"
+      ];
+      startupWMClass = "Atrium";
+    })
+  ];
+  postInstall = ''
+    install -Dm644 ${../assets/Atrium-1024.png} "$out/share/icons/hicolor/1024x1024/apps/atrium.png"
+    wrapProgram "$out/bin/atrium" --suffix PATH : ${lib.makeBinPath [ xdg-utils ]}
+  '';
+
+  meta = {
+    description = "Native Matrix desktop client";
+    homepage = "https://github.com/angristan/atrium";
+    license = lib.licenses.mit;
+    platforms = [ "x86_64-linux" ];
+  };
+}
