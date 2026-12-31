@@ -2360,6 +2360,167 @@ test "Emoji picker pack catalog exposes full pack without 180 cap and multi-line
     assert s.thread_draft == "line 1\nline 2"
 }
 
+test "Threads unread parity: followed-only counts, >60 cache parity, MarkThreadRead, MarkAllThreadsRead, and leave-to-read" {
+    let s = AppState {}
+    assert s.all_threads_filter is .Participating
+    s.demo_mode = false
+    s.send_read_receipts = true
+    s.wall_time_ms = 500_000i64
+    s.store = matrix.store.MatrixStore.new("@me:srv")
+
+    // Build 65 active threads in one room so any 60-vs-80 truncation would diverge:
+    // - 62 non-followed threads (alice -> bob): must NEVER count as unread for @me:srv
+    // - 3 followed unread threads (started or replied by @me:srv, latest reply from @alice:srv):
+    //   $f1, $f2, $f3
+    let evs: Vec<matrix.types.TimelineEvent> = []
+    for i in 0u64..62u64 {
+        let base_ts = 10_000i64 + i.to_i64() * 100i64
+        evs.push(matrix.types.TimelineEvent {
+            event_id: "$$other_root_${i}"
+            room_id: "!r:srv"
+            sender: "@alice:srv"
+            event_type: "m.room.message"
+            msgtype: .Text
+            body: "other root ${i}"
+            origin_server_ts: base_ts
+        })
+        evs.push(matrix.types.TimelineEvent {
+            event_id: "$$other_rep_${i}"
+            room_id: "!r:srv"
+            sender: "@bob:srv"
+            event_type: "m.room.message"
+            msgtype: .Text
+            body: "other reply ${i}"
+            origin_server_ts: base_ts + 10i64
+            relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$other_root_${i}" }
+        })
+    }
+    for j in 1u64..4u64 {
+        let base_ts = 100_000i64 + j.to_i64() * 1000i64
+        evs.push(matrix.types.TimelineEvent {
+            event_id: "$$f${j}"
+            room_id: "!r:srv"
+            sender: "@me:srv"
+            event_type: "m.room.message"
+            msgtype: .Text
+            body: "my root ${j}"
+            origin_server_ts: base_ts
+        })
+        evs.push(matrix.types.TimelineEvent {
+            event_id: "$$f${j}_rep"
+            room_id: "!r:srv"
+            sender: "@alice:srv"
+            event_type: "m.room.message"
+            msgtype: .Text
+            body: "reply to me ${j}"
+            origin_server_ts: base_ts + 100i64
+            relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$f${j}" }
+        })
+    }
+
+    s.store.apply_sync(matrix.types.SyncResponse {
+        next_batch: "b1"
+        joined_rooms: [
+            matrix.types.JoinedRoomSync {
+                room_id: "!r:srv"
+                timeline_events: move evs
+            }
+            matrix.types.JoinedRoomSync {
+                room_id: "!r2:srv"
+                timeline_events: []
+            }
+        ]
+    })
+    s.store_revision += 1u64
+    s.refresh_derived_cache()
+
+    let all_th = s.cached_all_threads()
+    assert all_th.len() == 65u64
+    let unread_cnt: u64 = 0u64
+    for th in all_th {
+        if thread_is_unread_for_user(th) { unread_cnt += 1u64 }
+    }
+    assert unread_cnt == 3u64
+
+    // MarkThreadRead works locally even when send_read_receipts is false (no network SendReadReceipt).
+    s.send_read_receipts = false
+    s.pending_worker_cmds = []
+    let _ = handle_msg(mut s, .MarkThreadRead { room_id: "!r:srv", root_event_id: "$$f1" }, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.is_empty()
+    s.refresh_derived_cache()
+    let after_one: u64 = 0u64
+    for th in s.cached_all_threads() {
+        if thread_is_unread_for_user(th) { after_one += 1u64 }
+    }
+    assert after_one == 2u64
+
+    // JumpToThread from AllThreads marks ONLY the clicked thread ($f2), leaving $f3 unread.
+    s.send_read_receipts = true
+    let _ = handle_msg(mut s, .OpenAllThreads, ui.Cmds.new<Msg>())
+    assert s.main_pane is .AllThreads
+    let _ = handle_msg(mut s, .JumpToThread { room_id: "!r:srv", root_event_id: "$$f2" }, ui.Cmds.new<Msg>())
+    assert s.main_pane is .Room
+    s.refresh_derived_cache()
+    let after_jump: u64 = 0u64
+    for th in s.cached_all_threads() {
+        if thread_is_unread_for_user(th) { after_jump += 1u64 }
+    }
+    assert after_jump == 1u64
+
+    // Navigating away from AllThreads via SelectRoom automatically marks viewed followed threads ($f3) read.
+    s.pending_worker_cmds = []
+    let _ = handle_msg(mut s, .OpenAllThreads, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SelectRoom("!r2:srv"), ui.Cmds.new<Msg>())
+    assert s.main_pane is .Room
+    s.refresh_derived_cache()
+    let after_leave: u64 = 0u64
+    for th in s.cached_all_threads() {
+        if thread_is_unread_for_user(th) { after_leave += 1u64 }
+    }
+    assert after_leave == 0u64
+    let saw_f3_rcpt = false
+    for c in s.pending_worker_cmds {
+        if c is .SendReadReceipt { thread_id, .. } && thread_id == "$$f3" { saw_f3_rcpt = true }
+    }
+    assert saw_f3_rcpt
+
+    // A new reply in $f1 makes it unread again, and MarkAllThreadsRead clears it immediately.
+    s.store.apply_sync(matrix.types.SyncResponse {
+        next_batch: "b2"
+        joined_rooms: [
+            matrix.types.JoinedRoomSync {
+                room_id: "!r:srv"
+                timeline_events: [
+                    matrix.types.TimelineEvent {
+                        event_id: "$$f1_rep2"
+                        room_id: "!r:srv"
+                        sender: "@alice:srv"
+                        event_type: "m.room.message"
+                        msgtype: .Text
+                        body: "follow-up"
+                        origin_server_ts: 600_000i64
+                        relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$f1" }
+                    }
+                ]
+            }
+        ]
+    })
+    s.store_revision += 1u64
+    s.refresh_derived_cache()
+    let before_mark_all: u64 = 0u64
+    for th in s.cached_all_threads() {
+        if thread_is_unread_for_user(th) { before_mark_all += 1u64 }
+    }
+    assert before_mark_all == 1u64
+    let _ = handle_msg(mut s, .MarkAllThreadsRead, ui.Cmds.new<Msg>())
+    s.refresh_derived_cache()
+    let after_mark_all: u64 = 0u64
+    for th in s.cached_all_threads() {
+        if thread_is_unread_for_user(th) { after_mark_all += 1u64 }
+    }
+    assert after_mark_all == 0u64
+}
+
 
 
 
