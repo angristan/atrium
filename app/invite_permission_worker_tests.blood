@@ -1,0 +1,79 @@
+namespace atrium.worker
+
+priv const INVITE_CONFIG_PATH: str = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/m.invite_permission_config"
+
+priv fn invite_command(block: Option<bool>, expected: Option<str> = .None, actor: str = "@alice:srv", generation: u64 = 7) -> atrium.WorkerCmd {
+    .InvitePermission {
+        action: atrium.InviteAction { actor: actor.clone(), session_gen: generation, revision: 3, block }
+        expected: expected.clone()
+    }
+}
+
+test "invite worker validates generation and actor and refuses unsupported servers" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        assert dispatch_stubbed(mut st, invite_command(.Some(true), .None, "@alice:srv", 6)).is_empty()
+        let other = dispatch_stubbed(mut st, invite_command(.Some(true), .None, "@bob:srv"))
+        assert other[0] is .InvitePermissionResult { reply: .Failed(_), .. }
+        st.store.me_user_id = "@bob:srv"
+        let mismatch = dispatch_stubbed(mut st, invite_command(.None))
+        assert mismatch[0] is .InvitePermissionResult { reply: .Failed(_), .. }
+        assert http.ClientStubCtrl.request_count() == 0
+        st.store.me_user_id = "@alice:srv"
+        st.has_initial_sync = false
+        let waiting = dispatch_stubbed(mut st, invite_command(.Some(true)))
+        assert waiting[0] is .InvitePermissionResult { reply: .Failed(_), .. }
+        st.has_initial_sync = true
+        http.ClientStubCtrl.on_get("/_matrix/client/versions", 200u16, r#"{"versions":["v1.17"]}"#)
+        let old = dispatch_stubbed(mut st, invite_command(.Some(true)))
+        assert old[0] is .InvitePermissionResult { reply: .Unsupported, .. }
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/_matrix/client/versions", 200u16, r#"{"versions":["v1.20"]}"#)
+        http.ClientStubCtrl.on_get(INVITE_CONFIG_PATH, 404u16, r#"{"errcode":"M_UNRECOGNIZED","error":"missing endpoint"}"#)
+        let missing = dispatch_stubbed(mut st, invite_command(.Some(true)))
+        assert missing[0] is .InvitePermissionResult { reply: .Unsupported, .. }
+        assert http.ClientStubCtrl.request_count() == 3 && !st.force_sync_now
+    }
+}
+
+test "invite worker refreshes without writing and protects acknowledgements from older sync" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        let key = matrix.api.INVITE_PERMISSION
+        st.store.accept_account_data(key, "{}")
+        http.ClientStubCtrl.on_get("/_matrix/client/versions", 200u16, r#"{"versions":["v1.18"]}"#)
+        http.ClientStubCtrl.on_get(INVITE_CONFIG_PATH, 404u16, r#"{"errcode":"M_NOT_FOUND","error":"missing"}"#)
+        http.ClientStubCtrl.on(.Put, .Exact { path: INVITE_CONFIG_PATH }, 200u16, "{}")
+        let got = dispatch_stubbed(mut st, invite_command(.None))
+        assert got[0] is .InvitePermissionResult { reply: .Confirmed(.None), .. }
+        assert !st.store.account_data.contains_str(key) && http.ClientStubCtrl.request_count() == 2
+        st.sync_in_flight_gen = .Some(7)
+        let saved = dispatch_stubbed(mut st, invite_command(.Some(true)))
+        assert saved[0] is .InvitePermissionResult { action, reply: .Confirmed(.Some(raw)) }
+            && action.revision == 3 && raw == r#"{"default_action":"block"}"#
+        assert st.store.account_data.get(key)? == r#"{"default_action":"block"}"#
+        assert st.force_sync_now && !finish_sync(mut st, 7)
+        let stale = dispatch_stubbed(mut st, invite_command(.Some(true)))
+        assert stale[0] is .InvitePermissionResult { reply: .Failed(_), .. }
+        assert http.ClientStubCtrl.request_count() == 5
+    }
+}
+
+test "failed invite save leaves the last known preference intact" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        let raw = r#"{"default_action":"block","extension":1}"#
+        st.store.accept_account_data(matrix.api.INVITE_PERMISSION, raw)
+        http.ClientStubCtrl.on_get("/_matrix/client/versions", 200u16, r#"{"versions":["v1.20"]}"#)
+        http.ClientStubCtrl.on_get(INVITE_CONFIG_PATH, 200u16, raw)
+        http.ClientStubCtrl.on(.Put, .Exact { path: INVITE_CONFIG_PATH }, 403u16, "{}")
+        let failed = dispatch_stubbed(mut st, invite_command(.Some(false), .Some(raw.clone())))
+        assert failed[0] is .InvitePermissionResult { reply: .Failed(_), .. }
+        assert st.store.account_data.get(matrix.api.INVITE_PERMISSION)? == raw && !st.force_sync_now
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
