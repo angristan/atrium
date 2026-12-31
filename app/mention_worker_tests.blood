@@ -1,0 +1,87 @@
+namespace atrium.worker
+
+priv fn compose_action(mut app: atrium.AppState, move msg: atrium.Msg) {
+    let _ = atrium.handle_msg(mut app, move msg, ui.Cmds.new<atrium.Msg>())
+}
+
+test "mentions: worker retries encrypted edits and explicit thread replies with outer relations only" {
+    for thread in [false, true] {
+        provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+            let st = signed_in_worker()
+            let rid = "!a:srv"
+            st.store.rooms.insert(rid.clone(), matrix.types.RoomSummary { room_id: rid.clone(), is_encrypted: true })
+            let _ = st.loaded_member_rooms.insert(rid.clone())
+            st.peer_keys.insert("@alice:srv", [])
+            let sender = fixture_identity(storage_session())
+            let _ = sender.ensure_outbound_session(rid)?
+            let .Some(session) = sender.outbound_sessions.get_view_str(rid) else { assert false; return }
+            let inbound = matrix.crypto.InboundGroupSession.import_session_key(rid, session.session_key_from_start())?
+            let receiver = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+                "@bob:srv", "B", [3u8; 32], [4u8; 32]
+            ))
+            receiver.import_inbound_session(rid, sender.account.curve25519_key_b64(), move inbound)?
+            st.crypto = .Some(move sender)
+
+            let app = atrium.AppState {
+                demo_mode: false, active_room_id: rid.clone(), session_gen: 7u64
+                store: st.store.clone(), send_typing_indicators: false
+            }
+            let members: Map<str, matrix.types.RoomMember> = Map.new()
+            members.insert("@bob:srv", matrix.types.RoomMember { user_id: "@bob:srv" })
+            app.store.members.insert(rid.clone(), move members)
+            app.store.apply_sync(matrix.types.SyncResponse { next_batch: "a", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: rid.clone(), timeline_events: [matrix.types.TimelineEvent {
+                    event_id: "$$target", room_id: rid.clone(), event_type: "m.room.message"
+                    sender: if thread { "@carol:srv" } else { "@alice:srv" }, body: "Hi @old:srv"
+                    raw_content: r#"{"body":"Hi @old:srv","m.mentions":{"user_ids":["@old:srv"]}}"#
+                }]
+            }] })
+            if thread {
+                app.active_thread_root_id = "$$root"
+                compose_action(mut app, .StartThreadReplyTo { event_id: "$$target", sender: "Carol", preview: "Hi" })
+                compose_action(mut app, .SetThreadDraft("Hi @bob"))
+            } else {
+                compose_action(mut app, .StartEdit { event_id: "$$target", body: "Hi @old:srv" })
+                let end = app.draft.len()
+                compose_action(mut app, .Composer { first_line: 0u64, op: .Replace { start: end, end, text: " @bob" } })
+            }
+            compose_action(mut app, .AutocompleteConfirm)
+            compose_action(mut app, if thread { .SendThreadDraft } else { .SendDraft })
+            let txn = app.outgoing.keys_view()[0].clone()
+            let url = "/_matrix/client/v3/rooms/%21a%3Asrv/send/m.room.encrypted/${txn}"
+            http.ClientStubCtrl.on(.Put, .Target { target: url.clone() }, 503u16, "{}")
+            let failed = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+            assert failed.len() == 1u64 && failed[0] is .SendFailed { .. }
+            let retries: Map<str, u8> = Map.new()
+            let _ = atrium.apply_worker_event(mut app, failed.pop()?, 1u64, mut retries)
+            compose_action(mut app, .RecoverSend { txn_id: txn.clone(), action: .Retry })
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Put, .Target { target: url }, 200u16, r#"{"event_id":"$sent"}"#)
+            let sent = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+            assert sent.len() == 1u64 && sent[0] is .SendConfirmed { txn_id, .. } && txn_id == txn
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 2u64 && requests[0].url == requests[1].url
+            for request in requests {
+                let .Json { data } = request.body else { assert false; return }
+                assert !data.contains("m.mentions") && !data.contains("@bob:srv") && !data.contains("@carol:srv")
+                let outer = matrix.types.parse_timeline_event_str(rid,
+                    "{\"type\":\"m.room.encrypted\",\"sender\":\"@alice:srv\",\"content\":${data}}")?
+                if thread {
+                    assert outer.relation.kind == .Thread && !outer.relation.is_falling_back
+                    assert outer.relation.event_id == "$$root" && outer.relation.reply_to_event_id == "$$target"
+                } else {
+                    assert outer.relation.kind == .Replace && outer.relation.event_id == "$$target"
+                }
+                let inner = decrypt_timeline_event(mut receiver, rid, move outer)
+                assert inner.decrypted_ok && !inner.raw_content.contains("m.relates_to")
+                let delta = matrix.types.content_mentions(inner.raw_content)
+                if thread {
+                    assert inner.relation.kind == .Thread && delta.user_ids == ["@bob:srv", "@carol:srv"]
+                } else {
+                    assert inner.relation.kind == .Replace && delta.user_ids == ["@bob:srv"]
+                    assert matrix.types.content_mentions(inner.raw_content, true).user_ids == ["@old:srv", "@bob:srv"]
+                }
+            }
+        }
+    }
+}
