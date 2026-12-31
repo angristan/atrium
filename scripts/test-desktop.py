@@ -171,8 +171,16 @@ class Desktop:
         if len(tops) == 3 and all(60 <= b - a <= 80 for a, b in zip(tops, tops[1:])):
             return [200 + top + 19 for top in tops]
 
+    def verification_visible(self):
+        # The login submit button (including its busy state) extends to x=639.
+        # Only the verification action reaches this far right at 960x720.
+        pixels = self.region("60x180+650+440", "rgb")
+        return sum(r > 140 and r > g + 80 for r, g in zip(pixels[::3], pixels[1::3])) > 800
+
     def login(self, port, password, user_name="alice"):
         server, user, secret = self.wait(self.login_fields, "Login form missing")
+        if self.verification_visible():
+            raise RuntimeError("Verification detector matched the sign-in form")
         self.click(480, server)
         self.x("key", "ctrl+a")
         self.type(f"http://127.0.0.1:{port}")
@@ -233,14 +241,9 @@ def profile(directory):
 def encrypted_login(app, port, user, password):
     app.login(port, password, user)
 
-    def verify_button():
-        # Accent-colored submit button in the first-login verification dialog.
-        pixels = app.region("150x180+560+440", "rgb")
-        return sum(r > 140 and r > g + 80 for r, g in zip(pixels[::3], pixels[1::3])) > 1500
-
-    app.wait(verify_button, "Missing verification dialog")
+    app.wait(app.verification_visible, "Missing verification dialog")
     app.x("key", "Escape")
-    app.wait(lambda: not verify_button(), "Verification dialog did not close")
+    app.wait(lambda: not app.verification_visible(), "Verification dialog did not close")
     if credentials(app.env, "dev.atrium.matrix.storage") != 1:
         raise RuntimeError("Missing private storage key")
 
@@ -266,6 +269,29 @@ def send_blocks(app, pattern):
         app.x("key", "Return")
 
 
+def one_time_keys(directory, user, device):
+    # /keys/query only covers identity keys. Observe the fresh fixture's
+    # inventory without consuming a key with /keys/claim.
+    with closing(sqlite3.connect((directory / "server.db").as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute("SELECT COUNT(*) FROM e2e_one_time_keys_json "
+                          "WHERE user_id=? AND device_id=? AND algorithm='signed_curve25519'",
+                          (user, device)).fetchone()[0]
+
+
+def receive_state(directory, app, user, device):
+    # Only metadata from this isolated single-room profile. A queued envelope
+    # is distinct from a key import or a persisted timeline update.
+    with closing(sqlite3.connect((directory / "server.db").as_uri() + "?mode=ro", uri=True)) as db:
+        pending = db.execute("SELECT COUNT(*) FROM device_inbox WHERE user_id=? AND device_id=?",
+                             (user, device)).fetchone()[0]
+    state = Path(app.env["XDG_STATE_HOME"]) / "Atrium"
+    account, = state.glob("account-*")
+    store = account / "store" / "timeline.sqlite"
+    with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT COUNT(*) FROM protected_cache WHERE slot>0 AND pos>=0").fetchone()[0]
+    return pending, (account / "megolm").stat().st_size, rows
+
+
 def encrypted_scenario(binary, root, left, right):
     directory = root / "encrypted"
     directory.mkdir()
@@ -288,7 +314,17 @@ def encrypted_scenario(binary, root, left, right):
         def published():
             users = {u["user_id"]: [] for u in (alice, bob)}
             keys = request(port, "POST", "keys/query", {"device_keys": users}, token)["device_keys"]
-            return all(keys.get(user) for user in users)
+            devices = {}
+            for account in (alice, bob):
+                user = account["user_id"]
+                desktop = keys.get(user, {}).keys() - {account["device_id"]}
+                if len(desktop) != 1:
+                    return None
+                device, = desktop
+                if not one_time_keys(directory, user, device):
+                    return None
+                devices[user] = device
+            return devices
 
         def encrypted_events(expected):
             # This fresh room has only setup state and the two desktop sends.
@@ -311,13 +347,30 @@ def encrypted_scenario(binary, root, left, right):
         with launch(binary, left) as a, launch(binary, right) as b:
             encrypted_login(a, port, "alice", passwords[0])
             encrypted_login(b, port, "bob", passwords[1])
-            a.wait(published, "Desktop encryption keys unavailable")
-            send_blocks(a, question)
-            a.wait(lambda: encrypted_events([alice]), "Missing encrypted question")
-            b.wait(lambda: b.shows(question), "Bob did not decrypt the question")
-            send_blocks(b, answer)
-            b.wait(lambda: encrypted_events([alice, bob]), "Missing encrypted response")
-            a.wait(lambda: a.shows(answer), "Alice did not decrypt the response")
+            devices = a.wait(published, "Desktop identity or signed one-time keys unavailable")
+
+            def exchange(sender, receiver, recipient, pattern, expected, label):
+                user = recipient["user_id"]
+                device = devices[user]
+                _, keys_before, rows_before = receive_state(directory, receiver, user, device)
+                available = one_time_keys(directory, user, device)
+                send_blocks(sender, pattern)
+                sender.wait(lambda: encrypted_events(expected), f"Missing encrypted {label}")
+                try:
+                    receiver.wait(lambda: receiver.shows(pattern), f"Encrypted {label} not visible")
+                except RuntimeError as error:
+                    if receiver.process.poll() is not None:
+                        raise
+                    pending, keys, rows = receive_state(directory, receiver, user, device)
+                    claimed = one_time_keys(directory, user, device) < available
+                    raise RuntimeError(f"{error}; one-time key count fell={claimed}, pending to-device={pending}, "
+                                       f"Megolm store grew={keys > keys_before}, "
+                                       f"timeline grew={rows > rows_before}, "
+                                       f"verification visible={receiver.verification_visible()}, "
+                                       f"message dimmed={receiver.shows(pattern, dimmed=True)}") from None
+
+            exchange(a, b, bob, question, [alice], "question")
+            exchange(b, a, alice, answer, [alice, bob], "response")
             a.quit()
             b.quit()
         if not encrypted_events([alice, bob]):
