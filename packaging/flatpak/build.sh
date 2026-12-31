@@ -20,7 +20,7 @@ read -ra bins <<< "$helpers"
 read -ra libs <<< "$libraries"
 install -m755 "$atrium/libexec/atrium" "${bins[@]}" "$files/bin/"
 install -m755 "${libs[@]}" "$files/lib/"
-install -Dm644 "$emoji" "$files/share/atrium/unifont_upper.otf"
+install -Dm644 -t "$files/share/atrium" "$emojiFonts"/{unifont,unifont_upper}.otf
 install -Dm644 "$license" "$files/share/licenses/$id/LICENSE"
 sed "s/^Icon=atrium$/Icon=$id/" "$atrium/share/applications/atrium.desktop" > "$files/$desktop"
 magick "$atrium/share/icons/hicolor/1024x1024/apps/atrium.png" -resize 512x512 -strip icon.png
@@ -46,6 +46,7 @@ EOF
 flatpak build-finish --command=atrium --share=network --share=ipc \
     --socket=wayland --socket=fallback-x11 --device=dri \
     --talk-name=org.freedesktop.secrets --talk-name=org.freedesktop.Notifications \
+    --env=ATRIUM_EMOJI_BMP_FONT=/app/share/atrium/unifont.otf \
     --env=ATRIUM_EMOJI_FONT=/app/share/atrium/unifont_upper.otf build
 
 # The icon is a trusted project asset; nested bubblewrap is unavailable

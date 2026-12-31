@@ -128,6 +128,7 @@ blood.buildBloodPackage {
     mv "$out/bin/atrium" "$out/libexec/atrium"
     makeWrapper "$out/libexec/atrium" "$out/bin/atrium" \
       --set-default ATRIUM_EMOJI_FONT ${unifont}/share/fonts/opentype/unifont/unifont_upper.otf \
+      --set-default ATRIUM_EMOJI_BMP_FONT ${unifont}/share/fonts/opentype/unifont/unifont.otf \
       --suffix PATH : ${
         lib.makeBinPath [
           xdg-utils
