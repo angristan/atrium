@@ -1,0 +1,73 @@
+namespace atrium
+
+test "profile sockets budget the private staging address in bytes and preserve short paths" {
+    let .Some(p) = named_profile("abcdefghijklmnopqrstuvwxyz012345") else { assert false; return }
+    let root = "/Users/longname/Library/Application Support/Atrium"
+    let dir = p.directory(root)
+    assert dir.len() + 7 <= 103 && dir.len() + 14 > 103
+    assert profile_socket_for(.MacOs, 103, dir, p) == "$root/.p-${p.name()}"
+    assert profile_socket_for(.MacOs, 103, root, DesktopProfile.default()) == "$root/.focus"
+    assert profile_socket_for(.Linux, 107, root, DesktopProfile.default()) == "$root/.matrix.sock"
+    for os in [std.os.Os.Linux, std.os.Os.MacOs] {
+        let limit = if os is .Linux { 107u64 } else { 103u64 }
+        let base = "/é"
+        while p.directory(base).len() + 14 < limit { base.push("x") }
+        let fits = p.directory(base)
+        assert fits.len() + 14 == limit
+        let leaf = if os is .Linux { ".matrix.sock" } else { ".focus" }
+        assert profile_socket_for(os, limit, fits, p) == "$fits/$leaf"
+        base.push("x")
+        let path = profile_socket_for(os, limit, p.directory(base), p)
+        assert path == "$base/.p-${p.name()}"
+        assert path != profile_socket_for(os, limit, p.directory("${base}y"), p)
+        assert profile_socket_for(os, limit, p.directory("$base$base"), p).is_empty()
+    }
+}
+
+// Queue the entire frame before accepting it, so no thread scheduling or
+// desktop activation is needed. Use the same nonblocking transport as the UI.
+priv fn local_frame(
+    path: str, server: Option<std.os.Fd>, profile: DesktopProfile, payload: str, ack: u8,
+) -> Option<WindowRequest> needs { std.sys.Unix, std.sys.Net, std.os.Libc, atrium.platform.LinuxShell } {
+    let .Ok(peer) = move (try std.os.unix_connect_nonblocking(path)) else { assert false; return .None }
+    defer { let _ = try std.sys.Net.close(move peer) }
+    assert same_user(peer)
+    assert (try std.sys.Net.send(peer, payload)).is_ok()
+    assert (try std.sys.Net.shutdown_write(peer)).is_ok()
+    let req = receive_link(server, init_login_state(), false, profile, false)
+    assert link_readable(peer, 100)
+    let reply = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(peer, mut reply, 1) ?? 0u64
+    if ack == 0 { assert n == 0 } else { assert n == 1 && reply.view_of()[0] == ack }
+    move req
+}
+
+test "long profile focus and Matrix links use distinct private Unix listeners" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, atrium.platform.LinuxShell } {
+        let tmp = std.r#test.TempDir.with_prefix("ap-")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "Atrium")
+        while root.len() < 56 { root.push("x") }
+        let .Some(a) = named_profile("abcdefghijklmnopqrstuvwxyz012345") else { assert false; return }
+        let .Some(b) = named_profile("abcdefghijklmnopqrstuvwxyz012346") else { assert false; return }
+        std.sys.Fs.make_dir_all(a.directory(root))?
+        std.sys.Fs.make_dir_all(b.directory(root))?
+        let left = profile_socket(a.directory(root), a)
+        let right = profile_socket(b.directory(root), b)
+        assert left != right && left.starts_with("$root/.p-") && right.starts_with("$root/.p-")
+        let first = open_links(left)
+        defer close_links(left, move first)
+        let second = open_links(right)
+        defer close_links(right, move second)
+        assert first.is_some() && second.is_some()
+        assert (std.sys.Fs.stat(left)?.mode & 0o777) == 0o600
+        let ack = 2u8 // No graphical activation in this test.
+        assert local_frame(left, first, a, profile_signal(a), ack) is .Some(.Focus)
+        assert local_frame(right, second, b, profile_signal(a), 0).is_none()
+        assert local_frame(right, second, b, profile_signal(b), ack) is .Some(.Focus)
+        let .Some(.Link(req)) = local_frame(right, second, b, "matrix:u/alice:s", 1) else { assert false; return }
+        assert req.target == .User { user_id: "@alice:s" }
+        assert receive_link(first, init_login_state(), false, a, false).is_none()
+    }
+}
