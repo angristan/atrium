@@ -1,0 +1,80 @@
+namespace atrium.local
+
+// A local pin, not a claim about the current state of the homeserver.
+// Consumers must verify remote records against these exact keys.
+@derive(Eq, std.Json)
+pub struct RecoveryIdentity {
+    pub identity: matrix.api.CrossSigningIdentity
+    pub version: str
+    pub recipient: str
+    pub device: str
+    pub ed25519: str
+    pub curve25519: str
+}
+
+priv const RECOVERY_FILE: str = "recovery-identity-v1"
+priv const RECOVERY_ERROR: str = "Cannot verify the protected recovery identity."
+
+priv fn recovery_public(value: str) -> bool {
+    if value.len() != 43 { return false }
+    let .Ok(raw) = try matrix.recovery.decode_b64_loose(value) else { return false }
+    raw.len() == 32 && !std.crypto.ct_eq(raw.view_of(), [0u8; 32])
+        && std.enc.base64_str(raw.view_of(), .StandardNoPad) == value
+}
+
+pub fn load_recovery_identity(
+    account: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+) -> Option<RecoveryIdentity> needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    if account.id != account_id(sess) || !matrix.api.valid_device_session(sess)
+        || matrix.api.login_origin(sess.homeserver) != .Some(sess.homeserver.clone())
+        || olm.user_id != sess.user_id || olm.device_id != sess.device_id || olm.device_id == "*"
+        || std.crypto.ed25519_public(olm.ed25519_seed) != olm.ed25519_pub
+        || std.crypto.x25519_public(olm.curve25519_secret) != olm.curve25519_pub {
+        fail .Store { message: RECOVERY_ERROR }
+    }
+    match try std.sys.Fs.lstat(account.path(RECOVERY_FILE)) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .None
+        .Ok(_) => {}
+        _ => fail .Store { message: RECOVERY_ERROR }
+    }
+    let raw = account.read_text(RECOVERY_FILE, 4096)?
+    let saved = std.json.decode<RecoveryIdentity>(raw) catch { _ => fail .Store { message: RECOVERY_ERROR } }
+    let id = saved.identity
+    if std.json.encode(saved) != raw || id.user_id != sess.user_id || saved.device != sess.device_id
+        || saved.ed25519 != olm.ed25519_key_b64() || saved.curve25519 != olm.curve25519_key_b64()
+        || saved.version.is_empty() || !recovery_public(saved.recipient) || !recovery_public(id.master)
+        || !recovery_public(id.self_signing) || !recovery_public(id.user_signing)
+        || id.master == id.self_signing || id.master == id.user_signing || id.self_signing == id.user_signing {
+        fail .Store { message: RECOVERY_ERROR }
+    }
+    .Some(move saved)
+}
+
+/// Keep the writer private: a caller cannot supply a synthetic Verified
+/// result. The SDK authenticates the local checkpoint and remote bindings.
+pub fn advance_enrollment(
+    mut live: matrix.api.RecoveryEnrollment, account: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+    password: Option<std.Redacted<str>>, retry: bool,
+) -> matrix.api.EnrollmentProgress needs { std.sys.Fs, std.sys.Random, http.Client } fails { matrix.api.EnrollmentError } {
+    let existing = load_recovery_identity(account, sess, olm) catch { _ => fail .Checkpoint }
+    if existing.is_some() { fail .Checkpoint }
+    let progress = live.advance(sess, olm, account.key, password, retry)?
+    if progress is .Verified { .. } {
+        commit_recovery_identity(account, sess, olm, progress) catch { _ => fail .Checkpoint }
+    }
+    move progress
+}
+
+priv fn commit_recovery_identity(
+    account: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, progress: matrix.api.EnrollmentProgress,
+) needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let .Verified { identity, backup } = progress else { fail .Store { message: RECOVERY_ERROR } }
+    let saved = RecoveryIdentity {
+        identity: identity.clone(), version: backup.id(), recipient: std.enc.base64_str(backup.public_key(), .StandardNoPad)
+        device: sess.device_id.clone(), ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
+    }
+    if load_recovery_identity(account, sess, olm)?.is_none() {
+        account.write(RECOVERY_FILE, std.json.encode(saved), 4096)?
+    }
+    if load_recovery_identity(account, sess, olm)? != .Some(move saved) { fail .Store { message: RECOVERY_ERROR } }
+}
