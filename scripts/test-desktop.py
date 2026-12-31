@@ -133,13 +133,14 @@ def credentials(env, service):
 
 
 class Desktop:
-    def __init__(self, process, env):
+    def __init__(self, process, env, *, exclude=None):
         self.process = process
         self.env = env
 
         def find():
-            return subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Atrium"],
-                                  env=env, stdout=subprocess.PIPE, timeout=3).stdout.splitlines()
+            windows = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Atrium"],
+                                     env=env, stdout=subprocess.PIPE, timeout=3).stdout.splitlines()
+            return [w for w in windows if w != exclude]
 
         self.window, = self.wait(find, "Atrium window missing")
         self.x("windowfocus", "--sync", self.window)
@@ -398,6 +399,34 @@ def encrypted_scenario(binary, root, left, right):
             app.quit()
 
 
+def reopen_saved_profile(binary, env, state, marker):
+    # Keep a signed-out window open. The switcher must launch the saved default
+    # account without making a new device or borrowing it for the other profile.
+    command = [binary, "--profile", "other", "--login", "--dark", "--width", "960", "--height", "720"]
+    with daemon(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as owner:
+        launcher = Desktop(owner, env)
+        launcher.wait(launcher.login_fields, "Other profile did not start signed out")
+        before = launcher.region("320x120+320+275")
+        launcher.x("key", "ctrl+shift+n")
+        launcher.wait(lambda: launcher.region("320x120+320+275") != before, "Profiles did not open")
+        launcher.type("default")
+        launcher.x("key", "Return")
+        # The launcher owns and reaps this child. Observe its window and socket.
+        saved = Desktop(owner, env, exclude=launcher.window)
+        try:
+            saved.x("windowsize", "--sync", saved.window, "960", "720")
+            saved.wait(lambda: saved.shows(marker), "Profile switch did not restore the offline timeline")
+        finally:
+            saved.x("windowfocus", "--sync", saved.window, "key", "ctrl+q")
+        launcher.wait(lambda: not (state / ".matrix.sock").exists(), "Saved profile did not close")
+        launcher.x("windowfocus", "--sync", launcher.window)
+        launcher.wait(launcher.login_fields, "Opening another profile changed this sign-in")
+        if (list((state / "profile-other").glob("account-*")) or
+                any(credentials(env, "profile.other.dev.atrium.matrix" + suffix) for suffix in ("", ".storage"))):
+            raise RuntimeError("Other profile acquired the saved account")
+        launcher.quit()
+
+
 def scenario(binary, root, env):
     directory = root / "synapse"
     directory.mkdir()
@@ -544,6 +573,19 @@ def scenario(binary, root, env):
             app.quit()
 
     # With the listener gone the only source of the reply is local storage.
+    # The original data directory can be a symlink. Named profiles must
+    # still be real directories beneath this root.
+    relocated = state.with_name("relocated")
+    state.rename(relocated)
+    state.symlink_to(relocated, target_is_directory=True)
+    outside = state.with_name("outside")
+    outside.mkdir(mode=0o700)
+    (state / "profile-link").symlink_to(outside, target_is_directory=True)
+    attempt = subprocess.run([binary, "--login", "--profile", "link", "--frames", "1"],
+                             env=env, stdin=subprocess.DEVNULL, timeout=10, **synapse["QUIET"])
+    if attempt.returncode != 5 or any(outside.iterdir()):
+        raise RuntimeError("Named profile followed a symlink")
+    reopen_saved_profile(binary, env, state, reply)
     with launch(binary, env) as app:
         app.wait(lambda: app.shows(reply), "Offline timeline did not restore")
         with server(directory, port, env):
