@@ -72,13 +72,13 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-backup-import]: ../sdk/recovery.blood#L638-L660
 [b-ban]: ../sdk/api.blood#L1659-L1687
 [b-context]: ../sdk/client.blood#L79-L98
-[b-data]: ../sdk/api.blood#L1708-L1733
+[b-data]: ../sdk/api.blood#L1716-L1741
 [b-db]: ../sdk/secure_store.blood#L434-L451
 [b-device]: ../sdk/crypto_megolm.blood#L755-L771
 [b-direct-invite]: ../sdk/direct.blood#L3-L33
 [b-discover]: ../sdk/api.blood#L657-L676
 [b-dm]: ../sdk/api.blood#L1595-L1624
-[b-download]: ../sdk/api.blood#L1841-L1865
+[b-download]: ../sdk/api.blood#L1849-L1873
 [b-echo]: ../sdk/store.blood#L536-L569
 [b-edit]: ../sdk/api.blood#L1401-L1415
 [b-file]: ../sdk/crypto_media.blood#L7-L58
@@ -105,7 +105,7 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-password]: ../sdk/api.blood#L717-L741
 [b-power]: ../sdk/room_admin.blood#L142-L167
 [b-presence]: ../sdk/presence_api.blood#L9-L26
-[b-public]: ../sdk/api.blood#L1902-L1922
+[b-public]: ../sdk/api.blood#L1910-L1930
 [b-push]: ../sdk/push_rules.blood#L213-L230
 [b-pusher]: ../sdk/push_api.blood#L233-L261
 [b-reaction]: ../sdk/api.blood#L1417-L1435
@@ -123,7 +123,7 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-sas]: ../sdk/crypto_olm.blood#L1102-L1123
 [b-search]: ../sdk/client.blood#L228-L237
 [b-secret]: ../sdk/recovery.blood#L189-L251
-[b-send-device]: ../sdk/api.blood#L2090-L2101
+[b-send-device]: ../sdk/api.blood#L2098-L2109
 [b-set-ignore]: ../sdk/inbox_api.blood#L38-L59
 [b-set-unread]: ../sdk/inbox_api.blood#L3-L9
 [b-shortcode]: ../sdk/format_tests.blood#L271-L281
@@ -131,15 +131,15 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-state]: ../sdk/api.blood#L1689-L1706
 [b-sticker]: ../sdk/api.blood#L1437-L1468
 [b-sync]: ../sdk/client.blood#L3-L17
-[b-tag]: ../sdk/api.blood#L1735-L1752
+[b-tag]: ../sdk/api.blood#L1743-L1760
 [b-thread]: ../sdk/api.blood#L1381-L1399
 [b-time]: ../sdk/client.blood#L218-L226
 [b-token]: ../sdk/api.blood#L744-L767
 [b-typing]: ../sdk/api.blood#L1497-L1517
 [b-unread]: ../sdk/store.blood#L2788-L2804
 [b-upgrade]: ../sdk/room_policy_store.blood#L112-L121
-[b-upload]: ../sdk/api.blood#L1772-L1796
-[b-users]: ../sdk/api.blood#L1956-L1972
+[b-upload]: ../sdk/api.blood#L1780-L1804
+[b-users]: ../sdk/api.blood#L1964-L1980
 
 [r-account]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1078-L1090
 [r-alias]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1824-L1829
