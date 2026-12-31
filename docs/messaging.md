@@ -22,11 +22,23 @@ To attach a local file, copy one file in your file manager, focus the room or th
 
 Open **Settings → Appearance** to adjust zoom, contrast, text size, motion and density. Zoom ranges from 75% to 160%. Press `⌘0` to reset it.
 
+### Polls
+
+Choose **New poll** or type `/poll Lunch? | Noon | 1 pm`. Use `/poll-hidden` to hide the tally until the poll ends. Votes are room events: anyone who can read the events can inspect them. Hidden results do not make voting anonymous.
+
+Atrium creates single-choice polls and accepts multiple selections on polls that allow them. It uses the [experimental MSC3381 format](../sdk/poll.blood). Voting and closing need a synced poll with no known gaps in its history.
+
+### Send later
+
+Write a new text message in a synced, unencrypted room and choose **Send later**. The available delays depend on the homeserver. A server that supports [Matrix delayed events](https://spec.matrix.org/v1.20/client-server-api/#delayed-events) can deliver the message while Atrium is closed. Atrium never falls back to sending it immediately.
+
+Reopen **Send later** and choose **Review** to check a message scheduled on this device, send it now or cancel delivery. If the server didn’t acknowledge the request, check the room before sending again. Dismissing a warning leaves the server’s schedule untouched.
+
 ## Offline delivery
 
 After setup, Atrium opens saved history and drafts before contacting the homeserver. It resumes sync from the last saved position and retries any unpublished device keys.
 
-The [outbox](../app/journal.blood) saves text, replies, edits, stickers and attachments. It also saves room and thread drafts and active reply targets. Reactions, receipts and other room actions use separate delivery paths.
+The [outbox](../app/journal.blood) saves text, replies, edits, polls, stickers and attachments. It also saves room and thread drafts and active reply targets. Reactions, receipts and other room actions use separate delivery paths.
 
 Queued messages appear immediately. Atrium waits for a successful save and sync before sending. In a newly joined room, you can draft a message while Atrium fetches the encryption settings.
 
@@ -52,13 +64,32 @@ Open **Inbox** in the sidebar. Use ↑ and ↓ to select an item and Enter to op
 
 The [Inbox](../app/inbox.blood) skips muted rooms and shows up to 100 items per filter. To find mentions and replies, it checks the [latest 96 cached events per room](../sdk/inbox_store.blood). Mentions need Matrix mention metadata. Replies need the original message in the cache. Use **Threads** for older conversations.
 
+Use a message’s menu to **Save to Inbox** or set a reminder for one hour or 24 hours. Reminders appear in Atrium while it’s open. The encrypted journal on this device stores references to messages. If the sender edits or removes a message, the saved item follows the change.
+
 To ignore someone, open the room’s member list and confirm **Ignore**. To undo this, use Settings. Ignoring someone also hides their messages in reply previews and search results.
+
+## Search this device
+
+In the search drawer, choose **New local search** or start with `/local`. Atrium searches cached messages, including decrypted history, without sending the query to your homeserver. For example:
+
+```text
+/local from:@alex:example.org since:2026-03-01 before:2026-04-01 budget
+/local has:file thread:yes
+```
+
+Use `in:!room:example.org` in **All Rooms** to limit results to a joined room. `has:` accepts `media`, `file` and `attachment`. `thread:` accepts `yes`, `no` and a thread root event ID. **Save** keeps up to nine searches in this device’s encrypted journal.
 
 ## Invitations and shared rooms
 
 Open **Settings → Notifications & Privacy → Room invitations** and choose **Refresh**. On a compatible server you can request **Block all invites** or **Restore normal delivery**. A saved preference confirms the server stored it. Enforcement is optional, and ignored users stay ignored.
 
 Choose **Shared rooms…** from a member’s actions to see rooms you both belong to. Select a room to open it. Atrium stops after 200 rooms or 20 pages. The server may hide the list or omit this feature.
+
+## Compare device keys
+
+Open **Settings → Security & E2EE → Compare device keys**. Choose another device on your own account. Accept the request on the other screen only if you initiated it. Compare all seven emoji or all three numbers, in order, and choose **They match** on both devices. If anything differs, choose **They differ**.
+
+The comparison checks the keys for that device during this session. It does not sign the device, establish trust in the account or unlock earlier messages.
 
 ## History
 

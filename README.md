@@ -19,7 +19,7 @@
 
 ![Atrium in dark mode](docs/screenshots/workspace-dark.png)
 
-> **Security:** Blood’s cryptography and TLS libraries are pre-alpha and unaudited. Don’t use Atrium for sensitive conversations. The emoji preview in Settings cannot verify another device.
+> **Security:** Blood’s cryptography and TLS libraries are pre-alpha and unaudited. Don’t use Atrium for sensitive conversations. [Comparing device keys](docs/messaging.md#compare-device-keys) checks one device and leaves account trust unchanged.
 
 ## Build and run
 

@@ -75,6 +75,25 @@ Blood reports cumulative heap bytes allocated during one operation. These counte
 | List active threads | 15,469,072 | 9,023,432 |
 | Aggregate timeline | 314,376 | 300,496 |
 
+## Repeated local searches
+
+Use the [history workload](../bench/history.blood) to decide when to call `store.prepare_local_search(.None)`. For a single room, pass `.Some(room_id)` instead.
+
+```sh
+blood --frozen run --release atrium_bench.search.main > search.jsonl
+```
+
+The five records compare two searches. Each measurement checks the hit count. Before measuring the warm path, the workload checks that the indexed search returns exactly the same results in the same order as the scan.
+
+| Workload | Query | Measurements |
+| --- | --- | --- |
+| 12,000 decrypted events across 20 rooms, including edits, reactions and thread replies | `deploy` · 60 results | Scan, rebuild index and search, reuse index and search |
+| 42,216 events across 10,000 rooms with short and long histories | `update 1.` · 30 results | Scan, reuse index and search |
+
+On the decrypted fixture, one warm query allocated **55,140 bytes** compared with **2,958,632 bytes** for a scan. Building the index and searching once allocated **3,996,412 bytes**. These Blood counters measure cumulative allocations per operation. They exclude fixture creation and decryption. Use `stats.median_ns_per_iter` and `stats.p95_ns_per_iter` to compare latency on your machine.
+
+The [index](../sdk/local_search.blood) stays in memory. It covers up to 131,072 events and 16,384 rooms; the search scans any remaining history. These limits apply to the index. They do not truncate the store.
+
 ## Protected SQLite writes
 
 For a sync loop, keep one [`ProtectedWriter`](../sdk/secure_store.blood) open on the task that owns the store. On a timeline with 10,000 events, saving a new message took a median of **2.418 ms** with the retained writer and **17.537 ms** when reopening the database for each change. The retained writer pays a separate cost when the task closes the connection.

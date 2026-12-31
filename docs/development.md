@@ -42,7 +42,7 @@ These medians used four workers on the [Linux benchmark machine](benchmarks.md#r
 
 ## Test against Synapse
 
-The [Synapse scenario](../app/synapse.blood) runs separately from the regular suite. It uses two disposable accounts and three devices. It checks direct invitation acceptance against the server’s `m.direct` data, encrypted messages and threads, transaction replay, key rotation, offline recovery, key delivery after a member leaves and single-device sign-out.
+The [Synapse scenario](../app/synapse.blood) runs separately from the regular suite. Two disposable accounts and three devices exercise direct invitations and `m.direct`, encrypted messages and threads, transaction replay, key rotation, offline recovery, key delivery after a member leaves and single-device sign-out. The scenario also [compares device keys](../app/compare_synapse.blood) and [exchanges poll events](../app/poll_synapse.blood) between Atrium instances.
 
 The attachment test reloads the sender’s state from disk twice: after the upload, then after sending the event and discarding the response. Sync must clear the outbox, and the recipient must decrypt exactly one copy. Both reloads happen in one client process.
 

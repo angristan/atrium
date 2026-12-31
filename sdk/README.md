@@ -10,7 +10,7 @@ For OAuth sessions, save the replacement from [`matrix.api.rotate_oauth`](oauth_
 
 ## Sync
 
-Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1590-L1634) before [calling `apply_sync`](../app/worker.blood#L4109-L4124). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
+Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1602-L1646) before [calling `apply_sync`](../app/worker.blood#L4169-L4184). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
 
 Create a store with `matrix.store.MatrixStore.new(session.user_id)`. Set `homeserver` and `access_token` on [`ClientConfig`](api.blood). The first request uses an empty `next_batch`; `apply_sync` sets it for the next one.
 
@@ -44,6 +44,8 @@ for batch in updates {
 The [v3 store](secure_store.blood) encrypts records before they reach SQLite or its write-ahead log. Row counts, positions and ciphertext lengths remain visible. Restoring an older valid database can roll back state undetected.
 
 The v2 store writes plaintext. [Migrate to a new file](../docs/matrix-store.md#saving-and-reopening) and reopen it before deleting the original.
+
+For offline text and drafts, use [one protected queue per device](../docs/matrix-store.md#durable-text-queue). To speed up repeated searches of decrypted messages, [prepare the local index](../docs/benchmarks.md#repeated-local-searches).
 
 ## Development
 
@@ -134,9 +136,9 @@ blood --frozen test sdk
 | Send a reaction                        |  ✅   |  ✅   |  ✅   |
 | Redact an event                        |  ✅   |  ✅   |  ✅   |
 | Send structured `m.mentions`           |  ✅   |  ✅   |  ✅   |
-| Read poll responses                    |  ❌   |  🧪   |  🧪   |
-| Schedule a delayed message             |  ❌   |  🧪   |  🧪   |
-| Cancel a delayed message               |  ❌   |  🧪   |  🧪   |
+| Read poll responses                    |  🧪   |  🧪   |  🧪   |
+| Schedule a delayed message             |  ✅   |  🧪   |  🧪   |
+| Cancel a delayed message               |  ✅   |  🧪   |  🧪   |
 | Detect an active MatrixRTC call        |  ❌   |  🧪   |  🧪   |
 | Place a VoIP call (`m.call.invite`)    |  ❌   |  ❌   |  ✅   |
 
@@ -172,11 +174,11 @@ blood --frozen test sdk
 | :------------------------------------- | :---: | :---: | :---: |
 | Local echo                             |  ✅   |  ✅   |  ✅   |
 | Match echoes by transaction ID         |  ✅   |  ✅   |  ✅   |
-| Retry sends after network errors       |  ❌   |  ✅   |  ✅   |
-| Cancel a queued message                |  ❌   |  ✅   |  ✅   |
-| Save unsent messages for retry         |  ❌   |  ✅   |  ✅   |
-| Resume a send queue after restart      |  ❌   |  ✅   |  ❌   |
-| Save room drafts                       |  ❌   |  ✅   |  ❌   |
+| Retry sends after network errors       |  ✅   |  ✅   |  ✅   |
+| Cancel a queued message                |  ✅   |  ✅   |  ✅   |
+| Save unsent messages for retry         |  ✅   |  ✅   |  ✅   |
+| Resume a send queue after restart      |  ✅   |  ✅   |  ❌   |
+| Save room drafts                       |  ✅   |  ✅   |  ❌   |
 | SQLite store                           |  ✅   |  ✅   |  ❌   |
 | Encrypt SQLite records                 |  ✅   |  ✅   |  ❌   |
 | IndexedDB store                        |  ❌   |  ✅   |  ✅   |
@@ -186,14 +188,14 @@ blood --frozen test sdk
 | Encrypt room messages (Megolm)         |  ✅   |  ✅   |  ✅   |
 | Send custom Olm to-device events       |  ✅   |  🧪   |  ✅   |
 | Set up cross-signing                   |  ❌   |  ✅   |  ✅   |
-| Verify a device with SAS               |  ❌   |  ✅   |  ✅   |
+| Verify a device with SAS               |  ✅   |  ✅   |  ✅   |
 | Verify a device by QR code             |  ❌   |  ✅   |  ✅   |
 | Matrix secret storage                  |  ✅   |  ✅   |  ✅   |
 | Back up room keys to the server        |  ❌   |  ✅   |  ✅   |
 | Restore room keys from a backup        |  ✅   |  ✅   |  ✅   |
 | Import an encrypted key file           |  ✅   |  ✅   |  ❌   |
 
-Atrium handles [drafts and retries](../docs/messaging.md#offline-delivery). The SDK can [recover keys](recovery.blood) from secret storage, a downloaded backup or an encrypted export.
+The SDK can [recover keys](recovery.blood) from secret storage, a downloaded backup or an encrypted export. A successful SAS exchange identifies the compared device keys. It leaves cross-signing trust unchanged.
 
 [auth]: ../docs/comparisons.md#sign-in-and-devices
 [sync]: ../docs/comparisons.md#sync-and-search

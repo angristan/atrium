@@ -34,6 +34,16 @@ Track [receipts](../sdk/thread_store_tests.blood) by scope. An unthreaded receip
 
 See the [timeline tests](../sdk/store_tests.blood) for ordering across retries, redactions and late room keys. [Atrium’s journal](../app/journal.blood) stores the payloads needed to resume sends after a restart.
 
+### Durable text queue
+
+Use [`matrix.outbox.Queue`](../sdk/outbox_queue.blood) for formatted text, replies, thread messages and room or thread drafts. Use one writer, a dedicated protected timeline and a separate queue file for each homeserver, user, device and queue context.
+
+1. Before the first sync, load the queue and its protected timeline together. For a fresh store, create a queue and save it to bind the two. A transaction ID from another device cannot confirm a send.
+2. Call `enqueue` with a unique transaction ID. For replies and threads, wait for the parent’s server event ID. Save the queue before dispatch and after changes, including cancellations, retries and acknowledgements.
+3. After a successful sync, call `reconcile` to drop sends that reached the server. Call [`matrix.outbox.dispatch`](../sdk/outbox.blood) to select ready entries. Check room membership and encryption before sending. The caller encrypts and submits each event and records the outcome.
+
+The snapshot holds up to 256 sends and 256 drafts, with up to 32 KiB of text per entry and 4 MiB total encoded size. Keep attachments separately. The [queue tests](../sdk/outbox_queue_tests.blood) show the save and recovery sequence.
+
 ## Saving and reopening
 
 For a fresh cache, call `matrix.store.save_protected_sqlite(mut store, path, key)?` once. For subsequent writes, keep the same store instance or reload it with `load_protected_sqlite`. Reuse a [protected writer](../sdk/README.md#protected-sqlite-storage) on the task that owns the store. A stale writer must reload before saving again.
