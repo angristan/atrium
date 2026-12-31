@@ -1,0 +1,185 @@
+namespace matrix.api
+
+/// A single non-joined stream. Only cursors and current access state survive
+/// between requests. The caller owns displayed events and must discard them
+/// when the preview closes. Never feed these pages into joined-room sync.
+pub struct RoomPreview {
+    priv base: str
+    priv room: str
+    priv live: str = ""
+    priv earlier: str = ""
+    priv guests: GuestAccess = .Forbidden
+    priv guest_id: str = ""
+    priv history_id: str = ""
+}
+
+pub fn RoomPreview.active(p: RoomPreview) -> bool { !p.history_id.is_empty() }
+pub fn RoomPreview.has_earlier(p: RoomPreview) -> bool { !p.earlier.is_empty() }
+pub fn RoomPreview.guest_access(p: RoomPreview) -> GuestAccess { p.guests }
+
+pub fn RoomPreview.close(mut p: RoomPreview) {
+    p.live = ""
+    p.earlier = ""
+    p.history_id = ""
+    p.guest_id = ""
+    p.guests = .Forbidden
+}
+
+priv fn invalid_preview() -> matrix.types.MatrixError {
+    .Parse { message: "Invalid room preview response" }
+}
+
+priv fn preview_denied() -> matrix.types.MatrixError {
+    .Unsupported { what: "Room is no longer publicly readable" }
+}
+
+priv fn RoomPreview.apply_policy(mut p: RoomPreview, events: [matrix.types.TimelineEvent], snapshot: bool)
+    fails { matrix.types.MatrixError } {
+    for ev in events {
+        if ev.event_type == "m.room.redaction" && !ev.redacts.is_empty() {
+            if ev.redacts == p.history_id { fail preview_denied() }
+            if ev.redacts == p.guest_id { p.guests = .Forbidden }
+        }
+        if ev.event_type != "m.room.history_visibility" && ev.event_type != "m.room.guest_access" { continue }
+        if ev.state_key != .Some("") { fail invalid_preview() }
+        if ev.event_type == "m.room.history_visibility" {
+            if snapshot && !p.history_id.is_empty() { fail invalid_preview() }
+            if preview_policy_value(ev, "history_visibility") != "world_readable" { fail preview_denied() }
+            p.history_id = ev.event_id.clone()
+        } else {
+            if snapshot && !p.guest_id.is_empty() { fail invalid_preview() }
+            p.guest_id = ev.event_id.clone()
+            p.guests = matrix.api.guest_access(ev)
+        }
+    }
+    if !p.active() { fail preview_denied() }
+}
+
+priv fn preview_events(room: str, items: std.json.Cursor, state: bool) -> Vec<matrix.types.TimelineEvent>
+    fails { matrix.types.MatrixError } {
+    let arr = items
+    let events: Vec<matrix.types.TimelineEvent> = []
+    loop {
+        let next = arr.next_elem() catch { _ => fail invalid_preview() }
+        let .Some(item) = next else { break }
+        let valid = try {
+            let _ = item.field("origin_server_ts")?.as_i64()?
+            unique_send_fields(item)? && item.field("room_id")?.as_str()? == room
+                && item.field("content")?.kind()? == .Object
+        }
+        if !(valid is .Ok(true)) { fail invalid_preview() }
+        let ev = matrix.types.parse_timeline_event(room, item) catch { _ => fail invalid_preview() }
+        if ev.event_type.is_empty() || (state && ev.state_key.is_none())
+            || (try matrix.types.validate_event_id(ev.event_id)).is_err()
+            || (try matrix.types.validate_user_id(ev.sender)).is_err() { fail invalid_preview() }
+        events.push(move ev)
+    }
+    events
+}
+
+priv fn preview_cursor(c: std.json.Cursor, name: str, required: bool) -> str fails { matrix.types.MatrixError } {
+    let field = c.get_field(name) catch { _ => fail invalid_preview() }
+    if field is .Some(value) {
+        let token = value.as_str() catch { _ => fail invalid_preview() }
+        if token.is_empty() || token.len() > 4096 { fail invalid_preview() }
+        return token
+    }
+    if required { fail invalid_preview() }
+    ""
+}
+
+@derive(Copy, Eq)
+priv enum PreviewPageKind { Initial, Live, Earlier }
+
+priv fn preview_page(cfg: ClientConfig, room: str, c: std.json.Cursor, kind: PreviewPageKind) -> matrix.types.MessagesPage
+    fails { matrix.types.MatrixError } {
+    if !checked_guest_object(c) { fail invalid_preview() }
+    let page = matrix.types.MessagesPage {
+        start: preview_cursor(c, "start", kind == .Earlier)?
+        end: preview_cursor(c, "end", kind != .Earlier)?
+    }
+    if page.start.contains(cfg.access_token) || page.end.contains(cfg.access_token) { fail invalid_preview() }
+    let items = c.get_field("chunk") catch { _ => fail invalid_preview() }
+    if items is .Some(list) {
+        page.chunk = preview_events(room, list, false)?
+    } else if kind != .Live { fail invalid_preview() }
+    if kind == .Earlier {
+        let state = c.get_field("state") catch { _ => fail invalid_preview() }
+        if state is .Some(list) { page.state = preview_events(room, list, true)? }
+    }
+    page
+}
+
+priv fn preview_get(cfg: ClientConfig, url: str, timeout: u64) -> http.ClientResponse
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    guest_request(build_request(.Get, url, cfg.access_token, timeout, 16_777_216)?)?
+}
+
+/// Current state authorizes the preview. Historical messages and directory
+/// flags cannot grant access. No account data or membership is imported.
+pub fn preview_room(cfg: ClientConfig, room_id: str) -> (RoomPreview, matrix.types.MessagesPage)
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let base = guest_room_base(cfg, room_id)?
+    let url = "${base}/_matrix/client/v3/rooms/${matrix.types.url_encode_component(room_id)}/initialSync"
+    let resp = preview_get(cfg, url, cfg.timeout_ms)?
+    let doc = std.json.Doc.parse_bytes(resp.bytes()) catch { _ => fail invalid_preview() }
+    let c = std.json.Cursor.new(doc.raw())
+    if !checked_guest_object(c) || (c.str_or("room_id", "") ?? "") != room_id { fail invalid_preview() }
+    let membership = c.str_or("membership", "") catch { _ => fail invalid_preview() }
+    match membership {
+        "" | "invite" | "leave" => {}
+        "join" | "ban" => fail preview_denied()
+        _ => fail invalid_preview()
+    }
+    let state = c.field("state") catch { _ => fail preview_denied() }
+    let events = preview_events(room_id, state, true)?
+    let p = RoomPreview { base, room: room_id.clone() }
+    p.apply_policy(events, true)?
+    let page = matrix.types.MessagesPage {}
+    let messages = c.get_field("messages") catch { _ => fail invalid_preview() }
+    if messages is .Some(list) {
+        page = preview_page(cfg, room_id, list, .Initial)?
+        p.live = page.end.clone()
+        p.earlier = page.start.clone()
+    }
+    page.state = move events
+    (move p, move page)
+}
+
+priv fn RoomPreview.check(p: RoomPreview, cfg: ClientConfig) fails { matrix.types.MatrixError } {
+    if !p.active() || p.base != guest_room_base(cfg, p.room)? { fail preview_denied() }
+}
+
+/// Poll once. A failed request closes this preview; restart with a fresh
+/// state snapshot. A timeout may legitimately return the same cursor.
+pub fn RoomPreview.poll(mut p: RoomPreview, cfg: ClientConfig, timeout_ms: u64 = 30_000)
+    -> matrix.types.MessagesPage needs { http.Client } fails { matrix.types.MatrixError } {
+    errdefer p.close()
+    p.check(cfg)?
+    let url = "${p.base}/_matrix/client/v3/events?room_id=${matrix.types.url_encode_component(p.room)}"
+    if !p.live.is_empty() { url.push("&from=${matrix.types.url_encode_component(p.live)}") }
+    url.push("&timeout=${timeout_ms}")
+    let budget = std.num.max(cfg.sync_timeout_ms, timeout_ms)
+    let timeout = std.num.min(budget, std.u64.MAX - 15_000) + 15_000
+    let resp = preview_get(cfg, url, timeout)?
+    let doc = std.json.Doc.parse_bytes(resp.bytes()) catch { _ => fail invalid_preview() }
+    let page = preview_page(cfg, p.room, std.json.Cursor.new(doc.raw()), .Live)?
+    p.apply_policy(page.chunk, false)?
+    p.live = page.end.clone()
+    page
+}
+
+/// Backfill in server order (newest first). Historical state cannot rewind
+/// live permissions. Missing or non-advancing cursors terminate pagination.
+pub fn RoomPreview.older(mut p: RoomPreview, cfg: ClientConfig, limit: u64 = 30)
+    -> Option<matrix.types.MessagesPage> needs { http.Client } fails { matrix.types.MatrixError } {
+    errdefer p.close()
+    p.check(cfg)?
+    if !p.has_earlier() { return .None }
+    let raw = get_messages_raw(cfg, p.room, p.earlier, "b", limit) catch { e => fail guest_error(e) }
+    let doc = std.json.Doc.parse(raw) catch { _ => fail invalid_preview() }
+    let page = preview_page(cfg, p.room, std.json.Cursor.new(doc.raw()), .Earlier)?
+    if page.start != p.earlier { fail invalid_preview() }
+    p.earlier = if page.end == p.earlier { "" } else { page.end.clone() }
+    .Some(move page)
+}

@@ -1,0 +1,173 @@
+namespace matrix.api
+
+test "guest registration requests only the display name and accepts a server-assigned device" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/register?kind=guest" }, 200,
+            r#"{"user_id":"@42:example.org","access_token":"guest-secret","device_id":"server-device","expires_in_ms":90}"#)
+        let session = register_guest("https://matrix.example.org/", "Guest \"device\"")?
+        assert session.homeserver == test_config().homeserver && session.user_id == "@42:example.org"
+        assert session.access_token == "guest-secret" && session.device_id == "server-device" && session.expires_in_ms == .Some(90)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].headers.get("Authorization").is_none()
+        assert body_str(sent[0]) == r#"{"initial_device_display_name":"Guest \"device\""}"#
+    }
+}
+
+test "guest registration refuses partial credentials, ambiguous JSON and unsupported challenges" {
+    for body in [
+        r#"{"user_id":"@42:s","access_token":"secret"}"#,
+        r#"{"user_id":"@42:s","access_token":"bad token","device_id":"D"}"#,
+        r#"{"user_id":"@42:s","access_token":"secret","device_id":"D","device_id":"E"}"#,
+        r#"{"user_id":"@42:s","access_token":"secret","device_id":"D"} trailing"#
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/register?kind=guest" }, 200, body)
+            assert (try register_guest(test_config().homeserver)) is .Err(.Parse { .. })
+        }
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/register?kind=guest" }, 401, "{}")
+        assert (try register_guest(test_config().homeserver)) is .Err(.Unsupported { .. })
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}
+
+test "guest participation uses the ID route and preserves denial without echoing credentials" {
+    provide { http.Client.Stub(.empty()) } {
+        let path = "/_matrix/client/v3/rooms/%21r%3As"
+        http.ClientStubCtrl.on(.Put, .Target { target: "${path}/state/m.room.guest_access" }, 200, r#"{"event_id":"$access"}"#)
+        http.ClientStubCtrl.on(.Post, .Target { target: "${path}/join" }, 403,
+            r#"{"errcode":"M_GUEST_ACCESS_FORBIDDEN","error":"Bearer syt_test_token_123"}"#)
+        assert set_guest_access(test_config(), "!r:s", .Forbidden)? == "$$access"
+        assert (try join_as_guest(test_config(), "#alias:s")).is_err()
+        let denied = try join_as_guest(test_config(), "!r:s")
+        assert denied is .Err(.Http { status: 403, errcode: "M_GUEST_ACCESS_FORBIDDEN", message: "Matrix request denied", .. })
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && body_str(sent[0]) == r#"{"guest_access":"forbidden"}"#
+        assert sent[1].headers.get("Authorization") == .Some("Bearer syt_test_token_123")
+    }
+}
+
+priv fn policy_fixture(kind: str, value: str) -> str {
+    "{\"event_id\":\"$$${kind}\",\"room_id\":\"!r:s\",\"sender\":\"@u:s\",\"origin_server_ts\":1,\"type\":\"m.room.${kind}\",\"state_key\":\"\",\"content\":{\"${kind}\":\"${value}\"}}"
+}
+
+priv fn preview_fixture() -> str {
+    let history = policy_fixture("history_visibility", "world_readable")
+    let guests = policy_fixture("guest_access", "can_join")
+    "{\"room_id\":\"!r:s\",\"state\":[${history},${guests}],\"messages\":{\"chunk\":[],\"start\":\"a&b\",\"end\":\"z/+\"}}"
+}
+
+test "guest access is an exact allowlist on unredacted empty-key state" {
+    let event = matrix.types.parse_timeline_event_str("!r:s", policy_fixture("guest_access", "can_join"))?
+    assert guest_access(event) == .CanJoin
+    event.state_key = .Some("other")
+    assert guest_access(event) == .Forbidden
+    event.state_key = .Some("")
+    for content in ["{}", "null", r#"{"guest_access":true}"#, r#"{"guest_access":"CAN_JOIN"}"#,
+        r#"{"guest_access":"can_join","guest_access":"forbidden"}"#] {
+        event.raw_content = content.clone()
+        assert guest_access(event) == .Forbidden
+    }
+}
+
+test "public previews keep independent live and backward cursors without replaying historical permissions" {
+    provide { http.Client.Stub(.empty()) } {
+        let room = "/_matrix/client/v3/rooms/%21r%3As"
+        let events = "/_matrix/client/v3/events?room_id=%21r%3As"
+        http.ClientStubCtrl.on(.Get, .Target { target: "${room}/initialSync" }, 200, preview_fixture())
+        let revoked = policy_fixture("guest_access", "forbidden")
+        http.ClientStubCtrl.on(.Get, .Target { target: "${events}&from=z%2F%2B&timeout=5" }, 200,
+            "{\"chunk\":[${revoked}],\"end\":\"next\"}")
+        http.ClientStubCtrl.on(.Get, .Target { target: "${room}/messages?dir=b&from=a%26b&limit=2" }, 200,
+            r#"{"chunk":[],"start":"a&b","end":"old"}"#)
+        let historical = policy_fixture("guest_access", "can_join")
+        http.ClientStubCtrl.on(.Get, .Target { target: "${room}/messages?dir=b&from=old&limit=2" }, 200,
+            "{\"chunk\":[${historical}],\"start\":\"old\"}")
+        let hidden = policy_fixture("history_visibility", "shared")
+        http.ClientStubCtrl.on(.Get, .Target { target: "${events}&from=next&timeout=5" }, 200,
+            "{\"chunk\":[${hidden}],\"end\":\"closed\"}")
+        let cfg = test_config()
+        let (p, snapshot) = preview_room(cfg, "!r:s")?
+        assert snapshot.state.len() == 2 && p.guest_access() == .CanJoin
+        assert p.poll(cfg, 5)?.chunk.len() == 1 && p.guest_access() == .Forbidden
+        assert p.older(cfg, 2)?.is_some() && p.has_earlier()
+        assert p.older(cfg, 2)?.is_some() && !p.has_earlier()
+        assert p.older(cfg, 2)?.is_none() && p.guest_access() == .Forbidden
+        assert (try p.poll(cfg, 5)) is .Err(.Unsupported { .. })
+        assert !p.active() && (try p.poll(cfg, 5)).is_err()
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 5
+        for req in sent { assert req.headers.get("Authorization") == .Some("Bearer syt_test_token_123") }
+    }
+}
+
+test "initial previews reject private, conflicting or malformed snapshots" {
+    let valid = preview_fixture()
+    for body in [
+        r#"{"room_id":"!r:s","visibility":"public","state":[]}"#,
+        valid.replace("world_readable", "invited"), valid.replace("!r:s", "!other:s"),
+        valid.replace("\"chunk\":[]", "\"chunk\":{}"), valid.replace("\"end\":\"z/+\"", "\"end\":null"),
+        valid.replace("\"origin_server_ts\":1", "\"origin_server_ts\":false")
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/%21r%3As/initialSync" }, 200, body)
+            assert (try preview_room(test_config(), "!r:s")).is_err()
+        }
+    }
+}
+
+test "preview poll closes on denial, unsupported endpoints, malformed chunks and cross-room events" {
+    let other = policy_fixture("guest_access", "can_join").replace("!r:s", "!other:s")
+    for (status, body) in [
+        (403u16, r#"{"errcode":"M_FORBIDDEN"}"#), (404u16, r#"{"errcode":"M_UNRECOGNIZED"}"#),
+        (200u16, "{\"chunk\":[${other}],\"end\":\"bad\"}"), (200u16, r#"{"chunk":[{}],"end":"bad"}"#),
+        (200u16, r#"{"chunk":[]}"#)
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/%21r%3As/initialSync" }, 200, preview_fixture())
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/events?room_id=%21r%3As&from=z%2F%2B&timeout=0" }, status, body)
+            let (p, _) = preview_room(test_config(), "!r:s")?
+            let result = try p.poll(test_config(), 0)
+            assert result.is_err() && !p.active() && !p.has_earlier() && p.guest_access() == .Forbidden
+            if status == 403 { assert result is .Err(.Http { status: 403, .. }) }
+            if status == 404 { assert result is .Err(.Unsupported { .. }) }
+        }
+    }
+}
+
+test "guest join requires confirmation for the requested room and changes no local membership" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/rooms/%21r%3As/join" }, 200, r#"{"room_id":"!r:s"}"#)
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/rooms/%21other/join" }, 200, r#"{"room_id":"!r:s"}"#)
+        assert join_as_guest(test_config(), "!r:s")? == "!r:s"
+        assert (try join_as_guest(test_config(), "!other")) is .Err(.Parse { .. })
+    }
+}
+
+test "state-only preview can begin polling without from and stops on a visibility redaction" {
+    provide { http.Client.Stub(.empty()) } {
+        let history = policy_fixture("history_visibility", "world_readable")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/%21r%3As/initialSync" }, 200,
+            "{\"room_id\":\"!r:s\",\"state\":[${history}]}")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/events?room_id=%21r%3As&timeout=1" }, 200,
+            r#"{"end":"token","chunk":[]}"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/events?room_id=%21r%3As&from=token&timeout=1" }, 200,
+            r#"{"end":"last","chunk":[{"type":"m.room.redaction","event_id":"$redact","room_id":"!r:s","sender":"@u:s","origin_server_ts":2,"content":{"redacts":"$history_visibility"}}]}"#)
+        let (p, _) = preview_room(test_config(), "!r:s")?
+        assert !p.has_earlier() && p.guest_access() == .Forbidden
+        assert p.poll(test_config(), 1)?.chunk.is_empty()
+        assert (try p.poll(test_config(), 1)) is .Err(.Unsupported { .. })
+        assert !p.active()
+    }
+}
+
+test "a reflected bearer cannot become a query parameter or an error description" {
+    provide { http.Client.Stub(.empty()) } {
+        let cfg = test_config()
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/%21r%3As/initialSync" }, 200,
+            preview_fixture().replace("a&b", cfg.access_token))
+        assert (try preview_room(cfg, "!r:s")) is .Err(.Parse { message: "Invalid room preview response" })
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}

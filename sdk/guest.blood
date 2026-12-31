@@ -1,0 +1,112 @@
+namespace matrix.api
+
+@derive(Copy, Eq, Show)
+pub enum GuestAccess { Forbidden, CanJoin }
+
+/// Interpret only the empty-key guest access slot. Missing, redacted and
+/// ambiguous content never grant guest participation.
+pub fn guest_access(event: matrix.types.TimelineEvent) -> GuestAccess {
+    if event.event_type == "m.room.guest_access" && event.state_key == .Some("")
+        && preview_policy_value(event, "guest_access") == "can_join" { return .CanJoin }
+    .Forbidden
+}
+
+priv fn preview_policy_value(event: matrix.types.TimelineEvent, key: str) -> str {
+    if event.msgtype == .Redacted { return "" }
+    let .Ok(doc) = try std.json.Doc.parse(event.raw_content) else { return "" }
+    let c = std.json.Cursor.new(doc.raw())
+    if !(unique_send_fields(c) ?? false) { return "" }
+    c.str_or(key, "") ?? ""
+}
+
+// Never pass through server-supplied descriptions or arbitrary error codes:
+// an error page may echo credentials, even when it isn't JSON.
+priv fn guest_error(err: matrix.types.MatrixError) -> matrix.types.MatrixError {
+    match err {
+        .Http { status, errcode, retry_after_ms, soft_logout, .. } => {
+            if errcode == "M_UNRECOGNIZED" || status == 405 || status == 501 {
+                return .Unsupported { what: "Matrix endpoint unavailable" }
+            }
+            let code = match errcode {
+                "M_FORBIDDEN" | "M_GUEST_ACCESS_FORBIDDEN" | "M_NOT_FOUND" | "M_UNKNOWN_TOKEN"
+                | "M_MISSING_TOKEN" | "M_LIMIT_EXCEEDED" | "M_INVALID_PARAM" => errcode.clone()
+                _ => ""
+            }
+            .Http { status, errcode: move code, retry_after_ms, soft_logout, message: "Matrix request denied" }
+        }
+        .Transport { .. } => .Transport { message: "Matrix request failed" }
+        _ => .Parse { message: "Invalid Matrix response" }
+    }
+}
+
+priv fn guest_request(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { matrix.types.MatrixError } {
+    let resp = execute_checked(req) catch { e => fail guest_error(e) }
+    if resp.status != 200 { fail .Parse { message: "Unexpected Matrix status" } }
+    resp
+}
+
+priv fn checked_guest_object(c: std.json.Cursor) -> bool {
+    (unique_send_fields(c) ?? false) && (try c.get_field("errcode")) is .Ok(.None)
+}
+
+/// Register a separate guest device. The server chooses its ID; guest
+/// registration ignores all body parameters except the display name.
+pub fn register_guest(homeserver: str, initial_device_display_name: str = "") -> matrix.types.Session
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let .Some(base) = login_origin(homeserver) else { fail .InvalidId { kind: "homeserver", raw: "" } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !initial_device_display_name.is_empty() { w.field_str("initial_device_display_name", initial_device_display_name) }
+    w.end_object()
+    let url = "${base}/_matrix/client/v3/register?kind=guest"
+    let req = build_request(.Post, url, "", 15_000, 131072)?.with_json_body(w.finish())
+    let resp = guest_request(req) catch {
+        matrix.types.MatrixError.Http { status: 401, .. } => fail .Unsupported { what: "Guest registration requires additional authentication" }
+        e => fail e
+    }
+    let bad = matrix.types.MatrixError.Parse { message: "Invalid guest session" }
+    let doc = std.json.Doc.parse_bytes(resp.bytes()) catch { _ => fail bad }
+    if !checked_guest_object(std.json.Cursor.new(doc.raw())) { fail bad }
+    let session = parse_login_session(base, doc.raw()) catch { _ => fail bad }
+    if !valid_device_session(session) { fail bad }
+    if session.refresh_token is .Some(token) && !valid_access_token(token) { fail bad }
+    session
+}
+
+priv fn guest_room_base(cfg: ClientConfig, room_id: str) -> str fails { matrix.types.MatrixError } {
+    matrix.types.validate_room_id(room_id)?
+    if !valid_access_token(cfg.access_token) { fail .InvalidId { kind: "access token", raw: "" } }
+    let .Some(base) = login_origin(cfg.homeserver) else { fail .InvalidId { kind: "homeserver", raw: "" } }
+    base
+}
+
+/// Guests can use the room-ID join route. The server checks current access
+/// and join rules; a directory hint alone is never confirmation of a join.
+pub fn join_as_guest(cfg: ClientConfig, room_id: str) -> str needs { http.Client } fails { matrix.types.MatrixError } {
+    let base = guest_room_base(cfg, room_id)?
+    let url = "${base}/_matrix/client/v3/rooms/${matrix.types.url_encode_component(room_id)}/join"
+    let resp = guest_request(build_request(.Post, url, cfg.access_token, cfg.timeout_ms, 131072)?.with_json_body("{}"))?
+    let bad = matrix.types.MatrixError.Parse { message: "Unconfirmed guest join" }
+    let doc = std.json.Doc.parse_bytes(resp.bytes()) catch { _ => fail bad }
+    let c = std.json.Cursor.new(doc.raw())
+    if !checked_guest_object(c) || (c.str_or("room_id", "") ?? "") != room_id { fail bad }
+    room_id.clone()
+}
+
+/// For a room administrator. A successful write returns the event ID;
+/// membership changes are delivered separately through sync.
+pub fn set_guest_access(cfg: ClientConfig, room_id: str, access: GuestAccess) -> str
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let base = guest_room_base(cfg, room_id)?
+    let value = match access { .Forbidden => "forbidden", .CanJoin => "can_join" }
+    let url = "${base}/_matrix/client/v3/rooms/${matrix.types.url_encode_component(room_id)}/state/m.room.guest_access"
+    let req = build_request(.Put, url, cfg.access_token, cfg.timeout_ms, 131072)?
+    let resp = guest_request(req.with_json_body("{\"guest_access\":\"${value}\"}"))?
+    let bad = matrix.types.MatrixError.Parse { message: "Invalid guest access event ID" }
+    let doc = std.json.Doc.parse_bytes(resp.bytes()) catch { _ => fail bad }
+    let c = std.json.Cursor.new(doc.raw())
+    let id = c.str_or("event_id", "") ?? ""
+    if !checked_guest_object(c) || (try matrix.types.validate_event_id(id)).is_err()
+        || id.contains(cfg.access_token) { fail bad }
+    id
+}
