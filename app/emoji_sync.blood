@@ -1,0 +1,111 @@
+namespace atrium
+
+/// One operation per account-data type at a time. Additional confirmed sends
+/// are batched while the previous GET/PUT is in flight.
+priv fn queue_emoji_edit(mut s: AppState, move edit: matrix.api.EmojiEdit) {
+    let kind = edit.kind()
+    if s.demo_mode {
+        let raw = s.store.account_data.lookup_str(kind) ?? "{}"
+        let result: Option<str> = try edit.apply(raw)
+        if result is .Some(updated) {
+            s.store.accept_account_data(kind, updated)
+            bump_store_rev(mut s)
+        }
+        return
+    }
+    if s.emoji_requests.contains_str(kind) {
+        if edit is .Recent(glyphs) {
+            for glyph in glyphs {
+                if s.more_emoji.len() < 100 { s.more_emoji.push(glyph.clone()) }
+            }
+        } else {
+            s.push_toast("Wait for the current pack update to finish.", true, s.clock.now_ns())
+        }
+        return
+    }
+    s.emoji_serial += 1
+    s.emoji_requests.insert(kind, s.emoji_serial)
+    s.pending_worker_cmds.push(.EditEmoji { session_gen: s.session_gen, serial: s.emoji_serial, edit })
+}
+
+priv fn finish_emoji_edit(mut s: AppState, serial: u64, kind: str, content: str, saved: bool, now: u64) {
+    if s.emoji_requests.lookup_str(kind) != .Some(serial) { return }
+    let _ = s.emoji_requests.remove(kind)
+    if !content.is_empty() {
+        s.store.accept_account_data(kind, content)
+        bump_store_rev(mut s)
+    }
+    if !saved { s.push_toast("Couldn’t save emoji changes. Check the latest list and try again.", true, now) }
+    if kind == matrix.types.RECENT_EMOJI && !s.more_emoji.is_empty() {
+        let more = std.mem.take(mut s.more_emoji)
+        queue_emoji_edit(mut s, .Recent(move more))
+    }
+}
+
+pub fn current_pack_choice(store: matrix.store.MatrixStore, room: str, e: matrix.types.CustomEmote, usage: matrix.types.EmoteUsage) -> bool {
+    if (try matrix.types.parse_mxc(e.url)).is_err() || e.usage == .None || (e.usage != .Both && e.usage != usage) { return false }
+    if e.source_room_id.is_empty() && e.pack_id.is_empty() { return true }
+    let available = false
+    store.emotes.for_each_priority_pack(room) { pack =>
+        if pack.room_id != e.source_room_id || pack.id != e.pack_id { return true }
+        for item in pack.emotes {
+            if item.shortcode == e.shortcode && item.url == e.url && (item.usage == .Both || item.usage == usage) {
+                available = true
+                break
+            }
+        }
+        false
+    }
+    available
+}
+
+pub fn can_edit_emoji(store: matrix.store.MatrixStore, edit: matrix.api.EmojiEdit) -> bool {
+    if edit is .Subscription { room, key, standard, enable } {
+        if !enable { return true }
+        if standard { return store.emotes.images.find(room, key).is_some() }
+        return store.emotes.room_packs.contains_str(matrix.store.room_pack_key(room, key))
+    }
+    true
+}
+
+/// Count a confirmed transaction once, whichever arrives first: sync or PUT.
+/// Do not export message contents from encrypted rooms to plaintext account data.
+priv fn confirmed_emoji(mut s: AppState, room: str, txn: str) {
+    if s.demo_mode || txn.is_empty() { return }
+    if s.emoji_reactions.get_view_str(txn) is .Some(entry) && entry.0 == room {
+        let glyph = entry.1.clone()
+        let _ = s.emoji_reactions.remove(txn)
+        queue_emoji_edit(mut s, .Recent([glyph]))
+        return
+    }
+    let .Some(item) = s.outgoing.get_view_str(txn) else { return }
+    if item.room_id != room || !(item.echo.msgtype is .Text) || item.echo.is_encrypted || room_is_encrypted(s, room) { return }
+    let bytes = std.bytes.of_str(item.preview)
+    let glyphs: Vec<str> = []
+    let catalog: Set<str> = Set.new()
+    let pos = 0u64
+    while pos < bytes.len() && glyphs.len() < 100 {
+        let end = ui.edit_step(bytes, 0, bytes.len(), pos, true, .Grapheme)
+        if end <= pos { break }
+        if bytes[pos] >= 128u8 {
+            if catalog.is_empty() {
+                for e in atrium.overlays.all_unicode_emojis() { let _ = catalog.insert(e.glyph.clone()) }
+            }
+            let glyph = item.preview[pos..end]
+            if catalog.contains(glyph) { glyphs.push(glyph.clone()) }
+        }
+        pos = end
+    }
+    if !glyphs.is_empty() { queue_emoji_edit(mut s, .Recent(move glyphs)) }
+}
+
+/// Bind explicit picker choices to this draft, even if another visible pack
+/// has the same shortcode. Never silently substitute a different image.
+priv fn remember_choice(mut s: AppState, e: matrix.types.CustomEmote, thread: bool) {
+    if e.pack_id.is_empty() && e.source_room_id.is_empty() { return }
+    let key = if thread { thread_draft_key(s.active_room_id, s.active_thread_root_id) } else { s.active_room_id.clone() }
+    let choices = s.draft_images.remove(key) ?? Map.new()
+    choices.insert(e.shortcode.clone(), e.clone())
+    s.draft_images.insert(key, move choices)
+    s.journal.dirty = true
+}

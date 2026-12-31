@@ -969,6 +969,9 @@ priv fn detach_room(mut s: AppState, room_id: str) {
     let _ = s.leaving_rooms.remove(room_id)
     let _ = s.sent_receipts.remove(room_id)
     forget_room_sends(mut s, room_id)
+    let pending: Vec<str> = []
+    s.emoji_reactions.for_each { txn, entry => if entry.0 == room_id { pending.push(txn.clone()) } }
+    for id in pending { let _ = s.emoji_reactions.remove(id) }
     let _ = s.loaded_members_rooms.remove(room_id)
     forget_thread_pages(mut s, room_id)
 }
@@ -1341,9 +1344,9 @@ priv fn room_is_encrypted(s: AppState, room_id: str) -> bool {
 
 /// Resolves only the `:shortcode:` tokens actually present in `raw` via zero-clone registry lookup,
 /// avoiding cloning all 13k+ emotes on every sent message.
-priv fn resolve_draft_shortcodes(s: AppState, raw: str) -> Vec<matrix.types.CustomEmote> {
+priv fn resolve_draft_shortcodes(s: AppState, raw: str, key: str) -> Option<Vec<matrix.types.CustomEmote>> {
     let out: Vec<matrix.types.CustomEmote> = []
-    if !raw.contains(":") { return out }
+    if !raw.contains(":") { return .Some(out) }
     let n = raw.len()
     let seen: Set<str> = Set.new()
     let i: u64 = 0u64
@@ -1360,10 +1363,11 @@ priv fn resolve_draft_shortcodes(s: AppState, raw: str) -> Vec<matrix.types.Cust
                 let token = raw[(i + 1u64)..j]
                 if !seen.contains(token) {
                     let _ = seen.insert(token.clone())
-                    if s.store.emotes.find_by_shortcode(s.active_room_id, token) is .Some(em) {
-                        if em.usage == .Emoticon || em.usage == .Both {
-                            out.push(move em)
-                        }
+                    if s.draft_images.get_view_str(key) is .Some(choices) && choices.get_view_str(token) is .Some(e) {
+                        if !current_pack_choice(s.store, s.active_room_id, e, .Emoticon) { return .None }
+                        out.push(e.to_owned())
+                    } else if s.store.emotes.find_by_shortcode_with_usage(s.active_room_id, token, .Emoticon) is .Some(em) {
+                        out.push(move em)
                     }
                 }
                 i = j + 1u64
@@ -1372,7 +1376,7 @@ priv fn resolve_draft_shortcodes(s: AppState, raw: str) -> Vec<matrix.types.Cust
         }
         i += 1u64
     }
-    out
+    .Some(out)
 }
 
 priv fn find_encrypted_file_for_mxc(s: AppState, mxc_url: str) -> Option<matrix.types.EncryptedFile> {
@@ -2283,6 +2287,13 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .SelectAutocomplete(shortcode) => {
             if s.shortcode_query is .Some(q) {
                 let clean = matrix.types.normalize_shortcode(shortcode)
+                for em in s.shortcode_suggestions {
+                    if em.shortcode == clean {
+                        let chosen = em.clone()
+                        remember_choice(mut s, chosen, false)
+                        break
+                    }
+                }
                 draft_replace(mut s, q.start_byte, q.end_byte, ":${clean}: ", now)
                 s.store.emotes.record_recent(shortcode)
                 bump_store_rev(mut s)
@@ -2373,7 +2384,12 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             if send_blocked(mut s, now) { return move cmds }
             let raw = s.draft.trim().clone()
             if !raw.is_empty() && !s.active_room_id.is_empty() {
-                let emotes = resolve_draft_shortcodes(s, raw)
+                let draft_key = s.active_room_id.clone()
+                let .Some(emotes) = resolve_draft_shortcodes(s, raw, draft_key) else {
+                    s.push_toast("A selected image changed. Choose it again or remove its shortcode.", true, now)
+                    return move cmds
+                }
+                let _ = s.draft_images.remove(draft_key)
                 let targets = selected_mentions(s, s.draft, s.draft_marks.view_of())
                 let composed = matrix.format.compose_with_mentions(raw, emotes.view_of(), targets.user_ids.view_of())
                 for used in composed.used_emotes { s.store.emotes.record_recent(used) }
@@ -2463,6 +2479,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 }
                 append_local_event(mut s, rid, move red)
             } else {
+                if !s.demo_mode && !key.starts_with("mxc://") && atrium.overlays.find_unicode_entry(key).is_some() {
+                    s.emoji_reactions.insert(txn_id.clone(), (rid.clone(), key.clone()))
+                }
                 record_emoji_usage(mut s, key)
                 let react_ev = matrix.types.TimelineEvent {
                     event_id: echo_id(s, "react", txn_id)
@@ -2499,6 +2518,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.studio_sticker = if same { .None } else { .Some(move emote) }
         }
         .SendSticker(emote) => {
+            if !current_pack_choice(s.store, s.active_room_id, emote, .Sticker) {
+                s.push_toast("This image changed or its shortcode is in use. Choose another image.", true, now)
+                return move cmds
+            }
             if send_blocked(mut s, now) { return move cmds }
             s.studio_sticker = .None
             let in_thread = (s.picker_target is .ThreadComposer) && !s.active_thread_root_id.is_empty()
@@ -2507,7 +2530,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 let txn_id = s.alloc_txn_id()
                 let rid = s.active_room_id.clone()
                 let is_enc = room_is_encrypted(s, rid)
-                let label = if !emote.body.is_empty() { emote.body.clone() } else { ":${emote.shortcode}:" }
+                let label = if !emote.body.is_empty() { emote.body.clone() } else { emote.shortcode.clone() }
                 let rel = if in_thread {
                     matrix.types.EventRelation {
                         kind: .Thread
@@ -2695,7 +2718,12 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             if send_blocked(mut s, now) { return move cmds }
             let raw = s.thread_draft.trim().clone()
             if !raw.is_empty() && !s.active_room_id.is_empty() && !s.active_thread_root_id.is_empty() {
-                let emotes = resolve_draft_shortcodes(s, raw)
+                let draft_key = thread_draft_key(s.active_room_id, s.active_thread_root_id)
+                let .Some(emotes) = resolve_draft_shortcodes(s, raw, draft_key) else {
+                    s.push_toast("A selected image changed. Choose it again or remove its shortcode.", true, now)
+                    return move cmds
+                }
+                let _ = s.draft_images.remove(draft_key)
                 let targets = selected_mentions(s, s.thread_draft, s.thread_marks.view_of())
                 let composed = matrix.format.compose_with_mentions(raw, emotes.view_of(), targets.user_ids.view_of())
                 let html = if composed.has_html { composed.formatted_body.clone() } else { "" }
@@ -2804,15 +2832,16 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .StealEmoteToMyPack(emote) => {
-            let sc = emote.shortcode.clone()
-            let updated_pack = s.store.emotes.add_emote_to_user_pack(move emote)
-            bump_store_rev(mut s)
-            if !s.demo_mode {
-                s.pending_worker_cmds.push(.SaveUserEmotePack { pack: move updated_pack })
+            if matrix.types.valid_image_shortcode(emote.shortcode) && (try matrix.types.parse_mxc(emote.url)).is_ok() {
+                queue_emoji_edit(mut s, .Add(move emote))
             }
-            s.push_toast("Added :${sc}: to My Emotes", false, now)
         }
         .InsertComposerEmote(emote) => {
+            if !current_pack_choice(s.store, s.active_room_id, emote, .Emoticon) {
+                s.push_toast("This image changed or its shortcode is in use. Choose another image.", true, now)
+                return move cmds
+            }
+            remember_choice(mut s, emote, false)
             s.store.emotes.record_recent(emote.shortcode)
             if !emote.url.is_empty() { record_emoji_usage(mut s, emote.url) }
             bump_store_rev(mut s)
@@ -2908,7 +2937,12 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .PickCustomEmote { target, emote } => {
+            if !current_pack_choice(s.store, s.picker_room_id(), emote, .Emoticon) {
+                s.push_toast("This image changed or its shortcode is in use. Choose another image.", true, now)
+                return move cmds
+            }
             if !accept_picker_choice(mut s, target, now) { return move cmds }
+            if !(target is .Reaction { .. }) { remember_choice(mut s, emote, target is .ThreadComposer) }
             s.store.emotes.record_recent(emote.shortcode)
             bump_store_rev(mut s)
             match move target {
@@ -3218,56 +3252,26 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .SetSettingsPackName(name) => {
             s.settings_pack_name_draft = move name
         }
+        .SetPackSubscription { room, key, standard, enable } => {
+            let edit = matrix.api.EmojiEdit.Subscription { room, key, standard, enable }
+            if can_edit_emoji(s.store, edit) { queue_emoji_edit(mut s, move edit) }
+        }
         .SaveUserPackName => {
-            let clean = s.settings_pack_name_draft.trim().clone()
+            let clean = s.settings_pack_name_draft.trim()
             if clean.is_empty() {
                 s.push_toast("Pack name cannot be empty", true, now)
             } else {
-                let pack = match s.store.emotes.user_pack.clone() {
-                    .Some(p) => move p
-                    .None => matrix.types.EmotePack {
-                        id: "user"
-                        display_name: clean.clone()
-                        is_user_pack: true
-                        room_id: ""
-                        emotes: []
-                    }
-                }
-                pack.display_name = clean.clone()
-                for i in 0u64..pack.emotes.len() {
-                    pack.emotes[i].pack_name = clean.clone()
-                }
-                let snapshot = pack.clone()
-                s.store.emotes.set_user_pack(move pack)
-                bump_store_rev(mut s)
-                if !s.demo_mode {
-                    s.pending_worker_cmds.push(.SaveUserEmotePack { pack: move snapshot })
-                }
-                s.push_toast("Saved pack name \"${clean}\"", false, now)
+                queue_emoji_edit(mut s, .Rename(clean))
             }
         }
         .RemoveEmoteFromUserPack(sc) => {
             let target = matrix.types.normalize_shortcode(sc)
-            if !target.is_empty() {
-                if s.store.emotes.user_pack.clone() is .Some(pack) {
-                    let kept: Vec<matrix.types.CustomEmote> = []
-                    let removed = false
-                    for e in pack.emotes {
-                        if matrix.types.normalize_shortcode(e.shortcode) == target {
-                            removed = true
-                        } else {
-                            kept.push(e.clone())
-                        }
-                    }
-                    if removed {
-                        pack.emotes = move kept
-                        let snapshot = pack.clone()
-                        s.store.emotes.set_user_pack(move pack)
-                        bump_store_rev(mut s)
-                        if !s.demo_mode {
-                            s.pending_worker_cmds.push(.SaveUserEmotePack { pack: move snapshot })
-                        }
-                        s.push_toast("Removed :${target}: from My Emotes", false, now)
+            if s.store.emotes.user_pack is .Some(pack) {
+                for e in pack.emotes {
+                    if e.shortcode == target {
+                        let url = e.url.clone()
+                        queue_emoji_edit(mut s, .Remove { code: target, expected_url: url })
+                        break
                     }
                 }
             }
@@ -4003,6 +4007,9 @@ fn apply_worker_event(
     if s.pending_final_save.is_some() { return move eff }
     defer { dismiss_devices_if_hidden(mut s) }
     match move ev {
+        .EmojiResult { session_gen, serial, kind, content, saved } => {
+            if session_gen == s.session_gen { finish_emoji_edit(mut s, serial, kind, content, saved, now_ns) }
+        }
         .RefreshReady { .. } => {} // Consumed by the credential host before reduction.
         .BrowserReady { session_gen, port, nonce } => {
             if session_gen == s.session_gen && s.login_op is .Browser(origin) {
@@ -4076,6 +4083,10 @@ fn apply_worker_event(
             s.journal = Journal {}
             s.outgoing.clear()
             s.dm_creations = Map.new()
+            s.emoji_requests.clear()
+            s.emoji_reactions.clear()
+            s.more_emoji.clear()
+            s.draft_images.clear()
             s.link_evidence = LinkEvidence {}
             s.loaded_members_rooms = Set.new()
             s.policy_panel = PolicyPanel {}
@@ -4546,6 +4557,7 @@ fn apply_worker_event(
         }
         .ReactionFallbackRedacted { room_id, txn_id, reacted_event_id, redaction_event_id, session_gen } => {
             if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
+            let _ = s.emoji_reactions.remove(txn_id)
             let _ = s.store.confirm_local_echo(room_id, txn_id, reacted_event_id)
             s.store.record_redaction(room_id, reacted_event_id, redaction_event_id)
             bump_store_rev(mut s)
@@ -4553,7 +4565,8 @@ fn apply_worker_event(
         .SendFailed { room_id, txn_id, error, remove_echo, session_gen, transient } => {
             if session_gen != s.session_gen { return move eff }
             if remove_echo {
-                settle_send(mut s, room_id, txn_id)
+                let _ = s.emoji_reactions.remove(txn_id)
+                settle_send(mut s, room_id, txn_id, false)
                 let _ = s.store.remove_local_echo(room_id, txn_id)
                 s.push_toast(error, true, now_ns)
             } else {

@@ -1,0 +1,110 @@
+namespace atrium
+
+test "image subscriptions reconcile failures, remote changes and stale results" {
+    let s = live_room()
+    let raw = r#"{"images":{"Cat":{"url":"mxc://s/cat"}}}"#
+    s.store.emotes.apply_image("!a:srv", "", "$$pack", raw)
+    let change = Msg.SetPackSubscription { room: "!a:srv", key: "", standard: true, enable: true }
+    let _ = handle_msg(mut s, change.clone(), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, change.clone(), ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 1
+    assert s.pending_worker_cmds[0] is .EditEmoji { session_gen: 7, serial: 1, edit: .Subscription { standard: true, key: "", .. } }
+    assert s.store.emotes.available_pack_count("!other:srv") == 0
+    let kind = "m.image_pack.rooms"
+    let content = r#"{"rooms":{"!a:srv":{"":{}}}}"#
+    receive(mut s, .EmojiResult { kind: kind.clone(), content: content.clone(), session_gen: 6, serial: 1, saved: true })
+    assert s.store.emotes.available_pack_count("!other:srv") == 0
+    receive(mut s, .EmojiResult {
+        kind: kind.clone(), content: r#"{"rooms":{"!a:srv":{"remote":{}}}}"#, session_gen: 7, serial: 1, saved: false
+    })
+    assert s.store.emotes.image_subscriptions == [("!a:srv", "remote")]
+    let _ = handle_msg(mut s, change.clone(), ui.Cmds.new<Msg>())
+    receive(mut s, .EmojiResult { kind: kind.clone(), content: content.clone(), session_gen: 7, serial: 2, saved: true })
+    assert s.store.emotes.available_pack_count("!other:srv") == 1
+    receive(mut s, .EmojiResult { kind, content: "{}", session_gen: 7, serial: 1, saved: true })
+    assert s.store.emotes.available_pack_count("!other:srv") == 1
+    let e = s.store.emotes.available_packs("!a:srv")[0].emotes[0].clone()
+    s.store.emotes.apply_image("!a:srv", "", "$$next", "{}")
+    let _ = handle_msg(mut s, .SendSticker(e.clone()), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .InsertComposerEmote(e), ui.Cmds.new<Msg>())
+    assert s.outgoing.is_empty() && s.draft.is_empty()
+}
+
+test "confirmed messages and reactions sync recent Unicode once without counting drafts, failures or removals" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .SetDraft("Hello 🚀"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    let txn = s.outgoing.keys_view()[0].clone()
+    assert s.emoji_serial == 0
+    for _ in 0..2 {
+        receive(mut s, .SendConfirmed { room_id: "!a:srv", txn_id: txn.clone(), event_id: "$$msg", session_gen: 7 })
+    }
+    assert s.emoji_serial == 1
+    assert s.pending_worker_cmds[s.pending_worker_cmds.len() - 1] is .EditEmoji { edit: .Recent(items), .. } && items == ["🚀"]
+    let reaction = Msg.ToggleReaction { room_id: "!a:srv", event_id: "$$msg", key: "👍" }
+    let _ = handle_msg(mut s, reaction.clone(), ui.Cmds.new<Msg>())
+    let id = s.emoji_reactions.keys_view()[0].clone()
+    receive(mut s, .SendFailed { room_id: "!a:srv", txn_id: id, error: "failed", remove_echo: true, session_gen: 7 })
+    assert s.more_emoji.is_empty() && s.emoji_reactions.is_empty()
+    let _ = handle_msg(mut s, reaction.clone(), ui.Cmds.new<Msg>())
+    let id2 = s.emoji_reactions.keys_view()[0].clone()
+    receive(mut s, .SendConfirmed { room_id: "!a:srv", txn_id: id2, event_id: "$$react", session_gen: 7 })
+    assert s.more_emoji == ["👍"]
+    let _ = handle_msg(mut s, reaction, ui.Cmds.new<Msg>())
+    assert s.emoji_reactions.is_empty()
+    receive(mut s, .EmojiResult {
+        kind: "m.recent_emoji", content: r#"{"recent_emoji":[{"emoji":"🚀","total":8}]}"#, session_gen: 7, serial: 1, saved: true
+    })
+    assert s.emoji_serial == 2 && s.more_emoji.is_empty()
+    assert matrix.types.parse_recent_emoji(s.store.recent_content())?[0].total == 8
+}
+
+test "explicit picker selection wins a shortcode collision and pack changes block stale sends" {
+    let s = live_room()
+    s.store.emotes.apply_image("!a:srv", "", "$$pack", r#"{"images":{"Cat":{"url":"mxc://s/cat"}}}"#)
+    s.store.emotes.apply_image("!a:srv", "alt", "$$alt", r#"{"images":{"Cat":{"url":"mxc://s/other"}}}"#)
+    let e = s.store.emotes.available_packs("!a:srv")[1].emotes[0].clone()
+    let _ = handle_msg(mut s, .InsertComposerEmote(e.clone()), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    assert s.outgoing.len() == 1 && s.outgoing.values_view()[0].echo.formatted_body.contains("mxc://s/other")
+    let _ = handle_msg(mut s, .InsertComposerEmote(e), ui.Cmds.new<Msg>())
+    s.store.emotes.apply_image("!a:srv", "alt", "$$replace", r#"{"images":{"Cat":{"url":"mxc://s/changed"}}}"#)
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    assert s.outgoing.len() == 1 && s.draft.contains(":Cat:")
+}
+
+test "personal pack is unchanged until acknowledgement and reconciles failed edits" {
+    let s = live_room()
+    s.settings_pack_name_draft = "Cats"
+    let _ = handle_msg(mut s, .SaveUserPackName, ui.Cmds.new<Msg>())
+    assert s.store.emotes.user_pack.is_none()
+    receive(mut s, .EmojiResult {
+        kind: "im.ponies.user_emotes", content: r#"{"pack":{"display_name":"Desktop"},"images":{}}"#
+        session_gen: 7, serial: 1, saved: false
+    })
+    assert s.store.emotes.user_pack is .Some(pack) && pack.display_name == "Desktop"
+}
+
+test "draft image identity survives a journal restart and encrypted text stays out of account data" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        let raw = r#"{"images":{"Cat":{"url":"mxc://s/cat"}}}"#
+        s.store.emotes.apply_image("!a:srv", "", "$$pack", raw)
+        let e = s.store.emotes.available_packs("!a:srv")[0].emotes[0].clone()
+        let _ = handle_msg(mut s, .InsertComposerEmote(e), ui.Cmds.new<Msg>())
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        assert restored.draft_images.contains_str("!a:srv")
+        let _ = handle_msg(mut restored, .SendDraft, ui.Cmds.new<Msg>())
+        assert restored.outgoing.is_empty()
+        restored.store.emotes.apply_image("!a:srv", "", "$$pack", raw)
+        let rooms = restored.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        restored.draft.push("🚀")
+        let _ = handle_msg(mut restored, .SendDraft, ui.Cmds.new<Msg>())
+        assert restored.outgoing.len() == 1
+        let txn = restored.outgoing.keys_view()[0].clone()
+        receive(mut restored, .SendConfirmed { room_id: "!a:srv", txn_id: txn, event_id: "$$ack", session_gen: 7 })
+        assert restored.emoji_serial == 0
+    }
+}
