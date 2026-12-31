@@ -10,13 +10,13 @@ The tables compare public APIs in the [Blood package](../sdk/), [matrix-rust-sdk
 
 ## Sign-in and devices
 
-- **Blood:** [Discovery][b-discover], [password login][b-password], [login tokens][b-token], [token refresh][b-refresh] and [logout][b-logout]. Build a [loopback SSO redirect][b-sso] and handle the browser callback in your app. [List and rename devices][b-devices] or [remove another device][b-delete-device] with password authentication when required.
+- **Blood:** [Discovery][b-discover], [registration][b-register], [password login][b-password], [login tokens][b-token], [token refresh][b-refresh] and [logout][b-logout]. Build a [loopback SSO redirect][b-sso] or use [native OAuth with PKCE][b-oauth] and [exchange the code][b-exchange]. OAuth requires HTTPS, dynamic registration and endpoints on the issuer’s origin. [List and rename devices][b-devices] or [remove another device][b-delete-device] with password authentication when required.
 - **Rust:** [Discovery][r-discover], [registration][r-register], [password login][r-password], [login tokens][r-token], [SSO redirects][r-sso], [OAuth][r-oauth], [refresh][r-refresh], [logout][r-logout], [OpenID][r-openid], [device list][r-devices], [rename and delete][r-manage].
 - **JS:** [Discovery][j-discover], [registration][j-register], [password login][j-password], [login tokens][j-token], [SSO redirects][j-sso], [OAuth][j-oauth], [refresh][j-refresh], [logout][j-logout], [OpenID][j-openid], [device list][j-devices], [rename and delete][j-manage].
 
 ## Sync and search
 
-- **Blood:** Each [`sync` call][b-sync] fetches one batch. The caller runs the loop. [`apply_sync`][b-apply] advances the token. See [filters][b-filter], [history][b-pages], [events and context][b-context], [relations][b-relations], [timestamp lookup][b-time], [local search][b-local] and [server search][b-search].
+- **Blood:** Fetch a [single batch][b-sync] or use the [managed sync loop][b-loop] with bounded retries. The loop advances its cursor after the callback succeeds. The app decides when to [apply a batch][b-apply] and persist it. See [filters][b-filter], [history][b-pages], [events and context][b-context], [relations][b-relations], [timestamp lookup][b-time], [local search][b-local] and [server search][b-search].
 - **Rust:** [Single requests][r-once], [continuous sync][r-loop], [filters][r-filter], [Sliding Sync][r-slide] ([stable and unstable][r-slide-versions]), [history][r-pages], [events][r-event], [context][r-context] and [relations][r-relations]. [Message search][r-search] uses a local index behind [`experimental-search`][r-index]. It does not call `/search`.
 - **JS:** [Sync loop][j-loop], [filters][j-filter], [history][j-pages], [events][j-event], [relations][j-relations], [timestamp lookup][j-time] and [server search][j-search]. Enable `timelineSupport` for [`getEventTimeline`][j-context]. Its [initial `/context` request][j-initial-context] uses `limit: 0`. Call [`paginateEventTimeline`][j-paginate] to load neighboring events. [Sliding Sync][j-slide] uses the unstable endpoint.
 
@@ -48,7 +48,7 @@ Poll responses use [MSC3381 events][j-poll-types]. Delayed sends require MSC4140
 
 ## Media and emoji
 
-- **Blood:** [Upload][b-upload], [authenticated downloads and thumbnails][b-download], [attachment encryption and decryption][b-file], [stickers][b-sticker], [shortcode expansion][b-shortcode] and [legacy `im.ponies.*` packs][b-packs]. The registry keeps [recent shortcodes][b-recent] locally.
+- **Blood:** [Upload][b-upload], [authenticated downloads and thumbnails][b-download], [attachment encryption and decryption][b-file], [stickers][b-sticker], [shortcode expansion][b-shortcode], [room image packs][b-images] and [legacy `im.ponies.*` packs][b-packs]. The registry keeps [recent shortcodes][b-recent] locally. [Account data updates][b-emoji] support Unicode emoji recents and pack subscriptions.
 - **Rust:** [Upload][r-upload], [authenticated downloads][r-download], [thumbnails][r-thumb], [attachment encryption][r-file], [decryption][r-decrypt] and [stickers][r-sticker]. The [pack registry][r-packs] uses [stable names][r-pack-names] from the [pinned Ruma version][r-lock]: [`m.room.image_pack`][ruma-state] and [`m.image_pack.rooms`][ruma-account]. Use [`set_account_data`][r-account] with [`RecentEmojiEventContent`][ruma-recent] for `m.recent_emoji`. The [experimental helper][r-recent] writes `io.element.recent_emoji`.
 - **JS:** [Upload][j-upload] and [stickers][j-sticker]. The SDK [builds media and thumbnail URLs][j-urls]. The caller [fetches the bytes with authorization][j-fetch] and handles attachment encryption and decryption. The SDK defines [encrypted file metadata][j-file] and accepts [`m.recent_emoji`][j-recent] in [account data][j-account].
 
@@ -70,51 +70,57 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-apply]: ../sdk/store.blood#L329-L341
 [b-at-rest]: ../sdk/secure_store_tests.blood#L48-L81
 [b-backup-import]: ../sdk/recovery.blood#L638-L660
-[b-ban]: ../sdk/api.blood#L1664-L1692
+[b-ban]: ../sdk/api.blood#L1665-L1693
 [b-context]: ../sdk/client.blood#L79-L98
-[b-data]: ../sdk/api.blood#L1721-L1746
-[b-db]: ../sdk/secure_store.blood#L434-L451
+[b-data]: ../sdk/api.blood#L1722-L1747
+[b-db]: ../sdk/secure_store.blood#L437-L454
 [b-device]: ../sdk/crypto_megolm.blood#L755-L771
 [b-direct-invite]: ../sdk/direct.blood#L3-L33
 [b-discover]: ../sdk/api.blood#L657-L676
-[b-dm]: ../sdk/api.blood#L1600-L1629
-[b-download]: ../sdk/api.blood#L1854-L1878
-[b-echo]: ../sdk/store.blood#L572-L605
-[b-edit]: ../sdk/api.blood#L1406-L1420
+[b-dm]: ../sdk/api.blood#L1601-L1630
+[b-download]: ../sdk/api.blood#L1855-L1879
+[b-echo]: ../sdk/store.blood#L583-L616
+[b-edit]: ../sdk/api.blood#L1407-L1421
 [b-file]: ../sdk/crypto_media.blood#L7-L58
 [b-filter]: ../sdk/client.blood#L46-L58
 [b-history]: ../sdk/room_policy.blood#L34-L42
+[b-emoji]: ../sdk/emoji_api.blood#L63-L111
+[b-exchange]: ../sdk/oauth_tokens.blood#L69-L92
 [b-ignore]: ../sdk/store.blood#L132-L155
-[b-invite]: ../sdk/api.blood#L1652-L1662
+[b-images]: ../sdk/image_registry.blood#L16-L40
+[b-loop]: ../sdk/sync_loop.blood#L56-L100
+[b-oauth]: ../sdk/oauth.blood#L110-L177
+[b-register]: ../sdk/accounts.blood#L156-L232
+[b-invite]: ../sdk/api.blood#L1653-L1663
 [b-join]: ../sdk/join.blood#L3-L39
 [b-keyfile]: ../sdk/recovery.blood#L545-L634
 [b-knock]: ../sdk/room_admin_api.blood#L82-L93
-[b-leave]: ../sdk/api.blood#L1583-L1597
-[b-local]: ../sdk/store.blood#L1364-L1390
-[b-logout]: ../sdk/api.blood#L822-L828
-[b-markdown]: ../sdk/format.blood#L2608-L2635
-[b-marker]: ../sdk/api.blood#L1545-L1571
-[b-match]: ../sdk/store.blood#L674-L694
+[b-leave]: ../sdk/api.blood#L1584-L1598
+[b-local]: ../sdk/store.blood#L1375-L1401
+[b-logout]: ../sdk/api.blood#L823-L829
+[b-markdown]: ../sdk/format.blood#L2601-L2628
+[b-marker]: ../sdk/api.blood#L1546-L1572
+[b-match]: ../sdk/store.blood#L685-L705
 [b-members]: ../sdk/client.blood#L68-L77
-[b-mentions]: ../sdk/api.blood#L1346-L1370
-[b-packs]: ../sdk/emote_registry.blood#L3-L16
+[b-mentions]: ../sdk/api.blood#L1347-L1371
+[b-packs]: ../sdk/emote_registry.blood#L3-L14
 [b-pages]: ../sdk/client.blood#L19-L29
-[b-sso]: ../sdk/login.blood#L95-L105
+[b-sso]: ../sdk/login.blood#L95-L106
 [b-devices]: ../sdk/devices.blood#L45-L75
-[b-delete-device]: ../sdk/devices.blood#L106-L138
+[b-delete-device]: ../sdk/devices.blood#L120-L144
 [b-password]: ../sdk/api.blood#L717-L741
 [b-power]: ../sdk/room_admin.blood#L142-L167
 [b-presence]: ../sdk/presence_api.blood#L9-L26
-[b-public]: ../sdk/api.blood#L1915-L1935
+[b-public]: ../sdk/api.blood#L1916-L1936
 [b-push]: ../sdk/push_rules.blood#L213-L230
 [b-pusher]: ../sdk/push_api.blood#L233-L261
-[b-reaction]: ../sdk/api.blood#L1422-L1440
-[b-receipts]: ../sdk/api.blood#L1524-L1542
+[b-reaction]: ../sdk/api.blood#L1423-L1441
+[b-receipts]: ../sdk/api.blood#L1525-L1543
 [b-recent]: ../sdk/emote_registry.blood#L223-L238
-[b-redact]: ../sdk/api.blood#L1475-L1500
-[b-refresh]: ../sdk/api.blood#L770-L820
+[b-redact]: ../sdk/api.blood#L1476-L1501
+[b-refresh]: ../sdk/api.blood#L770-L821
 [b-relations]: ../sdk/client.blood#L99-L110
-[b-reply]: ../sdk/api.blood#L1372-L1384
+[b-reply]: ../sdk/api.blood#L1373-L1385
 [b-report]: ../sdk/report.blood#L15-L29
 [b-restore]: ../sdk/recovery.blood#L482-L537
 [b-room]: ../sdk/crypto_megolm.blood#L1186-L1210
@@ -123,23 +129,23 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-sas]: ../sdk/crypto_olm.blood#L1102-L1123
 [b-search]: ../sdk/client.blood#L228-L237
 [b-secret]: ../sdk/recovery.blood#L189-L251
-[b-send-device]: ../sdk/api.blood#L2103-L2114
+[b-send-device]: ../sdk/api.blood#L2104-L2115
 [b-set-ignore]: ../sdk/inbox_api.blood#L38-L59
 [b-set-unread]: ../sdk/inbox_api.blood#L3-L9
-[b-shortcode]: ../sdk/format_tests.blood#L271-L281
+[b-shortcode]: ../sdk/format_tests.blood#L264-L274
 [b-space]: ../sdk/client.blood#L123-L133
-[b-state]: ../sdk/api.blood#L1694-L1711
-[b-sticker]: ../sdk/api.blood#L1442-L1473
+[b-state]: ../sdk/api.blood#L1695-L1712
+[b-sticker]: ../sdk/api.blood#L1443-L1474
 [b-sync]: ../sdk/client.blood#L3-L17
-[b-tag]: ../sdk/api.blood#L1748-L1765
-[b-thread]: ../sdk/api.blood#L1386-L1404
+[b-tag]: ../sdk/api.blood#L1749-L1766
+[b-thread]: ../sdk/api.blood#L1387-L1405
 [b-time]: ../sdk/client.blood#L218-L226
 [b-token]: ../sdk/api.blood#L744-L767
-[b-typing]: ../sdk/api.blood#L1502-L1522
-[b-unread]: ../sdk/store.blood#L2824-L2840
+[b-typing]: ../sdk/api.blood#L1503-L1523
+[b-unread]: ../sdk/store.blood#L2841-L2857
 [b-upgrade]: ../sdk/room_policy_store.blood#L112-L121
-[b-upload]: ../sdk/api.blood#L1785-L1809
-[b-users]: ../sdk/api.blood#L1969-L1985
+[b-upload]: ../sdk/api.blood#L1786-L1810
+[b-users]: ../sdk/api.blood#L1970-L1986
 
 [r-account]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1078-L1090
 [r-alias]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1824-L1829

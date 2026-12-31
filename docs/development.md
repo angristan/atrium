@@ -98,13 +98,16 @@ binary="$(nix build --no-link --print-out-paths -f .)/bin/atrium"
 | Command | What it checks |
 | --- | --- |
 | `python3 -IB scripts/test-graphics.py "$binary"` | Offscreen scenes and X11 and Wayland presentation. Add `--offscreen-only` for snapshots alone. |
-| `python3 -IB scripts/test-clipboard.py "$binary"` | External owners, Unicode, copy, cut and PNG attachments in rooms and threads on both displays. |
+| `python3 -IB scripts/test-clipboard.py "$binary"` | External owners, Unicode, copy, cut, PNG attachments and file confirmation on X11 and Wayland. |
+| `python3 -IB scripts/test-zoom.py "$binary"` | Interface zoom and saved display settings. |
 | `python3 -IB scripts/test-keyring.py` | Save, restore and remove binary credentials with an isolated GNOME Keyring. |
 | `python3 -PB scripts/test-keyring-bus.py` | Dismissed and stalled prompts on a private D-Bus. |
 | `python3 -PB scripts/test-services.py` | Desktop portals and notifications with test services on a private D-Bus. |
 | `python3 -IB scripts/test-desktop.py "$binary"` | Graphical sign-in, room navigation, replies, sign-out and bidirectional encrypted messages between two desktops. Checks offline restoration after shutdown. |
 
 The display tests use Xvfb, `xvfb-run`, `xdotool`, `xprop`, Weston, Mesa’s Vulkan driver, ImageMagick, `wl-clipboard` and `xclip`. The service tests build probes with Blood. Install D-Bus, GNOME Keyring and Python with Jeepney for the private services. The end-to-end test also requires Synapse. Use synthetic profiles only.
+
+For a repeatable CPU measurement of room and timeline layout, run `blood --frozen run --release atrium.list_bench.main` in the same graphical build environment. This uses synthetic headless scenes and excludes GPU presentation and server activity. Use the [desktop workload](desktop-benchmarks.md) to measure visible changes.
 
 ## Desktop support
 

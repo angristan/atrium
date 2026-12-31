@@ -1,5 +1,11 @@
 # Messages and local storage
 
+## Sign-in and registration
+
+Choose **Create a Matrix account…** for a new account. Atrium can handle simple sign-up and registration tokens. If your server requires more steps, use its browser flow. Native registration leaves you signed out. Sign in once the account is ready.
+
+For OAuth, check the provider shown before choosing **Continue in Browser**. Atrium requires HTTPS, dynamic client registration and endpoints on the issuer’s origin. If your provider ends the grant, sign in again to create a new device. Atrium cannot use a password to resume an expired OAuth session.
+
 ## Upgrading
 
 Quit older versions of Atrium. Back up `~/Library/Application Support/Atrium` on macOS or `${XDG_STATE_HOME:-$HOME/.local/state}/Atrium` on Linux. Keep the matching Keychain or Secret Service entries. Save your Matrix recovery key separately. Reopen Atrium with your saved session to migrate the same Matrix device. The first run may need a connection to verify its identity.

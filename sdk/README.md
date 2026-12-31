@@ -8,7 +8,7 @@ A [Matrix Client-Server SDK](https://spec.matrix.org/v1.20/client-server-api/) w
 
 ## Sync
 
-Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1587-L1631) before [calling `apply_sync`](../app/worker.blood#L4048-L4063). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
+Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1587-L1631) before [calling `apply_sync`](../app/worker.blood#L4044-L4059). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
 
 Create a store with `matrix.store.MatrixStore.new(session.user_id)`. Set `homeserver` and `access_token` on [`ClientConfig`](api.blood). The first request uses an empty `next_batch`; `apply_sync` sets it for the next one.
 
@@ -19,6 +19,8 @@ pub fn sync_once(mut store: matrix.store.MatrixStore, client: matrix.api.ClientC
     store.apply_sync(batch)
 }
 ```
+
+For continuous polling use [`matrix.SyncLoop`](sync_loop.blood). Process and save each batch before returning `.Continue` or `.Stop`. A failed callback leaves that batch available for replay. See the [stop and resume example](../app/synapse.blood) and [retry tests](sync_loop_tests.blood).
 
 ## Protected SQLite storage
 
@@ -65,11 +67,11 @@ blood --frozen test sdk
 | [Sign-in and devices][auth]            | Blood | Rust  |  JS   |
 | :------------------------------------- | :---: | :---: | :---: |
 | Discover a homeserver                  |  ✅   |  ✅   |  ✅   |
-| Register an account                    |  ❌   |  ✅   |  ✅   |
+| Register an account                    |  ✅   |  ✅   |  ✅   |
 | Sign in with a password                |  ✅   |  ✅   |  ✅   |
 | Exchange a login token                 |  ✅   |  ✅   |  ✅   |
 | Build an SSO redirect URL              |  ✅   |  ✅   |  ✅   |
-| OAuth authorization code flow          |  ❌   |  ✅   |  ✅   |
+| OAuth authorization code flow          |  ✅   |  ✅   |  ✅   |
 | Refresh an access token                |  ✅   |  ✅   |  ✅   |
 | Sign out of the current session        |  ✅   |  ✅   |  ✅   |
 | Request an OpenID token                |  ❌   |  ✅   |  ✅   |
@@ -80,7 +82,7 @@ blood --frozen test sdk
 | [Sync and search][sync]                | Blood | Rust  |  JS   |
 | :------------------------------------- | :---: | :---: | :---: |
 | Classic `/sync`                        |  ✅   |  ✅   |  ✅   |
-| Managed sync loop                      |  ❌   |  ✅   |  ✅   |
+| Managed sync loop                      |  ✅   |  ✅   |  ✅   |
 | Upload a sync filter                   |  ✅   |  ✅   |  ✅   |
 | Sliding Sync                           |  ❌   |  ✅   |  🧪   |
 | Paginate room history                  |  ✅   |  ✅   |  ✅   |
@@ -161,8 +163,8 @@ blood --frozen test sdk
 | Send a sticker                         |  ✅   |  ✅   |  ✅   |
 | Expand custom emoji shortcodes         |  ✅   |  ❌   |  ❌   |
 | Read `im.ponies.*` emoji packs         |  ✅   |  ❌   |  ❌   |
-| Read `m.room.image_pack`               |  ❌   |  ✅   |  ❌   |
-| Save `m.recent_emoji` to account data  |  ❌   |  ✅   |  ✅   |
+| Read `m.room.image_pack`               |  ✅   |  ✅   |  ❌   |
+| Save `m.recent_emoji` to account data  |  ✅   |  ✅   |  ✅   |
 
 | [Delivery and storage][delivery]       | Blood | Rust  |  JS   |
 | :------------------------------------- | :---: | :---: | :---: |

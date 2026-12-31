@@ -47,7 +47,7 @@ Build a release with `./scripts/build-app.sh`.
 
 ### Sign in
 
-On either platform, omit `--demo` to sign in or reopen your saved account. Use your homeserver’s HTTPS address. Choose **Sign In with Browser (SSO)** if your server supports it.
+Omit `--demo` to sign in or reopen your saved account. Enter your homeserver’s HTTPS address. You can use a password, browser SSO or OAuth if your provider supports it. [Account setup and recovery](docs/messaging.md#sign-in-and-registration)
 
 Before upgrading, back up your data and recovery keys. Reopen your saved session to [migrate the existing device](docs/messaging.md#upgrading). A fresh password login creates a new device.
 
@@ -67,8 +67,9 @@ On Linux, use `Ctrl` for `⌘`, `Alt` for `⌥` and `Shift` for `⇧`.
 
 | Keys | Action |
 | --- | --- |
-| `⌘K` | Switch rooms |
-| `⌘[` / `⌘]` | Go back / forward |
+| `⌘K` / `⌘⇧A` | Switch rooms / find a command |
+| `⌘[` / `⌘]` | Go back / forward through rooms and threads |
+| `⌘+` / `⌘-` / `⌘0` | Zoom in / out / reset |
 | `⌘1` / `⌘2`–`⌘9` | Home / switch Spaces |
 | `⌥↑` / `⌥↓` | Previous / next room |
 | `⌥⇧↑` / `⌥⇧↓` | Previous / next unread room |
