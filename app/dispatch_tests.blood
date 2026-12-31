@@ -331,3 +331,59 @@ test "queued reaction and undo are rolled back when membership changes before di
         assert http.ClientStubCtrl.request_count() == 0u64
     }
 }
+
+test "confirmed message and reaction deletions survive offline restart before sync" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-redaction-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = std.path.join(tmp.path(), "_alice_srv.sqlite")
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(sess)))?
+        let a = atrium.local.unlock(sess, path)?
+        let st = signed_in_worker()
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        a.commit()?
+        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "before", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "room", timeline_events: [
+                matrix.types.TimelineEvent {
+                    room_id: "room", event_id: "$$m", sender: sess.user_id.clone(), event_type: "m.room.message",
+                    body: "Gone before sync", raw_content: r#"{"msgtype":"m.text","body":"Gone before sync"}"#
+                },
+                matrix.types.TimelineEvent {
+                    room_id: "room", event_id: "$$r", sender: sess.user_id.clone(), event_type: "m.reaction",
+                    relation: matrix.types.EventRelation { kind: .Annotation, event_id: "$$m", key: "👍" }
+                },
+            ]
+        }] })
+        let cache = matrix.store.ProtectedWriter.new()
+        defer cache.close()
+        persist_cache(mut st, mut cache)?
+        let app = atrium.AppState { store: st.store.clone(), session_gen: st.active_session_gen }
+        let retries: Map<str, u8> = Map.new()
+        for id in ["r", "m"] {
+            let target = "/_matrix/client/v3/rooms/room/redact/%24${id}/tx-${id}"
+            http.ClientStubCtrl.on(.Put, .Target { target }, 200u16, "{\"event_id\":\"$$red-${id}\"}")
+            let cmd: atrium.WorkerCmd = if id == "m" {
+                .RedactEvent { room_id: "room", txn_id: "tx-m", event_id: "$$m" }
+            } else {
+                .ToggleReaction { room_id: "room", txn_id: "tx-r", event_id: "$$m", key: "👍", remove_event_id: "$$r" }
+            }
+            let events = dispatch_with_writer(mut st, mut cache, move cmd)
+            assert events.len() == 1 && events[0] is .SendConfirmed { redacts, .. } && redacts == "$$${id}"
+            let _ = atrium.apply_worker_event(mut app, events.pop()?, 0, mut retries)
+            let idx: u64 = if id == "m" { 0 } else { 1 }
+            assert app.store.timelines.get("room")?[idx].msgtype == .Redacted
+            cache.reset()
+            let restored = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+            assert restored.next_batch == "before"
+            assert restored.timelines.get("room")?[idx].msgtype == .Redacted
+            if id == "m" {
+                assert restored.rooms.get("room")?.last_message_body.is_empty()
+                assert restored.search_local_events("Gone", .None, 10).is_empty()
+            } else {
+                assert restored.aggregated_timeline("room")[0].reactions.is_empty()
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
