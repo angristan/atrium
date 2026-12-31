@@ -1,0 +1,181 @@
+namespace matrix.api
+
+@derive(std.Json)
+pub struct ThirdPartyFieldType {
+    pub placeholder: str
+    /// Untrusted metadata. The SDK never runs bridge-provided expressions.
+    pub regexp: str
+}
+
+@derive(std.Json)
+pub struct ThirdPartyInstance {
+    pub desc: str
+    pub network_id: str
+    pub instance_id: Option<str> = .None
+    pub icon: Option<str> = .None
+    pub fields: Map<str, std.json.Value>
+}
+
+@derive(std.Json)
+pub struct ThirdPartyProtocol {
+    /// Absent in the v1.20 Gitter example. Icons are never fetched here.
+    pub icon: Option<str> = .None
+    pub user_fields: Vec<str>
+    pub location_fields: Vec<str>
+    pub field_types: Map<str, ThirdPartyFieldType>
+    pub instances: Vec<ThirdPartyInstance>
+}
+
+@derive(std.Json)
+pub struct ThirdPartyUser {
+    pub userid: str
+    pub protocol: str
+    pub fields: Map<str, std.json.Value>
+}
+
+@derive(std.Json)
+pub struct ThirdPartyLocation {
+    pub alias: str
+    pub protocol: str
+    pub fields: Map<str, std.json.Value>
+}
+
+priv fn check_bridge_text(text: str, limit: u64) fails { matrix.types.MatrixError } {
+    if text.len() > limit || text.trim().is_empty() {
+        fail .Parse { message: "Invalid third-party directory field" }
+    }
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) == 127 {
+            fail .Parse { message: "Control character in third-party directory field" }
+        }
+    }
+}
+
+priv fn check_protocol_name(name: str) fails { matrix.types.MatrixError } {
+    check_bridge_text(name, 255)?
+    if name == "." || name == ".." { fail .Parse { message: "Invalid protocol name" } }
+}
+
+priv fn check_bridge_user(id: str) fails { matrix.types.MatrixError } {
+    if id.len() > 255 || (try matrix.types.validate_user_id(id)).is_err()
+        || !matrix.types.valid_server_name(id[(id.find(":") ?? 0) + 1..id.len()]) {
+        fail .Parse { message: "Invalid third-party Matrix user ID" }
+    }
+}
+
+priv fn check_bridge_alias(name: str) fails { matrix.types.MatrixError } {
+    if name.len() > 255 || (try matrix.types.validate_room_alias(name)).is_err() {
+        fail .Parse { message: "Invalid third-party Matrix room alias" }
+    }
+}
+
+priv fn check_protocol_metadata(p: ThirdPartyProtocol) fails { matrix.types.MatrixError } {
+    if p.field_types.len() > 64 || p.instances.len() > 1024 {
+        fail .Parse { message: "Third-party protocol exceeds limits" }
+    }
+    for names in [p.user_fields.clone(), p.location_fields.clone()] {
+        if names.len() > 64 { fail .Parse { message: "Too many third-party fields" } }
+        for name in names {
+            check_bridge_text(name, 128)?
+            if !p.field_types.contains(name) { fail .Parse { message: "Missing third-party field type" } }
+        }
+    }
+}
+
+// Only explicit lookup misses are empty. Preserve M_UNRECOGNIZED and other HTTP errors.
+priv fn third_party_get<T: std.Json>(cfg: ClientConfig, path: str, lookup: bool = false)
+    -> T needs { http.Client } fails { matrix.types.MatrixError } {
+    let base = validated_base_url(cfg.homeserver)?
+    let req = build_request(.Get, "${base}/_matrix/client/v3/thirdparty/${path}", cfg.access_token, cfg.timeout_ms, 1_048_576)?
+    let body = match try execute_checked(req) {
+        .Ok(resp) => response_text(resp)?
+        .Err(.Http { status: 404, errcode: "M_NOT_FOUND", .. }) if lookup => "[]"
+        .Err(err) => fail err
+    }
+    let doc = std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: 16 }) catch { e => fail map_json_err(e) }
+    if doc.root().len() > 4096 { fail .Parse { message: "Too many third-party directory results" } }
+    doc.decode<T>() catch { _ => fail .Parse { message: "Invalid third-party directory response" } }
+}
+
+pub fn third_party_protocols(cfg: ClientConfig)
+    -> Map<str, ThirdPartyProtocol> needs { http.Client } fails { matrix.types.MatrixError } {
+    let protocols = third_party_get<Map<str, ThirdPartyProtocol>>(cfg, "protocols")?
+    for name in protocols.keys_view() {
+        let .Some(p) = protocols.get_view(name) else { fail .Parse { message: "Missing third-party protocol" } }
+        check_protocol_name(name)?
+        check_protocol_metadata(p)?
+    }
+    protocols
+}
+
+pub fn third_party_protocol(cfg: ClientConfig, protocol: str)
+    -> ThirdPartyProtocol needs { http.Client } fails { matrix.types.MatrixError } {
+    check_protocol_name(protocol)?
+    let p = third_party_get<ThirdPartyProtocol>(cfg, "protocol/${matrix.types.url_encode_component(protocol)}")?
+    check_protocol_metadata(p)?
+    p
+}
+
+// The protocol's custom fields are individual query parameters.
+priv fn third_party_query(protocol: str, fields: Map<str, str>) -> str fails { matrix.types.MatrixError } {
+    check_protocol_name(protocol)?
+    if fields.len() == 0 || fields.len() > 64 { fail .Parse { message: "Invalid third-party query size" } }
+    let query = matrix.types.url_encode_component(protocol)
+    let separator = "?"
+    for key in fields.keys_view() {
+        check_bridge_text(key, 128)?
+        if std.text.ascii_lower_str(key) == "access_token" {
+            fail .Parse { message: "Reserved third-party query parameter" }
+        }
+        let .Some(value) = fields.get_view(key) else { fail .Parse { message: "Missing third-party query value" } }
+        check_bridge_text(value, 1024)?
+        query.push("${separator}${matrix.types.url_encode_component(key)}=${matrix.types.url_encode_component(value)}")
+        if query.len() > 8192 { fail .Parse { message: "Third-party query too long" } }
+        separator = "&"
+    }
+    query
+}
+
+priv fn bridge_users(cfg: ClientConfig, path: str)
+    -> Vec<ThirdPartyUser> needs { http.Client } fails { matrix.types.MatrixError } {
+    let users = third_party_get<Vec<ThirdPartyUser>>(cfg, path, true)?
+    for user in users {
+        check_bridge_user(user.userid)?
+        check_protocol_name(user.protocol)?
+    }
+    users
+}
+
+priv fn bridge_locations(cfg: ClientConfig, path: str)
+    -> Vec<ThirdPartyLocation> needs { http.Client } fails { matrix.types.MatrixError } {
+    let locations = third_party_get<Vec<ThirdPartyLocation>>(cfg, path, true)?
+    for location in locations {
+        check_bridge_alias(location.alias)?
+        check_protocol_name(location.protocol)?
+    }
+    locations
+}
+
+pub fn third_party_users(cfg: ClientConfig, protocol: str, fields: Map<str, str>)
+    -> Vec<ThirdPartyUser> needs { http.Client } fails { matrix.types.MatrixError } {
+    let query = third_party_query(protocol, fields)?
+    bridge_users(cfg, "user/${query}")?
+}
+
+pub fn third_party_locations(cfg: ClientConfig, protocol: str, fields: Map<str, str>)
+    -> Vec<ThirdPartyLocation> needs { http.Client } fails { matrix.types.MatrixError } {
+    let query = third_party_query(protocol, fields)?
+    bridge_locations(cfg, "location/${query}")?
+}
+
+pub fn third_party_users_for_id(cfg: ClientConfig, user_id: str)
+    -> Vec<ThirdPartyUser> needs { http.Client } fails { matrix.types.MatrixError } {
+    check_bridge_user(user_id)?
+    bridge_users(cfg, "user?userid=${matrix.types.url_encode_component(user_id)}")?
+}
+
+pub fn third_party_locations_for_alias(cfg: ClientConfig, room_alias: str)
+    -> Vec<ThirdPartyLocation> needs { http.Client } fails { matrix.types.MatrixError } {
+    check_bridge_alias(room_alias)?
+    bridge_locations(cfg, "location?alias=${matrix.types.url_encode_component(room_alias)}")?
+}
