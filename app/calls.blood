@@ -20,6 +20,8 @@ priv struct PendingIce {
 }
 
 priv struct CallController {
+    priv ticket: u64 = 0
+    priv listen: bool = true
     priv room: str
     priv user: str
     priv peer: str
@@ -42,7 +44,7 @@ priv struct CallController {
 }
 
 // Identity binding only. drive_call requires a fresh authoritative state snapshot.
-priv fn CallController.new(room: str, user: str, peer: str, encrypted: bool) -> Option<CallController> {
+priv fn new_call(room: str, user: str, peer: str, encrypted: bool) -> Option<CallController> {
     if user == peer || (try matrix.types.validate_room_id(room)).is_err() ||
         (try matrix.types.validate_user_id(user)).is_err() ||
         (try matrix.types.validate_user_id(peer)).is_err() { return .None }
@@ -222,6 +224,7 @@ priv fn receive(mut c: CallController, ev: matrix.types.TimelineEvent, now: u64,
         if invitee is .Some(target) {
             if target != c.user { return .None }
         }
+        if !c.listen && c.state != .Offering { return .None }
         if c.recent.contains(id) { return .None }
         let age = if ev.unsigned_age_ms is .Some(ms) {
             ms + std.num.min(elapsed, std.u64.MAX - ms)
@@ -303,6 +306,7 @@ priv fn call_update(mut c: CallController) -> CallUpdate {
     let id = c.call_id()
     let update = CallUpdate {
         target: CallTarget { room_id: c.room.clone(), peer_user_id: c.peer.clone(), call_id: id.clone() }
+        ticket: c.ticket, encrypted: c.encrypted, deadline_ms: c.deadline
         phase: c.phase(), polite: c.polite(), end_reason: c.end_reason()
     }
     if !c.consented || c.state == .Ended || c.state == .Invalid { return update }
@@ -325,7 +329,11 @@ priv fn call_command(mut c: CallController, action: CallAction, now: u64) -> Opt
         _ => ()
     }
     match action {
-        .Watch { .. } => .None
+        .Watch { .. } | .Inspect { .. } => .None
+        .Release => {
+            if c.state == .PreparingAnswer { return c.reject(c.id.clone(), now)? }
+            c.hangup(c.id.clone())
+        }
         .StopWatching => { c.invalidate(); .None }
         .Dial { room_id, peer_user_id, local_offer_sdp } => {
             if room_id != c.room || peer_user_id != c.peer { return .None }
@@ -343,10 +351,6 @@ priv fn drive_call(mut st: WorkerState, sess: matrix.types.Session, action: Opti
     sync: matrix.types.SyncResponse, received_ms: Option<u64>,
     sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
 ) needs { std.sys.Clock, http.Client, std.sys.Random, std.sys.Fs } {
-    if action is .Some(.Watch { room_id, peer_user_id, encrypted }) {
-        if st.call is .Some(old) && old.state != .Ended && old.state != .Idle { return }
-        st.call = CallController.new(room_id, sess.user_id, peer_user_id, encrypted)
-    }
     let .Some(c) = std.mem.replace(mut st.call, .None) else { return }
     let batch_valid = call_batch_valid(c, sync)
     if received_ms.is_some() && batch_valid {
@@ -394,13 +398,22 @@ priv fn drive_call(mut st: WorkerState, sess: matrix.types.Session, action: Opti
         }
     }
     if action.is_some() || previous_id != c.id || previous != c.state || (c.consented && !c.ice.is_empty()) {
-        emit_event(sink, wake, .CallUpdate { session_gen: st.active_session_gen, update: call_update(mut c) })
+        if action is .Some(.Release) { return }
+        let update = call_update(mut c)
+        if (action is .Some(.Watch { dial: true, .. }) && c.state == .Idle) ||
+            (action is .Some(.Accept { .. }) && update.remote_offer_sdp.is_some()) {
+            let at = std.sys.Clock.now()
+            if (try matrix.api.turn_server(make_client_cfg(sess, 3000))) is .Ok(server) {
+                update.relay = .Some(atrium.voice.Relay { server: move server, received_ns: at })
+            }
+        }
+        emit_event(sink, wake, .CallUpdate { session_gen: st.active_session_gen, update: move update })
     }
     if c.state != .Invalid { st.call = .Some(move c) }
 }
 
 priv fn pair(user: str, peer: str, encrypted: bool = false) -> CallController fails { NotFound } {
-    let .Some(c) = CallController.new("!r:hs", user, peer, encrypted) else { fail NotFound {} }
+    let .Some(c) = new_call("!r:hs", user, peer, encrypted) else { fail NotFound {} }
     move c
 }
 
@@ -511,7 +524,7 @@ test "age, processing time, same-sync hangup and answered elsewhere suppress rin
 }
 
 test "only authorized room, peer, invitee, encryption, call and selected party can change state" {
-    assert CallController.new("!r:hs", "@b:hs", "@b:hs", false).is_none()
+    assert new_call("!r:hs", "@b:hs", "@b:hs", false).is_none()
     let b = pair("@b:hs", "@a:hs")?
     let encrypted = pair("@b:hs", "@a:hs", true)?
     let invite = offer("x")?

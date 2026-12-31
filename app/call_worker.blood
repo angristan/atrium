@@ -9,7 +9,9 @@ pub struct CallTarget {
 /// The media adapter owns consent, capture, peer connections and media state.
 /// Watch explicitly binds one trusted private room; no default subscriptions.
 pub enum CallAction {
-    Watch { room_id: str, peer_user_id: str, encrypted: bool }
+    Inspect { room_id: str }
+    Watch { room_id: str, peer_user_id: str, encrypted: bool, dial: bool = false }
+    Release
     StopWatching
     Dial { room_id: str, peer_user_id: str, local_offer_sdp: str }
     Accept { target: CallTarget }
@@ -23,6 +25,10 @@ pub enum CallAction {
 /// Discard updates from stale session generations and close media on Ended,
 /// Invalid, a replaced call ID or logout. Never log or journal these fields.
 pub struct CallUpdate {
+    pub ticket: u64 = 0
+    pub encrypted: bool = false
+    pub deadline_ms: u64 = 0
+    pub relay: Option<atrium.voice.Relay> = .None
     pub target: CallTarget
     pub phase: CallPhase
     pub polite: bool
@@ -36,40 +42,75 @@ priv fn call_now() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1000000u64
 }
 
-priv fn call_authorized(st: WorkerState, sess: matrix.types.Session, c: CallController) -> bool needs { http.Client } {
-    if !st.has_initial_sync || st.storage_blocked || st.keys_dirty || sess.user_id != c.user ||
-        st.store.is_user_ignored(c.peer) { return false }
-    let .Some(summary) = st.store.rooms.get_view_str(c.room) else { return false }
-    if summary.membership != "join" || summary.is_encrypted != c.encrypted { return false }
-    // /state is one authoritative snapshot of both membership and encryption.
-    // The local member map is lazy, may contain stale joins, and is never proof.
-    let .Ok(state) = (try matrix.api.get_room_state(make_client_cfg(sess, 5000), c.room)) else { return false }
-    let users: Vec<str> = []
+priv fn discover_call(st: WorkerState, sess: matrix.types.Session, room: str) -> Option<CallController> needs { http.Client } {
+    if !st.has_initial_sync || st.storage_blocked || st.keys_dirty { return .None }
+    let .Some(summary) = st.store.rooms.get_view_str(room) else { return .None }
+    if summary.membership != "join" || summary.kind == .Space { return .None }
+    // Lazy sync membership and DM hints do not establish the participant set.
+    let .Ok(state) = (try matrix.api.get_room_state(make_client_cfg(sess, 5000), room)) else { return .None }
+    let peer = ""
+    let joined = false
     let encrypted = false
     let private_room = false
     for ev in state {
-        if ev.room_id != c.room { return false }
+        if ev.room_id != room { return .None }
         let bytes = std.bytes.of_str(ev.raw_content)
         let cur = std.json.Cursor.new(bytes.view_of())
         match ev.event_type {
             "m.room.member" => {
-                let .Some(uid) = ev.state_key else { return false }
+                let .Some(uid) = ev.state_key else { return .None }
                 let membership = cur.str_or("membership", "") ?? ""
-                if membership == "join" { users.push(uid.clone()) }
-                else if membership != "leave" && membership != "ban" { return false }
+                if membership == "join" {
+                    if uid == sess.user_id && !joined { joined = true }
+                    else if uid != sess.user_id && peer.is_empty() { peer = uid.clone() }
+                    else { return .None }
+                } else if membership != "leave" && membership != "ban" { return .None }
             }
             "m.room.encryption" => {
-                if ev.state_key != .Some("") || (cur.str_or("algorithm", "") ?? "") != "m.megolm.v1.aes-sha2" { return false }
+                if encrypted || ev.state_key != .Some("") || (cur.str_or("algorithm", "") ?? "") != "m.megolm.v1.aes-sha2" { return .None }
                 encrypted = true
             }
             "m.room.join_rules" => {
-                if ev.state_key != .Some("") || (cur.str_or("join_rule", "") ?? "") != "invite" { return false }
+                if private_room || ev.state_key != .Some("") || (cur.str_or("join_rule", "") ?? "") != "invite" { return .None }
                 private_room = true
             }
             _ => ()
         }
     }
-    private_room && encrypted == c.encrypted && users.len() == 2 && users.contains(c.user) && users.contains(c.peer)
+    if !joined || !private_room || encrypted != summary.is_encrypted || peer.is_empty() || peer.len() > 255 ||
+        st.store.is_user_ignored(peer) { return .None }
+    new_call(room, sess.user_id, peer, encrypted)
+}
+
+priv fn call_authorized(st: WorkerState, sess: matrix.types.Session, c: CallController) -> bool needs { http.Client } {
+    let .Some(current) = discover_call(st, sess, c.room) else { return false }
+    current.user == c.user && current.peer == c.peer && current.encrypted == c.encrypted
+}
+
+priv fn call_setup(mut st: WorkerState, sess: matrix.types.Session, ticket: u64, action: CallAction,
+    sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) -> bool needs { http.Client } {
+    if action is .Inspect { room_id } {
+        let update = CallUpdate {
+            target: CallTarget { room_id: room_id.clone(), peer_user_id: "", call_id: "" }
+            phase: .Invalid, polite: false, end_reason: "unavailable", ticket: ticket
+        }
+        if discover_call(st, sess, room_id) is .Some(c) {
+            update = call_update(mut c)
+            update.ticket = ticket
+        }
+        emit_event(sink, wake, .CallUpdate { session_gen: st.active_session_gen, update: move update })
+        return true
+    }
+    if action is .Watch { room_id, peer_user_id, encrypted, dial } {
+        if st.call is .Some(old) && old.state != .Ended && old.state != .Idle { return true }
+        let .Some(c) = new_call(room_id, sess.user_id, peer_user_id, encrypted) else { return true }
+        c.ticket = ticket
+        c.listen = !dial
+        st.call = .Some(move c)
+    }
+    if st.call is .Some(c) { return ticket != c.ticket }
+    true
 }
 
 priv fn call_batch_valid(c: CallController, sync: matrix.types.SyncResponse) -> bool {

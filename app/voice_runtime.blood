@@ -1,0 +1,189 @@
+namespace atrium
+
+// Owned by run_app, not by the cloneable/replaced AppState. The ticket also
+// distinguishes two consecutive watches of the same room in one login.
+priv struct VoiceRuntime {
+    generation: u64 = 0
+    serial: u64 = 0
+    armed: bool = false
+    dialing: bool = false
+    target: Option<atrium.worker.CallTarget> = .None
+    media: Option<atrium.voice.Session> = .None
+    deadline_ms: u64 = 0
+    outgoing: Vec<WorkerCmd> = []
+}
+
+priv fn voice_queue(mut h: VoiceRuntime, move action: atrium.worker.CallAction) {
+    h.outgoing.push(.Call { session_gen: h.generation, ticket: h.serial, action: move action })
+}
+
+priv fn voice_stop(mut h: VoiceRuntime, mut s: AppState, reason: str) needs { atrium.voice.Native } {
+    if std.mem.replace(mut h.media, .None) is .Some(media) { media.close() }
+    if h.armed { voice_queue(mut h, .Release) }
+    h.armed = false
+    h.dialing = false
+    h.target = .None
+    h.deadline_ms = 0
+    s.voice = VoicePanel {}
+    if !reason.is_empty() { s.push_toast(reason, true, s.clock.now_ns()) }
+}
+
+priv fn voice_current(h: VoiceRuntime, s: AppState) -> bool {
+    if h.generation != s.session_gen || h.serial != s.voice.ticket || s.voice.room != s.active_room_id ||
+        !voice_room(s) { return false }
+    if s.voice.peer.is_empty() { return true }
+    let .Some(room) = s.store.rooms.get_view_str(s.active_room_id) else { return false }
+    !s.store.is_user_ignored(s.voice.peer) && room.is_encrypted == s.voice.encrypted
+}
+
+priv fn voice_input(mut h: VoiceRuntime, mut s: AppState, choice: VoiceChoice, now: u64)
+    needs { atrium.voice.Native } fails { atrium.voice.Error } {
+    match choice {
+        .Open => {
+            if !voice_room(s) { return }
+            if !atrium.voice.available() { fail .Unavailable }
+            h.serial += 1
+            h.generation = s.session_gen
+            h.deadline_ms = now + 15000
+            s.voice = VoicePanel { step: .Checking, ticket: h.serial, room: s.active_room_id.clone() }
+            voice_queue(mut h, .Inspect { room_id: s.voice.room.clone() })
+        }
+        .Listen | .Dial => {
+            h.armed = true
+            h.dialing = choice == .Dial
+            h.deadline_ms = now + 15000
+            s.voice.step = .Arming
+            voice_queue(mut h, .Watch { room_id: s.voice.room.clone(), peer_user_id: s.voice.peer.clone(),
+                encrypted: s.voice.encrypted, dial: h.dialing })
+        }
+        .Accept | .Reject => {
+            let .Some(target) = h.target else { fail .InvalidCall }
+            if choice == .Reject {
+                voice_queue(mut h, .Reject { target: target.clone() })
+                voice_stop(mut h, mut s, "")
+            } else {
+                s.voice.step = .Answering
+                voice_queue(mut h, .Accept { target: target.clone() })
+            }
+        }
+        .Mute => {
+            let .Some(media) = std.mem.replace(mut h.media, .None) else { fail .InvalidCall }
+            media.devices(atrium.voice.Devices { capture: s.voice.muted, playback: true })?
+            s.voice.muted = !s.voice.muted
+            h.media = .Some(move media)
+        }
+        .Close => voice_stop(mut h, mut s, "")
+    }
+}
+
+priv fn voice_error(mut h: VoiceRuntime, mut s: AppState, err: atrium.voice.Error) needs { atrium.voice.Native } {
+    let message = match err {
+        .Unavailable => "Voice needs GStreamer WebRTC, Opus and libnice on Linux."
+        .InvalidCall => "Call stopped. Check the room and try again."
+        .InvalidTurn => "The call relay details are invalid or expired."
+        .MediaFailed => "Audio connection failed. Check your devices and network."
+    }
+    voice_stop(mut h, mut s, message)
+}
+
+priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: atrium.worker.CallUpdate)
+    needs { atrium.voice.Native, std.sys.Clock } fails { atrium.voice.Error } {
+    if s.voice.step == .Closed || generation != h.generation || u.ticket != h.serial { return }
+    if !voice_current(h, s) || u.target.room_id != s.voice.room { fail .InvalidCall }
+    if s.voice.step == .Checking {
+        if u.phase != .Idle || u.target.peer_user_id.is_empty() {
+            voice_stop(mut h, mut s, "Calls need an invite-only room with exactly two joined members.")
+            return
+        }
+        s.voice.peer = u.target.peer_user_id.clone()
+        s.voice.encrypted = u.encrypted
+        s.voice.step = .Ready
+        h.deadline_ms = 0
+        return
+    }
+    if !h.armed || s.voice.peer != u.target.peer_user_id || s.voice.encrypted != u.encrypted { fail .InvalidCall }
+    if u.phase == .Ended || u.phase == .Invalid {
+        let message = if u.phase == .Invalid { "Call stopped. Room membership could not be confirmed." }
+            else if u.end_reason == "send_failed" { "Call signaling failed." }
+            else if u.end_reason == "invite_timeout" || u.end_reason == "selection_timeout" { "Call timed out." }
+            else if u.end_reason == "rejected" { "Call declined." }
+            else { "Call ended." }
+        voice_stop(mut h, mut s, message)
+        return
+    }
+    let now = std.sys.Clock.now() / 1000000u64
+    if u.phase == .Idle && s.voice.step == .Arming {
+        if h.dialing {
+            h.media = .Some(atrium.voice.dial(generation, s.voice.room, s.voice.peer, u.relay)?)
+            s.voice.step = .Dialing
+            h.deadline_ms = now + 30000
+        } else {
+            s.voice.step = .Listening
+            h.deadline_ms = 0
+        }
+        return
+    }
+    if u.phase != .Selected && u.deadline_ms <= now { fail .InvalidCall }
+    if h.target is .Some(target) && target.call_id != u.target.call_id { fail .InvalidCall }
+    h.target = .Some(u.target.clone())
+    if u.phase == .Ringing && s.voice.step == .Listening {
+        h.deadline_ms = u.deadline_ms
+        s.voice.step = .Ringing
+        return
+    }
+    if u.phase == .PreparingAnswer && s.voice.step == .Answering && h.media.is_none() {
+        h.media = .Some(atrium.voice.answer(generation, u, u.relay)?)
+        return
+    }
+    let .Some(media) = std.mem.replace(mut h.media, .None) else { fail .InvalidCall }
+    media.apply(generation, u)?
+    h.media = .Some(move media)
+    if u.phase == .Selected {
+        if s.voice.step != .Live { s.voice.step = .Connecting }
+        h.deadline_ms = 0
+    } else { h.deadline_ms = u.deadline_ms }
+}
+
+priv fn voice_tick(mut h: VoiceRuntime, mut s: AppState, quit: bool) -> bool
+    needs { atrium.voice.Native, std.sys.Clock } fails { atrium.voice.Error } {
+    let now = std.sys.Clock.now() / 1000000u64
+    if quit || ((h.armed || h.deadline_ms != 0 || s.voice.step != .Closed) && !voice_current(h, s)) {
+        voice_stop(mut h, mut s, "")
+        return true
+    }
+    if h.deadline_ms != 0 && now >= h.deadline_ms {
+        voice_stop(mut h, mut s, "Call timed out.")
+        return true
+    }
+    let changed = s.voice.intent.is_some()
+    if std.mem.replace(mut s.voice.intent, .None) is .Some(choice) {
+        voice_input(mut h, mut s, choice, now)?
+    }
+    let .Some(media) = std.mem.replace(mut h.media, .None) else { return changed }
+    if media.poll(s.session_gen)? is .Some(action) { voice_queue(mut h, move action) }
+    if media.connected() && s.voice.step == .Connecting {
+        media.devices(atrium.voice.Devices { capture: true, playback: true })?
+        s.voice.step = .Live
+        changed = true
+    }
+    h.media = .Some(move media)
+    changed
+}
+
+priv fn voice_pump(mut h: VoiceRuntime, mut s: AppState, worker: atrium.worker.MatrixWorker, quit: bool) -> bool
+    needs { atrium.voice.Native, std.sys.Clock } {
+    if s.voice.step == .Closed && s.voice.intent.is_none() && !h.armed && h.deadline_ms == 0 &&
+        h.outgoing.is_empty() && h.media.is_none() { return false }
+    let changed = voice_tick(mut h, mut s, quit) catch { err => {
+        voice_error(mut h, mut s, err)
+        true
+    } }
+    for cmd in move std.mem.take(mut h.outgoing) {
+        if !worker.send(move cmd) {
+            voice_stop(mut h, mut s, "Voice worker disconnected.")
+            h.outgoing.clear()
+            return true
+        }
+    }
+    changed
+}

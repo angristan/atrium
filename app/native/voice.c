@@ -10,6 +10,7 @@
 #endif
 
 #ifndef ATRIUM_WEBRTC
+int32_t atrium_voice_available(void) { return 0; }
 uint64_t atrium_voice_open(uint32_t synthetic) { return 0; }
 int32_t atrium_voice_send(uint64_t id, uint32_t kind, const char *a, size_t na,
                           const char *b, size_t nb, const char *c, size_t nc) { return 0; }
@@ -448,7 +449,7 @@ static char *turn_url(const char *uri, const char *user, const char *password) {
     return result;
 }
 
-uint64_t atrium_voice_open(uint32_t synthetic) {
+static int32_t available(uint32_t synthetic) {
     if (!gst_init_check(NULL, NULL, NULL)) return 0;
     const char *plugins[] = {"webrtcbin", "nicesrc", "nicesink", "dtlssrtpenc", "dtlssrtpdec",
         "rtpbin", "opusenc", "opusdec", "rtpopuspay", "rtpopusdepay", "valve", "queue",
@@ -459,6 +460,13 @@ uint64_t atrium_voice_open(uint32_t synthetic) {
         if (!f) return 0;
         gst_object_unref(f);
     }
+    return 1;
+}
+
+int32_t atrium_voice_available(void) { return available(0); }
+
+uint64_t atrium_voice_open(uint32_t synthetic) {
+    if (!available(synthetic)) return 0;
     uint64_t id = 0;
     g_mutex_lock(&lock);
     for (unsigned i = 0; workers < G_N_ELEMENTS(slots) && i < G_N_ELEMENTS(slots); ++i) {
