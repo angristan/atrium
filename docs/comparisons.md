@@ -90,7 +90,7 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-images]: ../sdk/image_registry.blood#L16-L40
 [b-loop]: ../sdk/sync_loop.blood#L56-L100
 [b-oauth]: ../sdk/oauth.blood#L110-L177
-[b-register]: ../sdk/accounts.blood#L156-L232
+[b-register]: ../sdk/accounts.blood#L160-L236
 [b-invite]: ../sdk/api.blood#L1653-L1663
 [b-join]: ../sdk/join.blood#L3-L39
 [b-keyfile]: ../sdk/recovery.blood#L545-L634

@@ -14,6 +14,14 @@ Atrium checks the owner of the previous cache and keys, imports them and reopens
 
 A fresh password or browser sign-in creates a new device and leaves the older device’s files in place, possibly in plaintext. An access token for an existing device must identify it through `/account/whoami`. Atrium leaves the original Crimson database and keys, shared media caches and external backups in place.
 
+## Writing a message
+
+The room and thread editors share formatting tools. Select text and use `⌘B` for bold or `⌘I` for italics. Toggle the Markdown preview with `⌘⇧Y`. On Linux, use `Ctrl` in place of `⌘`.
+
+To attach a local file, copy one file in your file manager, focus the room or thread and press `⌘⇧O` (**Paste file**). Check the destination and file name before confirming. Pasting a path as text leaves it in the editor. Linux file drag and drop is unavailable.
+
+Open **Settings → Appearance** to adjust zoom, contrast, text size, motion and density. Zoom ranges from 75% to 160%. Press `⌘0` to reset it.
+
 ## Offline delivery
 
 After setup, Atrium opens saved history and drafts before contacting the homeserver. It resumes sync from the last saved position and retries any unpublished device keys.
