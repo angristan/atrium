@@ -1,0 +1,385 @@
+namespace matrix.recovery
+
+priv const TEST_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn test_base58_encode(bytes: [u8]) -> str {
+    let leading_zeros: u64 = 0u64
+    while leading_zeros < bytes.len && bytes[leading_zeros] == 0u8 {
+        leading_zeros += 1u64
+    }
+    let cap = (bytes.len * 138u64) / 100u64 + 2u64
+    let digits: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0u64..cap { digits.push(0u8) }
+
+    for i in leading_zeros..bytes.len {
+        let carry: u32 = bytes[i].to_u32()
+        let j = cap
+        while j > 0u64 {
+            j -= 1u64
+            let acc = (digits[j].to_u32() * 256u32) + carry
+            digits[j] = (acc % 58u32).to_u8()
+            carry = acc / 58u32
+        }
+    }
+
+    let first_nz: u64 = 0u64
+    while first_nz < cap && digits[first_nz] == 0u8 { first_nz += 1u64 }
+
+    let out_bytes = std.bytes.Bytes.new()
+    for _ in 0u64..leading_zeros { out_bytes.push_byte(49u8) }
+    for i in first_nz..cap { out_bytes.push_byte(TEST_B58_ALPHABET.byte(digits[i].to_u64())) }
+    std.text.from_utf8_lossy(out_bytes.view_of())
+}
+
+priv fn encode_recovery_key(key: [u8; 32]) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(35u64)
+    buf.push(0x8Bu8)
+    buf.push(0x01u8)
+    for i in 0u64..32u64 { buf.push(key[i]) }
+    let parity: u8 = 0u8
+    for i in 0u64..34u64 { parity = parity ^ buf[i] }
+    buf.push(parity)
+    let raw = test_base58_encode(buf.view_of())
+    let spaced = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        if i > 0u64 && (i % 4u64) == 0u64 { spaced.push_byte(32u8) }
+        spaced.push_byte(raw.byte(i))
+    }
+    std.text.from_utf8_lossy(spaced.view_of())
+}
+
+priv fn b64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .StandardNoPad)
+}
+
+priv fn hmac256(key: [u8], data: [u8]) -> [u8; 32] {
+    let h = std.crypto.HmacSha256.new(key)
+    h.update(data)
+    h.finish()
+}
+
+test "recovery key Base58 roundtrip and checksum rejection" {
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { key[i] = (i * 7u64 + 3u64).to_u8() }
+    let encoded = encode_recovery_key(key)
+    assert encoded.starts_with("Es")
+    let .Ok(decoded) = try decode_recovery_key(encoded) else { assert false; return }
+    assert std.crypto.ct_eq(decoded, key)
+
+    // Corrupt last character -> checksum must fail.
+    let bad = "${encoded[0u64..encoded.len() - 1u64]}1"
+    if encoded.ends_with("1") { bad = "${encoded[0u64..encoded.len() - 1u64]}2" }
+    let bad_res = try decode_recovery_key(bad)
+    assert bad_res.is_err()
+}
+
+test "SSSS verify, passphrase derivation, and secret decryption roundtrip" {
+    let pw = "correct horse battery staple"
+    let salt = "test-salt-value-16"
+    let .Ok(key) = try derive_ssss_key_from_passphrase(pw, salt, 1000u32, 256u32) else { assert false; return }
+
+    // Build verification iv/mac (info = "")
+    let iv: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let zsalt: [u8; 32] = [0u8; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zsalt, key)
+    let empty: [u8; 0] = []
+    let .Ok(okm) = try std.crypto.hkdf_sha256_expand(prk, empty, 64u64) else { assert false; return }
+    let aes_k: [u8; 32] = [0u8; 32]
+    let mac_k: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { aes_k[i] = okm[i]; mac_k[i] = okm[32u64 + i] }
+    let zeros: [u8; 32] = [0u8; 32]
+    let v_ct = matrix.crypto.aes256_ctr_xor(aes_k, iv, zeros)
+    let v_mac = hmac256(mac_k, v_ct.view_of())
+    let .Ok(verified) = try verify_ssss_key(key, b64(iv), b64(v_mac)) else { assert false; return }
+    assert verified
+
+    // Encrypt a backup private key under secret name `m.megolm_backup.v1`
+    let bpriv: [u8; 32] = [0x33u8; 32]
+    let bpub = std.crypto.x25519_public(bpriv)
+    let secret_plain = std.bytes.of_str(b64(bpriv))
+    let info = std.bytes.of_str("m.megolm_backup.v1")
+    let .Ok(s_okm) = try std.crypto.hkdf_sha256_expand(prk, info.view_of(), 64u64) else { assert false; return }
+    let s_aes: [u8; 32] = [0u8; 32]
+    let s_mac: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { s_aes[i] = s_okm[i]; s_mac[i] = s_okm[32u64 + i] }
+    let s_ct = matrix.crypto.aes256_ctr_xor(s_aes, iv, secret_plain.view_of())
+    let s_tag = hmac256(s_mac, s_ct.view_of())
+
+    let ad: Map<str, str> = Map.new()
+    ad.insert("m.secret_storage.default_key", "{\"key\":\"k1\"}")
+    ad.insert(
+        "m.secret_storage.key.k1",
+        "{\"algorithm\":\"m.secret_storage.v1.aes-hmac-sha2\",\"passphrase\":{\"algorithm\":\"m.pbkdf2\",\"salt\":\"${salt}\",\"iterations\":1000,\"bits\":256}}",
+    )
+    ad.insert(
+        "m.megolm_backup.v1",
+        "{\"encrypted\":{\"k1\":{\"iv\":\"${b64(iv)}\",\"ciphertext\":\"${b64(s_ct.view_of())}\",\"mac\":\"${b64(s_tag)}\"}}}",
+    )
+
+    // Both the Base58 recovery key AND the passphrase must unlock the exact backup private key.
+    let .Ok(from_rk) = try resolve_backup_private_key(encode_recovery_key(key), b64(bpub), ad) else { assert false; return }
+    assert std.crypto.ct_eq(from_rk, bpriv)
+    let .Ok(from_pw) = try resolve_backup_private_key(pw, b64(bpub), ad) else { assert false; return }
+    assert std.crypto.ct_eq(from_pw, bpriv)
+    assert (try resolve_backup_private_key("wrong password", b64(bpub), ad)).is_err()
+}
+
+test "Megolm server backup decryption imports session and decrypts historical message" {
+    let room_id = "!enc:example.org"
+    let sender_key = "senderCurveKeyB64"
+    let seed: [[u8; 32]; 4] = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x44u8; 32]]
+    let sign_seed: [u8; 32] = [0x55u8; 32]
+    let out_sess = matrix.crypto.OutboundGroupSession.from_seed(room_id, seed, sign_seed)
+    let exported_b64 = out_sess.export_session_key_b64()
+    let sid = out_sess.session_id.clone()
+    let .Ok(ct_msg) = try out_sess.encrypt("{\"type\":\"m.room.message\",\"room_id\":\"${room_id}\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"hello from history\"}}") else { assert false; return }
+
+    // Seal session using m.megolm_backup.v1.curve25519-aes-sha2
+    let backup_priv: [u8; 32] = [0x77u8; 32]
+    let backup_pub = std.crypto.x25519_public(backup_priv)
+    let eph_priv: [u8; 32] = [0x88u8; 32]
+    let eph_pub = std.crypto.x25519_public(eph_priv)
+    let .Ok(shared) = try std.crypto.x25519_shared(eph_priv, backup_pub) else { assert false; return }
+    let zsalt: [u8; 32] = [0u8; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zsalt, shared)
+    let empty: [u8; 0] = []
+    let .Ok(okm) = try std.crypto.hkdf_sha256_expand(prk, empty, 80u64) else { assert false; return }
+    let aes_k: [u8; 32] = [0u8; 32]
+    let mac_k: [u8; 32] = [0u8; 32]
+    let iv: [u8; 16] = [0u8; 16]
+    for i in 0u64..32u64 { aes_k[i] = okm[i]; mac_k[i] = okm[32u64 + i] }
+    for i in 0u64..16u64 { iv[i] = okm[64u64 + i] }
+
+    let payload = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"sender_key\":\"${sender_key}\",\"sender_claimed_keys\":{\"ed25519\":\"edPub\"},\"session_key\":\"${exported_b64}\",\"forwarding_curve25519_key_chain\":[]}"
+    let payload_b = std.bytes.of_str(payload)
+    let sealed = matrix.crypto.aes256_cbc_encrypt_pkcs7(aes_k, iv, payload_b.view_of())
+    let tag_full = hmac256(mac_k, sealed.view_of())
+    let tag8 = tag_full[0u64..8u64]
+
+    let resp_json = "{\"rooms\":{\"${room_id}\":{\"sessions\":{\"${sid}\":{\"session_data\":{\"ephemeral\":\"${b64(eph_pub)}\",\"ciphertext\":\"${b64(sealed.view_of())}\",\"mac\":\"${b64(tag8)}\"}}}}}}"
+    let (keys, failed, first_err) = decrypt_backup_keys_response(backup_priv, resp_json)
+    assert failed == 0u64
+    assert first_err.is_empty()
+    assert keys.len() == 1u64
+
+    let partial = resp_json.replace("\"sessions\":{", "\"sessions\":{\"missing\":{},")
+    let (usable, skipped, reason) = decrypt_backup_keys_response(backup_priv, partial)
+    assert usable == keys
+    assert skipped == 1u64
+    assert reason == "Missing session_data in backup entry"
+
+    // Also verify libolm / vodozemac PR #171 bug-for-bug compatibility: MAC over empty slice.
+    let libolm_tag = hmac256(mac_k, empty)
+    let libolm_tag8 = libolm_tag[0u64..8u64]
+    let libolm_json = "{\"rooms\":{\"${room_id}\":{\"sessions\":{\"${sid}\":{\"session_data\":{\"ephemeral\":\"${b64(eph_pub)}\",\"ciphertext\":\"${b64(sealed.view_of())}\",\"mac\":\"${b64(libolm_tag8)}\"}}}}}}"
+    let (libolm_keys, libolm_failed, libolm_err) = decrypt_backup_keys_response(backup_priv, libolm_json)
+    assert libolm_failed == 0u64
+    assert libolm_err.is_empty()
+    assert libolm_keys.len() == 1u64
+
+    let acc = matrix.crypto.OlmAccount.from_seeds("@me:example.org", "DEV", [0x10u8; 32], [0x20u8; 32])
+    let crypto = matrix.crypto.CryptoMachine.new(move acc)
+    let imported = import_keys_into_crypto(mut crypto, keys.view_of())
+    assert imported == 1u64
+    assert import_keys_into_crypto(mut crypto, keys.view_of()) == 0u64
+    let .Ok((etype, plain)) = try crypto.decrypt_room_event(room_id, sender_key, sid, ct_msg) else { assert false; return }
+    assert etype == "m.room.message"
+    assert plain.contains("hello from history")
+}
+
+/// Build a synthetic Element key file for the codec and worker tests.
+pub fn key_export_fixture(json_arr: str, pw: str) -> str {
+    let salt: [u8; 16] = [0xA1u8; 16]
+    let iv: [u8; 16] = [0xB2u8; 16]
+    let rounds: u32 = 500u32
+    let pw_b = std.bytes.of_str(pw)
+    let .Ok(okm) = try std.crypto.pbkdf2_hmac_sha512(pw_b.view_of(), salt, rounds, 64u64) else { assert false; return "" }
+    let aes_k: [u8; 32] = [0u8; 32]
+    let mac_k: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { aes_k[i] = okm[i]; mac_k[i] = okm[32u64 + i] }
+
+    let jb = std.bytes.of_str(json_arr)
+    let ct = matrix.crypto.aes256_ctr_xor(aes_k, iv, jb.view_of())
+
+    let blob: Vec<u8> = []
+    blob.push(1u8)
+    for b in salt { blob.push(b) }
+    for b in iv { blob.push(b) }
+    blob.push(((rounds >> 24u32) & 0xFFu32).to_u8())
+    blob.push(((rounds >> 16u32) & 0xFFu32).to_u8())
+    blob.push(((rounds >> 8u32) & 0xFFu32).to_u8())
+    blob.push((rounds & 0xFFu32).to_u8())
+    for b in ct { blob.push(b) }
+    let tag = hmac256(mac_k, blob.view_of())
+    for b in tag { blob.push(b) }
+
+    "-----BEGIN MEGOLM SESSION DATA-----\n${std.enc.base64_str(blob.view_of(), .Standard)}\n-----END MEGOLM SESSION DATA-----\n"
+}
+
+test "stored room key records retain the pre-extraction JSON fields" {
+    let raw = "[{\"room_id\":\"!r:e\",\"sender_key\":\"sk\",\"session_id\":\"sid\",\"session_key\":\"key\",\"sender_claimed_ed25519_key\":\"ed\",\"forwarding_chain\":[\"device\"]}]"
+    let keys = std.json.decode<Vec<ImportedRoomKey>>(raw)?
+    assert keys.len() == 1u64
+    assert keys[0].forwarding_chain == ["device"]
+    assert std.json.encode(keys) == raw
+}
+
+test "Element key export file decryption roundtrip" {
+    let pw = "export-secret"
+    let json_arr = "[{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"room_id\":\"!r:e\",\"sender_key\":\"sk\",\"session_id\":\"sid1\",\"session_key\":\"keydata\",\"sender_claimed_keys\":{\"ed25519\":\"ed1\"},\"forwarding_curve25519_key_chain\":[]}]"
+    let armored = key_export_fixture(json_arr, pw)
+    let .Ok(keys) = try decrypt_key_export_file(armored, pw) else { assert false; return }
+    assert keys.len() == 1u64
+    assert keys[0].room_id == "!r:e"
+    assert keys[0].session_id == "sid1"
+    assert keys[0].sender_claimed_ed25519_key == "ed1"
+    assert (try decrypt_key_export_file(armored, "wrong")).is_err()
+}
+
+priv fn test_key_32(seed: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = seed ^ (i.to_u8() * 7u8)
+    }
+    out
+}
+
+test "device cross-signing evaluation and self-signing upload roundtrip verifies Ed25519 signature" {
+    let user_id = "@alex:matrix.example.org"
+    let device_id = "ATRIUMDEV1"
+
+    let dev_ed_seed = test_key_32(11u8)
+    let dev_ed_pub = std.crypto.ed25519_public(dev_ed_seed)
+    let dev_ed_b64 = b64(dev_ed_pub)
+    let dev_cv_b64 = b64(std.crypto.x25519_public(test_key_32(12u8)))
+
+    let ssk_seed = test_key_32(21u8)
+    let ssk_pub = std.crypto.ed25519_public(ssk_seed)
+    let ssk_pub_b64 = b64(ssk_pub)
+
+    // Unsigned-by-SSK device keys JSON (only self-signed by the device's own Ed25519 key).
+    let raw_dk_unsigned = "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\",\"m.megolm.v1.aes-sha2\"],\"device_id\":\"${device_id}\",\"keys\":{\"curve25519:${device_id}\":\"${dev_cv_b64}\",\"ed25519:${device_id}\":\"${dev_ed_b64}\"},\"user_id\":\"${user_id}\"}"
+    let .Ok(dev_self_sig) = try matrix.crypto.sign_json_object(raw_dk_unsigned, dev_ed_seed) else { assert false; return }
+    let dk_self_signed = "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\",\"m.megolm.v1.aes-sha2\"],\"device_id\":\"${device_id}\",\"keys\":{\"curve25519:${device_id}\":\"${dev_cv_b64}\",\"ed25519:${device_id}\":\"${dev_ed_b64}\"},\"signatures\":{\"${user_id}\":{\"ed25519:${device_id}\":\"${dev_self_sig}\"}},\"user_id\":\"${user_id}\"}"
+
+    let kq_unverified = "{\"device_keys\":{\"${user_id}\":{\"${device_id}\":${dk_self_signed}}},\"self_signing_keys\":{\"${user_id}\":{\"keys\":{\"ed25519:${ssk_pub_b64}\":\"${ssk_pub_b64}\"},\"usage\":[\"self_signing\"],\"user_id\":\"${user_id}\"}}}"
+    let probe1 = evaluate_device_cross_signing(kq_unverified, user_id, device_id, dev_ed_b64)
+    assert probe1.has_cross_signing
+    assert !probe1.verified
+    assert probe1.ssk_public_b64 == ssk_pub_b64
+    assert !probe1.device_keys_json.is_empty()
+
+    // Cross-sign the device with SSK and feed the uploaded signed device object back into /keys/query.
+    let .Ok(upload_json) = try build_device_cross_signature_upload_json(
+        user_id, device_id, probe1.device_keys_json, ssk_seed, ssk_pub_b64,
+    ) else { assert false; return }
+
+    let ub = std.bytes.of_str(upload_json)
+    let uc = std.json.Cursor.new(ub.view_of())
+    let .Some(u_user) = ((try uc.opt_field(user_id)).ok() ?? .None) else { assert false; return }
+    let .Some(u_dev) = ((try u_user.opt_field(device_id)).ok() ?? .None) else { assert false; return }
+    let signed_dk_raw = std.text.from_utf8_lossy((try u_dev.raw()).ok() ?? [])
+
+    let kq_verified = "{\"device_keys\":{\"${user_id}\":{\"${device_id}\":${signed_dk_raw}}},\"self_signing_keys\":{\"${user_id}\":{\"keys\":{\"ed25519:${ssk_pub_b64}\":\"${ssk_pub_b64}\"},\"usage\":[\"self_signing\"],\"user_id\":\"${user_id}\"}}}"
+    let probe2 = evaluate_device_cross_signing(kq_verified, user_id, device_id, dev_ed_b64)
+    assert probe2.has_cross_signing
+    assert probe2.verified
+
+    // Wrong local Ed25519 identity must NEVER be accepted as verified, and must NOT request
+    // server key repair when the server's currently published key IS validly SSK-signed.
+    let probe_bad_ed = evaluate_device_cross_signing(kq_verified, user_id, device_id, b64(test_key_32(99u8)))
+    assert !probe_bad_ed.verified
+    assert !probe_bad_ed.server_key_mismatch
+
+    // When the server publishes a mismatched unverified key (e.g. a temporary key with no valid
+    // SSK signature), `server_key_mismatch` is flagged so startup can re-publish local keys.
+    let probe_stale_srv = evaluate_device_cross_signing(kq_unverified, user_id, device_id, b64(test_key_32(99u8)))
+    assert !probe_stale_srv.verified
+    assert probe_stale_srv.server_key_mismatch
+
+    // Full MSK -> SSK -> device_keys chain: valid MSK signature passes, invalid MSK signature fails.
+    let msk_seed = test_key_32(31u8)
+    let msk_pub_b64 = b64(std.crypto.ed25519_public(msk_seed))
+    let unsigned_ssk = "{\"keys\":{\"ed25519:${ssk_pub_b64}\":\"${ssk_pub_b64}\"},\"usage\":[\"self_signing\"],\"user_id\":\"${user_id}\"}"
+    let .Ok(ssk_sig_by_msk) = try matrix.crypto.sign_json_object(unsigned_ssk, msk_seed) else { assert false; return }
+    let signed_ssk = "{\"keys\":{\"ed25519:${ssk_pub_b64}\":\"${ssk_pub_b64}\"},\"signatures\":{\"${user_id}\":{\"ed25519:${msk_pub_b64}\":\"${ssk_sig_by_msk}\"}},\"usage\":[\"self_signing\"],\"user_id\":\"${user_id}\"}"
+    let msk_obj = "{\"keys\":{\"ed25519:${msk_pub_b64}\":\"${msk_pub_b64}\"},\"usage\":[\"master\"],\"user_id\":\"${user_id}\"}"
+    let kq_full_chain = "{\"device_keys\":{\"${user_id}\":{\"${device_id}\":${signed_dk_raw}}},\"master_keys\":{\"${user_id}\":${msk_obj}},\"self_signing_keys\":{\"${user_id}\":${signed_ssk}}}"
+    let probe_chain = evaluate_device_cross_signing(kq_full_chain, user_id, device_id, dev_ed_b64)
+    assert probe_chain.has_cross_signing
+    assert probe_chain.verified
+    assert !probe_chain.server_key_mismatch
+
+    let bad_msk_pub = b64(std.crypto.ed25519_public(test_key_32(32u8)))
+    let kq_bad_chain = "{\"device_keys\":{\"${user_id}\":{\"${device_id}\":${signed_dk_raw}}},\"master_keys\":{\"${user_id}\":{\"keys\":{\"ed25519:${bad_msk_pub}\":\"${bad_msk_pub}\"},\"usage\":[\"master\"],\"user_id\":\"${user_id}\"}},\"self_signing_keys\":{\"${user_id}\":${signed_ssk}}}"
+    let probe_bad_chain = evaluate_device_cross_signing(kq_bad_chain, user_id, device_id, dev_ed_b64)
+    assert !probe_bad_chain.verified
+}
+
+test "resolve_self_signing_seed decrypts m.cross_signing.self_signing from SSSS and rejects wrong key" {
+    let ssss_key = test_key_32(33u8)
+    let recovery_str = encode_recovery_key(ssss_key)
+    let ssk_seed = test_key_32(44u8)
+    let ssk_pub_b64 = b64(std.crypto.ed25519_public(ssk_seed))
+    let ssk_seed_b64 = b64(ssk_seed)
+
+    // Encrypt `ssk_seed_b64` under SSSS `m.cross_signing.self_signing`.
+    let zsalt: [u8; 32] = [0u8; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zsalt, ssss_key)
+    let info = std.bytes.of_str("m.cross_signing.self_signing")
+    let .Ok(okm) = try std.crypto.hkdf_sha256_expand(prk, info.view_of(), 64u64) else { assert false; return }
+    let aes_k: [u8; 32] = [0u8; 32]
+    let mac_k: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { aes_k[i] = okm[i]; mac_k[i] = okm[32u64 + i] }
+    let iv: [u8; 16] = [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let plain_b = std.bytes.of_str(ssk_seed_b64)
+    let ct = matrix.crypto.aes256_ctr_xor(aes_k, iv, plain_b.view_of())
+    let mac = hmac256(mac_k, ct.view_of())
+
+    let ad: Map<str, str> = Map.new()
+    ad.insert("m.secret_storage.default_key", "{\"key\":\"k1\"}")
+    ad.insert(
+        "m.cross_signing.self_signing",
+        "{\"encrypted\":{\"k1\":{\"iv\":\"${b64(iv)}\",\"ciphertext\":\"${b64(ct.view_of())}\",\"mac\":\"${b64(mac)}\"}}}",
+    )
+
+    let .Ok(got_seed) = try resolve_self_signing_seed(recovery_str, ssk_pub_b64, ad) else {
+        assert false
+        return
+    }
+    assert std.crypto.ct_eq(got_seed, ssk_seed)
+
+    let wrong_recovery = encode_recovery_key(test_key_32(77u8))
+    let wrong_res = try resolve_self_signing_seed(wrong_recovery, ssk_pub_b64, ad)
+    assert wrong_res.is_err()
+}
+
+test "extract_server_device_ed25519 and build_room_key_request_to_device_json follow Matrix spec" {
+    let kq = "{\"device_keys\":{\"@alex:srv\":{\"DEV1\":{\"keys\":{\"ed25519:DEV1\":\"PubKey123\",\"curve25519:DEV1\":\"CvKey123\"}}}}}"
+    assert extract_server_device_ed25519(kq, "@alex:srv", "DEV1")? == "PubKey123"
+    assert extract_server_device_ed25519(kq, "@alex:srv", "OTHER")? == ""
+    assert (try extract_server_device_ed25519("{}", "@alex:srv", "DEV1")).is_err()
+    assert (try extract_server_device_ed25519(kq.replace("ed25519:", "missing:"), "@alex:srv", "DEV1")).is_err()
+
+    let req_json = build_room_key_request_to_device_json(RoomKeyRequestParams {
+        own_user_id: "@alex:srv"
+        own_device_id: "ATRIUM1"
+        room_id: "!room:srv"
+        sender_key: "SenderCurveKey"
+        session_id: "Session123"
+        request_id: "req-42"
+    })
+    let b = std.bytes.of_str(req_json)
+    let root = std.json.Cursor.new(b.view_of())
+    let .Some(msgs) = ((try root.opt_field("messages")).ok() ?? .None) else { assert false; return }
+    let .Some(u) = ((try msgs.opt_field("@alex:srv")).ok() ?? .None) else { assert false; return }
+    let .Some(star) = ((try u.opt_field("*")).ok() ?? .None) else { assert false; return }
+    assert ((try star.str_or("action", "")).ok() ?? "") == "request"
+    assert ((try star.str_or("request_id", "")).ok() ?? "") == "req-42"
+    assert ((try star.str_or("requesting_device_id", "")).ok() ?? "") == "ATRIUM1"
+    let .Some(body) = ((try star.opt_field("body")).ok() ?? .None) else { assert false; return }
+    assert ((try body.str_or("algorithm", "")).ok() ?? "") == "m.megolm.v1.aes-sha2"
+    assert ((try body.str_or("room_id", "")).ok() ?? "") == "!room:srv"
+    assert ((try body.str_or("sender_key", "")).ok() ?? "") == "SenderCurveKey"
+    assert ((try body.str_or("session_id", "")).ok() ?? "") == "Session123"
+}
