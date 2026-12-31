@@ -7,9 +7,10 @@ import signal
 import subprocess
 import sys
 import time
-from unittest.mock import patch
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 bench = runpy.run_path(str(Path(__file__).with_name("desktop-bench.py")))
 
@@ -97,6 +98,32 @@ if sys.argv[2] == 'True':
         with self.assertRaises(FileNotFoundError), bench["process"](["/nonexistent/desktop"]):
             self.fail("unexpected launch")
         self.assertEqual(bench["children"](), before)
+
+    def test_preflight_requires_new_device_and_completed_sync(self):
+        for result, reason in ((({"old"}, 4), "new device"), (({"new"}, 3), "initial sync")):
+            progress = Mock(side_effect=[({"old"}, 3), result])
+            screen = Mock()
+            client = Mock()
+            client.poll.return_value = None
+            with self.assertRaisesRegex(RuntimeError, reason):
+                bench["preflight"]({"login": []}, screen, {"progress": progress}, client, 0)
+            screen.crop.assert_not_called()
+
+    def test_credentials_pass_only_through_stdin(self):
+        with patch.object(subprocess, "run") as run:
+            bench["login"](["password"], Mock(), {"password": "synthetic-only"})
+        self.assertNotIn("synthetic-only", repr(run.call_args.args))
+        self.assertEqual(run.call_args.kwargs["input"], b"synthetic-only")
+        self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+    def test_no_crops_on_failed_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(review=Path(tmp), calibrate=0)
+            screen = Mock()
+            screen.crop.return_value = b"unexpected"
+            with self.assertRaisesRegex(RuntimeError, "restore"):
+                bench["replay"](screen, Mock(), {}, bench["ATRIUM"], args, 0, [b"expected"])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_plan_requires_probes_and_synthetic_login(self):
         plan = dict(bench["DEMO"], name="element", binary=__file__,

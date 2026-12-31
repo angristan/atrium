@@ -16,6 +16,19 @@ ROOMS = ("Amber", "Birch", "Cobalt", "Dune", "Elm", "Frost", "Grove", "Hazel")
 MESSAGES = 80
 
 
+def initial_syncs(port):
+    """Count successful classic initial syncs without recording any request traffic."""
+    with closing(http.client.HTTPConnection(HOST, port, timeout=5)) as conn:
+        conn.request("GET", "/_synapse/metrics")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError("Synapse metrics unavailable")
+        labels = (b'code="200"', b'servlet="SyncRestServlet"', b'tag="sync_v2:initial_sync"')
+        return sum(float(line.split()[-1]) for line in response
+                   if line.startswith(b"synapse_http_server_response_time_seconds_count{")
+                   and all(label in line for label in labels))
+
+
 def seed(port, clients):
     def request(method, path, body, token=None):
         headers = {"Content-Type": "application/json"}
@@ -36,7 +49,12 @@ def seed(port, clients):
         signup = request("POST", "register", dict(username=name, password=password,
                                                  auth={"type": "m.login.dummy"}))
         members[signup["user_id"]] = signup["access_token"]
-        accounts[name] = dict(username=name, password=password,
+
+        def progress(token=signup["access_token"]):
+            devices = request("GET", "devices", None, token)["devices"]
+            return {d["device_id"] for d in devices}, initial_syncs(port)
+
+        accounts[name] = dict(username=name, password=password, progress=progress,
                               homeserver=f"http://{HOST}:{port}")
     writer, *readers = members
     for name in reversed(ROOMS):
@@ -69,14 +87,14 @@ def synapse(directory, clients, process):
         probe.bind((HOST, 0))
         port = probe.getsockname()[1]
         config = {
-            "server_name": "atrium.test", "report_stats": False,
+            "server_name": "atrium.test", "report_stats": False, "enable_metrics": True,
             "trusted_key_servers": [], "federation_domain_whitelist": [],
             "enable_registration": True, "enable_registration_without_verification": True,
             "macaroon_secret_key": secrets.token_hex(32),
             "signing_key_path": "server.signing.key",
             "database": {"name": "sqlite3", "args": {"database": "server.db"}},
             "listeners": [{"port": port, "bind_addresses": [HOST], "tls": False,
-                           "type": "http", "resources": [{"names": ["client"]}]}],
+                           "type": "http", "resources": [{"names": ["client", "metrics"]}]}],
             "rc_login": {k: {"per_second": 1000, "burst_count": 1000}
                          for k in ("address", "account")},
             "rc_joins": {"local": {"per_second": 1000, "burst_count": 1000}},

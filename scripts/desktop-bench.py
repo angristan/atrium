@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import platform
 import resource
+import runpy
 import select
 import shutil
 import signal
@@ -215,7 +216,37 @@ DEMO = {
 }
 
 
-def replay(screen, client, refs, plan, args, started):
+ATRIUM = {
+    "name": "atrium", "args": ["--dark"],
+    "expected": "d361f5d5b0733c1345ec59b0061803306d21d771a410f4066e07c550c1b2ea1f",
+    "login": [3, [600, 384, 1], .2, "Control_L+a", .2, "homeserver", .25,
+              [600, 454, 1], .3, "username", .25, [600, 524, 1], .3, "password",
+              .35, [600, 580, 1], 2],
+    "select": [[700, 585, 1]],  # Later, on the new device verification prompt
+    "ready": [[402, 14, 58, 22], [402, 730, 190, 18], [410, 785, 120, 17],
+              [450, 345, 160, 20]],
+    "scroll": [700, 400, 4], "scrolled": [[402, 346, 175, 19]],
+    "composer": [600, 790, 1], "typed": [[402, 786, 7, 16]],
+    "search": "Control_L+k", "query": "b", "results": [[451, 180, 90, 30]],
+    "room": [145, 237, 1], "switched": [[402, 14, 50, 22], [402, 730, 190, 18]],
+    "reset": [[145, 209, 1]],
+}
+
+
+def fingerprint(refs):
+    return hashlib.sha256(b"".join(region for regions in refs.values() for region in regions)).hexdigest()
+
+
+def review_crops(directory, client, name, regions, crops):
+    # Write only the same rectangles checked by the timer. No login frames.
+    for index, ((_, _, w, h), crop) in enumerate(zip(regions, crops)):
+        path = directory / f"{client}-{name}-{index}.ppm"
+        rgb = bytearray(w * h * 3)
+        rgb[::3], rgb[1::3], rgb[2::3] = crop[2::4], crop[1::4], crop[::4]
+        path.write_bytes(f"P6\n{w} {h}\n255\n".encode() + rgb)
+
+
+def replay(screen, client, refs, plan, args, started, workspace):
     recording = not refs
     samples = {}
 
@@ -233,12 +264,16 @@ def replay(screen, client, refs, plan, args, started):
         if recording:
             time.sleep(args.calibrate if action is None else .75)
             refs[name] = read()
+            if name == "startup" and workspace and refs[name] != workspace:
+                raise RuntimeError("Relaunch did not restore the synced workspace")
             if args.frames:
                 sp.run(["magick", "import", "-window", "root",
                         args.frames / f"{plan['name']}-{name}.png"], timeout=5, check=True)
             for original, target in zip(before, refs[name]):
                 if len(set(target[::4])) < 4 or (action is not None and original == target):
                     raise RuntimeError(f"Blank or unchanged {name} probe; check calibration")
+            if args.review:
+                review_crops(args.review, plan["name"], name, regions, refs[name])
             hashes = [hashlib.sha256(region).hexdigest() for region in refs[name]]
             print(json.dumps(dict(client=plan["name"], probe=name, sha256=hashes)), flush=True)
             return
@@ -303,25 +338,46 @@ def login(actions, screen, account):
     for action in actions:
         if isinstance(action, (int, float)):
             time.sleep(action)
-        elif isinstance(action, str) and action in account:
-            sp.run(["xdotool", "type", "--delay", "12", "--file", "-"],
+        elif isinstance(action, str) and action in ("username", "password", "homeserver"):
+            sp.run(["xdotool", "type", "--delay", "75", "--file", "-"],
                    input=account[action].encode(), timeout=10, check=True,
                    stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         else:
             screen.event(action)
 
 
-def run(plan, home, refs, args, account=None, setup=False):
+def preflight(plan, screen, account, client, timeout):
+    previous, syncs = account["progress"]()
+    login(plan["login"], screen, account)
+    deadline = clock() + timeout
+    while True:
+        devices, completed = account["progress"]()
+        if client.poll() is not None:
+            raise RuntimeError("Client exited during sign-in")
+        if devices - previous and completed > syncs:
+            break
+        if clock() >= deadline:
+            if not devices - previous:
+                raise RuntimeError("Sign-in failed: no new device on fixture account")
+            raise RuntimeError("Sign-in failed: no successful initial sync")
+        time.sleep(.25)
+    for action in plan.get("select", []):
+        screen.event(action)
+        time.sleep(.5)
+    time.sleep(1)
+    return [screen.crop(r) for r in plan["ready"]]
+
+
+def run(plan, home, refs, args, bus, account=None, setup=False, workspace=None):
     with tempfile.TemporaryDirectory() as fb, display(Path(fb)) as screen:
-        env = environment(home)
+        env = environment(home) | bus
         command = [plan["binary"], *plan.get("args", [])]
         started = clock()
         with process(command, env=env, cwd=home) as client:
             if setup:
-                login(plan["login"], screen, account)
-                samples = {}
+                samples = {"workspace": preflight(plan, screen, account, client, args.timeout)}
             else:
-                samples = replay(screen, client, refs, plan, args, started)
+                samples = replay(screen, client, refs, plan, args, started, workspace)
             screen.event(plan.get("quit", "Control_L+q"))
             try:
                 status = client.wait(timeout=.5 if not account else 10)
@@ -335,26 +391,46 @@ def run(plan, home, refs, args, account=None, setup=False):
             return samples
 
 
+@contextmanager
+def profile(home, live):
+    if live:
+        keyring = runpy.run_path(str(Path(__file__).with_name("test-keyring.py")))
+        with keyring["private_keyring"](home) as env:
+            yield {"DBUS_SESSION_BUS_ADDRESS": env["DBUS_SESSION_BUS_ADDRESS"]}
+    else:
+        yield {}
+
+
 def benchmark(root, plans, args, accounts):
     refs = {p["name"]: {} for p in plans}
     results = {name: {"cold": [], "warm": []} for name in refs}
-    for i in range(args.runs + 1):
+    for i in range(1 if args.review else args.runs + 1):
         for p in plans[i % len(plans):] + plans[:i % len(plans)]:
             name = p["name"]
-            account = accounts.get(name)
-            with tempfile.TemporaryDirectory(dir=root) as tmp:
+            account = accounts[name] if accounts is not None else None
+            with tempfile.TemporaryDirectory(dir=root) as tmp, profile(Path(tmp), account) as bus:
                 home = Path(tmp)
                 if account:
-                    run(p, home, refs[name], args, account, setup=True)
+                    setup = run(p, home, refs[name], args, bus, account, setup=True)
+                    if i and refs[name]["startup"] != setup["workspace"]:
+                        raise RuntimeError("Unexpected signed-in workspace")
                     # Preserve the signed-in profile. Drop only the XDG cache.
                     cache = home / "cache"
                     if cache.exists():
                         shutil.rmtree(cache)
                 for mode in (["calibrate"] if i == 0 else ["cold", "warm"]):
-                    row = run(p, home, refs[name], args, account)
+                    row = run(p, home, refs[name], args, bus, account,
+                              workspace=setup["workspace"] if account else None)
+                    if account and not i:
+                        digest = fingerprint(refs[name])
+                        print(json.dumps(dict(client=name, expected=digest)), flush=True)
+                        if not args.review and p.get("expected") != digest:
+                            raise RuntimeError("Unapproved calibration; review the synthetic crops")
                     if i:
                         results[name][mode].append(row)
                         print(json.dumps(dict(client=name, pair=i, mode=mode, **row)), flush=True)
+    if args.review:
+        return
     for name, modes in results.items():
         for mode, rows in modes.items():
             print(json.dumps(dict(client=name, mode=mode, summary=summary(rows))))
@@ -383,6 +459,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--demo", type=Path, help="release Atrium executable")
+    source.add_argument("--atrium", type=Path, help="release executable for live Synapse")
     source.add_argument("--live", type=Path, help="JSON array of approved launch plans")
     source.add_argument("--check-fixture", action="store_true", help="seed and verify four readers only")
     parser.add_argument("--runs", type=int, default=3)
@@ -391,7 +468,13 @@ def main():
     parser.add_argument("--calibrate", type=float, default=3)
     parser.add_argument("--timeout", type=float, default=15)
     parser.add_argument("--frames", type=Path, help="new directory for demo calibration PNGs")
+    parser.add_argument("--review", type=Path, help="save synced live crops without timing")
     args = parser.parse_args()
+    if args.review:
+        if not (args.live or args.atrium):
+            parser.error("--review requires a live plan")
+        if args.review.exists():
+            parser.error("--review requires a new output directory")
     if [name for _, name in socket.if_nameindex()] != ["lo"]:
         parser.error("Requires isolated loopback-only networking")
     if min(args.runs, args.idle, args.settle, args.calibrate, args.timeout) <= 0:
@@ -412,14 +495,14 @@ def main():
         plans = []
         names = ["atrium", "cinny", "element", "nheko"]
     else:
-        plans = json.loads(args.live.read_text())
+        plans = [dict(ATRIUM, binary=args.atrium)] if args.atrium else json.loads(args.live.read_text())
         names = validate(plans)
     for p in plans:
         with open(p["binary"], "rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         recipe = hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()
         print(json.dumps(dict(client=p["name"], sha256=digest, plan_sha256=recipe,
-                              kernel=platform.release(),
+                              kernel=platform.release(), ticks_per_s=os.sysconf("SC_CLK_TCK"),
                               machine=platform.machine(), cpus=len(os.sched_getaffinity(0)),
                               python=platform.python_version(), idle_s=args.idle,
                               settle_s=args.settle, pairs=args.runs, size=[WIDTH, HEIGHT],
@@ -434,9 +517,15 @@ def main():
                 if args.check_fixture:
                     print("Verified four readers × eight rooms × 80 messages")
                     return
+                destination = args.review
+                if destination:
+                    args.review = root / "probes"
+                    args.review.mkdir(mode=0o700)
                 benchmark(root, plans, args, accounts)
+                if destination:
+                    shutil.copytree(args.review, destination)
         else:
-            benchmark(root, plans, args, {})
+            benchmark(root, plans, args, None)
 
 
 if __name__ == "__main__":

@@ -33,66 +33,50 @@ Each launch gets a fresh 1320 × 840 × 24 Xvfb display without a window manager
 
 Timing uses a monotonic clock and includes XTest injection and observation overhead. Startup is a visual readiness proxy; the later actions check responsiveness. The framebuffer can update during a read. These times include animation until the target matches, with no physical scanout, compositor, OCR or guarantee the full frame has settled. Scroll measures one displacement, search measures local room filtering. Neither measures throughput. Pointer placement, composer focus, clearing the draft, opening and dismissing search each get 350 ms outside the corresponding timing.
 
-After startup the client stays visible and untouched for `--settle` seconds, then for the `--idle` sample. CPU is the change in user + system ticks divided by elapsed time and ticks per second; 100% means one logical CPU. RSS and PSS in KiB come from `smaps_rollup` at the end. Descendants include renderer processes. RSS double counts shared pages; PSS depends on other mappings. Processes that start and exit between snapshots, detached services, Xvfb, Synapse and GPU memory outside process mappings are unaccounted for. Keep `/proc` readable; preserve browser sandboxes and reject missing accounting.
+After startup the client stays visible and untouched for `--settle` seconds, then for the `--idle` sample. CPU is the change in user + system ticks divided by elapsed time and ticks per second; 100% means one logical CPU. A zero delta means no ticks observed during that window. One tick is `100 / (ticks_per_s × idle_seconds)` percentage points. RSS and PSS in KiB come from `smaps_rollup` at the end. Descendants include renderer processes. RSS double counts shared pages; PSS depends on other mappings. The harness rejects changes in process identity between endpoints and orphans visible at either endpoint. Short-lived workers that run entirely between snapshots contribute no ticks, so the CPU figure can undercount busy multiprocess clients. Xvfb, Synapse, the private keyring and GPU memory outside process mappings are excluded. Keep `/proc` readable; preserve browser sandboxes and reject missing accounting.
 
-JSON Lines includes executable and plan SHA-256, environment, calibration region hashes, raw paired observations and separate medians and nearest-rank p95 (`ceil(0.95 n)`) for each client and mode. Retain the exact plan with the output. Demo cold uses a new home; warm immediately relaunches in that home after exit. The OS page cache, shared font caches and driver state outside HOME can stay warm. No global cache flushing. The demo tries Ctrl+Q for 500 ms, then terminates its own process group and escalates after two seconds (`forced_exit: 1`). A forced exit can affect cache persistence.
+JSON Lines includes executable and plan SHA-256, environment, calibration region hashes, raw paired observations and separate medians and nearest-rank p95 (`ceil(0.95 n)`) for each client and mode. Retain the exact plan with the output. Demo cold uses a new home; warm immediately relaunches in that home after exit. The OS page cache, shared font caches and driver state outside HOME can stay warm. No global cache flushing. The demo tries Ctrl+Q for 500 ms before forced teardown (`forced_exit: 1`); this can affect cache persistence. The harness runs as a Linux child subreaper. It terminates the launcher, gives it two seconds, then kills and reaps remaining descendants, including processes that changed session or group. Cleanup runs on normal exit, exceptions, Ctrl+C, HUP and TERM. A sandbox remains essential for hard kills or an unresponsive kernel.
 
 ## Shared homeserver comparison
 
-Add Synapse and xdotool to the same isolated environment. Verify the fixture independently with:
+Add Synapse, xdotool, D-Bus, `gdbus` and GNOME Keyring to the isolated environment. The following commands verify the shared fixture, inspect a synthetic Atrium session without timing it, then measure the same release against a fresh server:
 
 ```sh
 python3 -B scripts/desktop-bench.py --check-fixture
+python3 -B scripts/desktop-bench.py --atrium /tmp/atrium-release --review /tmp/atrium-probes
+python3 -B scripts/desktop-bench.py --atrium /tmp/atrium-release \
+  --runs 3 --settle 2 --idle 5 > /tmp/atrium-live.jsonl
 ```
 
-`scripts/desktop_fixture.py` starts a temporary SQLite Synapse on a dynamically assigned loopback port, verifies the listener belongs to that process and creates random credentials. A writer invites each reader to the same eight unencrypted rooms and sends 80 numbered text messages per room. Every reader's history is checked in reverse order. No federation, uploads or real user data. The server and profiles are discarded on exit. This exercises cached text timelines and room search; large histories, initial sync, multimedia and encrypted rooms need separate workloads.
+`scripts/desktop_fixture.py` starts a temporary SQLite Synapse on a dynamically assigned loopback port and verifies the listener belongs to that process. A writer invites each reader to the same eight unencrypted rooms and sends 80 numbered text messages per room. Every reader's history is checked in reverse order. No federation, uploads or real user data. The server and profiles are discarded on exit. This exercises cached text timelines and room search. Initial sync latency, large histories, multimedia and encrypted rooms need separate workloads.
 
-For Atrium, Element Desktop, Cinny Desktop and Nheko use `--live plans.json`. **Version-specific login steps and probes require calibration.** Only the demo driver and shared fixture have been exercised here. The following illustrates the JSON shape; replace the executable, setup steps and coordinates after observing each approved build in the sandbox. Keep plans free of secrets. Use unique names `atrium`, `element`, `cinny`, `nheko` in one array.
+### Verify the workload before timing
 
-```json
-[
-  {
-    "name": "atrium",
-    "binary": "/tmp/atrium-release",
-    "args": [],
-    "login": [3, [500, 300, 1], "Control_L+a", "homeserver", "Tab",
-              "username", "Tab", "password", "Return", 10, [160, 280, 1], 2],
-    "ready": [[402, 8, 52, 18], [405, 690, 180, 17], [410, 785, 125, 18]],
-    "scroll": [700, 400, 4], "scrolled": [[410, 330, 180, 18]],
-    "composer": [600, 790, 1], "typed": [[402, 786, 7, 16]],
-    "search": "Control_L+k", "results": [[451, 180, 90, 30]],
-    "room": [160, 310, 1], "switched": [[402, 8, 50, 18], [405, 690, 180, 17]],
-    "reset": [[160, 280, 1], [700, 400, 5]],
-    "quit": "Control_L+q"
-  }
-]
-```
+Each calibration or cold/warm pair gets a fresh profile and a private D-Bus and Secret Service from `scripts/test-keyring.py`. Sign-in runs once per profile outside the timing window. Random fixture credentials go to xdotool via stdin. The harness requires both a new device on the intended account and a successful classic initial `/sync` since setup began. The latter uses Synapse's `synapse_http_server_response_time_seconds_count` metric with `code="200"`, `servlet="SyncRestServlet"` and `tag="sync_v2:initial_sync"` (tested with Synapse 1.165.0). This counter is server-wide: only the current client may run during sign-in. Clients using only sliding sync or servers with different metrics fail this check.
 
-1. Pin production binaries, runtimes and assets. Use the actual foreground executable or an `exec` launcher. Check the linked renderer and log its effective backend separately: Atrium can use Vulkan lavapipe while Electron, WebKit and Qt choose different software paths. Record versions, sandbox limits, CPU model, power mode, locale, font files, screen scale, flags and any background activity. Keep sandbox protections enabled. If a client requires unavailable credential storage, a session bus, TLS or a window manager, record the blocker.
-2. In `login`, numbers wait in seconds. `[x,y,button]` moves and clicks; 0 only moves, 1 clicks, 4/5 scroll up/down. Strings are X keysyms or chords. The three reserved strings type fixture values via xdotool stdin. Finish setup signed in, fully synced, focused at the bottom of Amber, with no modal, active draft or animation near a probe. Login and initial sync are untimed. Use a fresh profile per pair, the same account per client and clean exit within ten seconds throughout. Repeated logins can create device prompts; resolve them consistently during setup or exclude that run.
-3. Record `[x,y,width,height]` probes in screen pixels for the Amber header, latest text and placeholder. Use text away from carets, timestamps, hover controls and avatars. Check the scrolled message after one wheel tick, the `x` glyph, Birch in results after `b`, then Birch's header and latest message after a sidebar click. `search` opens the local room switcher. `reset` returns to Amber at the bottom; the driver checks the original startup pixels. Review each transition visually in an isolated rehearsal. Calibration checks repeatability; a wrong but repeatable target can still pass.
-4. Run all four together, one client at a time. The driver rotates the first client each round. Live cold removes only `XDG_CACHE_HOME` after setup, retaining signed-in state and databases. Warm reuses the same profile. Some clients store caches elsewhere: report that distinction and avoid interpreting this as a cold machine boot. Run at least 20 pairs (preferably 50+) on a quiet machine. Repeat with reversed client order and report variability, failures and raw samples alongside summaries.
+After sync, Atrium dismisses the new-device verification prompt with Later. The harness records the workspace, quits cleanly and checks that relaunch restores those same pixels. `--review` then saves **only the measured rectangles** as private PPM files. It never saves sign-in screenshots. Check the `startup` crops for Amber, message 079, the composer and an unobstructed middle line; `scroll` for the newly visible numbered line; `input` for x; `search` for Birch after typing b; and `room` for Birch and its message 079. Keep review output private and delete it when done.
+
+The built-in `ATRIUM` plan pins the reviewed `expected` fingerprint for 1320 × 840, dark theme, DejaVu Sans 2.37, Noto Color Emoji 2.051 and lavapipe. Timed live runs require a matching digest of all calibration crops before any pair. A different font, scale, theme or renderer may need fresh review. Check the visual content before updating the fingerprint; never approve the digest automatically. Each subsequent profile must reproduce the verified workspace before timing. A failed sign-in, missing initial sync, unexpected modal covering a probe, failed session restore or changed calibration invalidates the run.
+
+### Compare multiple clients
+
+Use `--live plans.json` with one array of approved plans for Atrium, Element Desktop, Cinny Desktop and Nheko. Only Atrium has been exercised here. Start with this reusable Atrium plan and add entries named `element`, `cinny` and `nheko` after inspecting each approved version in the isolated environment:
 
 ```sh
-python3 -B scripts/desktop-bench.py --live plans.json \
-  --runs 20 --settle 10 --idle 30 --calibrate 10 > /tmp/desktop.jsonl
+python3 -B - <<'PY' > /tmp/plans.json
+import json, runpy
+plan = runpy.run_path("scripts/desktop-bench.py")["ATRIUM"]
+print(json.dumps([dict(plan, binary="/tmp/atrium-release")], indent=2))
+PY
+python3 -B scripts/desktop-bench.py --live /tmp/plans.json --review /tmp/client-probes
 ```
 
-## Demo smoke baseline
+1. Pin production binaries, runtimes and assets. Use a foreground executable or an `exec` launcher. Check the linked renderer and log its effective backend separately: Atrium can use Vulkan lavapipe while Electron, WebKit and Qt choose different software paths. Record versions, sandbox limits, CPU model, power mode, locale, font files, screen scale, flags and any background activity. Keep sandbox protections enabled. Report incompatible clients and the reason.
+2. Keep plans free of secrets. In `login`, numbers wait in seconds. `[x,y,button]` moves and clicks; 0 only moves, 1 clicks, 4/5 scroll up/down. Strings are X keysyms or chords. The placeholders `homeserver`, `username` and `password` type fixture values. Use `select` for clicks or keys after initial sync. Leave Amber open at the bottom, with no draft or dialog. `quit` defaults to `Control_L+q`; live exits must complete successfully within ten seconds. Repeated logins can create device prompts.
+3. Choose `[x,y,width,height]` probes in screen pixels. Avoid carets, timestamps, hover controls and avatars. `ready` covers the Amber header, latest text and placeholder. `scrolled` checks the message after one wheel tick, `typed` the `x` glyph, `results` the first Birch result and `switched` the Birch header and latest message. `search` opens the local room switcher. `reset` returns to Amber at the bottom. Inspect each client's review crops and set its `expected` to the corresponding JSON output only after confirming equivalent actions and targets.
+4. Run all four together, one client at a time. The driver rotates the first client each round. Live cold removes only `XDG_CACHE_HOME` after setup, retaining signed-in state and databases. Warm reuses the same profile. Some clients store caches elsewhere: report that distinction. Run at least 20 pairs (preferably 50+) on a quiet machine. Repeat with reversed client order and report variability, failures and raw samples alongside summaries.
 
-Atrium `e52cd6c`, Blood 0.0.28 `--release`, generic CPU, LLVM 21, wgpu-native 29.0.1.1, Mesa 26.3.1 lavapipe (four threads), DejaVu Sans and Noto Color Emoji, Xvfb 21.1.25, Python 3.14.10, Linux 7.3.8 x86-64, Intel Core Ultra 7 356H, 16 logical CPUs available. Executable SHA-256 `cf1c950d42b0626566a387304405c0400be993bdf7a20be6ac63d287e0d67248`.
-
-Three pairs, 2 s settle, 5 s visible idle. Values are median / p95; here p95 is simply the maximum.
-
-| Metric | Fresh demo profile | Relaunch |
-| --- | ---: | ---: |
-| Startup (ms) | 554 / 757 | 207 / 224 |
-| Scroll (ms) | 261 / 281 | 260 / 287 |
-| Input (ms) | 32 / 37 | 34 / 56 |
-| Search (ms) | 53 / 55 | 45 / 79 |
-| Room switch (ms) | 40 / 49 | 29 / 52 |
-| CPU (%) | 350 / 362 | 354 / 362 |
-| RSS (KiB) | 195028 / 195840 | 175344 / 177692 |
-| PSS (KiB) | 148845 / 177176 | 156100 / 156756 |
-
-The visible demo includes animated emotes and a typing indicator. Software rendering consumed several CPU cores without user input. This shared machine had other work in progress. All six launches required teardown because Ctrl+Q hid the window on this revision. These observations establish that the driver ran; they cannot establish a client ranking or predict hardware-accelerated, signed-in performance.
+```sh
+python3 -B scripts/desktop-bench.py --live /tmp/plans.json \
+  --runs 20 --settle 10 --idle 30 --calibrate 10 > /tmp/desktop.jsonl
+```
