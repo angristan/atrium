@@ -8,7 +8,9 @@ For OAuth, check the provider shown before choosing **Continue in Browser**. Atr
 
 ### Use two accounts at once
 
-Launch `atrium --profile work` for a separate account window. Choose a local name of up to 32 characters, starting with a lowercase ASCII letter and continuing with lowercase letters, digits or hyphens. `default` is reserved. Launch without `--profile` for your original account.
+Press **Ctrl/Cmd+Shift+N** to open **Profiles** from sign-in or your workspace. Choose an existing profile to focus its window or reopen its saved session. Enter a new name to open a separate sign-in window.
+
+From a terminal, use `atrium --profile work`. Choose a local name of up to 32 characters, starting with a lowercase ASCII letter and continuing with lowercase letters, digits or hyphens. `default` is reserved. Launch without `--profile` for your original account.
 
 Each profile has its own files, credentials, preferences and window lock. Only one process can open a given profile. On Linux, put `--profile work` before `--open-uri` to send a Matrix link to that window.
 
@@ -107,7 +109,15 @@ Choose **Shared rooms…** from a member’s actions to see rooms you both belon
 
 Open **Settings → Security & E2EE → Compare device keys**. Choose another device on your own account. Accept the request on the other screen only if you initiated it. Compare all seven emoji or all three numbers, in order, and choose **They match** on both devices. If anything differs, choose **They differ**.
 
-The comparison checks the keys for that device during this session. It does not sign the device, establish trust in the account or unlock earlier messages.
+Atrium saves the comparison in this device’s protected storage. **Saved comparisons** lists those records even when you’re offline. Open a device’s details online to check whether both keys still match. If they changed, verify the cause with the other device before choosing **Forget comparison** and starting again.
+
+Comparing a device leaves the account’s cross-signing identity unchanged. To read earlier encrypted messages, use **Unlock History**.
+
+## Back up room keys
+
+Under **Settings → Security & E2EE → Automatic encrypted backup**, choose **Use existing backup…**. Enter the Matrix recovery key for that backup, then choose **Verify and enable**. Atrium checks the destination before uploading encrypted copies of your existing and future room keys. Keep the recovery key somewhere safe. Atrium saves a protected progress record so uploads can resume after restart.
+
+Choose **Stop backup** to stop future uploads from this device. Wait for **Off on this device** before quitting. If Atrium cannot save the change, retry it before restarting. Keys already uploaded stay on the server.
 
 ## History
 
