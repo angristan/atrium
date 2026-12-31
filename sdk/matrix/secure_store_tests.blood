@@ -1,0 +1,551 @@
+namespace matrix.store
+
+priv fn cache_event(id: str) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: id.clone()
+        room_id: "!private:example.org"
+        sender: "@sender:example.org"
+        event_type: "m.room.message"
+        body: "secret-preview"
+        formatted_body: "secret-html"
+        raw_content: "secret-raw"
+        encrypted_file: .Some(matrix.types.EncryptedFile {
+            url: "mxc://example.org/secret-file"
+            key_k: "secret-key"
+            iv: "secret-iv"
+            sha256: "secret-hash"
+        })
+        bundled_edit_body: "secret-edit"
+        bundled_edit_formatted: "secret-edited-html"
+    }
+}
+
+priv fn cache_sync(mut s: MatrixStore, move ev: matrix.types.TimelineEvent, limited: bool = false) {
+    s.apply_sync(matrix.types.SyncResponse {
+        next_batch: "secret-token"
+        joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!private:example.org"
+            timeline_events: [move ev]
+            timeline_limited: limited
+        }]
+    })
+}
+
+priv fn cache_probe(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    if sql.starts_with("SELECT") || sql == "PRAGMA journal_mode" {
+        let rows = db.query(sql)?
+        let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Corrupt }
+        if cell.as_blob() is .Some(bytes) { return cache_digest(bytes) }
+        return cell.as_str() ?? ""
+    }
+    let _ = db.exec(sql)?
+    ""
+}
+
+test "protected cache encrypts complete records and preserves untouched event ciphertext" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-protected-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "secure.sqlite")
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let rid = "!private:example.org"
+        let s = MatrixStore.new("@me:s")
+        cache_sync(mut s, cache_event("first"))
+        s.account_data.insert("secret-type", "secret-json")
+        s.emotes.record_recent("secret-emote")
+        save_protected_sqlite(mut s, path, key)?
+        assert cache_probe(path, "PRAGMA journal_mode")? == "wal"
+        let first = "SELECT data FROM protected_cache WHERE slot=1 AND pos=0"
+        let before = cache_probe(path, first)?
+        let files: Vec<str> = [path.clone(), "$path-wal", "$path-shm"]
+        for file in files {
+            if std.sys.Fs.exists(file)? {
+                let bytes = std.sys.Fs.read(file)?
+                let image = std.enc.hex_str(bytes.view_of())
+                assert !image.contains(std.enc.hex_str("secret-"))
+                assert !image.contains(std.enc.hex_str(rid))
+            }
+        }
+        let loaded = load_protected_sqlite(path, "@me:s", key)?
+        assert loaded.timelines.get(rid)?[0] == cache_event("first")
+        assert loaded.rooms.get(rid)? == s.rooms.get(rid)?
+        assert loaded.account_data.get("secret-type")? == "secret-json"
+        assert loaded.emotes.recent_shortcodes == s.emotes.recent_shortcodes
+        cache_sync(mut loaded, cache_event("second"))
+        save_protected_sqlite(mut loaded, path, key)?
+        assert cache_probe(path, first)? == before
+        assert (try save_protected_sqlite(mut s, path, key)).is_err()
+        let redaction = cache_event("redaction")
+        redaction.event_type = "m.room.redaction"
+        redaction.redacts = "first"
+        cache_sync(mut loaded, move redaction)
+        save_protected_sqlite(mut loaded, path, key)?
+        let redacted = load_protected_sqlite(path, "@me:s", key)?
+        let ev = redacted.timelines.get(rid)?[0]
+        assert ev.msgtype == .Redacted && ev.body.is_empty() && ev.raw_content.is_empty()
+        assert ev.encrypted_file.is_none() && ev.bundled_edit_body.is_empty()
+        assert cache_probe(path, first)? != before
+        cache_sync(mut redacted, cache_event("third"), true)
+        save_protected_sqlite(mut redacted, path, key)?
+        let replaced = load_protected_sqlite(path, "@me:s", key)?
+        assert replaced.timelines.get(rid)?.len() == 1u64
+        assert replaced.find_event_index(rid, "third") == .Some(0u64)
+        replaced.remove_room(rid)
+        save_protected_sqlite(mut replaced, path, key)?
+        assert load_protected_sqlite(path, "@me:s", key)?.rooms.len() == 0u64
+    }
+}
+
+test "protected cache rejects mixed modes, wrong identity, substituted rows and stale writers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-cache-mode-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "secure.sqlite")
+        let old = std.path.join(dir.path(), "legacy.sqlite")
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let wrong = matrix.vault.Key.from_bytes([8u8; 32])?
+        let s = MatrixStore.new("@me:s")
+        cache_sync(mut s, cache_event("a"))
+        cache_sync(mut s, cache_event("b"))
+        save_incremental_to_sqlite(mut s, old)?
+        let migrated = load_from_sqlite(old, "@me:s")?
+        assert (try save_protected_sqlite(mut migrated, old, key)).is_err()
+        assert (try load_protected_sqlite(old, "@me:s", key)).is_err()
+        save_protected_sqlite(mut migrated, path, key)?
+        assert load_protected_sqlite(path, "@me:s", key)?.find_event_index("!private:example.org", "b") == .Some(1u64)
+        assert (try load_from_sqlite(path, "@me:s")).is_err()
+        assert (try save_to_sqlite(s, path)).is_err()
+        assert (try save_incremental_to_sqlite(mut s, path)).is_err()
+        assert (try save_to_sqlite(migrated, old)).is_err()
+        assert (try load_protected_sqlite(path, "@other:s", key)).is_err()
+        assert (try load_protected_sqlite(path, "@me:s", wrong)).is_err()
+        assert (try save_protected_sqlite(mut migrated, path, wrong)).is_err()
+        migrated.me_user_id = "@other:s"
+        assert (try save_protected_sqlite(mut migrated, path, key)).is_err()
+        migrated.me_user_id = "@me:s"
+        let _ = cache_probe(path, "UPDATE protected_cache SET data=(SELECT data FROM protected_cache WHERE slot=1 AND pos=0) WHERE slot=1 AND pos=1")?
+        assert (try load_protected_sqlite(path, "@me:s", key)).is_err()
+        cache_sync(mut migrated, cache_event("c"), true)
+        assert (try save_protected_sqlite(mut migrated, path, key)).is_err()
+        let _ = cache_probe(path, "PRAGMA user_version=2")?
+        assert (try save_incremental_to_sqlite(mut s, path)).is_err()
+        assert (try load_protected_sqlite(path, "@me:s", key)).is_err()
+    }
+}
+
+test "protected cache rolls back earlier writes on a corrupt room and keeps dirty data for retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-rollback-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "secure.sqlite")
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let s = MatrixStore.new("@me:s")
+        cache_sync(mut s, cache_event("a"))
+        save_protected_sqlite(mut s, path, key)?
+        let account = "SELECT data FROM protected_cache WHERE slot=0 AND pos=1"
+        let before = cache_probe(path, account)?
+        let _ = cache_probe(path, "INSERT INTO protected_cache (slot,pos,data) SELECT 99,0,data FROM protected_cache WHERE slot=1 AND pos=-1")?
+        let _ = cache_probe(path, "DELETE FROM protected_cache WHERE slot=1 AND pos=-1")?
+        cache_sync(mut s, cache_event("b"))
+        s.account_data.insert("m.direct", "new-direct-map")
+        let _ = s.direct_room_ids.insert("!private:example.org")
+        assert (try save_protected_sqlite(mut s, path, key)).is_err()
+        assert cache_probe(path, account)? == before
+        assert (try load_protected_sqlite(path, "@me:s", key)).is_err()
+        let _ = cache_probe(path, "UPDATE protected_cache SET slot=1,pos=-1 WHERE slot=99")?
+        save_protected_sqlite(mut s, path, key)?
+        let loaded = load_protected_sqlite(path, "@me:s", key)?
+        assert loaded.account_data.get("m.direct")? == "new-direct-map"
+        assert loaded.direct_room_ids.contains("!private:example.org")
+        assert loaded.find_event_index("!private:example.org", "b") == .Some(1u64)
+    }
+}
+
+test "protected incremental metadata includes members, power, receipts, presence and emotes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-metadata-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "secure.sqlite")
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let s = MatrixStore.new("@me:s")
+        let rid = "!private:example.org"
+        cache_sync(mut s, cache_event("a"))
+        save_protected_sqlite(mut s, path, key)?
+        let member = cache_event("member")
+        member.state_key = .Some("@sender:example.org")
+        member.event_type = "m.room.member"
+        member.raw_content = "{\"membership\":\"join\",\"displayname\":\"Secret\"}"
+        let power = cache_event("power")
+        power.state_key = .Some("")
+        power.event_type = "m.room.power_levels"
+        power.raw_content = "{\"users_default\":5,\"users\":{\"@sender:example.org\":50}}"
+        s.apply_sync(matrix.types.SyncResponse {
+            next_batch: "more"
+            presence_events: [matrix.types.PresenceEvent { sender: "@sender:example.org", presence: "online" }]
+            joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: rid.clone()
+                state_events: [move member, move power]
+                receipts: [matrix.types.ReceiptUpdate { event_id: "a", user_id: "@sender:example.org", ts: 5i64 }]
+            }]
+        })
+        s.emotes.upsert_room_pack(rid, matrix.types.EmotePack {
+            id: ""
+            display_name: "pack"
+            emotes: [matrix.types.CustomEmote { shortcode: "secret", url: "mxc://s/emote" }]
+        })
+        save_protected_sqlite(mut s, path, key)?
+        let loaded = load_protected_sqlite(path, "@me:s", key)?
+        assert loaded.members.get(rid)? == s.members.get(rid)?
+        assert loaded.power_levels.get(rid)? == s.power_levels.get(rid)?
+        assert loaded.receipts.get(rid)? == s.receipts.get(rid)?
+        assert loaded.presence == s.presence
+        assert loaded.emotes.room_packs == s.emotes.room_packs
+        loaded.remove_room(rid)
+        cache_sync(mut loaded, cache_event("new"))
+        save_protected_sqlite(mut loaded, path, key)?
+        let rejoined = load_protected_sqlite(path, "@me:s", key)?
+        assert !rejoined.members.contains_str(rid)
+        assert !rejoined.receipts.contains_str(rid)
+        assert rejoined.find_event_index(rid, "a").is_none()
+        assert rejoined.find_event_index(rid, "new") == .Some(0u64)
+    }
+}
+
+test "protected send confirmation replaces the local slot without rewriting history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-confirm-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "secure.sqlite")
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let s = MatrixStore.new("@me:s")
+        let rid = "!private:example.org"
+        cache_sync(mut s, cache_event("a"))
+        let echo = cache_event("~local:pending")
+        echo.txn_id = "pending"
+        s.add_local_echo(move echo)
+        save_protected_sqlite(mut s, path, key)?
+        let first = "SELECT data FROM protected_cache WHERE slot=1 AND pos=0"
+        let before = cache_probe(path, first)?
+        assert s.confirm_local_echo(rid, "pending", "server")
+        save_protected_sqlite(mut s, path, key)?
+        assert cache_probe(path, first)? == before
+        let loaded = load_protected_sqlite(path, "@me:s", key)?
+        assert loaded.find_event_index(rid, "server") == .Some(1u64)
+        assert loaded.find_event_index(rid, "~local:pending").is_none()
+        assert !loaded.timelines.get(rid)?[1].is_local_echo
+    }
+}
+
+test "late member and receipt replies cannot revive a removed room in either cache" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-left-")?
+        defer { let _ = try dir.close() }
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let rid = "!private:example.org"
+        for mode in 0u64..2u64 {
+            let path = std.path.join(dir.path(), "$mode.sqlite")
+            let s = MatrixStore.new("@me:s")
+            cache_sync(mut s, cache_event("prior"))
+            if mode == 0u64 { save_incremental_to_sqlite(mut s, path)? }
+            else { save_protected_sqlite(mut s, path, key)? }
+            s.remove_room(rid)
+            let member = cache_event("late")
+            member.event_type = "m.room.member"
+            member.state_key = .Some("@sender:example.org")
+            member.raw_content = "{\"membership\":\"join\"}"
+            let events: Vec<matrix.types.TimelineEvent> = [move member]
+            s.apply_member_events(rid, events.view_of())
+            assert !s.members.contains_str(rid)
+            s.record_receipt(rid, "prior", "@me:s", "m.read", "", 123i64)
+            let restored = if mode == 0u64 {
+                save_incremental_to_sqlite(mut s, path)?
+                load_from_sqlite(path, "@me:s")?
+            } else {
+                save_protected_sqlite(mut s, path, key)?
+                load_protected_sqlite(path, "@me:s", key)?
+            }
+            assert !restored.rooms.contains_str(rid)
+            assert !restored.timelines.contains_str(rid)
+            assert !restored.members.contains_str(rid)
+        }
+    }
+}
+
+test "legacy owner cannot be overridden and missing metadata remains readable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-owner-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "old.sqlite")
+        let s = MatrixStore.new("@me:s")
+        cache_sync(mut s, cache_event("a"))
+        save_to_sqlite(s, path)?
+        assert (try load_from_sqlite(path, "@other:s")).is_err()
+        assert load_from_sqlite(path, "")?.me_user_id == "@me:s"
+        let _ = cache_probe(path, "DELETE FROM meta WHERE key='me_user_id'")?
+        assert load_from_sqlite(path, "@me:s")?.me_user_id == "@me:s"
+        assert load_from_sqlite(path, "")?.me_user_id.is_empty()
+    }
+}
+
+priv fn interrupt_creation(
+    path: str, s: MatrixStore, key: matrix.vault.Key,
+) needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    db.transaction_immediate { d =>
+        let _ = save_cache_tx(mut d, s, key)?
+        fail bsqlite.Error.Transaction
+    }?
+}
+
+test "initial transaction can roll back and retry without persisting typing indicators" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-init-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "protected.sqlite")
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let rid = "!private:example.org"
+        let s = MatrixStore.new("@me:s")
+        cache_sync(mut s, cache_event("a"))
+        s.apply_sync(matrix.types.SyncResponse {
+            next_batch: "typing"
+            joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: rid.clone()
+                has_typing: true
+                typing_users: ["@sender:example.org"]
+            }]
+        })
+        assert (try interrupt_creation(path, s, key)) is .Err(.Transaction)
+        assert (try load_protected_sqlite(path, "@me:s", key)).is_err()
+        save_protected_sqlite(mut s, path, key)?
+        assert s.rooms.get(rid)?.typing_users.len() == 1u64
+        let restored = load_protected_sqlite(path, "@me:s", key)?
+        assert restored.rooms.get(rid)?.typing_users.is_empty()
+        assert restored.find_event_index(rid, "a") == .Some(0u64)
+    }
+}
+
+test "protected timeline pages authenticate ordering, edits, replacement and deletion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-pages-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "protected.sqlite")
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let rid = "!private:example.org"
+        let s = MatrixStore.new("@me:s")
+        for i in 0u64..64u64 { cache_sync(mut s, cache_event("e$i")) }
+        save_protected_sqlite(mut s, path, key)?
+        cache_sync(mut s, cache_event("e64"))
+        save_protected_sqlite(mut s, path, key)?
+        let first = "SELECT data FROM protected_cache WHERE slot=1 AND pos=-4"
+        let last = "SELECT data FROM protected_cache WHERE slot=1 AND pos=-20"
+        let left = cache_probe(path, first)?
+        let right = cache_probe(path, last)?
+        s.record_receipt(rid, "e63", "@me:s", "m.read", "", 100i64)
+        save_protected_sqlite(mut s, path, key)?
+        assert cache_probe(path, first)? == left && cache_probe(path, last)? == right
+        cache_sync(mut s, cache_event("e65"))
+        save_protected_sqlite(mut s, path, key)?
+        assert cache_probe(path, first)? == left && cache_probe(path, last)? != right
+        let redaction = cache_event("redaction")
+        redaction.event_type = "m.room.redaction"
+        redaction.redacts = "e0"
+        cache_sync(mut s, move redaction)
+        save_protected_sqlite(mut s, path, key)?
+        assert cache_probe(path, first)? != left
+        let restored = load_protected_sqlite(path, "@me:s", key)?
+        assert restored.timelines.get(rid)?[0].msgtype == .Redacted
+        assert restored.find_event_index(rid, "e65") == .Some(65u64)
+        let echo = cache_event("~pending")
+        echo.txn_id = "pending"
+        restored.add_local_echo(move echo)
+        restored.prepend_history(rid, matrix.types.MessagesPage { chunk: [cache_event("older")] })
+        save_protected_sqlite(mut restored, path, key)?
+        let backfilled = load_protected_sqlite(path, "@me:s", key)?
+        assert backfilled.find_event_index(rid, "older") == .Some(0u64)
+        assert backfilled.timelines.get(rid)?[68].position == .AwaitingSync
+        assert backfilled.reached_room_start.contains(rid)
+        let _ = cache_probe(path, "DELETE FROM protected_cache WHERE slot=1 AND pos=-4")?
+        assert (try load_protected_sqlite(path, "@me:s", key)).is_err()
+        backfilled.remove_room(rid)
+        assert (try save_protected_sqlite(mut backfilled, path, key)).is_err()
+    }
+}
+
+test "reused writer commits to the WAL, recovers after failure and changes accounts cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-writer-")?
+        defer dir.close_quiet()
+        let path = dir.join("a.sqlite")?
+        let other = dir.join("b.sqlite")?
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let key_b = matrix.vault.Key.from_bytes([8u8; 32])?
+        let s = MatrixStore.new("@me:s")
+        let writer = ProtectedWriter.new()
+        defer writer.close()
+        cache_sync(mut s, cache_event("a"))
+        writer.save(mut s, path, key)?
+        let stale = s.clone()
+        cache_sync(mut s, cache_event("b"))
+        writer.save(mut s, path, key)?
+        let wal = std.sys.Fs.read("${path}-wal")?
+        assert !wal.is_empty() && !std.enc.hex_str(wal.view_of()).contains(std.enc.hex_str("secret-"))
+        if !(std.os.target() is .Windows) {
+            let committed = load_protected_sqlite(path, "@me:s", key)?
+            assert committed.find_event_index("!private:example.org", "b") == .Some(1u64)
+        }
+        assert (try writer.save(mut stale, path, key)).is_err()
+        cache_sync(mut s, cache_event("c"))
+        assert (try writer.save(mut s, path, key_b)).is_err()
+        writer.save(mut s, path, key)?
+        let b = MatrixStore.new("@other:s")
+        writer.save(mut b, other, key_b)?
+        assert load_protected_sqlite(path, "@me:s", key)?.find_event_index("!private:example.org", "c") == .Some(2u64)
+        writer.reset()
+        assert load_protected_sqlite(other, "@other:s", key_b)?.rooms.is_empty()
+        writer.save(mut s, path, key)?
+    }
+}
+
+test "reading an interrupted legacy store preserves uncheckpointed WAL bytes for migration" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-migrate-")?
+        defer dir.close_quiet()
+        let path = dir.join("origin.sqlite")?
+        let copy = dir.join("copy.sqlite")?
+        let s = MatrixStore.new("@me:s")
+        cache_sync(mut s, cache_event("a"))
+        save_to_sqlite(s, path)?
+        let db = bsqlite.Database.open_rw(path)?
+        defer db.close()
+        let _ = db.exec("UPDATE meta SET value='wal-token' WHERE key='next_batch'")?
+        let data = std.sys.Fs.read(path)?
+        let wal = std.sys.Fs.read("${path}-wal")?
+        assert !wal.is_empty()
+        std.sys.Fs.write(copy, data)?
+        std.sys.Fs.write("${copy}-wal", wal)?
+        let loaded = load_from_sqlite(copy, "")?
+        assert loaded.next_batch == "wal-token" && loaded.me_user_id == "@me:s"
+        assert std.sys.Fs.read(copy)? == data && std.sys.Fs.read("${copy}-wal")? == wal
+    }
+}
+
+// Fail the checkpoint's main-file sync only. The WAL has already accepted
+// the transaction and will expose the new head when the writer reopens.
+priv layer FailCheckpoint(file: std.sys.FileId): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.file_id() == .Some(file) {
+            fail std.sys.io_of(std.os.EIO, "checkpoint")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv fn checkpoint_writer(path: str) -> ProtectedWriter needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let db = open_writer(path)?
+    let _ = db.exec("PRAGMA wal_autocheckpoint=1") catch { _ => {
+        db.close()
+        fail .Store { message: "Cannot enable automatic checkpoints" }
+    } }
+    ProtectedWriter { path: path.clone(), db: .Some(move db) }
+}
+
+test "a checkpoint error after publication can retry without accepting another writer's commit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-checkpoint-")?
+        defer dir.close_quiet()
+        let path = dir.join("timeline.sqlite")?
+        let key = matrix.vault.Key.from_bytes([3u8; 32])?
+        let s = MatrixStore.new("@me:s")
+        cache_sync(mut s, cache_event("a"))
+        save_protected_sqlite(mut s, path, key)?
+        let .Some(file) = std.sys.Fs.stat(path)?.file_id() else { assert false; return }
+        let writer = checkpoint_writer(path)?
+        defer writer.close()
+        cache_sync(mut s, cache_event("b"))
+        provide { FailCheckpoint(file) } {
+            assert (try writer.save(mut s, path, key)).is_err()
+        }
+        let rid = "!private:example.org"
+        assert load_protected_sqlite(path, "@me:s", key)?.find_event_index(rid, "b") == .Some(1u64)
+        let stale = s.clone()
+        cache_sync(mut s, cache_event("c"))
+        assert (try writer.save(mut s, path, key)).is_ok()
+        assert (try writer.save(mut stale, path, key)).is_err()
+        let restored = load_protected_sqlite(path, "@me:s", key)?
+        assert restored.find_event_index(rid, "c") == .Some(2u64)
+        assert restored.timelines.get(rid)?.len() == 3u64
+    }
+}
+
+// Fail the next transaction before publishing any WAL frame. Route positioned
+// writes through the Fs layer so the host's native fast path cannot bypass it.
+priv layer FailWalWrite(file: std.sys.FileId): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.file_id() == .Some(file) {
+            fail std.sys.io_of(std.os.EIO, "wal")
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "a WAL write error before publication retries from the original authenticated head" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-wal-")?
+        defer dir.close_quiet()
+        let path = dir.join("timeline.sqlite")?
+        let key = matrix.vault.Key.from_bytes([3u8; 32])?
+        let s = MatrixStore.new("@me:s")
+        let writer = ProtectedWriter.new()
+        defer writer.close()
+        cache_sync(mut s, cache_event("a"))
+        writer.save(mut s, path, key)?
+        let .Some(wal) = std.sys.Fs.stat("${path}-wal")?.file_id() else { assert false; return }
+        cache_sync(mut s, cache_event("b"))
+        provide { FailWalWrite(wal) } {
+            assert (try writer.save(mut s, path, key)).is_err()
+        }
+        assert !s.pending_head.is_empty()
+        let rid = "!private:example.org"
+        let initial = load_protected_sqlite(path, "@me:s", key)?
+        assert initial.timelines.get(rid)?.len() == 1u64 && initial.protected_head == s.protected_head
+        cache_sync(mut s, cache_event("c"))
+        writer.save(mut s, path, key)?
+        writer.reset()
+        let saved = load_protected_sqlite(path, "@me:s", key)?
+        assert saved.find_event_index(rid, "b") == .Some(1u64) && saved.find_event_index(rid, "c") == .Some(2u64)
+    }
+}
+
+test "the first checkpoint can fail after creation and retry without exporting plaintext" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-first-checkpoint-")?
+        defer dir.close_quiet()
+        let path = dir.join("timeline.sqlite")?
+        let key = matrix.vault.Key.from_bytes([3u8; 32])?
+        let s = MatrixStore.new("@me:s")
+        cache_sync(mut s, cache_event("a"))
+        let writer = checkpoint_writer(path)?
+        defer writer.close()
+        let .Some(file) = std.sys.Fs.stat(path)?.file_id() else { assert false; return }
+        provide { FailCheckpoint(file) } {
+            assert (try writer.save(mut s, path, key)).is_err()
+        }
+        assert s.protected_head.is_empty() && !s.pending_head.is_empty()
+        assert (try save_to_sqlite(s, dir.join("plain.sqlite")?)).is_err()
+        assert !std.sys.Fs.exists(dir.join("plain.sqlite")?)?
+        let loaded = load_protected_sqlite(path, "@me:s", key)?
+        assert loaded.protected_head == s.pending_head
+        cache_sync(mut s, cache_event("b"))
+        save_protected_sqlite(mut s, path, key)?
+        let saved = load_protected_sqlite(path, "@me:s", key)?
+        assert saved.find_event_index("!private:example.org", "b") == .Some(1u64)
+        assert s.pending_head.is_empty() && s.protected_head == saved.protected_head
+    }
+}

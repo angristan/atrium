@@ -1,0 +1,552 @@
+namespace matrix.store
+
+// v3. Only opaque room slots, record kinds, timeline positions and ciphertext
+// reach SQLite. A sealed head authenticates the current room manifests, which
+// in turn authenticate individual records, including their order and extent.
+// Replaying a whole database requires an external freshness anchor to detect.
+@derive(std.Json)
+priv struct CacheRoom {
+    slot: i64
+    digest: str
+}
+
+@derive(std.Json)
+priv struct CacheHead {
+    next_batch: str = ""
+    next_slot: i64 = 1i64
+    bucket_key: str
+    buckets: Map<str, str> = Map.new()
+    account_hash: str = ""
+    account: str = ""
+    presence: str = ""
+    emotes: str = ""
+}
+
+@derive(std.Json)
+priv struct CacheManifest {
+    summary: matrix.types.RoomSummary
+    reached_start: bool
+    history_head: Option<str>
+    members: str = ""
+    receipts: str = ""
+    event_count: u64 = 0u64
+    events: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct CacheAccount {
+    data: Map<str, str>
+    ignored: Vec<str>
+    direct: Vec<str>
+}
+
+@derive(std.Json)
+priv struct CacheEmotes {
+    user: Option<matrix.types.EmotePack>
+    packs: Map<str, matrix.types.EmotePack>
+    recent: Vec<str>
+    rooms: Vec<str>
+    subscriptions: str
+}
+
+@derive(std.Json)
+priv struct CacheMembers {
+    members: Option<Map<str, matrix.types.RoomMember>>
+    power: Option<RoomPowerLevels>
+}
+
+priv fn has_protected_table(mut d: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !d.query("SELECT name FROM sqlite_master WHERE name='protected_cache'")?.is_empty()
+}
+
+priv fn protected_schema(mut d: bsqlite.Database, initialize: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let v = col_i64(d.query("PRAGMA user_version")?, 0u64, 0u64)
+    let tables = d.query("SELECT name FROM sqlite_master WHERE type='table'")?
+    if initialize && v == 0i64 && tables.is_empty() {
+        let _ = d.exec("CREATE TABLE protected_cache (slot INTEGER NOT NULL, pos INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(slot, pos))")?
+        let _ = d.exec("PRAGMA user_version=3")?
+    } else if initialize || v != 3i64 || tables.len() != 1u64 || col_str(tables, 0u64, 0u64) != "protected_cache" {
+        fail .Mismatch
+    }
+}
+
+// Slot 0: head, account, presence, emotes. Positive slots: room manifest
+// (-1), members and power levels (-2), receipts (-3), ordered events (>=0).
+priv fn cache_context(user: str, slot: i64, pos: i64) -> str {
+    "atrium/matrix/sqlite/v3/${user.len()}:$user/$slot/$pos"
+}
+
+priv fn cache_digest(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+priv fn cache_seal(
+    mut d: bsqlite.Database, key: matrix.vault.Key, user: str, slot: i64, pos: i64, json: str, insert: bool = false,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let data = matrix.vault.seal(key, cache_context(user, slot, pos), json) catch { _ => fail .Corrupt }
+    let digest = cache_digest(data.view_of())
+    let p: Vec<bsqlite.OwnedVal> = [.Int(slot), .Int(pos), .Blob(move data)]
+    let sql = if insert {
+        "INSERT INTO protected_cache (slot,pos,data) VALUES (?,?,?)"
+    } else {
+        "INSERT OR REPLACE INTO protected_cache (slot,pos,data) VALUES (?,?,?)"
+    }
+    let _ = d.exec_params(sql, p.view_of())?
+    digest
+}
+
+priv fn cache_open<T: std.Json>(
+    rows: bsqlite.RowSet, row: u64, key: matrix.vault.Key, user: str, slot: i64, pos: i64, digest: str,
+) -> T fails { bsqlite.Error } {
+    let .Some(cell) = rows.cell(row, 0u64) else { fail .Corrupt }
+    let .Some(data) = cell.as_blob() else { fail .Corrupt }
+    if digest != cache_digest(data) { fail .Corrupt }
+    let plain = matrix.vault.open(key, cache_context(user, slot, pos), data) catch { _ => fail .Corrupt }
+    let json = std.text.from_utf8(plain) catch { _ => fail .Corrupt }
+    std.json.decode<T>(json) catch { _ => fail .Corrupt }
+}
+
+priv fn cache_read<T: std.Json>(
+    mut d: bsqlite.Database, key: matrix.vault.Key, user: str, slot: i64, pos: i64, digest: str,
+) -> T needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(slot), .Int(pos)]
+    let rows = d.query_params("SELECT data FROM protected_cache WHERE slot=? AND pos=?", p.view_of())?
+    cache_open<T>(rows, 0u64, key, user, slot, pos, digest)?
+}
+
+priv fn read_head(
+    mut d: bsqlite.Database, key: matrix.vault.Key, user: str, expected: str,
+) -> (CacheHead, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = d.query("SELECT data FROM protected_cache WHERE slot=0 AND pos=0")?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Corrupt }
+    let .Some(data) = cell.as_blob() else { fail .Corrupt }
+    let digest = cache_digest(data)
+    if !expected.is_empty() && expected != digest { fail .Mismatch }
+    (cache_open<CacheHead>(rows, 0u64, key, user, 0i64, 0i64, digest)?, digest)
+}
+
+// Verify existing ciphertext against its authenticated parent before replacing
+// or removing it. Unchanged rows are verified on load, never scanned on save.
+priv fn verify_cache_row(
+    mut d: bsqlite.Database, slot: i64, pos: i64, digest: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if digest.is_empty() { return }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(slot), .Int(pos)]
+    let rows = d.query_params("SELECT data FROM protected_cache WHERE slot=? AND pos=?", p.view_of())?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Corrupt }
+    let .Some(data) = cell.as_blob() else { fail .Corrupt }
+    if cache_digest(data) != digest { fail .Corrupt }
+}
+
+// Each entry authenticates one event or one page of up to 64 child digests.
+// The root lives in the room manifest. An append changes at most one path,
+// and receipt-only updates never read a page. No page is shared across rooms.
+priv const FANOUT: u64 = 64u64
+
+@derive(Copy)
+priv struct EventPage {
+    base: u64 = 0u64
+    stride: u64 = 1u64
+    level: u64 = 0u64
+}
+
+priv fn root_page(count: u64) -> EventPage {
+    let page = EventPage {}
+    while count > 0u64 && (count - 1u64) / page.stride >= FANOUT {
+        page.stride *= FANOUT
+        page.level += 1u64
+    }
+    page
+}
+
+priv fn child_page(parent: EventPage, index: u64) -> EventPage {
+    EventPage {
+        base: parent.base + index * parent.stride
+        stride: parent.stride / FANOUT
+        level: parent.level - 1u64
+    }
+}
+
+// Bases are multiples of 64. Reserve 16 positions per base for distinct
+// heights (at most 11 for u64 event counts), below the three room records.
+priv fn page_pos(page: EventPage) -> i64 {
+    -4i64 - ((page.base / FANOUT) * 16u64 + page.level).to_i64()
+}
+
+priv fn collect_event_hashes(
+    mut d: bsqlite.Database, key: matrix.vault.Key, user: str, slot: i64,
+    page: EventPage, move hashes: Vec<str>, mut out: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if page.level == 0u64 {
+        out.append_move(move hashes)
+        return 0u64
+    }
+    let pages = hashes.len()
+    for i in 0u64..hashes.len() {
+        let child = child_page(page, i)
+        let items = cache_read<Vec<str>>(mut d, key, user, slot, page_pos(child), hashes[i])?
+        pages += collect_event_hashes(mut d, key, user, slot, child, move items, mut out)?
+    }
+    pages
+}
+
+priv fn write_event_page(
+    mut d: bsqlite.Database, key: matrix.vault.Key, user: str, slot: i64,
+    page: EventPage, mut hashes: Vec<str>, events: [matrix.types.TimelineEvent], changes: [u64],
+) needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let start = 0u64
+    while start < changes.len {
+        let seq = changes[start]
+        let index = (seq - page.base) / page.stride
+        if index > hashes.len() || index >= FANOUT || seq >= events.len { fail .Corrupt }
+        let insert = index == hashes.len()
+        let end = start + 1u64
+        let digest = if page.level == 0u64 {
+            if !insert { verify_cache_row(mut d, slot, seq.to_i64(), hashes[index])? }
+            cache_seal(mut d, key, user, slot, seq.to_i64(), std.json.encode(events[seq]), insert)?
+        } else {
+            // Group sorted positions so a batch reads and writes each page once.
+            while end < changes.len && (changes[end] - page.base) / page.stride == index {
+                end += 1u64
+            }
+            let child = child_page(page, index)
+            let pos = page_pos(child)
+            let items = if insert { Vec.new<str>() } else {
+                cache_read<Vec<str>>(mut d, key, user, slot, pos, hashes[index])?
+            }
+            write_event_page(mut d, key, user, slot, child, mut items, events, changes[start..end])?
+            cache_seal(mut d, key, user, slot, pos, std.json.encode(items), insert)?
+        }
+        if insert { hashes.push(move digest) } else { hashes[index] = move digest }
+        start = end
+    }
+}
+
+priv fn save_cache_events(
+    mut d: bsqlite.Database, key: matrix.vault.Key, s: MatrixStore, rid: str, slot: i64,
+    mut m: CacheManifest, events: [matrix.types.TimelineEvent],
+) needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    // Each time history crosses a power of 64, move the previous root
+    // under the new one. Its children retain the same positions and digests.
+    let old_count = m.event_count
+    if events.len < old_count { fail .Corrupt }
+    let page = root_page(old_count)
+    let target = root_page(events.len)
+    while page.level < target.level && !m.events.is_empty() {
+        let digest = cache_seal(mut d, key, s.me_user_id, slot, page_pos(page), std.json.encode(m.events), true)?
+        m.events = [move digest]
+        page.level += 1u64
+        page.stride *= FANOUT
+    }
+    let changes: Vec<u64> = []
+    if old_count > 0u64 && s.dirty_events.get_view_str(rid) is .Some(ids) {
+        for id in ids.items_view() {
+            if s.find_event_index(rid, id) is .Some(i) && i < old_count { changes.push(i) }
+        }
+        changes.sort()
+    }
+    for i in old_count..events.len { changes.push(i) }
+    write_event_page(mut d, key, s.me_user_id, slot, target, mut m.events, events, changes.view_of())?
+    m.event_count = events.len
+}
+
+priv fn clear_cache_events(
+    mut d: bsqlite.Database, key: matrix.vault.Key, user: str, slot: i64, mut m: CacheManifest,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hashes: Vec<str> = []
+    let _ = collect_event_hashes(mut d, key, user, slot, root_page(m.event_count), std.mem.take(mut m.events), mut hashes)?
+    m.event_count = 0u64
+    let p: Vec<bsqlite.OwnedVal> = [.Int(slot)]
+    let rows = d.query_params("SELECT data,pos FROM protected_cache WHERE slot=? AND pos>=0 ORDER BY pos", p.view_of())?
+    if rows.len() != hashes.len() { fail .Corrupt }
+    for i in 0u64..rows.len() {
+        let .Some(cell) = rows.cell(i, 0u64) else { fail .Corrupt }
+        let .Some(data) = cell.as_blob() else { fail .Corrupt }
+        if col_i64(rows, i, 1u64) != i.to_i64() || cache_digest(data) != hashes[i] { fail .Corrupt }
+    }
+    let _ = d.exec_params("DELETE FROM protected_cache WHERE slot=? AND pos>=0", p.view_of())?
+    let _ = d.exec_params("DELETE FROM protected_cache WHERE slot=? AND pos<=-4", p.view_of())?
+}
+
+priv fn save_cache_room(
+    mut d: bsqlite.Database, s: MatrixStore, key: matrix.vault.Key, mut next_slot: i64,
+    mut index: Map<str, CacheRoom>, move rid: str,
+) needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let .Some(summary) = s.rooms.get_view_str(rid) else { return }
+    let fresh = !index.contains_str(rid)
+    let slot = next_slot
+    let m = CacheManifest {
+        summary: summary.to_owned()
+        reached_start: s.reached_room_start.contains(rid)
+        history_head: s.history_heads.lookup(rid)
+    }
+    m.summary.typing_users.clear()
+    if index.get_view_str(rid) is .Some(old) {
+        slot = old.slot
+        let prev = cache_read<CacheManifest>(mut d, key, s.me_user_id, slot, -1i64, old.digest)?
+        m.members = move prev.members
+        m.receipts = move prev.receipts
+        m.event_count = prev.event_count
+        m.events = move prev.events
+    } else {
+        next_slot += 1i64
+    }
+    if fresh || s.dirty_members.contains(rid) {
+        let members = CacheMembers { members: s.members.lookup(rid), power: s.power_levels.lookup(rid) }
+        verify_cache_row(mut d, slot, -2i64, m.members)?
+        m.members = cache_seal(mut d, key, s.me_user_id, slot, -2i64, std.json.encode(members), fresh)?
+    }
+    if fresh || s.dirty_receipts.contains(rid) {
+        verify_cache_row(mut d, slot, -3i64, m.receipts)?
+        m.receipts = cache_seal(mut d, key, s.me_user_id, slot, -3i64, std.json.encode(s.receipts.lookup(rid)), fresh)?
+    }
+    let replace = fresh || s.dirty_timeline_replaced.contains(rid)
+    if replace && !fresh {
+        clear_cache_events(mut d, key, s.me_user_id, slot, mut m)?
+    }
+    if s.timelines.get_view_str(rid) is .Some(events) {
+        save_cache_events(mut d, key, s, rid, slot, mut m, events.view_of())?
+    }
+    let digest = cache_seal(mut d, key, s.me_user_id, slot, -1i64, std.json.encode(m), fresh)?
+    index.insert(move rid, CacheRoom { slot, digest })
+}
+
+priv fn queue_cache_room(mut pending: Map<str, Vec<str>>, bucket_key: str, rid: str) {
+    let hash = std.crypto.hmac_sha256(bucket_key, rid)
+    let bucket = "-${hash[0].to_i64() + 1i64}"
+    let ids = pending.take_or(bucket, [])
+    ids.push(rid.clone())
+    pending.insert(bucket, move ids)
+}
+
+priv fn save_cache_tx(
+    mut d: bsqlite.Database, s: MatrixStore, key: matrix.vault.Key,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let fresh = s.protected_head.is_empty()
+    protected_schema(mut d, fresh)?
+    let head = if fresh {
+        // Keep the bucket assignment opaque even for guessable room IDs.
+        let seed = std.sys.Random.bytes(32u64) catch { _ => fail .UnseededRandom }
+        if seed.len() != 32u64 { fail .UnseededRandom }
+        CacheHead { bucket_key: std.enc.hex_str(seed.view_of()) }
+    } else {
+        let (h, _) = read_head(mut d, key, s.me_user_id, s.protected_head)?
+        move h
+    }
+    head.next_batch = s.next_batch.clone()
+    // The desktop also edits m.direct directly between syncs.
+    let account = std.json.encode(CacheAccount {
+        data: s.account_data.clone()
+        ignored: s.ignored_users.items_view().to_vec()
+        direct: s.direct_room_ids.items_view().to_vec()
+    })
+    let account_hash = cache_digest(account)
+    if account_hash != head.account_hash {
+        head.account_hash = account_hash
+        verify_cache_row(mut d, 0i64, 1i64, head.account)?
+        head.account = cache_seal(mut d, key, s.me_user_id, 0i64, 1i64, account)?
+    }
+    if fresh || s.dirty_presence {
+        verify_cache_row(mut d, 0i64, 2i64, head.presence)?
+        head.presence = cache_seal(mut d, key, s.me_user_id, 0i64, 2i64, std.json.encode(s.presence))?
+    }
+    if fresh || s.emotes.mutation_rev != s.persisted_emotes_rev {
+        let emotes = CacheEmotes {
+            user: s.emotes.user_pack.clone()
+            packs: s.emotes.room_packs.clone()
+            recent: s.emotes.recent_shortcodes.clone()
+            rooms: s.emotes.subscribed_rooms.clone()
+            subscriptions: encode_subscribed_packs_meta(s.emotes.subscribed_packs.view_of())
+        }
+        verify_cache_row(mut d, 0i64, 3i64, head.emotes)?
+        head.emotes = cache_seal(mut d, key, s.me_user_id, 0i64, 3i64, std.json.encode(emotes))?
+    }
+    // Bound the metadata rewritten by a one-room sync on large accounts.
+    // Bucket rows use negative slots. Their encrypted maps hide room IDs.
+    let pending: Map<str, Vec<str>> = Map.new()
+    let rooms = if fresh { s.rooms.keys_view() } else { s.dirty_rooms.items_view() }
+    for rid in rooms { queue_cache_room(mut pending, head.bucket_key, rid) }
+    for rid in s.removed_rooms.items_view() { queue_cache_room(mut pending, head.bucket_key, rid) }
+    for bucket in pending.keys_view() {
+        let slot = std.num.parse_i64(bucket) catch { _ => fail .Corrupt }
+        let index = if head.buckets.get_view_str(bucket) is .Some(digest) {
+            cache_read<Map<str, CacheRoom>>(mut d, key, s.me_user_id, slot, 0i64, digest)?
+        } else { Map.new<str, CacheRoom>() }
+        let .Some(ids) = pending.get_view_str(bucket) else { fail .Corrupt }
+        for rid in ids {
+            if s.removed_rooms.contains(rid) {
+                if index.remove(rid) is .Some(old) {
+                    let m = cache_read<CacheManifest>(mut d, key, s.me_user_id, old.slot, -1i64, old.digest)?
+                    verify_cache_row(mut d, old.slot, -2i64, m.members)?
+                    verify_cache_row(mut d, old.slot, -3i64, m.receipts)?
+                    clear_cache_events(mut d, key, s.me_user_id, old.slot, mut m)?
+                    let p: Vec<bsqlite.OwnedVal> = [.Int(old.slot)]
+                    let _ = d.exec_params("DELETE FROM protected_cache WHERE slot=?", p.view_of())?
+                }
+            } else {
+                save_cache_room(mut d, s, key, mut head.next_slot, mut index, rid.clone())?
+            }
+        }
+        let digest = cache_seal(mut d, key, s.me_user_id, slot, 0i64, std.json.encode(index), !head.buckets.contains_str(bucket))?
+        head.buckets.insert(bucket.clone(), digest)
+    }
+    cache_seal(mut d, key, s.me_user_id, 0i64, 0i64, std.json.encode(head))?
+}
+
+/// Retain a validated SQLite connection across syncs. The writer holds no
+/// storage key. Changing the path or failing a transaction closes the old
+/// connection, so a retry reopens the file and validates it from scratch.
+pub linear struct ProtectedWriter {
+    priv path: str
+    priv db: Option<bsqlite.Database>
+}
+
+pub fn ProtectedWriter.new() -> ProtectedWriter {
+    ProtectedWriter { path: "", db: .None }
+}
+
+pub fn ProtectedWriter.close(move w: ProtectedWriter) needs { std.sys.Fs } {
+    let ProtectedWriter { db, .. } = move w
+    if move db is .Some(conn) { conn.close() }
+}
+
+pub fn ProtectedWriter.reset(mut w: ProtectedWriter) needs { std.sys.Fs } {
+    let prev = std.mem.replace(mut w, ProtectedWriter.new())
+    prev.close()
+}
+
+priv fn open_writer(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let db = bsqlite.Database.open_rw(path) catch { _ => fail .Store { message: "Cannot open protected cache" } }
+    errdefer db.close()
+    let _ = db.exec("PRAGMA busy_timeout=5000") catch { _ => fail .Store { message: "Cannot configure cache" } }
+    let _ = db.exec("PRAGMA journal_mode=WAL") catch { _ => fail .Store { message: "Cannot enable cache WAL" } }
+    let _ = db.exec("PRAGMA synchronous=FULL") catch { _ => fail .Store { message: "Cannot configure cache" } }
+    // Request a stable WAL flush, including F_FULLFSYNC where Darwin supports it.
+    let _ = db.exec("PRAGMA fullfsync=ON") catch { _ => fail .Store { message: "Cannot configure cache" } }
+    move db
+}
+
+/// Initialize a fresh file or commit changes to the previously loaded cache.
+/// A legacy store can only seed a new file. Stale writers must reload.
+pub fn ProtectedWriter.save(
+    mut w: ProtectedWriter, mut s: MatrixStore, db_path: str, key: matrix.vault.Key,
+) needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    if s.me_user_id.is_empty() { fail .Store { message: "Missing cache account" } }
+    if db_path != w.path { w.reset() }
+    let db = match move w.db.take() {
+        .Some(conn) => move conn
+        .None => open_writer(db_path)?
+    }
+    db.transaction_immediate { d =>
+        // COMMIT can report an automatic checkpoint error after publishing
+        // the WAL. Only accept the exact authenticated head we attempted.
+        // Retain dirty changes, including edits made since the failure.
+        if !s.pending_head.is_empty() && has_protected_table(mut d)? {
+            let (_, current) = read_head(mut d, key, s.me_user_id, "")?
+            if current == s.pending_head {
+                s.protected_head = move current
+            } else if current != s.protected_head {
+                fail bsqlite.Error.Mismatch
+            }
+        }
+        let next = save_cache_tx(mut d, s, key)?
+        s.pending_head = move next
+    } catch { e => {
+        db.close()
+        fail .Store { message: "Protected cache save failed: ${bsqlite.error_text(e)}" }
+    } }
+    s.protected_head = std.mem.take(mut s.pending_head)
+    mark_persisted(mut s)
+    w.path = db_path.clone()
+    if move std.mem.replace(mut w.db, .Some(move db)) is .Some(prev) { prev.close() }
+}
+
+/// One-shot save for imports and clients that do not retain a writer.
+pub fn save_protected_sqlite(
+    mut s: MatrixStore, db_path: str, key: matrix.vault.Key,
+) needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let writer = ProtectedWriter.new()
+    defer writer.close()
+    writer.save(mut s, db_path, key)?
+}
+
+priv fn load_cache_room(
+    mut d: bsqlite.Database, mut s: MatrixStore, key: matrix.vault.Key, rid: str, room: CacheRoom,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let slot = room.slot
+    let m = cache_read<CacheManifest>(mut d, key, s.me_user_id, slot, -1i64, room.digest)?
+    if m.summary.room_id != rid { fail .Corrupt }
+    if m.reached_start { let _ = s.reached_room_start.insert(rid.clone()) }
+    if m.history_head is .Some(id) { s.history_heads.insert(rid.clone(), id) }
+    m.summary.typing_users.clear()
+    s.rooms.insert(rid.clone(), move m.summary)
+    let group = cache_read<CacheMembers>(mut d, key, s.me_user_id, slot, -2i64, m.members)?
+    if move group.members is .Some(members) { s.members.insert(rid.clone(), move members) }
+    if group.power is .Some(power) { s.power_levels.insert(rid.clone(), move power) }
+    let receipts = cache_read<Option<Map<str, ReceiptEntry>>>(mut d, key, s.me_user_id, slot, -3i64, m.receipts)?
+    if move receipts is .Some(items) { s.receipts.insert(rid.clone(), move items) }
+    let p: Vec<bsqlite.OwnedVal> = [.Int(slot)]
+    let rows = d.query_params("SELECT data,pos FROM protected_cache WHERE slot=? AND pos>=0 ORDER BY pos", p.view_of())?
+    let hashes: Vec<str> = []
+    let pages = collect_event_hashes(mut d, key, s.me_user_id, slot, root_page(m.event_count), move m.events, mut hashes)?
+    if rows.len() != hashes.len() || rows.len() != m.event_count { fail .Corrupt }
+    let events = Vec.with_capacity<matrix.types.TimelineEvent>(rows.len())
+    for i in 0u64..rows.len() {
+        if col_i64(rows, i, 1u64) != i.to_i64() { fail .Corrupt }
+        events.push(cache_open<matrix.types.TimelineEvent>(rows, i, key, s.me_user_id, slot, i.to_i64(), hashes[i])?)
+    }
+    if !events.is_empty() { s.timelines.insert(rid.clone(), move events) }
+    rows.len() + 3u64 + pages
+}
+
+priv fn load_cache_tx(
+    mut d: bsqlite.Database, user: str, key: matrix.vault.Key,
+) -> MatrixStore needs { std.sys.Fs } fails { bsqlite.Error } {
+    protected_schema(mut d, false)?
+    let (head, digest) = read_head(mut d, key, user, "")?
+    let s = MatrixStore.new(user)
+    s.protected_head = digest
+    s.next_batch = move head.next_batch
+    let account = cache_read<CacheAccount>(mut d, key, user, 0i64, 1i64, head.account)?
+    s.account_data = move account.data
+    for id in account.ignored { let _ = s.ignored_users.insert(id.clone()) }
+    for id in account.direct { let _ = s.direct_room_ids.insert(id.clone()) }
+    s.presence = cache_read<Map<str, matrix.types.PresenceEvent>>(mut d, key, user, 0i64, 2i64, head.presence)?
+    let emotes = cache_read<CacheEmotes>(mut d, key, user, 0i64, 3i64, head.emotes)?
+    s.emotes.user_pack = move emotes.user
+    s.emotes.subscribed_rooms = move emotes.rooms
+    s.emotes.recent_shortcodes = move emotes.recent
+    decode_subscribed_packs_meta(mut s.emotes, emotes.subscriptions)
+    for pack in emotes.packs.values_view() {
+        s.emotes.upsert_room_pack(pack.room_id, pack.clone())
+    }
+    let count = 4u64
+    for bucket in head.buckets.keys_view() {
+        let slot = std.num.parse_i64(bucket) catch { _ => fail .Corrupt }
+        let .Some(hash) = head.buckets.get_view_str(bucket) else { fail .Corrupt }
+        let index = cache_read<Map<str, CacheRoom>>(mut d, key, user, slot, 0i64, hash)?
+        count += 1u64
+        for rid in index.keys_view() {
+            if index.get_view_str(rid) is .Some(room) {
+                count += load_cache_room(mut d, mut s, key, rid, room)?
+            }
+        }
+    }
+    if col_u64(d.query("SELECT COUNT(*) FROM protected_cache")?, 0u64, 0u64) != count { fail .Corrupt }
+    rebuild_all_event_indices(mut s)
+    mark_persisted(mut s)
+    s
+}
+
+/// Authenticate the whole cache before returning any state. Never try v2 on failure.
+pub fn load_protected_sqlite(
+    db_path: str, me_user_id: str, key: matrix.vault.Key,
+) -> MatrixStore needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    if me_user_id.is_empty() { fail .Store { message: "Missing cache account" } }
+    let db = bsqlite.Database.open(db_path) catch { _ => fail .Store { message: "Cannot open protected cache" } }
+    defer db.close()
+    let _ = db.exec("PRAGMA busy_timeout=5000") catch { _ => fail .Store { message: "Cannot configure cache" } }
+    db.transaction { d =>
+        load_cache_tx(mut d, me_user_id, key)?
+    } catch { e => fail .Store { message: "Protected cache load failed: ${bsqlite.error_text(e)}" } }
+}

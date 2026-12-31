@@ -13,7 +13,7 @@ pub struct SidebarSections {
 }
 
 /// Stored read receipt entry with MSC3771 thread scope and timestamp for monotonic updates.
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct ReceiptEntry {
     pub event_id: str
     pub user_id: str
@@ -56,7 +56,7 @@ pub struct ActiveThreadEntry {
 }
 
 /// Cached per-room `m.room.power_levels` snapshot (`users_default` and per-user overrides).
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct RoomPowerLevels {
     pub users_default: i64 = 0i64
     pub users: Map<str, i64> = Map.new()
@@ -94,12 +94,18 @@ pub struct MatrixStore {
     priv dirty_ignored: bool = false
     priv dirty_presence: bool = false
     priv persisted_emotes_rev: u64 = 0u64
+    priv protected_head: str = ""
+    priv pending_head: str = ""
+    priv dirty_members: Set<str> = Set.new()
+    priv dirty_receipts: Set<str> = Set.new()
     priv has_persisted: bool = false
 }
 
 /// Marks `room_id` dirty so the next `save_incremental_to_sqlite` persists its updated summary.
 pub fn MatrixStore.mark_room_dirty_for_save(mut s: MatrixStore, room_id: str) {
     mark_room_dirty(mut s, room_id)
+    s.dirty_members.insert(room_id.clone())
+    let _ = s.dirty_receipts.insert(room_id.clone())
 }
 
 /// Construct an empty `MatrixStore` for `me_user_id`.
@@ -458,6 +464,7 @@ pub fn MatrixStore.apply_member_events(
     room_id: str,
     events: [matrix.types.TimelineEvent],
 ) {
+    if !s.rooms.contains_str(room_id) { return }
     let applied = false
     for ev in events {
         if ev.event_type == "m.room.member" {
@@ -581,6 +588,7 @@ pub fn MatrixStore.confirm_local_echo(
     }
 
     let old_eid = ""
+    let rewrote_refs = false
     if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
         let vals = s.timelines.values_view_mut()
         if idx < vals[slot].len() {
@@ -596,12 +604,15 @@ pub fn MatrixStore.confirm_local_echo(
                 if vals[slot][j].is_local_echo {
                     if vals[slot][j].redacts == old_eid {
                         vals[slot][j].redacts = real_event_id.clone()
+                        rewrote_refs = true
                     }
                     if vals[slot][j].relation.event_id == old_eid {
                         vals[slot][j].relation.event_id = real_event_id.clone()
+                        rewrote_refs = true
                     }
                     if vals[slot][j].relation.reply_to_event_id == old_eid {
                         vals[slot][j].relation.reply_to_event_id = real_event_id.clone()
+                        rewrote_refs = true
                     }
                 }
             }
@@ -610,7 +621,10 @@ pub fn MatrixStore.confirm_local_echo(
 
     if !old_eid.is_empty() && old_eid != real_event_id {
         unindex_event_id(mut s, room_id, old_eid)
-        let _ = s.dirty_timeline_replaced.insert(room_id.clone())
+        // v3 keys events by position; a simple rename only changes one row.
+        if s.protected_head.is_empty() || rewrote_refs {
+            let _ = s.dirty_timeline_replaced.insert(room_id.clone())
+        }
     }
     unindex_txn_id(mut s, room_id, txn_id)
     index_event_id(mut s, room_id, real_event_id, idx)
@@ -1380,6 +1394,9 @@ pub fn MatrixStore.all_active_threads(s: MatrixStore, limit: u64) -> Vec<ActiveT
 /// Persist the `MatrixStore` to a SQLite database at `db_path` using WAL mode,
 /// normalized v2 tables, and transactional `INSERT OR REPLACE` upserts (pruning only removed rows).
 pub fn save_to_sqlite(s: MatrixStore, db_path: str) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    if !s.protected_head.is_empty() || !s.pending_head.is_empty() {
+        fail .Store { message: "Cannot export a protected cache as plaintext" }
+    }
     let db = bsqlite.Database.open_rw(db_path) catch { e =>
         fail matrix.types.MatrixError.Store {
             message: "sqlite open_rw failed: ${bsqlite.error_text(e)}"
@@ -1401,6 +1418,9 @@ pub fn save_to_sqlite(s: MatrixStore, db_path: str) needs { std.sys.Fs } fails {
 /// clearing dirty tracking flags upon successful commit. Automatically performs a full initial
 /// upsert if the database has not yet been initialized to schema v2.
 pub fn save_incremental_to_sqlite(mut s: MatrixStore, db_path: str) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    if !s.protected_head.is_empty() || !s.pending_head.is_empty() {
+        fail .Store { message: "Cannot export a protected cache as plaintext" }
+    }
     let db = bsqlite.Database.open_rw(db_path) catch { e =>
         fail matrix.types.MatrixError.Store {
             message: "sqlite open_rw failed: ${bsqlite.error_text(e)}"
@@ -1412,15 +1432,7 @@ pub fn save_incremental_to_sqlite(mut s: MatrixStore, db_path: str) needs { std.
 
     match move res {
         .Ok(_) => {
-            s.dirty_rooms = Set.new()
-            s.dirty_timeline_replaced = Set.new()
-            s.dirty_events = Map.new()
-            s.removed_rooms = Set.new()
-            s.dirty_account_data = false
-            s.dirty_ignored = false
-            s.dirty_presence = false
-            s.persisted_emotes_rev = s.emotes.mutation_rev
-            s.has_persisted = true
+            mark_persisted(mut s)
         }
         .Err(e) => fail matrix.types.MatrixError.Store {
             message: "sqlite incremental save failed: ${bsqlite.error_text(e)}"
@@ -1468,7 +1480,7 @@ priv fn load_from_sqlite_in_tx(
     db.transaction { d =>
         let uv_rows = d.query("PRAGMA user_version")?
         let schema_ver = if uv_rows.len() > 0u64 { col_i64(uv_rows, 0u64, 0u64) } else { 0i64 }
-        if schema_ver != 2i64 {
+        if schema_ver != 2i64 || has_protected_table(mut d)? {
             (schema_ver, Option<MatrixStore>.None)
         } else {
             let loaded = load_inside_db(mut d, me_user_id)?
@@ -1554,6 +1566,7 @@ priv fn save_inside_db(
     db.transaction { d =>
         let uv_rows = d.query("PRAGMA user_version")?
         let prev_ver = if uv_rows.len() > 0u64 { col_i64(uv_rows, 0u64, 0u64) } else { 0i64 }
+        if prev_ver > 2i64 || has_protected_table(mut d)? { fail .Mismatch }
         let migrated = prev_ver < 2i64
         ensure_v2_schema_in_tx(mut d, migrated)?
         let full = force_full || migrated
@@ -1991,10 +2004,11 @@ priv fn load_inside_db(
         meta_map.insert(col_str(meta_rows, r, 0u64), col_str(meta_rows, r, 1u64))
     }
 
-    if s.me_user_id.is_empty() {
-        if meta_map.get_view_str("me_user_id") is .Some(uid) {
-            s.me_user_id = uid.to_owned()
-        }
+    // Older v2 writers may lack this key. An explicit owner always takes
+    // precedence over a caller-supplied identity, including during migration.
+    if meta_map.get_view_str("me_user_id") is .Some(uid) {
+        if !me_user_id.is_empty() && me_user_id != uid { fail .Mismatch }
+        s.me_user_id = uid.to_owned()
     }
     if meta_map.get_view_str("next_batch") is .Some(nb) {
         s.next_batch = nb.to_owned()
@@ -2238,6 +2252,13 @@ priv fn load_inside_db(
     }
 
     rebuild_all_event_indices(mut s)
+    mark_persisted(mut s)
+    s
+}
+
+priv fn mark_persisted(mut s: MatrixStore) {
+    s.dirty_members = Set.new()
+    s.dirty_receipts = Set.new()
     s.dirty_rooms = Set.new()
     s.dirty_timeline_replaced = Set.new()
     s.dirty_events = Map.new()
@@ -2247,8 +2268,6 @@ priv fn load_inside_db(
     s.dirty_presence = false
     s.persisted_emotes_rev = s.emotes.mutation_rev
     s.has_persisted = true
-
-    s
 }
 
 // ============================================================================
@@ -2308,14 +2327,21 @@ priv fn persisted_event_id(ev: matrix.types.TimelineEvent, seq: u64) -> str {
 }
 
 priv fn mark_room_dirty(mut s: MatrixStore, room_id: str) {
-    if !room_id.is_empty() {
+    // Late network replies must not turn a deletion into a rejoin.
+    if !room_id.is_empty() && s.rooms.contains_str(room_id) {
         s.dirty_rooms.insert(room_id.clone())
-        let _ = s.removed_rooms.remove(room_id)
+        if s.removed_rooms.remove(room_id) {
+            s.dirty_timeline_replaced.insert(room_id.clone())
+            s.dirty_members.insert(room_id.clone())
+            let _ = s.dirty_receipts.insert(room_id.clone())
+        }
     }
 }
 
 priv fn mark_event_dirty(mut s: MatrixStore, room_id: str, event_id: str) {
-    if room_id.is_empty() || event_id.is_empty() {
+    if room_id.is_empty() { return }
+    if event_id.is_empty() {
+        s.dirty_timeline_replaced.insert(room_id.clone())
         return
     }
     let set = s.dirty_events.take_or(room_id, Set.new())
@@ -2512,6 +2538,7 @@ priv fn propagate_presence(mut s: MatrixStore, pe: matrix.types.PresenceEvent) {
         }
     }
     for rid in dirty_rids {
+        s.dirty_members.insert(rid.clone())
         mark_room_dirty(mut s, rid)
     }
 }
@@ -2547,6 +2574,7 @@ priv fn apply_history_state_event(mut s: MatrixStore, room_id: str, ev: matrix.t
             .Some(sk) => if sk.is_empty() { ev.sender.clone() } else { sk.clone() }
             .None => ev.sender.clone()
         }
+        s.dirty_members.insert(room_id.clone())
         let already_exists = false
         if s.members.get_view_str(room_id) is .Some(rmap) {
             already_exists = rmap.contains_str(target)
@@ -2685,6 +2713,7 @@ priv fn apply_state_event(mut s: MatrixStore, room_id: str, ev: matrix.types.Tim
             status_msg: prev_status
         }
 
+        s.dirty_members.insert(room_id.clone())
         let rmap = s.members.take_or(room_id, Map.new())
         rmap.insert(target, move member)
         s.members.insert(room_id.clone(), move rmap)
@@ -2764,6 +2793,7 @@ priv fn apply_power_levels(mut s: MatrixStore, room_id: str, raw_content: str) {
         }
     }
 
+    s.dirty_members.insert(room_id.clone())
     if s.members.index_of_str_opt(room_id) is .Some(slot) {
         let vals = s.members.values_view_mut()
         let mvals = vals[slot].values_view_mut()
@@ -3010,8 +3040,8 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
     if !replaced_local_echo_eid.is_empty() && replaced_local_echo_eid != ev_id {
         unindex_event_id(mut s, room_id, replaced_local_echo_eid)
         unindex_txn_id(mut s, room_id, txn_id)
-        // Local-echo event_id changed to server event_id; prune stale local row on SQLite save.
-        s.dirty_timeline_replaced.insert(room_id.clone())
+        // Only v2 needs to prune a row keyed by the old event ID.
+        if s.protected_head.is_empty() { let _ = s.dirty_timeline_replaced.insert(room_id.clone()) }
     } else if !txn_id.is_empty() {
         unindex_txn_id(mut s, room_id, txn_id)
     }
@@ -3204,6 +3234,7 @@ priv fn record_receipt(mut s: MatrixStore, room_id: str, rc: matrix.types.Receip
         thread_id: norm_tid
         ts: rc.ts
     }
+    let _ = s.dirty_receipts.insert(room_id.clone())
     let rmap = s.receipts.take_or(room_id, Map.new())
     rmap.insert(key, move entry)
     s.receipts.insert(room_id.clone(), move rmap)
