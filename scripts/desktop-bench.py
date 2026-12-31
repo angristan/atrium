@@ -27,22 +27,59 @@ QUIET = dict(stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
 WIDTH, HEIGHT = 1320, 840
 
 
+def children():
+    # This harness is single-threaded and runs one client at a time.
+    return set(map(int, Path("/proc/thread-self/children").read_text().split()))
+
+
+def reap_new_children(previous):
+    # Direct children cannot have their PID reused until we reap them. Killing
+    # one generation at a time brings even double-forked sessions back here.
+    deadline = clock() + 5
+    while pending := children() - previous:
+        for pid in pending:
+            try:
+                if not os.waitpid(pid, os.WNOHANG)[0]:
+                    os.kill(pid, signal.SIGKILL)
+            except (ChildProcessError, ProcessLookupError):
+                continue
+        if clock() >= deadline:
+            raise RuntimeError("Timed out reaping benchmark descendants")
+        time.sleep(.005)
+
+
+@contextmanager
+def descendants():
+    # PR_SET_CHILD_SUBREAPER: adopt orphans even after setsid/setpgid.
+    if C.CDLL(None).prctl(36, 1, 0, 0, 0):
+        raise RuntimeError("Linux child subreaper required")
+    previous = children()
+    try:
+        yield previous
+    finally:
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGHUP, signal.SIGTERM})
+        try:
+            reap_new_children(previous)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+
 @contextmanager
 def process(command, **kwargs):
-    proc = sp.Popen(command, start_new_session=True, **QUIET, **kwargs)
-    try:
-        yield proc
-    finally:
+    # Enter the guard *before* Popen; a signal can interrupt the constructor.
+    with descendants() as previous:
+        proc = sp.Popen(command, start_new_session=True, **QUIET, **kwargs)
+        proc.previous_children = previous
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
-            proc.wait(timeout=2)
-        except (ProcessLookupError, sp.TimeoutExpired):
-            pass
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait(timeout=2)
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except sp.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
 
 
 @contextmanager
@@ -66,7 +103,8 @@ def display(directory):
             try:
                 yield screen
             finally:
-                screen.x.XCloseDisplay(screen.conn)
+                if server.poll() is None:
+                    screen.x.XCloseDisplay(screen.conn)
 
 
 def library(name, version):
@@ -225,7 +263,11 @@ def replay(screen, client, refs, plan, args, started):
     capture("startup", plan["ready"])
     if not recording:
         time.sleep(args.settle)
+        if children() - client.previous_children != {client.pid}:
+            raise RuntimeError("Detached client process before idle")
         samples.update(idle(client.pid, args.idle))
+        if children() - client.previous_children != {client.pid}:
+            raise RuntimeError("Detached client process during idle")
     prepare([*plan["scroll"][:2], 0])
     capture("scroll", plan["scrolled"], plan["scroll"])
     prepare(plan["composer"])
@@ -383,7 +425,7 @@ def main():
                               settle_s=args.settle, pairs=args.runs, size=[WIDTH, HEIGHT],
                               icd=Path(os.getenv("VK_DRIVER_FILES", "")).name,
                               lp_threads=os.getenv("LP_NUM_THREADS"))), flush=True)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, descendants():
         root = Path(tmp)
         os.environ.update(environment(root / "harness"))
         if not args.demo:
