@@ -22,7 +22,7 @@ The tables compare public APIs in the [Blood package](../sdk/), [matrix-rust-sdk
 
 ## Rooms and spaces
 
-- **Blood:** [Public rooms][b-public], [direct rooms][b-dm], [aliases][b-admin-alias], [state events][b-state], [Space hierarchy][b-space], [tags][b-tag], [replacement room checks][b-upgrade], [upgrading a room][b-room-version] and [history visibility][b-history].
+- **Blood:** [Public rooms][b-public], [direct rooms][b-dm], [adding a DM to `m.direct`][b-direct-invite], [aliases][b-admin-alias], [state events][b-state], [Space hierarchy][b-space], [tags][b-tag], [replacement room checks][b-upgrade], [upgrading a room][b-room-version] and [history visibility][b-history].
 - **Rust:** [Public rooms][r-public], [direct rooms][r-dm], [aliases][r-alias], [state events][r-state], [Space children][r-space], [tags][r-tag], [replacement rooms][r-upgrade] and [history visibility][r-history].
 - **JS:** [Public rooms][j-public], [direct rooms][j-dm], [aliases][j-alias], [state events][j-state], [Space hierarchy][j-space], [tags][j-tag], [replacement rooms][j-upgrade], [upgrading a room][j-room-version] and [history visibility][j-history].
 
@@ -42,7 +42,7 @@ Poll responses use [MSC3381 events][j-poll-types]. Delayed sends require MSC4140
 
 ## Receipts and presence
 
-- **Blood:** [Typing][b-typing], [incoming presence][b-apply], [public, private and threaded receipts][b-receipts], [fully read markers][b-marker], [push rule evaluation][b-push] and [pusher registration][b-pusher]. The store reads [unread flags][b-unread] and [ignored users][b-ignore]. To update either on the server, the caller builds the [account data JSON][b-data].
+- **Blood:** [Typing][b-typing], [incoming][b-apply] and [outgoing presence][b-presence], [public, private and threaded receipts][b-receipts], [fully read markers][b-marker], [push rule evaluation][b-push] and [pusher registration][b-pusher]. The store reads [unread flags][b-unread] and [ignored users][b-ignore]. Use [`set_marked_unread`][b-set-unread] and [`update_ignored_user`][b-set-ignore] to change them. Matrix replaces the entire [account data event][b-data]; concurrent writes can still overwrite each other.
 - **Rust:** [Typing][r-typing], [incoming][r-in-presence] and [outgoing presence][r-presence], [thread receipts][r-receipts], [public and private receipts, fully read markers][r-marker], [unread flags][r-unread], [ignore list checks][r-ignore] and [updates][r-set-ignore], [push actions][r-push] and [pushers][r-pusher].
 - **JS:** [Typing][j-typing], [incoming][j-in-presence] and [outgoing presence][j-presence], [public and threaded receipts][j-receipts], [read markers][j-marker], [typed unread flags][j-unread] via [room account data][j-data], [ignored users][j-ignore], [push actions][j-push] and [pushers][j-pusher]. Enable [`threadSupport`][j-threads] for threaded receipts. The SDK labels [private receipts][j-private] experimental and [checks server support][j-marker] when setting read markers.
 
@@ -67,72 +67,76 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 - **JS:** [Initialize Rust crypto][j-crypto] for [room encryption][j-room], [to-device messages][j-device], [cross-signing][j-cross], [SAS and QR verification][j-verify], [secret storage][j-secret], [backup uploads][j-backup] and [restoration][j-recover]. The [room-key API][j-keyfile] accepts session objects or plaintext JSON. The caller decrypts exported key files.
 
 [b-admin-alias]: ../sdk/room_admin_api.blood#L40-L75
-[b-apply]: ../sdk/store.blood#L307-L321
+[b-apply]: ../sdk/store.blood#L329-L341
 [b-at-rest]: ../sdk/secure_store_tests.blood#L48-L81
 [b-backup-import]: ../sdk/recovery.blood#L638-L660
-[b-ban]: ../sdk/api.blood#L1619-L1647
-[b-context]: ../sdk/client.blood#L78-L97
-[b-data]: ../sdk/api.blood#L1668-L1693
+[b-ban]: ../sdk/api.blood#L1626-L1654
+[b-context]: ../sdk/client.blood#L79-L98
+[b-data]: ../sdk/api.blood#L1675-L1700
 [b-db]: ../sdk/secure_store.blood#L434-L451
 [b-device]: ../sdk/crypto_megolm.blood#L755-L771
+[b-direct-invite]: ../sdk/direct.blood#L3-L33
 [b-discover]: ../sdk/api.blood#L647-L666
-[b-dm]: ../sdk/api.blood#L1555-L1584
-[b-download]: ../sdk/api.blood#L1801-L1825
-[b-echo]: ../sdk/store.blood#L508-L538
-[b-edit]: ../sdk/api.blood#L1363-L1377
+[b-dm]: ../sdk/api.blood#L1562-L1591
+[b-download]: ../sdk/api.blood#L1808-L1832
+[b-echo]: ../sdk/store.blood#L536-L569
+[b-edit]: ../sdk/api.blood#L1368-L1382
 [b-file]: ../sdk/crypto_media.blood#L7-L58
-[b-filter]: ../sdk/client.blood#L45-L57
+[b-filter]: ../sdk/client.blood#L46-L58
 [b-history]: ../sdk/room_policy.blood#L31-L39
 [b-ignore]: ../sdk/store.blood#L132-L155
-[b-invite]: ../sdk/api.blood#L1607-L1617
-[b-join]: ../sdk/api.blood#L1531-L1536
+[b-invite]: ../sdk/api.blood#L1614-L1624
+[b-join]: ../sdk/api.blood#L1538-L1543
 [b-keyfile]: ../sdk/recovery.blood#L545-L634
 [b-knock]: ../sdk/room_admin_api.blood#L82-L93
-[b-leave]: ../sdk/api.blood#L1538-L1552
-[b-local]: ../sdk/store.blood#L1216-L1242
+[b-leave]: ../sdk/api.blood#L1545-L1559
+[b-local]: ../sdk/store.blood#L1324-L1350
 [b-logout]: ../sdk/api.blood#L789-L795
 [b-markdown]: ../sdk/format.blood#L2601-L2628
-[b-marker]: ../sdk/api.blood#L1500-L1526
-[b-match]: ../sdk/store.blood#L582-L602
-[b-members]: ../sdk/client.blood#L67-L76
-[b-mentions]: ../sdk/api.blood#L1303-L1327
+[b-marker]: ../sdk/api.blood#L1507-L1533
+[b-match]: ../sdk/store.blood#L638-L658
+[b-members]: ../sdk/client.blood#L68-L77
+[b-mentions]: ../sdk/api.blood#L1308-L1332
 [b-packs]: ../sdk/emote_registry.blood#L3-L16
-[b-pages]: ../sdk/client.blood#L18-L28
+[b-pages]: ../sdk/client.blood#L19-L29
 [b-password]: ../sdk/api.blood#L707-L730
-[b-power]: ../sdk/room_admin.blood#L135-L159
-[b-public]: ../sdk/api.blood#L1862-L1882
+[b-power]: ../sdk/room_admin.blood#L142-L167
+[b-presence]: ../sdk/presence_api.blood#L9-L26
+[b-public]: ../sdk/api.blood#L1869-L1889
 [b-push]: ../sdk/push_rules.blood#L213-L230
 [b-pusher]: ../sdk/push_api.blood#L233-L261
-[b-reaction]: ../sdk/api.blood#L1379-L1397
-[b-receipts]: ../sdk/api.blood#L1479-L1497
+[b-reaction]: ../sdk/api.blood#L1384-L1402
+[b-receipts]: ../sdk/api.blood#L1486-L1504
 [b-recent]: ../sdk/emote_registry.blood#L223-L238
-[b-redact]: ../sdk/api.blood#L1432-L1455
+[b-redact]: ../sdk/api.blood#L1437-L1462
 [b-refresh]: ../sdk/api.blood#L759-L775
-[b-relations]: ../sdk/client.blood#L98-L109
-[b-reply]: ../sdk/api.blood#L1329-L1341
+[b-relations]: ../sdk/client.blood#L99-L110
+[b-reply]: ../sdk/api.blood#L1334-L1346
 [b-report]: ../sdk/report.blood#L15-L29
 [b-restore]: ../sdk/recovery.blood#L482-L537
-[b-room-version]: ../sdk/room_policy_api.blood#L10-L27
 [b-room]: ../sdk/crypto_megolm.blood#L1186-L1210
-[b-roots]: ../sdk/client.blood#L111-L120
+[b-room-version]: ../sdk/room_policy_api.blood#L10-L27
+[b-roots]: ../sdk/client.blood#L112-L121
 [b-sas]: ../sdk/crypto_olm.blood#L1102-L1123
-[b-search]: ../sdk/client.blood#L227-L236
+[b-search]: ../sdk/client.blood#L228-L237
 [b-secret]: ../sdk/recovery.blood#L189-L251
-[b-send-device]: ../sdk/api.blood#L2050-L2061
+[b-send-device]: ../sdk/api.blood#L2057-L2068
+[b-set-ignore]: ../sdk/inbox_api.blood#L38-L59
+[b-set-unread]: ../sdk/inbox_api.blood#L3-L9
 [b-shortcode]: ../sdk/format_tests.blood#L271-L281
-[b-space]: ../sdk/client.blood#L122-L132
-[b-state]: ../sdk/api.blood#L1649-L1666
-[b-sticker]: ../sdk/api.blood#L1399-L1430
-[b-sync]: ../sdk/client.blood#L3-L16
-[b-tag]: ../sdk/api.blood#L1695-L1712
-[b-thread]: ../sdk/api.blood#L1343-L1361
-[b-time]: ../sdk/client.blood#L217-L225
+[b-space]: ../sdk/client.blood#L123-L133
+[b-state]: ../sdk/api.blood#L1656-L1673
+[b-sticker]: ../sdk/api.blood#L1404-L1435
+[b-sync]: ../sdk/client.blood#L3-L17
+[b-tag]: ../sdk/api.blood#L1702-L1719
+[b-thread]: ../sdk/api.blood#L1348-L1366
+[b-time]: ../sdk/client.blood#L218-L226
 [b-token]: ../sdk/api.blood#L733-L756
-[b-typing]: ../sdk/api.blood#L1457-L1477
-[b-unread]: ../sdk/store.blood#L2656-L2672
+[b-typing]: ../sdk/api.blood#L1464-L1484
+[b-unread]: ../sdk/store.blood#L2784-L2800
 [b-upgrade]: ../sdk/room_policy_store.blood#L112-L121
-[b-upload]: ../sdk/api.blood#L1732-L1756
-[b-users]: ../sdk/api.blood#L1916-L1932
+[b-upload]: ../sdk/api.blood#L1739-L1763
+[b-users]: ../sdk/api.blood#L1923-L1939
 
 [r-account]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1078-L1090
 [r-alias]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1824-L1829

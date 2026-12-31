@@ -14,11 +14,13 @@ Choose the update method by where the events came from:
 | `/threads` and thread `/relations` | `merge_thread_page` | Updates existing summaries and places replies in server order within a thread. Pass `older: true` for a continuation. |
 | Events decrypted with a newly received key | `apply_decrypted_events` | Replaces matching encrypted placeholders in place. |
 
-`merge_room_events` returns only the number of inserted events. If a redaction changes a cached message, a page can change the timeline without inserting anything. Use `merge_room_page` and check `result.changed()` to decide whether to save or redraw.
+`merge_room_events` returns only the number of inserted events. A page can redact a cached message, decrypt a placeholder or refresh a bundled edit without inserting anything. Use `merge_room_page` and check `result.changed()` to decide whether to save or redraw.
 
 If the worker and UI have separate stores, forward only the events returned by `apply_decrypted_events`. The worker may have already seen a redaction that the UI missed.
 
 Both SQLite formats retain the IDs of [redacted events](../sdk/redaction_history_tests.blood) when a limited sync replaces the timeline. This keeps older pages from restoring removed messages or edits. Reopening an older cache discards replacement text that has no event ID. The original remains visible until an identifiable edit arrives.
+
+After a successful redaction request, call `record_redaction(room_id, target_id, redaction_id)` and save the store before waiting for sync. If the store has a matching optimistic redaction, `confirm_local_echo` does this for you. The [restart test](../app/dispatch_tests.blood) covers both messages and reactions.
 
 Track [receipts](../sdk/thread_store_tests.blood) by scope. An unthreaded receipt can cover the whole timeline, `main` covers the main timeline, and a thread root ID covers that thread. Older cache rows that cannot distinguish the first two count as `main`, so reopening a cache cannot silently mark thread replies read.
 

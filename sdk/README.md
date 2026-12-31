@@ -8,7 +8,7 @@ A [Matrix Client-Server SDK](https://spec.matrix.org/v1.20/client-server-api/) w
 
 ## Sync
 
-Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1615-L1659) before [calling `apply_sync`](../app/worker.blood#L3923-L3937). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
+Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1618-L1662) before [calling `apply_sync`](../app/worker.blood#L3944-L3959). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
 
 Create a store with `matrix.store.MatrixStore.new(session.user_id)`. Set `homeserver` and `access_token` on [`ClientConfig`](api.blood). The first request uses an empty `next_batch`; `apply_sync` sets it for the next one.
 
@@ -140,14 +140,14 @@ blood --frozen test sdk
 | :------------------------------------- | :---: | :---: | :---: |
 | Send typing notifications              |  ✅   |  ✅   |  ✅   |
 | Read presence from sync                |  ✅   |  ✅   |  ✅   |
-| Set presence                           |  ❌   |  ✅   |  ✅   |
+| Set presence                           |  ✅   |  ✅   |  ✅   |
 | Send public read receipts              |  ✅   |  ✅   |  ✅   |
 | Send private read receipts             |  ✅   |  ✅   |  🧪   |
 | Send threaded read receipts            |  ✅   |  ✅   |  ✅   |
 | Set the fully read marker              |  ✅   |  ✅   |  ✅   |
-| Set the room’s unread flag             |  ❌   |  ✅   |  ✅   |
+| Set the room’s unread flag             |  ✅   |  ✅   |  ✅   |
 | Check whether a user is ignored        |  ✅   |  ✅   |  ✅   |
-| Update the account’s ignore list       |  ❌   |  ✅   |  ✅   |
+| Update the account’s ignore list       |  ✅   |  ✅   |  ✅   |
 | Evaluate push rules                    |  ✅   |  ✅   |  ✅   |
 | Register a pusher                      |  ✅   |  ✅   |  ✅   |
 
