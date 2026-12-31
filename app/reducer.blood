@@ -11,6 +11,8 @@ pub struct DesktopNotification {
     pub avatar_mxc: str = ""
     pub body: str
     pub room_id: str
+    pub highlight: bool = false
+    pub sound: str = ""
 }
 
 /// Side-effect flags returned by `apply_worker_event` for `run_app` to execute in strict order.
@@ -54,6 +56,8 @@ fn user_prefs_from_state(s: AppState) -> UserPrefs {
         show_read_receipts: s.show_read_receipts
         show_typing_indicators: s.show_typing_indicators
         desktop_notifications: s.desktop_notifications
+        desktop_highlights_only: s.desktop_highlights_only
+        desktop_mutes: s.desktop_mutes.clone()
         dock_unread_badge: s.dock_unread_badge
         send_read_receipts: s.send_read_receipts
         private_read_receipts: s.private_read_receipts
@@ -110,6 +114,8 @@ fn apply_user_prefs(mut s: AppState, prefs: UserPrefs) {
     s.show_read_receipts = prefs.show_read_receipts
     s.show_typing_indicators = prefs.show_typing_indicators
     s.desktop_notifications = prefs.desktop_notifications
+    s.desktop_highlights_only = prefs.desktop_highlights_only
+    s.desktop_mutes = prefs.desktop_mutes.clone()
     s.dock_unread_badge = prefs.dock_unread_badge
     s.send_read_receipts = prefs.send_read_receipts
     s.private_read_receipts = prefs.private_read_receipts
@@ -1772,6 +1778,11 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             if !s.desktop_notifications { s.pending_notifications.clear() }
             s.prefs_dirty = true
         }
+        .ToggleDesktopHighlights => {
+            s.desktop_highlights_only = !s.desktop_highlights_only
+            s.prefs_dirty = true
+        }
+        .ToggleDesktopRoomMute(rid) => toggle_room_mute(mut s, rid)
         .ToggleDockUnreadBadge => {
             s.dock_unread_badge = !s.dock_unread_badge
             s.prefs_dirty = true
@@ -3789,38 +3800,6 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     move cmds
 }
 
-priv fn append_notifications(s: AppState, rid: str, evs: [matrix.types.TimelineEvent], mut eff: WorkerEventEffects) {
-    let room_label = matrix.store.room_display_name(s.store, rid)
-    let room_avatar = match s.store.rooms.get_view_str(rid) {
-        .Some(rm) => rm.avatar_url.clone()
-        .None => ""
-    }
-    for tev in evs {
-        let is_visible_msg = (tev.event_type == "m.room.message" || tev.event_type == "m.sticker")
-            && tev.msgtype != .Redacted
-            && (tev.relation.kind != .Replace || notifying_edit(s, tev))
-            && tev.relation.kind != .Annotation
-            && !(tev.is_encrypted && !tev.decrypted_ok)
-        if is_visible_msg
-            && tev.sender != s.store.me_user_id
-            && !s.store.is_user_ignored(tev.sender)
-            && !tev.body.is_empty()
-        {
-            let (dn, av) = find_member_profile(s, tev.sender)
-            let sender_lbl = if !dn.is_empty() { move dn } else { tev.sender.clone() }
-            let avatar_mxc = if !av.is_empty() { move av } else { room_avatar.clone() }
-            eff.notifications.push(DesktopNotification {
-                room_name: room_label.clone()
-                sender_name: move sender_lbl
-                sender_id: tev.sender.clone()
-                avatar_mxc: move avatar_mxc
-                body: tev.body.clone()
-                room_id: rid.clone()
-            })
-        }
-    }
-}
-
 /// Recovery and incremental sync can both unlock cached events. The UI
 /// owns its drafts, pending sends, read markers and current history window.
 priv fn apply_decrypted_rooms(
@@ -3996,7 +3975,7 @@ fn apply_worker_event(
             // Snapshot incoming non-initial events per room BEFORE moving `sync` into `apply_sync`
             // so we can filter notifications AFTER `apply_sync` updates display names/profiles/ignored users
             // AND clear senders who just posted a message from stale `typing_users`.
-            let notif_candidates: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []
+            let notif_candidates: Vec<(str, str)> = []
             let msg_senders_by_room: Vec<(str, Set<str>)> = []
             for room_id in sync.left_room_ids { detach_room(mut s, room_id) }
             for jr in sync.joined_rooms {
@@ -4031,16 +4010,18 @@ fn apply_worker_event(
                             }
                         }
                     }
-                    // Also notify for active-room messages when the Atrium window is unfocused/backgrounded.
-                    if !is_initial && s.desktop_notifications && !viewing_room(s) && !jr.timeline_events.is_empty() {
-                        notif_candidates.push((jr.room_id.clone(), jr.timeline_events.clone()))
+                }
+                if !is_initial && s.desktop_notifications && (jr.room_id != s.active_room_id || !viewing_room(s)) {
+                    remember_locked_events(mut s, jr.room_id, jr.timeline_events.view_of(), now_ns)
+                    let seen: Set<str> = Set.new()
+                    for ev in jr.timeline_events {
+                        if ev.event_id.is_empty() || s.store.find_event_index(jr.room_id, ev.event_id).is_some()
+                            || !seen.insert(ev.event_id.clone()) { continue }
+                        notif_candidates.push((jr.room_id.clone(), ev.event_id.clone()))
                     }
-                } else if !is_initial && s.desktop_notifications && !jr.timeline_events.is_empty() {
-                    notif_candidates.push((jr.room_id.clone(), jr.timeline_events.clone()))
                 }
             }
 
-            for (rid, evs) in notif_candidates { remember_locked_events(mut s, rid, evs.view_of(), now_ns) }
             s.store.apply_sync(sync)
             reconcile_policy(mut s)
             reconcile_visibility(mut s, sync)
@@ -4072,8 +4053,8 @@ fn apply_worker_event(
             let _ = atrium.worker.reconcile_unread_counts(mut s.store)
             bump_store_rev(mut s)
 
-            for (rid, evs) in notif_candidates {
-                append_notifications(s, rid, evs.view_of(), mut eff)
+            for (rid, id) in notif_candidates {
+                if desktop_notification(s, rid, id) is .Some(note) { eff.notifications.push(move note) }
             }
 
             if s.active_room_id.is_empty() || (s.store.rooms.lookup(s.active_room_id) is .None) {
