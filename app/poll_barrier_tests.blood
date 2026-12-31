@@ -8,11 +8,36 @@ priv fn timeout_vote(close: bool = false) needs { http.ClientStubCtrl } {
 }
 
 test "a queued unrelated sync cannot release a timed out vote before a fresh sync sees closure" {
-    provide { std.sys.Host, tls.Disabled, http.Client.Stub(.empty()) } {
+    provide { std.sys.Host } { queued_vote_timeout("put") }
+}
+
+test "queued sync cannot release an encrypted vote after device query or key claim timeout" {
+    provide { std.sys.Host } {
+        queued_vote_timeout("query")
+        queued_vote_timeout("claim")
+    }
+}
+
+priv fn queued_vote_timeout(stage: str) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs
+} {
+    provide { tls.Disabled, http.Client.Stub(.empty()) } {
         let st = open_poll_worker()
         st.has_initial_sync = true
         st.sync_in_flight_gen = .Some(7)
-        timeout_vote()
+        let encrypted = stage != "put"
+        if encrypted {
+            let rooms = st.store.rooms.values_view_mut()
+            rooms[0].is_encrypted = true
+            st.crypto = .Some(fixture_identity(renewable()))
+            if stage == "claim" {
+                st.peer_keys.insert("@alice:srv", [PeerDevice {
+                    user_id: "@alice:srv", device_id: "B", curve25519_b64: "curve", ed25519_b64: "ed"
+                }])
+            }
+            stub_send_state(true)
+            http.ClientStubCtrl.on_error(.Post, .Exact { path: "/_matrix/client/v3/keys/$stage" }, .Timeout { phase: .Total })
+        } else { timeout_vote() }
         let gate = new_login_gate()
         let cache = matrix.store.ProtectedWriter.new()
         let input = std.sync.Channel.unbounded<WorkerInput>()
@@ -35,11 +60,16 @@ test "a queued unrelated sync cannot release a timed out vote before a fresh syn
             .SyncDone(SyncDone { session_gen: 7, was_manual: false, is_initial: false, outcome: .Ok {
                 resp: matrix.types.SyncResponse { next_batch: "stale", joined_rooms: [unrelated.clone()] }, filter_id: ""
             } })
-            .Cmd(poll_vote(false))
+            .Cmd(poll_vote(false, encrypted))
         ]
         drain_priority_inputs(gate, mut st, mut cache, input, tx, pulse, mut batch)
         assert events.try_recv() is .Ok(.SendFailed { transient: true, .. })
+        if encrypted {
+            assert events.try_recv() is .Ok(.SessionError { .. })
+            assert http.ClientStubCtrl.requests()[1].url.ends_with("/keys/$stage")
+        }
         assert events.try_recv().is_err() && st.store.next_batch == "before"
+        if encrypted { assert dispatch_stubbed(mut st, poll_vote(false, true)).is_empty() }
         maybe_launch_sync(mut st, req_tx)
         let .Ok(req) = requests.try_recv() else { assert false; return }
         assert req.since == "before" && req.was_manual && req.timeout_ms == 0
@@ -51,9 +81,14 @@ test "a queued unrelated sync cannot release a timed out vote before a fresh syn
         let resp = matrix.types.SyncResponse { next_batch: "after", joined_rooms: [
             unrelated, matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [end] }
         ] }
-        assert finish_poll(mut st, .Ok { resp, filter_id: "" })[0] is .SyncOk { .. }
+        let out = finish_poll(mut st, .Ok { resp, filter_id: "" })
+        assert out[0] is .SyncOk { .. }
         assert st.store.find_event_index("other", "$$msg").is_some()
-        assert dispatch_stubbed(mut st, poll_vote(false))[0] is .SendFailed { transient: false, .. }
+        if encrypted {
+            assert out[1] is .SendFailed { txn_id: "txn", transient: false, .. } && st.after_refresh.is_empty()
+        } else {
+            assert dispatch_stubbed(mut st, poll_vote(false))[0] is .SendFailed { transient: false, .. }
+        }
         assert http.ClientStubCtrl.request_count() == 2
     }
 }
@@ -136,5 +171,30 @@ test "a timed out vote state check needs a fresh sync even when the catch-up is 
         let out = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "after" }, filter_id: "" })
         assert out[out.len() - 1] is .SendConfirmed { txn_id: "txn", .. }
         assert http.ClientStubCtrl.request_count() == 3 && st.after_refresh.is_empty()
+    }
+}
+
+test "key lookup timeouts for messages and poll starts keep the current long poll" {
+    for start in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = open_poll_worker()
+            let rooms = st.store.rooms.values_view_mut()
+            rooms[0].is_encrypted = true
+            st.crypto = .Some(fixture_identity(renewable()))
+            st.sync_in_flight_gen = .Some(7)
+            stub_send_state(true)
+            http.ClientStubCtrl.on_error(.Post, .Exact { path: "/_matrix/client/v3/keys/query" }, .Timeout { phase: .Total })
+            let cmd = if start { start_poll_cmd(true) } else { atrium.WorkerCmd.SendComposed {
+                room_id: "room", txn_id: "chat", encrypted: true, mode: .Normal,
+                content_json: matrix.api.message_content("hello")
+                composed: matrix.format.ComposedMessage { body: "hello", formatted_body: "" }
+            } }
+            let out = dispatch_stubbed(mut st, move cmd)
+            assert out[0] is .SendFailed { transient: true, .. }
+            assert http.ClientStubCtrl.requests()[1].url.ends_with("/keys/query")
+            assert !st.force_sync_now && st.poll_sync_rooms.is_empty()
+            let _ = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "current" }, filter_id: "" })
+            assert st.store.next_batch == "current"
+        }
     }
 }
