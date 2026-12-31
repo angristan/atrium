@@ -1,0 +1,131 @@
+namespace atrium
+
+priv fn key_oauth_session() -> matrix.types.Session {
+    let sess = journal_session()
+    sess.refresh_token = .Some("first")
+    sess.oauth = .Some(matrix.types.OAuthBinding {
+        homeserver: sess.homeserver.clone(), issuer: "https://id.example", client_id: "native"
+        token_endpoint: "https://id.example/token", revocation_endpoint: "https://id.example/revoke"
+    })
+    move sess
+}
+
+test "OAuth keyring checks are cancellable and a different saved login stops provider approval" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, NoInlineCredentials } {
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let s = init_login_state()
+        s.login_homeserver = "https://srv"
+        let lane = KeyLane {}
+        let _ = handle_msg(mut s, .BeginOAuth, ui.Cmds.new<Msg>())
+        dispatch_commands(mut s, worker, mut lane, true)
+        let check = lane.pending.pop()?
+        assert check.request is .Check(.None) && check.step is .Submit(.BrowserLogin { method: .DiscoverOAuth, .. })
+        lane.active = .Some((check.generation, check.step))
+        let _ = handle_msg(mut s, .CancelBrowserLogin, ui.Cmds.new<Msg>())
+        assert finish_key_job(mut lane, mut s, worker, .Checked("")).is_none()
+        assert s.login_op is .Idle && lane.checked.is_none()
+        receive(mut s, .OAuthProvider { issuer: "https://old.example", session_gen: check.generation })
+        assert s.login_op is .Idle && s.pending_host_actions.is_empty()
+        let _ = handle_msg(mut s, .BeginOAuth, ui.Cmds.new<Msg>())
+        dispatch_commands(mut s, worker, mut lane, true)
+        let discovery = lane.pending.pop()?
+        lane.checked = .Some((discovery.generation, "before"))
+        receive(mut s, .OAuthProvider { issuer: "https://id.example", session_gen: discovery.generation })
+        let _ = handle_msg(mut s, .ApproveOAuth, ui.Cmds.new<Msg>())
+        dispatch_commands(mut s, worker, mut lane, true)
+        let approval = lane.pending.pop()?
+        assert approval.request is .Check(.None)
+        assert approval.step is .Submit(.BrowserLogin { method: .OAuth("https://id.example"), .. })
+        lane.active = .Some((approval.generation, approval.step))
+        assert finish_key_job(mut lane, mut s, worker, .Checked("changed")).is_none()
+        assert s.login_op is .Failed(_) && s.pending_host_actions.is_empty() && !keys_busy(lane)
+    }
+}
+
+test "OAuth keyring completion and rotation wait for publication without blocking invites or alerts" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-oauth-key-")?
+        defer tmp.close_quiet()
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let session = key_oauth_session()
+        let s = init_login_state()
+        s.session_gen = 7
+        s.login_op = .Browser(session.homeserver.clone())
+        let lane = KeyLane { checked: .Some((7, "")) }
+        receive(mut s, .UnlockAccount {
+            session_gen: 7, session: session.clone(), db_path: tmp.join("alias.sqlite")?,
+            allow_local_http: false, fresh_login: true
+        })
+        provide { NoInlineCredentials } { dispatch_commands(mut s, worker, mut lane, true) }
+        let open = lane.pending.pop()?
+        assert open.request is .Unlock { reopening: false, .. } && s.session.is_none()
+        let .Unlocked(account) = move key_operation(move open.request) else { assert false; return }
+        let saved = load_journal(account, session.user_id)?
+        lane.active = .Some((open.generation, open.step))
+        assert finish_key_job(mut lane, mut s, worker, .Unlocked(account.clone())).is_none()
+        queue_login_save(mut lane, s, .LoginOk {
+            session_gen: 7, session: session.clone(), local_state: .Some((account, saved)), cached_store: .None, device_fingerprint: ""
+        })
+        let publish = lane.pending.pop()?
+        lane.active = .Some((publish.generation, publish.step))
+        assert keys_writing(lane) && s.session.is_none() && atrium.overlays.load_session_keychain()?.is_none()
+        let initial = s.theme
+        let _ = handle_msg(mut s, .ToggleTheme, ui.Cmds.new<Msg>())
+        assert s.theme != initial && s.session.is_none()
+        let result = key_operation(move publish.request)
+        let .Some(event) = move finish_key_job(mut lane, mut s, worker, move result) else { assert false; return }
+        receive(mut s, move event)
+        assert s.session == .Some(session.clone()) && atrium.overlays.load_session_keychain()? == s.session
+
+        let room = inbox_fixture()
+        room.session = .Some(session.clone())
+        room.window_focused = false
+        let next = session.clone()
+        next.access_token = "new"
+        next.refresh_token = .Some("second")
+        queue_refresh(mut lane, room, .RefreshReady { session_gen: 7, serial: 1, previous: session.clone(), replacement: next.clone() })
+        let rotate = lane.pending.pop()?
+        lane.active = .Some((rotate.generation, rotate.step))
+        assert keys_writing(lane)
+        inbox_msg(mut room, .Inbox(.Filter(.Invites)))
+        refresh_inbox(mut room)
+        assert room.inbox.rows.len() == 1 && room.inbox.rows[0].invite
+        assert push_sync(mut room, push_slice("$$during")).notifications.len() == 1
+        assert room.session == .Some(session.clone())
+        let rotated = key_operation(move rotate.request)
+        assert rotated is .Done && room.session == .Some(session.clone())
+        assert finish_key_job(mut lane, mut room, worker, move rotated).is_none()
+        assert room.session == .Some(next.clone()) && atrium.overlays.load_session_keychain()? == room.session
+        assert push_sync(mut room, push_slice("$$during")).notifications.is_empty()
+        inbox_msg(mut room, .Inbox(.Invite { room: "!invite:srv", join: true }))
+        assert room.pending_worker_cmds[room.pending_worker_cmds.len() - 1] is .JoinRoom { room_id_or_alias: "!invite:srv", .. }
+    }
+}
+
+test "OAuth approval fits the thin zoomed login window with contrast and keyboard focus" {
+    for mode in [ThemeMode.Dark, ThemeMode.Light] {
+        let s = init_login_state()
+        s.theme = mode
+        s.zoom_percent = 160
+        s.high_contrast = true
+        s.login_op = .OAuthApproval { origin: "https://srv", issuer: "https://accounts.example.org/matrix" }
+        let window = ui.Window.headless(if mode is .Dark { .Dark } else { .Light })
+        let scene = ui.Scene.open<Msg>(256, 600.0, 400.0)
+        scene.prefer(.Instant)
+        let text = ui.OutlineText { advance: 7.5 }
+        let _ = scene.step_with(s, mut window, text, draw)
+        for label in ["Continue in Browser", "Cancel Browser Sign-In"] {
+            let id = spoken_control(scene, "${label}, button")
+            let .Some(rect) = scene.rect_of(id) else { assert false; return }
+            assert rect.x >= 0.0 && rect.x + rect.w <= 600.0 && rect.y >= 52.0 && rect.y + rect.h <= 400.0
+            scene.input_with(mut s, .Focus { id }, draw, handle_msg)
+            let _ = scene.step_with(s, mut window, text, draw)
+            assert scene.focus_visible() && scene.slab.shown.focus_anchor != ui.NO_NODE
+            assert scene.slab.shown.id[scene.slab.shown.focus_anchor.to_u64()] == id
+        }
+        let findings = audit_one(s, AuditCase { name: "oauth", args: ["--login", "--high-contrast"], w: 600.0, h: 400.0 })
+        assert std.text.join(findings, "\n") == ""
+    }
+}
