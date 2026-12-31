@@ -196,6 +196,103 @@ test "an invalid database path stops session restore before opening storage" {
     }
 }
 
+test "an empty one-time key claim blocks sends until another member has the room key" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed, std.sys.MemFs } {
+        let st = signed_in_worker()
+        st.crypto = .Some(fixture_identity(storage_session()))
+        let rooms = st.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        st.store.apply_member_events("room", [matrix.types.TimelineEvent {
+            event_id: "member", room_id: "room", event_type: "m.room.member", sender: "@bob:srv", state_key: .Some("@bob:srv")
+            raw_content: r#"{"membership":"join"}"#
+        }])
+        let _ = st.loaded_member_rooms.insert("room")
+        st.peer_keys.insert("@alice:srv", [])
+        st.peer_keys.insert("@bob:srv", [PeerDevice {
+            user_id: "@bob:srv", device_id: "B", curve25519_b64: "curve", ed25519_b64: "ed"
+        }])
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/claim", 200, r#"{"one_time_keys":{},"failures":{}}"#)
+        let events = dispatch_stubbed(mut st, .SendComposed {
+            room_id: "room", txn_id: "question", encrypted: true, mode: .Normal
+            content_json: matrix.api.message_content("Hello")
+            composed: matrix.format.ComposedMessage { body: "Hello", formatted_body: "" }
+        })
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert events[0] is .SendFailed { txn_id: "question", transient: false, .. }
+        assert st.shared_sessions.is_empty() && st.crypto.is_some()
+
+        // A stale device should not prevent delivery to a peer who already
+        // has this session. Sharing only with ourselves is insufficient.
+        let .Some(crypto) = st.crypto else { assert false; return }
+        let .Some(group) = crypto.outbound_sessions.get_view_str("room") else { assert false; return }
+        let tag = "room|${group.session_id}"
+        let shared: Set<str> = Set.new()
+        let _ = shared.insert("@alice:srv|A2")
+        st.shared_sessions.insert(tag.clone(), shared.clone())
+        st.peer_keys.insert("@alice:srv", [PeerDevice {
+            user_id: "@alice:srv", device_id: "A2", curve25519_b64: "own", ed25519_b64: "own"
+        }])
+        st.peer_keys.insert("@bob:srv", [])
+        assert (try ensure_room_keys_shared(mut st, storage_session(), "room")).is_err()
+        let _ = shared.insert("@bob:srv|B")
+        st.shared_sessions.insert(tag, move shared)
+        st.peer_keys.insert("@bob:srv", [
+            PeerDevice { user_id: "@bob:srv", device_id: "B", curve25519_b64: "curve", ed25519_b64: "ed" },
+            PeerDevice { user_id: "@bob:srv", device_id: "old", curve25519_b64: "old", ed25519_b64: "old" }
+        ])
+        ensure_room_keys_shared(mut st, storage_session(), "room")?
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "a to-device-only sync unlocks the timeline before or after the encrypted message" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let receiver = fixture_identity(storage_session())
+        let sender = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+            "@bob:srv", "B", [3u8; 32], [4u8; 32]
+        ))
+        let secret = [5u8; 32]
+        receiver.account.one_time_keys.insert("key", secret)
+        let curve = receiver.account.curve25519_key_b64()
+        let otk = std.enc.base64_str(std.crypto.x25519_public(secret), .StandardNoPad)
+        sender.create_outbound_olm_session(curve, otk, [6u8; 32])?
+        let encrypted = sender.encrypt_room_event("room", "m.room.message", r#"{"msgtype":"m.text","body":"Hello"}"#)?
+        let key = sender.share_room_key_to_device("room", "@alice:srv", curve, receiver.account.ed25519_key_b64())?
+        let room = matrix.types.JoinedRoomSync {
+            room_id: "room", timeline_events: [matrix.types.TimelineEvent {
+                room_id: "room", event_id: "$$message", sender: "@bob:srv", event_type: "m.room.encrypted"
+                is_encrypted: true, decrypted_ok: false, msgtype: .Encrypted, raw_content: move encrypted
+            }]
+        }
+        for key_first in [true, false] {
+            let st = signed_in_worker()
+            st.crypto = .Some(receiver.clone())
+            st.has_initial_sync = true
+            let app = atrium.AppState {
+                store: st.store.clone(), demo_mode: false, active_room_id: "room", session_gen: 7u64
+            }
+            let retries: Map<str, u8> = Map.new()
+            for i in 0u64..2u64 {
+                let resp = matrix.types.SyncResponse { next_batch: "s${i}" }
+                if key_first == (i == 0u64) { resp.to_device_events.push(key.clone()) }
+                else { resp.joined_rooms.push(room.clone()) }
+                st.sync_in_flight_gen = .Some(7u64)
+                let events = finish_poll(mut st, .Ok { resp: move resp, filter_id: "" })
+                for ev in move events {
+                    let _ = atrium.apply_worker_event(mut app, move ev, i, mut retries)
+                }
+                assert app.store.next_batch == "s${i}"
+                if i == 0u64 && !key_first {
+                    let locked = app.store.aggregated_timeline("room")
+                    assert locked.len() == 1u64 && !locked[0].event.decrypted_ok
+                }
+            }
+            let rows = app.store.aggregated_timeline("room")
+            assert rows.len() == 1u64 && rows[0].event.decrypted_ok && rows[0].event.body == "Hello"
+        }
+    }
+}
+
 test "a late Megolm room key updates the same encrypted row in the worker and the UI" {
     provide { std.sys.Random.Fixed } {
         let rid = "!a:srv"
