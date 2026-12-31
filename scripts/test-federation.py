@@ -71,6 +71,7 @@ def synapse(directory, client, federation, peer, peer_directory):
     config = {
         "server_name": f"{HOST}:{tls_port}",
         "report_stats": False,
+        "default_room_version": "12",
         "trusted_key_servers": [],
         "federation_domain_whitelist": [peer],
         # Synapse's literal-IP federation agent checks only the blocklist.
@@ -139,7 +140,7 @@ def run(directory):
         if result.returncode or not result.stdout.endswith(b"passed\n"):
             stage = "startup"
             for marker in result.stdout.splitlines():
-                if marker in (b"login", b"join", b"exchange", b"restore",
+                if marker in (b"login", b"routing", b"join", b"exchange", b"restore",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"logout"):
                     stage = marker.decode()
             sys.exit(f"Federation scenario failed during {stage}.")
