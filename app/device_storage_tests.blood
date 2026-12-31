@@ -1,0 +1,530 @@
+namespace atrium.worker
+
+priv fn storage_session() -> matrix.types.Session {
+    matrix.types.Session { homeserver: "https://example.org", user_id: "@alice:srv", device_id: "A", access_token: "unused" }
+}
+
+priv fn fixture_identity(sess: matrix.types.Session) -> matrix.crypto.CryptoMachine {
+    matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(sess.user_id, sess.device_id, [1u8; 32], [2u8; 32]))
+}
+
+test "first import restores an owned legacy cache, Olm and Megolm before retiring the originals" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-migrate-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = std.path.join(tmp.path(), "_alice_srv.sqlite")
+        let cache = matrix.store.MatrixStore.new(sess.user_id)
+        cache.apply_sync(matrix.types.SyncResponse { next_batch: "since", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "room", timeline_events: [matrix.types.TimelineEvent {
+                event_id: "$$one", room_id: "room", sender: "@alice:srv", event_type: "m.room.message", body: "old history"
+            }]
+        }] })
+        matrix.store.save_to_sqlite(cache, path)?
+        let c = fixture_identity(sess)
+        c.account.generate_one_time_keys(3u64)?
+        let _ = c.ensure_outbound_session("room")?
+        let .Some(outbound) = c.outbound_sessions.get_view_str("room") else { assert false; return }
+        let keys: Vec<atrium.recovery.ImportedRoomKey> = [atrium.recovery.ImportedRoomKey {
+            room_id: "room", sender_key: c.account.curve25519_key_b64()
+            session_id: outbound.session_id.clone(), session_key: outbound.session_key_from_start()
+        }]
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(c))?
+        std.sys.write_text("${path}.megolm.json", std.json.encode(keys))?
+        std.sys.write_text("${path}.olmkey", std.json.encode(PersistedOlmIdentity {
+            user_id: sess.user_id.clone(), device_id: sess.device_id.clone()
+            ed25519_seed: std.enc.hex_32(c.account.ed25519_seed), curve25519_seed: std.enc.hex_32(c.account.curve25519_secret)
+        }))?
+
+        let a = atrium.local.unlock(sess, path)?
+        std.sys.Fs.make_dir_all(a.path("importing"))?
+        std.sys.write_text(std.path.join(a.path("importing"), "timeline.sqlite"), "incomplete")?
+        let st = WorkerState {}
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        assert !a.exists("importing")? && a.exists("outbox")?
+        assert st.store.next_batch == "since" && st.store.aggregated_timeline("room")[0].event.body == "old history"
+        for suffix in legacy_suffixes() { assert !std.sys.Fs.exists("${path}${suffix}")? }
+        let .Some(restored) = st.crypto else { assert false; return }
+        assert restored.account.ed25519_key_b64() == c.account.ed25519_key_b64()
+        assert restored.account.one_time_keys.len() == 3u64 && restored.inbound_sessions.len() == 1u64
+        let encrypted = std.sys.Fs.read(a.path("olm"))?
+        assert !std.enc.hex_str(encrypted.view_of()).contains(std.enc.hex_str(std.enc.hex_32(c.account.ed25519_seed)))
+
+        // Simulate process exit before the desktop committed the Keychain flag.
+        clear_worker_session_state(mut st)
+        let again = atrium.local.unlock(sess, path)?
+        assert !again.ready
+        let _ = open_device(mut st, sess, path, .Some(again.clone()))?
+        again.commit()?
+        clear_worker_session_state(mut st)
+        let ready = atrium.local.unlock(sess, path)?
+        assert ready.ready
+        // A later file at the old slug is not this device's data.
+        std.sys.write_text(path, "other account")?
+        let _ = open_device(mut st, sess, path, .Some(ready.clone()))?
+        assert st.store.next_batch == "since" && std.sys.Fs.read_text(path)? == "other account"
+        assert http.ClientStubCtrl.request_count() == 0u64
+        let media = atrium.platform.media_cache_dir(ready.database())
+        assert media_directory(media)
+        st.session = .Some(sess.clone())
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/logout" }, 200u16, "{}")
+        let writer = matrix.store.ProtectedWriter.new()
+        defer writer.close()
+        st.store.next_batch = "before-logout"
+        persist_cache(mut st, mut writer)?
+        assert std.sys.Fs.exists("${ready.database()}-wal")?
+        atrium.local.forget_key(ready.id)?
+        // The local writer can finish while the network worker still holds SQLite open.
+        ready.files().erase()?
+        assert !std.sys.Fs.exists(ready.dir)?
+        let events = dispatch_with_writer(mut st, mut writer, .SignOut { session_gen: 8u64 })
+        writer.reset()
+        assert events.len() == 1u64 && events[0] is .SignedOut { session_gen: 8u64, confirmed: true }
+        assert st.account.is_none() && st.session.is_none() && st.crypto.is_none()
+        assert !std.sys.Fs.exists(ready.dir)? && ui.desktop.MemoryCredentialCtrl.count() == 0u64
+        assert !media_directory(media) && !std.sys.Fs.exists(ready.dir)?
+        assert std.sys.Fs.read_text(path)? == "other account"
+    }
+}
+
+test "wrong owner, damaged key material or an existing server identity cannot initialize a replacement" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-owner-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = std.path.join(tmp.path(), "_alice_srv.sqlite")
+        let a = atrium.local.unlock(sess, path)?
+        let st = WorkerState {}
+        matrix.store.save_to_sqlite(matrix.store.MatrixStore.new("@someone:else"), path)?
+        assert (try open_device(mut st, sess, path, .Some(a.clone()))).is_err()
+        assert !a.exists("store")? && !a.exists("olm")? && st.account.is_none()
+        assert matrix.store.load_from_sqlite(path, "")?.me_user_id == "@someone:else"
+        std.sys.Fs.remove(path)?
+        std.sys.write_text("${path}.olmstate.json", "broken")?
+        assert (try open_device(mut st, sess, path, .Some(a.clone()))).is_err()
+        assert std.sys.Fs.read_text("${path}.olmstate.json")? == "broken"
+        std.sys.Fs.remove("${path}.olmstate.json")?
+        let other = sess.clone()
+        other.device_id = "B"
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(other)))?
+        assert (try open_device(mut st, sess, path, .Some(a.clone()))).is_err()
+        assert !a.exists("olm")? && http.ClientStubCtrl.request_count() == 0u64
+        std.sys.Fs.remove("${path}.olmstate.json")?
+        let target = "/_matrix/client/v3/keys/query"
+        for body in ["{}", r#"{"device_keys":{"@alice:srv":{"A":{"keys":{"ed25519:A":"published"}}}}}"#] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Post, .Target { target: target.clone() }, 200u16, body)
+            assert (try open_device(mut st, sess, path, .Some(a.clone()))).is_err()
+            assert !a.exists("olm")? && st.account.is_none()
+        }
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "a blocked device write prevents sync advancement until the same keys are durable" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-keys-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = std.path.join(tmp.path(), "_alice_srv.sqlite")
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(sess)))?
+        let a = atrium.local.unlock(sess, path)?
+        let st = signed_in_worker()
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        a.commit()?
+        st.store.next_batch = "new-token"
+        let .Some(c) = std.mem.replace(mut st.crypto, .None) else { assert false; return }
+        c.account.generate_one_time_keys(4u64)?
+        std.sys.Fs.rename(a.path("olm"), a.path("old"))?
+        std.sys.Fs.make_dir_all(a.path("olm"))?
+        assert (try persist_keys(mut st, c, .Olm)).is_err()
+        st.crypto = .Some(move c)
+        let events = dispatch_with_storage(mut st, .ManualSync)
+        assert events.len() == 1u64 && events[0] is .StorageStatus { blocked: true, session_gen: 7u64 }
+        assert st.storage_blocked && st.keys_dirty
+        assert matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?.next_batch.is_empty()
+        let queue = std.sync.Channel.unbounded<SyncReq>()
+        let tx = queue.sink()
+        defer { tx.release(); queue.release() }
+        maybe_launch_sync(mut st, tx)
+        assert queue.try_recv().is_err()
+        std.sys.Fs.remove_tree(a.path("olm"))?
+        std.sys.Fs.rename(a.path("old"), a.path("olm"))?
+        let resumed = dispatch_with_storage(mut st, .ManualSync)
+        assert resumed.len() == 1u64 && resumed[0] is .StorageStatus { blocked: false, .. }
+        assert !st.storage_blocked && !st.keys_dirty
+        assert matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?.next_batch == "new-token"
+        assert read_keys(a, sess)?.account.one_time_keys.len() == 4u64
+        maybe_launch_sync(mut st, tx)
+        assert queue.try_recv() is .Ok(req) && req.since == "new-token"
+
+        // A committed account never recovers from malformed data by rekeying.
+        let unlocked = atrium.local.unlock(sess, path)?
+        std.sys.write_text(unlocked.path("megolm"), "damaged")?
+        clear_worker_session_state(mut st)
+        assert (try open_device(mut st, sess, path, .Some(unlocked.clone()))).is_err()
+        assert std.sys.Fs.read_text(a.path("megolm"))? == "damaged"
+        assert st.crypto.is_none() && http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "an interrupted import refuses to retire newer legacy sessions with the same identity" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-resume-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = std.path.join(tmp.path(), "_alice_srv.sqlite")
+        let olm = "${path}.olmstate.json"
+        let megolm = "${path}.megolm.json"
+        let c = fixture_identity(sess)
+        let original = export_olm_state_json(c)
+        std.sys.write_text(olm, original)?
+        std.sys.write_text(megolm, "[]")?
+        let a = atrium.local.unlock(sess, path)?
+        import_device(a, sess, path)?
+        let _ = c.ensure_outbound_session("room")?
+        let .Some(outbound) = c.outbound_sessions.get_view_str("room") else { assert false; return }
+        let keys: Vec<atrium.recovery.ImportedRoomKey> = [atrium.recovery.ImportedRoomKey {
+            room_id: "room", sender_key: c.account.curve25519_key_b64()
+            session_id: outbound.session_id.clone(), session_key: outbound.session_key_from_start()
+        }]
+        let newer = std.json.encode(keys)
+        std.sys.write_text(megolm, newer)?
+        let st = WorkerState {}
+        assert (try open_device(mut st, sess, path, .Some(a.clone()))).is_err()
+        assert st.account.is_none() && std.sys.Fs.read_text(megolm)? == newer
+        assert std.sys.Fs.read_text(olm)? == original && read_keys(a, sess)?.inbound_sessions.is_empty()
+        std.sys.write_text(megolm, "[]")?
+        c.account.generate_one_time_keys(1u64)?
+        std.sys.write_text(olm, export_olm_state_json(c))?
+        assert (try open_device(mut st, sess, path, .Some(a.clone()))).is_err()
+        assert std.sys.Fs.read_text(olm)? == export_olm_state_json(c)
+        // If retirement was interrupted, only the matching survivors remain.
+        std.sys.write_text(olm, original)?
+        let _ = atrium.load_journal(a, sess.user_id)?
+        std.sys.Fs.remove(megolm)?
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        assert !std.sys.Fs.exists(olm)? && !a.exists("source")?
+    }
+}
+
+test "retrying a blocked key import unlocks cached history in both stores exactly once" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-key-retry-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = std.path.join(tmp.path(), "_alice_srv.sqlite")
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(sess)))?
+        let a = atrium.local.unlock(sess, path)?
+        let st = signed_in_worker()
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        a.commit()?
+        let (app, exported) = locked_history(mut st)?
+        let export_path = std.path.join(tmp.path(), "export.txt")
+        std.sys.write_text(export_path, exported)?
+        std.sys.Fs.rename(a.path("megolm"), a.path("old"))?
+        std.sys.Fs.make_dir_all(a.path("megolm"))?
+        let failed = dispatch_with_storage(mut st, .ImportKeyFile {
+            path: export_path.clone(), passphrase: "test", session_gen: 7u64
+        })
+        assert failed.len() == 2u64 && failed[0] is .StorageStatus { blocked: true, .. }
+        assert failed[1] is .RecoveryErr { session_gen: 7u64, .. }
+        let retries: Map<str, u8> = Map.new()
+        for event in move failed { let _ = atrium.apply_worker_event(mut app, move event, 1000u64, mut retries) }
+        assert app.storage_blocked && app.recovery_op is .Failed(_)
+        assert !app.store.aggregated_timeline("room")[0].event.decrypted_ok
+        assert st.pending_recovery.is_some() && st.keys_dirty
+        std.sys.Fs.remove(export_path)?
+        std.sys.Fs.remove_tree(a.path("megolm"))?
+        std.sys.Fs.rename(a.path("old"), a.path("megolm"))?
+        let resumed = dispatch_with_storage(mut st, .ManualSync)
+        assert resumed.len() == 2u64 && resumed[0] is .StorageStatus { blocked: false, .. }
+        assert resumed[1] is .KeysRecovered { imported_keys: 1u64, decrypted_events: 1u64, session_gen: 7u64, .. }
+        for event in move resumed { let _ = atrium.apply_worker_event(mut app, move event, 2000u64, mut retries) }
+        assert !app.storage_blocked && app.recovery_op is .Idle
+        assert app.store.aggregated_timeline("room")[0].event.body == "Recovered"
+        assert !st.keys_dirty && st.pending_recovery.is_none()
+        assert dispatch_with_storage(mut st, .ManualSync).is_empty()
+        assert matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?.aggregated_timeline("room")[0].event.body == "Recovered"
+        assert read_keys(a, sess)?.inbound_sessions.len() == 1u64
+    }
+}
+
+test "a malformed room key file can be repaired before the first import" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-repair-")?
+        defer tmp.close_quiet()
+        let path = tmp.join("_alice_srv.sqlite")?
+        let sess = storage_session()
+        let a = atrium.local.unlock(sess, path)?
+        let st = WorkerState {}
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(sess)))?
+        std.sys.write_text("${path}.megolm.json", "bad")?
+        assert (try open_device(mut st, sess, path, .Some(a.clone()))).is_err()
+        assert !a.exists("store")? && !a.exists("olm")?
+        std.sys.write_text("${path}.megolm.json", "[]")?
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        assert st.account.is_some() && a.exists("store")? && !std.sys.Fs.exists("${path}.megolm.json")?
+    }
+}
+
+test "startup reconciles locked history if the previous recovery saved keys but lost its cache commit" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-recover-")?
+        defer tmp.close_quiet()
+        let path = tmp.join("_alice_srv.sqlite")?
+        let sess = storage_session()
+        let a = atrium.local.unlock(sess, path)?
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(sess)))?
+        let st = signed_in_worker()
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        a.commit()?
+        let (_, exported) = locked_history(mut st)?
+        matrix.store.save_protected_sqlite(mut st.store, a.database(), a.key)?
+        let file = tmp.join("export.txt")?
+        std.sys.write_text(file, exported)?
+        std.sys.Fs.rename(a.database(), a.path("old"))?
+        std.sys.Fs.make_dir_all(a.database())?
+        let failed = dispatch_with_storage(mut st, .ImportKeyFile {
+            path: file.clone(), passphrase: "test", session_gen: 7u64
+        })
+        assert failed.len() == 2u64 && failed[0] is .StorageStatus { blocked: true, .. }
+        assert failed[1] is .RecoveryErr { .. } && !st.keys_dirty && st.pending_recovery.is_some()
+        assert read_keys(a, sess)?.inbound_sessions.len() == 1u64
+        clear_worker_session_state(mut st)
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.remove_tree(a.database())?
+        std.sys.Fs.rename(a.path("old"), a.database())?
+        assert !matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?.aggregated_timeline("room")[0].event.decrypted_ok
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        assert st.store.aggregated_timeline("room")[0].event.body == "Recovered"
+        assert matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?.aggregated_timeline("room")[0].event.body == "Recovered"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+priv layer FailDirectorySync(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if dir.to_str_lossy() == path { fail std.sys.io_of(std.os.EIO, path) }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "a failed directory flush prevents marking an import complete and logout reports cleanup failure" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-flush-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = tmp.join("_alice_srv.sqlite")?
+        let source = "${path}.olmstate.json"
+        let original = export_olm_state_json(fixture_identity(sess))
+        std.sys.write_text(source, original)?
+        provide { FailDirectorySync(tmp.path()) } {
+            assert (try atrium.local.unlock(sess, path)).is_err()
+        }
+        assert std.sys.Fs.read_text(source)? == original
+        let a = atrium.local.unlock(sess, path)?
+        assert !a.ready
+        let st = WorkerState {}
+        // A prior durable write could have created the outbox but failed
+        // while flushing the directory entry. Recheck before retirement.
+        import_device(a, sess, path)?
+        let _ = atrium.load_journal(a, sess.user_id)?
+        provide { FailDirectorySync(a.dir) } {
+            assert (try open_device(mut st, sess, path, .Some(a.clone()))).is_err()
+        }
+        assert std.sys.Fs.read_text(source)? == original && st.account.is_none()
+        provide { FailDirectorySync(tmp.path()) } {
+            assert (try open_device(mut st, sess, path, .Some(a.clone()))).is_err()
+        }
+        assert !std.sys.Fs.exists(source)? && st.account.is_none()
+        let again = atrium.local.unlock(sess, path)?
+        assert !again.ready
+        let _ = open_device(mut st, sess, path, .Some(again.clone()))?
+        again.commit()?
+        assert st.account.is_some()
+        provide { FailDirectorySync(tmp.path()) } {
+            assert (try a.files().erase()).is_err()
+        }
+        assert !std.sys.Fs.exists(a.dir)?
+    }
+}
+
+test "restoring a protected device exposes cached history before network and waits for Keychain" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-offline-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = tmp.join("_alice_srv.sqlite")?
+        let a = atrium.local.unlock(sess, path)?
+        let store = matrix.store.MatrixStore.new(sess.user_id)
+        store.next_batch = "before-restart"
+        matrix.store.save_to_sqlite(store, path)?
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(sess)))?
+        let st = WorkerState {}
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        a.commit()?
+        clear_worker_session_state(mut st)
+        let queue = std.sync.Channel.unbounded<SyncReq>()
+        let tx = queue.sink()
+        defer { tx.release(); queue.release() }
+        for gen in [7u64, 8u64] {
+            let start = dispatch_with_storage(mut st, .StartSession {
+                session: sess.clone(), db_path: path.clone(), allow_local_http: false, session_gen: gen
+            })
+            assert start.len() == 1u64 && start[0] is .UnlockAccount { fresh_login: false, .. }
+            let ready = dispatch_with_storage(mut st, .StartSession {
+                session: sess.clone(), db_path: path.clone(), allow_local_http: false, session_gen: gen
+                account: .Some(atrium.local.unlock(sess, path)?)
+            })
+            assert ready.len() == 1u64 && ready[0] is .LoginOk { cached_store: .Some(cached), .. }
+                && cached.next_batch == "before-restart"
+            assert st.session.is_none() && (st.profile is .AfterSync(_)) && http.ClientStubCtrl.request_count() == 0u64
+            maybe_launch_sync(mut st, tx)
+            assert queue.try_recv().is_err()
+            if gen == 7u64 {
+                // A failed Keychain commit cancels the prepared device.
+                let _ = dispatch_with_storage(mut st, .StopSession { session_gen: gen })
+                assert st.pending_session.is_none() && st.account.is_none()
+            }
+        }
+        let _ = dispatch_with_storage(mut st, .SessionCommitted { session_gen: 7u64 })
+        assert http.ClientStubCtrl.request_count() == 0u64 && st.session.is_none()
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/keys/upload" }, 200u16, "{}")
+        let _ = dispatch_with_storage(mut st, .SessionCommitted { session_gen: 8u64 })
+        let _ = dispatch_with_storage(mut st, .SessionCommitted { session_gen: 8u64 })
+        assert st.session.is_some() && (st.profile is .AfterSync(_)) && http.ClientStubCtrl.request_count() == 1u64
+        assert read_keys(a, sess)?.account.unpublished_one_time_key_count() == 0u64
+        maybe_launch_sync(mut st, tx)
+        assert queue.try_recv() is .Ok(req) && req.since == "before-restart"
+    }
+}
+
+test "reconnecting restores the profile and retries unpublished keys without relying on a low key count" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-reconnect-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let path = tmp.join("_alice_srv.sqlite")?
+        let a = atrium.local.unlock(sess, path)?
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(sess)))?
+        let st = signed_in_worker()
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        let payload = prepare_keys(mut st)?
+        a.commit()?
+        let endpoint = "/_matrix/client/v3/keys/upload"
+        http.ClientStubCtrl.on(.Post, .Target { target: endpoint.clone() }, 503u16, "{}")
+        publish_keys(mut st, sess, payload)
+        assert st.retry_keys_at_ns.is_some() && (st.profile is .AfterSync(_))
+        assert read_keys(a, sess)?.account.unpublished_one_time_key_count() == 32u64
+
+        let cache = matrix.store.ProtectedWriter.new()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        defer { cache.close(); tx.release(); pulse.release(); events.release(); wake.release() }
+        st.has_initial_sync = true
+        st.sync_in_flight_gen = .Some(7u64)
+        apply_sync_done_http(mut st, mut cache, SyncDone {
+            session_gen: 7u64, is_initial: false, was_manual: false
+            outcome: .Err { message: "Offline", retry_after_ms: 10u64 }
+        }, tx, pulse)
+        assert (st.profile is .AfterSync(_)) && http.ClientStubCtrl.request_count() == 1u64
+        // The first successful sync has no count. Back off after a second
+        // failure, then let an otherwise empty incremental sync retry.
+        for i in 0u64..4u64 {
+            let resp = matrix.types.SyncResponse { next_batch: "s${i}" }
+            if i >= 2u64 { resp.one_time_keys_count.insert("signed_curve25519", 35u64) }
+            if i == 2u64 {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on(.Post, .Target { target: endpoint.clone() }, 200u16, "{}")
+                st.retry_keys_at_ns = .Some(0u64)
+            }
+            st.sync_in_flight_gen = .Some(7u64)
+            apply_sync_done_http(mut st, mut cache, SyncDone {
+                session_gen: 7u64, is_initial: false, was_manual: false, outcome: .Ok { resp: move resp, filter_id: "" }
+            }, tx, pulse)
+            assert (st.profile is .Queued) == (i == 0u64)
+            st.profile = .Requested
+            assert http.ClientStubCtrl.request_count() == (if i < 2u64 { 2u64 } else { 3u64 })
+        }
+        let requests = http.ClientStubCtrl.requests()
+        let .Some(original) = payload else { assert false; return }
+        for req in requests { assert req.body is .Json { data } && data == original }
+        let restored = read_keys(a, sess)?
+        assert restored.account.unpublished_one_time_key_count() == 0u64
+        assert restored.account.fallback_key_published && st.retry_keys_at_ns.is_none()
+    }
+}
+
+test "profile lookup retries transient errors on a later empty sync and ignores stale completions" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let .Some(sess) = st.session else { assert false; return }
+        let target = "/_matrix/client/v3/profile/%40alice%3Asrv"
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let replies = std.sync.Channel.unbounded<WorkerInput>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let reply = replies.sink()
+        let cache = matrix.store.ProtectedWriter.new()
+        defer {
+            cache.close()
+            tx.release(); pulse.release(); reply.release()
+            events.release(); wake.release(); replies.release()
+        }
+        let lookup = MediaWork.Profile { session: sess.clone(), session_gen: 7u64, allow_local_http: false }
+        http.ClientStubCtrl.on(.Get, .Target { target: target.clone() }, 503u16, "{}")
+        st.profile = .Requested
+        run_media_work_http(lookup.clone(), tx, pulse, reply)
+        let .Ok(.RetryProfile { session_gen, retry_at_ns }) = move replies.try_recv() else { assert false; return }
+        assert events.try_recv().is_err() && session_gen == 7u64
+        retry_profile(mut st, 6u64, retry_at_ns)
+        assert st.profile is .Requested
+        retry_profile(mut st, session_gen, retry_at_ns)
+        for i in 0u64..3u64 {
+            std.sys.Clock.Test.advance(std.time.millis(15_000))
+            st.sync_in_flight_gen = .Some(7u64)
+            apply_sync_done_http(mut st, mut cache, SyncDone {
+                session_gen: 7u64, is_initial: false, was_manual: false
+                outcome: .Ok { resp: matrix.types.SyncResponse { next_batch: "s${i}" }, filter_id: "" }
+            }, tx, pulse)
+            if i == 0u64 { assert st.profile is .AfterSync(_); continue }
+            if i == 2u64 { assert st.profile is .Requested; continue }
+            assert st.profile is .Queued
+            let jobs = std.sync.Channel.unbounded<MediaWork>()
+            let sinks: Vec<std.sync.Sink<MediaWork>> = []
+            sinks.push(jobs.sink())
+            let rr = 0u64
+            let bg = 0u64
+            dispatch_deferred_media_to_pool(mut st, sinks.view_of(), sinks.view_of(), mut rr, mut bg)
+            dispatch_deferred_media_to_pool(mut st, sinks.view_of(), sinks.view_of(), mut rr, mut bg)
+            assert rr == 1u64 && st.profile is .Requested
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Get, .Target { target: target.clone() }, 200u16, r#"{"avatar_url":"mxc://s/avatar"}"#)
+            if move jobs.try_recv() is .Ok(work) { run_media_work_http(move work, tx, pulse, reply) }
+            assert jobs.try_recv().is_err()
+            for sink in move sinks { sink.release() }
+            jobs.release()
+        }
+        assert events.try_recv() is .Ok(.ProfileLoaded { session_gen: 7u64, avatar_url: "mxc://s/avatar", .. })
+        assert http.ClientStubCtrl.request_count() == 2u64 && replies.try_recv().is_err()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Target { target }, 404u16, "{}")
+        run_media_work_http(move lookup, tx, pulse, reply)
+        assert replies.try_recv().is_err()
+    }
+}
+
+test "a rejected server logout clears the local worker and reports unconfirmed sign-out" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/logout" }, 503u16, "{}")
+        let st = signed_in_worker()
+        let events = dispatch_stubbed(mut st, .SignOut { session_gen: 8u64 })
+        assert events.len() == 1u64 && events[0] is .SignedOut { session_gen: 8u64, confirmed: false }
+        assert st.session.is_none() && st.store.rooms.is_empty() && http.ClientStubCtrl.request_count() == 1u64
+    }
+}

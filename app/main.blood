@@ -161,7 +161,7 @@ fn init_login_state(now_ms: i64 = 0i64) -> AppState {
 
 /// Builds the initial `AppState` for a launch:
 /// - `--demo`: seeded offline demo workspace
-/// - saved keychain session (unless `--login`): live workspace connecting to the restored session
+/// - saved Keychain session (unless `--login`): wait for protected storage
 /// - otherwise: clean sign-in screen (not demo mode)
 fn init_startup_state(
     opts: LaunchOptions,
@@ -171,22 +171,13 @@ fn init_startup_state(
     if opts.force_demo {
         return init_demo_state(now_ms)
     }
-    if !opts.start_login {
-        if restored_session is .Some(sess) {
-            let s = init_login_state(now_ms)
-            s.screen = .Workspace
-            s.session_gen = 1u64
-            s.session = .Some(sess.clone())
-            s.store = matrix.store.MatrixStore.new(sess.user_id)
-            bump_store_rev(mut s)
-            s.timeline_stick_bottom = true
-            s.scroll_intent = .SnapToBottom
-            s.pending_focus = .Composer
-            s.sync_phase = .InitialSyncing
-            return s
-        }
+    let s = init_login_state(now_ms)
+    if !opts.start_login && restored_session.is_some() {
+        // No account actions (especially logout) until storage has opened.
+        s.session_gen = 1u64
+        s.login_op = .Restoring
     }
-    init_login_state(now_ms)
+    s
 }
 
 /// Initializes the canonical demo workspace state anchored at `now_ms` (`0i64` for deterministic tests).
@@ -195,6 +186,13 @@ fn init_demo_state(now_ms: i64 = 0i64) -> AppState {
     let s = demo_state_from_store(move store, default_room, now_ms)
     s.pending_uploads = move assets
     s
+}
+
+/// Seed the reducer without rendering textures. On a workspace switch the
+/// desktop builds those after releasing the previous account's GPU images.
+priv fn headless_demo_state(now_ms: i64 = 0i64) -> AppState {
+    let (store, room) = atrium.media.seed_demo_rooms(now_ms)
+    demo_state_from_store(move store, room, now_ms)
 }
 
 priv fn demo_state_from_store(move store: matrix.store.MatrixStore, default_room: str, now_ms: i64) -> AppState {
@@ -1117,18 +1115,118 @@ priv fn apply_launch_options(mut s: AppState, opts: LaunchOptions) {
     }
 }
 
-priv fn flush_worker_cmds(mut app: AppState, worker: atrium.worker.MatrixWorker) needs { std.sys.Env, std.sys.Fs } {
+/// A demo session has no credentials of its own. Resume the saved live
+/// device, or leave the login form ready when there isn't one.
+priv fn resume_after_demo(mut app: AppState) -> Option<WorkerCmd>
+    needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs } {
+    let saved = match move (try atrium.overlays.load_session_keychain()) {
+        .Ok(s) => move s
+        .Err(_) => {
+            app.login_op = .Failed("Cannot restore this session. Unlock the Keychain and check its permissions.")
+            return .None
+        }
+    }
+    let .Some(session) = move saved else { return .None }
+    let db_path = atrium.overlays.default_db_path_for_user(session.user_id)
+    if db_path.is_empty() {
+        app.login_op = .Failed("Cannot restore this account. Check your home directory and permissions.")
+        return .None
+    }
+    app.login_op = .Restoring
+    let allow_local_http = atrium.overlays.is_local_homeserver(session.homeserver)
+    .Some(.StartSession { session: move session, db_path, allow_local_http, session_gen: app.session_gen })
+}
+
+/// CredentialHost is confined to the desktop thread. Only let the reducer
+/// expose a live device after both its storage key and session are available.
+priv fn commit_login(mut app: AppState, event: WorkerEvent, worker: atrium.worker.MatrixWorker) -> bool
+    needs { ui.desktop.CredentialHost } {
+    let .LoginOk { session_gen, session, local_state: .Some((a, _)), .. } = event else { return true }
+    if session_gen != app.session_gen { return false }
+    let account = a.clone()
+    if (try account.commit()).is_ok() && atrium.overlays.save_session_keychain(session)
+        && worker.send(.SessionCommitted { session_gen }) { return true }
+    let _ = worker.send(.StopSession { session_gen })
+    app.session_gen += 1u64
+    app.session = .None
+    app.screen = .Login
+    app.sync_phase = .Disconnected
+    app.login_op = .Failed("Cannot save this device. Check Keychain permissions and try again.")
+    false
+}
+
+/// Queue local erasure behind any outstanding journal write. The network
+/// worker can be blocked in a download when the user signs out and quits.
+priv fn dispatch_sign_out(mut app: AppState, worker: atrium.worker.MatrixWorker) -> bool
+    needs { ui.desktop.CredentialHost } {
+    if !(app.signout is .Queued { .. }) { return true }
+    let .Queued { session_gen, device } = move std.mem.replace(mut app.signout, .Idle) else { return false }
+    let sent = worker.send(.SignOut { session_gen })
+    app.signout = if sent { .Waiting(session_gen) } else { .Unconfirmed }
+    let ok = true
+    if move device is .Some(files) {
+        if (try atrium.local.forget_key(files.id)).is_err() { ok = false }
+        if !worker.erase_device(move files) { ok = false }
+    }
+    if !atrium.overlays.clear_session_keychain() { ok = false }
+    if !ok {
+        app.login_op = .Failed("Could not remove all local data. Check Keychain and account permissions before reopening Atrium.")
+    } else if !sent {
+        app.login_op = .Failed("The homeserver could not be reached. Revoke this session from another device.")
+    }
+    ok && sent
+}
+
+priv fn save_journal_if_needed(mut app: AppState, worker: atrium.worker.MatrixWorker, final_save: bool = false) {
+    let now = app.clock.now_ns()
+    match move (try snapshot_journal(mut app, final_save)) {
+        .Ok(.Some(work)) => {
+            if !worker.save(move work) { finish_journal(mut app, false, now) }
+        }
+        .Ok(.None) => {}
+        .Err(_) => {
+            app.journal.busy = true
+            finish_journal(mut app, false, now)
+        }
+    }
+}
+
+/// A quit can overtake an in-flight write. Wait for the latest snapshot
+/// before closing the window so a failed save can still be retried.
+priv fn save_for_quit(mut app: AppState, worker: atrium.worker.MatrixWorker) -> bool {
+    if app.journal.account.is_none() { return true }
+    save_journal_if_needed(mut app, worker, true)
+    if !app.journal.busy { return !app.journal.failed }
+    let saved = worker.flush_storage()
+    finish_journal(mut app, saved, app.clock.now_ns())
+    saved
+}
+
+priv const SIGNOUT_WARNING: str = "Sign-out unconfirmed. Quit again within 8 seconds to close, then revoke this session from another device."
+
+/// A second quit may only override the same warning the user saw.
+priv fn quit_warning(app: AppState, saved: bool) -> str {
+    if !saved { return "Changes unsaved. Retry save, or quit again within 8 seconds to discard them." }
+    if !(app.signout is .Idle) {
+        return SIGNOUT_WARNING.clone()
+    }
+    ""
+}
+
+priv fn flush_worker_cmds(mut app: AppState, worker: atrium.worker.MatrixWorker) needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    save_journal_if_needed(mut app, worker)
+    dispatch_saved(mut app)
     if app.pending_worker_cmds.is_empty() { return }
     let cmds = std.mem.replace(mut app.pending_worker_cmds, [])
     for cmd in move cmds {
+        if cmd is .StopSession { .. } { let _ = worker.flush_storage() }
         // Only full-size lightbox requests have a dedicated lane. Forward
         // ordinary thumbnail commands intact, including their crop policy.
         if cmd is .DownloadMedia { mxc_url, width, height, encrypted_file, for_lightbox, cache_only, .. }
             && for_lightbox && !cache_only && app.session is .Some(sess) {
-            let db_path = atrium.overlays.default_db_path_for_user(sess.user_id)
             let allow_local = atrium.overlays.is_local_homeserver(sess.homeserver)
             let _ = worker.fetch_lightbox_media(
-                sess, allow_local, db_path, mxc_url.clone(), width, height,
+                sess, allow_local, app.db_path, mxc_url.clone(), width, height,
                 encrypted_file.clone(), app.session_gen,
             )
             continue
@@ -1152,6 +1250,23 @@ priv fn flush_worker_cmds(mut app: AppState, worker: atrium.worker.MatrixWorker)
                     db_path: move resolved_db
                     allow_local_http: allow_local_http
                     session_gen: session_gen
+                })
+            }
+            .StartSession { session, db_path, allow_local_http, session_gen, fresh_login, .. } => {
+                if session_gen != app.session_gen { continue }
+                let account = atrium.local.unlock(session, db_path) catch { err => {
+                    let message = match err {
+                        .Store { message: detail } => detail.clone()
+                        _ => "Cannot open protected storage."
+                    }
+                    app.login_op = .Failed(move message)
+                    app.session = .None
+                    app.screen = .Login
+                    app.sync_phase = .Disconnected
+                    continue
+                } }
+                let _ = worker.send(.StartSession {
+                    session, db_path, allow_local_http, session_gen, fresh_login, account: .Some(move account)
                 })
             }
             other => { let _ = worker.send(move other) }
@@ -1390,8 +1505,12 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process,
 } {
     let now_ms = atrium.overlays.wall_time_ms()
+    let keychain_error = false
     let restored_session: Option<matrix.types.Session> = if !opts.start_login && !opts.force_demo && opts.screenshot_path.is_empty() {
-        atrium.overlays.load_session_keychain()
+        match move (try atrium.overlays.load_session_keychain()) {
+            .Ok(saved) => move saved
+            .Err(_) => { keychain_error = true; .None }
+        }
     } else { .None }
 
     let saved_db = match restored_session {
@@ -1404,10 +1523,13 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     if storage_unavailable {
         app.login_op = .Failed("Cannot restore this account. Check your home directory and permissions.")
     }
-    if (try std.sys.Random.bytes(8u64)) is .Ok(rb) {
-        let h = std.enc.hex_32(std.crypto.sha256(rb.view_of()))
-        app.txn_nonce = if h.len() >= 8u64 { h[0u64..8u64].clone() } else { move h }
+    if keychain_error {
+        app.login_op = .Failed("Cannot restore this session. Unlock the Keychain and check its permissions.")
     }
+    let .Ok(rb) = try std.sys.Random.bytes(16u64) else { return 5u8 }
+    if rb.len() != 16u64 { return 5u8 }
+    let h = std.enc.hex_32(std.crypto.sha256(rb.view_of()))
+    app.txn_nonce = h[0u64..32u64].clone()
     app.local_tz_offset_secs = atrium.overlays.local_tz_offset_secs()
     apply_user_prefs(mut app, atrium.overlays.load_user_prefs())
 
@@ -1492,6 +1614,9 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     let scroll_hover = ScrollHoverGuard {}
     let media_retries: Map<str, u8> = Map.new()
     let open = true
+    let last_quit_warning = ""
+    let quit_warning_until = 0u64
+    let exit_code = 0u8
 
     while open {
         let now_ns = app.clock.advance(ui.WindowHost.now_ns())
@@ -1507,6 +1632,10 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 if history_anchor.is_none() && wev is .HistoryPage { room_id, .. } && room_id == app.active_room_id {
                     history_anchor = capture_timeline_anchor(app, w, false)
                 }
+                if !commit_login(mut app, wev, worker) {
+                    w.invalidate()
+                    continue
+                }
                 remember_thread_position(mut app, w, wev)
                 let eff = apply_worker_event(mut app, move wev, now_ns, mut media_retries)
                 if eff.release_gpu {
@@ -1517,12 +1646,8 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 if eff.queue_media {
                     queue_unseen_media_downloads(mut app)
                 }
-                if eff.save_keychain is .Some(sess) { let _ = atrium.overlays.save_session_keychain(sess) }
                 for n in eff.notifications {
-                    let db_path = if !app.store.me_user_id.is_empty() {
-                        atrium.overlays.default_db_path_for_user(app.store.me_user_id)
-                    } else { "" }
-                    let av_path = atrium.worker.cached_avatar_file_path(db_path, n.avatar_mxc)
+                    let av_path = atrium.worker.cached_avatar_file_path(app.db_path, n.avatar_mxc)
                     atrium.overlays.notify_message_with_avatar(
                         n.room_name,
                         n.sender_name,
@@ -1551,6 +1676,32 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             poll_inputs_scroll_aware(mut sh, wait_ms, mut into, mut w, mut app, text, mut scroll_hover)
         }
 
+        if app.signout is .Queued { .. } {
+            quit_warning_until = 0u64
+            if !dispatch_sign_out(mut app, worker) { exit_code = 5u8 }
+            atrium.media.release_all_images(mut app, mut sh)
+            last_scrolled_room = ""
+            w.invalidate()
+        }
+        if !open {
+            let saved = save_for_quit(mut app, worker)
+            let warning = quit_warning(app, saved)
+            if !warning.is_empty() {
+                let at = app.clock.advance(ui.WindowHost.now_ns())
+                if warning == last_quit_warning && at < quit_warning_until {
+                    exit_code = 5u8
+                } else {
+                    quit_warning_until = at + 8_000_000_000u64
+                    app.push_toast(warning, true, at)
+                    last_quit_warning = move warning
+                    sh.set_visible(true)
+                    w.quit = false
+                    w.invalidate()
+                    open = true
+                }
+            }
+        }
+
         if open {
             let host_ns = ui.WindowHost.now_ns()
             let post_ns = app.clock.advance(host_ns)
@@ -1577,9 +1728,10 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 last_session_gen = app.session_gen
                 media_retries = Map.new()
                 if app.demo_mode {
-                    let demo_uploads = std.mem.take(mut app.pending_uploads)
+                    let queued = std.mem.take(mut app.pending_uploads)
                     atrium.media.release_all_images(mut app, mut sh)
-                    app.pending_uploads = move demo_uploads
+                    app.pending_uploads = atrium.media.build_demo_assets()
+                    for asset in move queued { app.pending_uploads.push(move asset) }
                     last_scrolled_room = ""
                     w.invalidate()
                 }
@@ -1587,10 +1739,12 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
 
             for action in std.mem.take(mut app.pending_host_actions) {
                 match action {
-                    .ClearKeychain => {
-                        atrium.overlays.clear_session_keychain()
+                    .ResumeSession => {
                         atrium.media.release_all_images(mut app, mut sh)
                         last_scrolled_room = ""
+                        if move resume_after_demo(mut app) is .Some(start) && !worker.send(move start) {
+                            app.login_op = .Failed("Cannot resume the saved session. Restart Atrium.")
+                        }
                         w.invalidate()
                     }
                     .WriteClipboard(clip_text) => {
@@ -1728,10 +1882,8 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         fw.close()
     }
     atrium.media.release_all_images(mut app, mut sh)
-    // Close the native window immediately and bound worker shutdown.
     sh.close()
-    worker.shutdown(.Some(120u64))
-    0u8
+    worker.shutdown(.Some(120u64), exit_code)
 }
 
 /// Native executable entry point (`blood build atrium.main -o atrium`).
@@ -1747,6 +1899,14 @@ pub fn main() -> u8 {
     } {
         let args = std.os.args()
         let opts = parse_launch_options(args.view_of())
-        run_app(opts)
+        if !opts.screenshot_path.is_empty() { return run_app(opts) }
+        let .Some(dir) = atrium.platform.app_dir(.State) else { return run_app(opts) }
+        // Two independent writers could race on the first Keychain item or
+        // replace each other's outbox. Never wait behind a running instance.
+        let lock = std.path.join(dir, ".desktop.lock")
+        std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, || -> u8 { run_app(opts) }) catch { _ => {
+            std.sys.Stdio.eprintln("Cannot lock Atrium data. Check permissions or close the other running copy.")
+            5u8
+        } }
     }
 }

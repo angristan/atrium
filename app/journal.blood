@@ -1,0 +1,331 @@
+namespace atrium
+
+// An explicit list of the commands allowed on disk. Login credentials,
+// verification secrets, callbacks and arbitrary worker commands cannot enter it.
+@derive(std.Json)
+priv enum SavedPayload {
+    Composed(ComposerMode)
+    Thread
+    Sticker(matrix.types.CustomEmote)
+    Upload
+    Uploaded(str)
+}
+
+@derive(std.Json)
+priv struct SavedSend {
+    pub echo: matrix.types.TimelineEvent
+    pub preview: str
+    pub payload: SavedPayload
+    pub failed: bool
+    pub retried: bool
+    pub reply: Option<ThreadReplyTarget>
+}
+
+@derive(std.Json)
+priv struct Drafts {
+    pub rooms: Map<str, str> = Map.new()
+    pub threads: Map<str, str> = Map.new()
+    pub active: ActiveDraft = ActiveDraft {}
+}
+
+@derive(std.Json)
+priv struct ActiveDraft {
+    pub room: str = ""
+    pub text: str = ""
+    pub mode: ComposerMode = .Normal
+    pub root: str = ""
+    pub thread_text: str = ""
+    pub reply: Option<ThreadReplyTarget> = .None
+}
+
+@derive(std.Json)
+priv struct JournalFile {
+    pub version: u64
+    pub drafts: Drafts
+    pub sends: Vec<SavedSend>
+}
+
+pub struct RecoveredJournal {
+    priv drafts: Drafts = Drafts {}
+    priv outgoing: Map<str, Outgoing> = Map.new()
+}
+
+/// The writer only receives immutable snapshots. A draft edit while a save is
+/// running is folded into the next snapshot, even during a blocking network call.
+pub struct Journal {
+    pub account: Option<atrium.local.Account> = .None
+    priv last: ActiveDraft = ActiveDraft {}
+    priv dirty: bool = false
+    priv busy: bool = false
+    priv switch_to_demo: bool = false
+    priv serial: u64 = 0u64
+    priv failed: bool = false
+    priv uploads: Set<str> = Set.new()
+    priv staged_uploads: Set<str> = Set.new()
+}
+
+pub struct JournalSave {
+    pub session_gen: u64
+    pub serial: u64
+    priv account: atrium.local.Account
+    priv file: JournalFile
+    priv uploads: Map<str, Vec<u8>> = Map.new()
+    priv obsolete: Vec<str> = []
+}
+
+priv const JOURNAL_LIMIT: u64 = 32u64 * 1024u64 * 1024u64
+priv const BAD_JOURNAL: str = "Invalid protected outbox. Restore the account files before continuing."
+
+priv fn upload_name(txn: str) -> str {
+    "upload-${std.enc.hex_32(std.crypto.sha256(txn))}"
+}
+
+priv fn matches_active(saved: ActiveDraft, s: AppState) -> bool {
+    saved.room == s.active_room_id && saved.root == s.active_thread_root_id
+        && saved.text == s.draft && saved.thread_text == s.thread_draft
+        && saved.mode == s.composer_mode && saved.reply == s.thread_reply_to
+}
+
+priv fn active_draft(s: AppState) -> ActiveDraft {
+    ActiveDraft {
+        room: s.active_room_id.clone(), text: s.draft.clone(), mode: s.composer_mode.clone()
+        root: s.active_thread_root_id.clone(), thread_text: s.thread_draft.clone(), reply: s.thread_reply_to.clone()
+    }
+}
+
+priv fn pack_send(item: Outgoing) -> SavedSend fails { matrix.types.MatrixError } {
+    let payload: SavedPayload = match item.command {
+        .SendComposed { mode, .. } => .Composed(mode.clone())
+        .SendThreadReply { .. } => .Thread
+        .SendSticker { emote, .. } => .Sticker(emote.clone())
+        .UploadAndSendAttachment { .. } => .Upload
+        .SendUploadedAttachment { content_json, .. } => .Uploaded(content_json.clone())
+        _ => fail .Store { message: "Unsupported outbox command." }
+    }
+    SavedSend {
+        echo: item.echo.clone(), preview: item.preview.clone(), payload: move payload
+        failed: item.phase is .Failed, retried: item.retried, reply: item.reply.clone()
+    }
+}
+
+priv fn unpack_send(
+    a: atrium.local.Account, entry: SavedSend, mut remaining: u64,
+) -> WorkerCmd needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let ev = entry.echo
+    let room_id = ev.room_id.clone()
+    let txn_id = ev.txn_id.clone()
+    let encrypted = ev.is_encrypted
+    let thread_root_id = if ev.relation.kind == .Thread { ev.relation.event_id.clone() } else { "" }
+    match entry.payload {
+        .Composed(mode) => .SendComposed {
+            room_id, txn_id, encrypted, mode: mode.clone()
+            composed: matrix.format.ComposedMessage {
+                body: ev.body.clone(), formatted_body: ev.formatted_body.clone(), has_html: !ev.formatted_body.is_empty()
+            }
+        }
+        .Thread => .SendThreadReply {
+            room_id, txn_id, encrypted, root_event_id: move thread_root_id
+            reply_to_event_id: if ev.relation.is_falling_back { "" } else { ev.relation.reply_to_event_id.clone() }
+            body: ev.body.clone(), formatted_body: ev.formatted_body.clone()
+        }
+        .Sticker(emote) => .SendSticker { room_id, txn_id, encrypted, emote: emote.clone(), thread_root_id }
+        .Uploaded(json) => .SendUploadedAttachment { room_id, txn_id, encrypted, content_json: json.clone() }
+        .Upload => {
+            if ev.media_info.size > remaining { fail .Store { message: BAD_JOURNAL } }
+            let data = a.read(upload_name(txn_id), ev.media_info.size)?
+            if data.len() != ev.media_info.size { fail .Store { message: BAD_JOURNAL } }
+            remaining -= data.len()
+            .UploadAndSendAttachment {
+                room_id, txn_id, encrypted, thread_root_id, data: move data
+                filename: ev.media_info.filename.clone(), mime_type: ev.media_info.mimetype.clone()
+                width: ev.media_info.w, height: ev.media_info.h, is_image: ev.msgtype == .Image, is_video: ev.msgtype == .Video
+            }
+        }
+    }
+}
+
+pub fn load_journal(a: atrium.local.Account, me: str) -> RecoveredJournal
+    needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    if !a.ready && !a.exists("outbox")? {
+        let empty = JournalFile { version: 1u64, drafts: Drafts {}, sends: [] }
+        a.write("outbox", std.json.encode(empty), JOURNAL_LIMIT)?
+    }
+    let raw = a.read_text("outbox", JOURNAL_LIMIT)?
+    let record = std.json.decode<JournalFile>(raw) catch { _ => fail .Store { message: BAD_JOURNAL } }
+    if record.version != 1u64 { fail .Store { message: BAD_JOURNAL } }
+    let outgoing: Map<str, Outgoing> = Map.new()
+    let remaining = UPLOAD_BUDGET
+    let kept: Set<str> = Set.new()
+    for entry in move record.sends {
+        let txn = entry.echo.txn_id.clone()
+        let rid = entry.echo.room_id.clone()
+        if txn.is_empty() || rid.is_empty() || outgoing.contains_str(txn)
+            || entry.echo.sender != me || !entry.echo.is_local_echo || entry.echo.event_id != "~local:${txn}" {
+            fail .Store { message: BAD_JOURNAL }
+        }
+        let command = unpack_send(a, entry, mut remaining)?
+        if entry.payload is .Upload { let _ = kept.insert(upload_name(txn)) }
+        outgoing.insert(move txn, Outgoing {
+            room_id: move rid, preview: entry.preview, echo: entry.echo, command: move command
+            phase: if entry.failed { .Failed } else { .Waiting }, retried: entry.retried, reply: entry.reply
+        })
+    }
+    // A crash between publishing the index and removing old blobs can leave
+    // encrypted orphans. Only prune after the entire index authenticated.
+    let files = std.sys.Fs.list(a.dir) catch { _ => fail .Store { message: "Cannot list protected account files." } }
+    for f in files {
+        if f.name.starts_with("upload-") && f.name.len() == 71u64 && !kept.contains_str(f.name) {
+            let _ = try std.sys.Fs.remove(a.path(f.name))
+        }
+    }
+    RecoveredJournal { drafts: record.drafts, outgoing: move outgoing }
+}
+
+pub fn snapshot_journal(mut s: AppState, final_save: bool = false) -> Option<JournalSave> fails { matrix.types.MatrixError } {
+    let .Some(a) = s.journal.account else { return .None }
+    if s.demo_mode || (s.journal.busy && !final_save) { return .None }
+    if !s.journal.dirty && matches_active(s.journal.last, s) && !(s.journal.failed && final_save) { return .None }
+    let active = active_draft(s)
+    let drafts = Drafts { rooms: s.room_drafts.clone(), threads: s.thread_drafts.clone(), active: active.clone() }
+    let work = JournalSave {
+        session_gen: s.session_gen, serial: s.journal.serial + 1u64, account: a.clone(), file: JournalFile { version: 1u64, drafts: move drafts, sends: [] }
+    }
+    let present: Set<str> = Set.new()
+    let txns = s.outgoing.keys_view()
+    for i in 0u64..s.outgoing.len() {
+        let item = s.outgoing.values_view()[i]
+        work.file.sends.push(pack_send(item)?)
+        if item.command is .UploadAndSendAttachment { data, .. } {
+            let _ = present.insert(txns[i].clone())
+            if !s.journal.uploads.contains_str(txns[i]) {
+                work.uploads.insert(txns[i].clone(), data.clone())
+            }
+        }
+    }
+    for txn in s.journal.uploads.items_view() {
+        if !present.contains_str(txn) { work.obsolete.push(txn.clone()) }
+    }
+    s.journal.staged_uploads = move present
+    let entries = s.outgoing.values_view_mut()
+    for item in mut entries {
+        if item.phase is .Pending { item.phase = .Saving }
+    }
+    s.journal.last = move active
+    s.journal.dirty = false
+    s.journal.serial = work.serial
+    s.journal.busy = true
+    .Some(move work)
+}
+
+/// Publish blobs first. The atomic outbox replacement commits all message
+/// transitions and composer changes together; delete obsolete files last.
+pub fn JournalSave.write(work: JournalSave)
+    needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let encoded = std.json.encode(work.file)
+    for i in 0u64..work.uploads.len() {
+        let name = upload_name(work.uploads.keys_view()[i])
+        work.account.write(name, work.uploads.values_view()[i].view_of(), UPLOAD_BUDGET)?
+    }
+    work.account.write("outbox", encoded, JOURNAL_LIMIT)?
+    for txn in work.obsolete {
+        let _ = try std.sys.Fs.remove(work.account.path(upload_name(txn)))
+    }
+}
+
+priv fn finish_journal(mut s: AppState, ok: bool, now: u64) {
+    if !s.journal.busy { return }
+    s.journal.busy = false
+    s.journal.failed = !ok
+    if ok { s.journal.uploads = std.mem.replace(mut s.journal.staged_uploads, Set.new()) }
+    let entries = s.outgoing.values_view_mut()
+    for item in mut entries {
+        if item.phase is .Saving {
+            item.phase = if ok { .Waiting } else { .Failed }
+            if !ok { s.store.mark_local_echo_failed(item.room_id, item.echo.txn_id) }
+        }
+    }
+    if !ok {
+        s.journal.switch_to_demo = false
+        s.push_toast("Cannot save drafts and outbox. Check disk space and permissions before retrying.", true, now)
+        bump_store_rev(mut s)
+    }
+}
+
+/// Acknowledging a save does not itself permit a send. Wait for /sync on
+/// startup and after losing connectivity, then let the worker recheck the
+/// room state. Preserve order within a room, including a two-step upload.
+pub fn dispatch_saved(mut s: AppState) {
+    if s.journal.account.is_none() || s.journal.switch_to_demo || !(s.sync_phase is .Live { .. }) || s.demo_mode
+        || s.storage_blocked || s.journal.failed || s.outgoing.is_empty() { return }
+    let blocked: Set<str> = Set.new()
+    let entries = s.outgoing.values_view_mut()
+    for item in mut entries {
+        if item.phase is .Failed { continue }
+        if !blocked.insert(item.room_id.clone()) { continue }
+        if !(item.phase is .Waiting) || s.leaving_rooms.contains_str(item.room_id)
+            || s.awaiting_room_state.contains_str(item.room_id) { continue }
+        item.phase = .Sending
+        s.pending_worker_cmds.push(item.command.clone())
+    }
+}
+
+priv fn already_delivered(store: matrix.store.MatrixStore, room_id: str, txn_id: str) -> bool {
+    let .Some(list) = store.timelines.get_view_str(room_id) else { return false }
+    for ev in list {
+        if !ev.is_local_echo && ev.txn_id == txn_id && ev.sender == store.me_user_id { return true }
+    }
+    false
+}
+
+priv fn restore_journal(mut s: AppState, move a: atrium.local.Account, move saved: RecoveredJournal) {
+    s.journal = Journal { account: .Some(move a) }
+    s.room_drafts = saved.drafts.rooms
+    s.thread_drafts = saved.drafts.threads
+    let draft = move saved.drafts.active
+    if !draft.room.is_empty() && s.store.rooms.get_view_str(draft.room) is .Some(room) && room.membership == "join" {
+        s.active_room_id = draft.room.clone()
+        s.composer_mode = draft.mode.clone()
+        reset_draft(mut s, draft.text.clone())
+        if !draft.root.is_empty() {
+            s.active_thread_root_id = draft.root.clone()
+            s.thread_draft = draft.thread_text.clone()
+            s.thread_draft_sel = DraftSel.at(s.thread_draft.len())
+            s.thread_reply_to = draft.reply.clone()
+            if !s.thread_draft.is_empty() || s.thread_reply_to.is_some() {
+                s.drawer_tab = .Thread
+                s.last_drawer_tab = .Thread
+                s.drawer_w = ui.motion.Track.rest(s.drawer_target_w)
+                s.pending_focus = .ThreadComposer
+                s.pending_thread_scroll_bottom = true
+                request_thread_replies(mut s, false)
+            }
+        }
+    } else {
+        if !draft.room.is_empty() {
+            if !draft.text.is_empty() { s.room_drafts.insert(draft.room.clone(), draft.text.clone()) }
+            if !draft.root.is_empty() && !draft.thread_text.is_empty() {
+                s.thread_drafts.insert(thread_draft_key(draft.room, draft.root), draft.thread_text.clone())
+            }
+        }
+        reset_draft(mut s, s.room_drafts.lookup(s.active_room_id) ?? "")
+    }
+    s.journal.last = active_draft(s)
+    refresh_shortcode_autocomplete(mut s)
+    s.outgoing = saved.outgoing
+    let done: Vec<str> = []
+    for item in s.outgoing.values_view() {
+        let txn = item.echo.txn_id
+        if item.command is .UploadAndSendAttachment { .. } { let _ = s.journal.uploads.insert(txn.clone()) }
+        if already_delivered(s.store, item.room_id, txn) {
+            done.push(txn.clone())
+            continue
+        }
+        s.store.add_local_echo(item.echo.clone())
+        if item.phase is .Failed { s.store.mark_local_echo_failed(item.room_id, txn) }
+    }
+    for id in done {
+        let _ = s.outgoing.shift_remove(id)
+        s.journal.dirty = true
+    }
+    bump_store_rev(mut s)
+}

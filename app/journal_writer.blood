@@ -1,0 +1,103 @@
+namespace atrium.worker
+
+// Keep storage responsive during blocked HTTP calls. There is only one writer
+// and at most one outstanding save per session, plus a final flush on close.
+priv enum WriteTask {
+    Save(atrium.JournalSave)
+    Erase(atrium.local.DeviceFiles)
+    Barrier
+}
+
+priv linear struct WriterLaunch {
+    tasks: std.sync.Channel<WriteTask>
+    barrier: std.sync.Sink<bool>
+    events: std.sync.Sink<atrium.WorkerEvent>
+    wake: std.sync.Sink<u8>
+}
+
+priv linear struct Writer {
+    tx: std.sync.Sink<WriteTask>
+    barrier: std.sync.Channel<bool>
+    thread: std.sys.Thread<bool>
+}
+
+priv fn writer_main(move arg: WriterLaunch) -> bool needs { std.sys.Random, std.sys.Fs } {
+    let WriterLaunch { tasks, barrier, events, wake } = move arg
+    defer {
+        tasks.release()
+        barrier.close()
+        barrier.release()
+        events.release()
+        wake.release()
+    }
+    let ok = true
+    let cleaned = true
+    while move (try tasks.recv()) is .Ok(job) {
+        match move job {
+            .Save(work) => {
+                ok = (try work.write()).is_ok()
+                emit_event(events, wake, .JournalSaved { session_gen: work.session_gen, serial: work.serial, ok })
+            }
+            .Erase(files) => {
+                if (try files.erase()).is_err() {
+                    cleaned = false
+                    emit_event(events, wake, .StatusToast {
+                        message: "Sign out could not remove all local files. Check account permissions.", is_error: true
+                    })
+                }
+            }
+            .Barrier => { let _ = barrier.send(ok) }
+        }
+    }
+    cleaned
+}
+
+priv fn start_writer(events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>)
+    -> Writer needs { std.sys.Threads, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    let tasks = std.sync.Channel.unbounded<WriteTask>()
+    let tx = tasks.sink()
+    let barrier = std.sync.Channel.unbounded<bool>()
+    let launch = WriterLaunch {
+        tasks: move tasks, barrier: barrier.sink(), events: events.share(), wake: wake.share()
+    }
+    let opts = std.sys.Thread.Options { name: .Some("atrium-outbox") }
+    match std.sys.Thread.spawn(move launch, opts, { move arg => writer_main(move arg) }) {
+        .Ok(thread) => Writer { tx: move tx, barrier: move barrier, thread: move thread }
+        .Err(err) => {
+            let WriterLaunch { tasks: q, barrier: b, events: e, wake: w } = move err.arg
+            q.release()
+            b.release()
+            e.release()
+            w.release()
+            tx.release()
+            barrier.release()
+            fail err.error
+        }
+    }
+}
+
+pub fn MatrixWorker.save(w: MatrixWorker, move work: atrium.JournalSave) -> bool {
+    w.writer.tx.send(.Save(move work)).is_ok()
+}
+
+/// The storage thread drains its queue before shutdown starts the network
+/// timeout, including a sign-out immediately followed by Quit.
+pub fn MatrixWorker.erase_device(w: MatrixWorker, move files: atrium.local.DeviceFiles) -> bool {
+    w.writer.tx.send(.Erase(move files)).is_ok()
+}
+
+/// Workspace switches and shutdown wait for the latest save. No network request
+/// runs in this thread, so waiting here is bounded by the local file work.
+pub fn MatrixWorker.flush_storage(w: MatrixWorker) -> bool {
+    if w.writer.tx.send(.Barrier).is_err() { return false }
+    (try w.writer.barrier.recv()).ok() ?? false
+}
+
+priv fn stop_writer(move writer: Writer) -> bool {
+    let Writer { tx, barrier, thread } = move writer
+    tx.close()
+    tx.release()
+    let cleaned = std.sys.Thread.join(move thread)
+    barrier.release()
+    cleaned
+}

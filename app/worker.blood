@@ -35,10 +35,12 @@ priv struct MediaDownloadJob {
 priv enum MediaWork {
     Download(MediaDownloadJob)
     PruneCache(str)
+    Profile { session: matrix.types.Session, session_gen: u64, allow_local_http: bool }
 }
 
 /// Linear launch bundle moved into each parallel media worker thread.
 priv linear struct MediaWorkerLaunch {
+    reply_sink: std.sync.Sink<WorkerInput>
     job_ch: std.sync.Channel<MediaWork>
     ev_sink: std.sync.Sink<atrium.WorkerEvent>
     wake_tx: std.sync.Sink<u8>
@@ -76,6 +78,7 @@ priv struct SyncDone {
 priv enum WorkerInput {
     Cmd(atrium.WorkerCmd)
     SyncDone(SyncDone)
+    RetryProfile { session_gen: u64, retry_at_ns: u64 }
 }
 
 /// Linear launch bundle moved into the dedicated `/sync` long-poll thread.
@@ -99,6 +102,7 @@ priv linear struct WorkerLaunch {
 /// Blocking `/sync` long-polling runs on its own dedicated `atrium-sync` thread so
 /// interactive sends, reactions, pagination, threads, and verification never stall.
 pub linear struct MatrixWorker {
+    priv writer: Writer
     priv cmd_sink: std.sync.Sink<WorkerInput>
     priv urgent_media_sink: std.sync.Sink<MediaWork>
     priv ev_ch: std.sync.Channel<atrium.WorkerEvent>
@@ -109,8 +113,30 @@ pub linear struct MatrixWorker {
     priv waker_thread: std.sys.Thread<()>
 }
 
+/// A protected device does not publish keys or advance sync until its
+/// storage key and session have both been committed on the desktop.
+priv struct PendingSession {
+    session: matrix.types.Session
+    upload: Option<str>
+}
+
+/// One background lookup per device. Only a transient failure can rearm it.
+@derive(Copy)
+priv enum ProfileLookup {
+    AfterSync(u64)
+    Queued
+    Requested
+}
+
 /// Internal worker-thread state owned exclusively by the background OS thread.
 priv struct WorkerState {
+    pub account: Option<atrium.local.Account> = .None
+    priv pending_session: Option<PendingSession> = .None
+    priv profile: ProfileLookup = .AfterSync(0u64)
+    priv retry_keys_at_ns: Option<u64> = .None
+    pub keys_dirty: bool = false
+    priv pending_recovery: Option<atrium.WorkerEvent> = .None
+    pub storage_blocked: bool = false
     pub session: Option<matrix.types.Session> = .None
     pub active_session_gen: u64 = 0u64
     pub db_path: str = ""
@@ -272,6 +298,23 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         }
     }
 
+    let writer = match try start_writer(ev_sink, wake_sink) {
+        .Ok(w) => move w
+        .Err(err) => {
+            done_sink.release()
+            done_ch.release()
+            cmd_sink.release()
+            cmd_ch.release()
+            ev_sink.release()
+            ev_ch.release()
+            wake_sink.release()
+            wake_ch.release()
+            wake_rx.close()
+            wake_fd.close()
+            fail err
+        }
+    }
+
     let waker_launch = WakerLaunch { wake_ch: move wake_ch, wake_fd: move wake_fd }
     let waker_opts = std.sys.Thread.Options { name: .Some("atrium-waker") }
     let waker_thread = match std.sys.Thread.spawn(move waker_launch, waker_opts, { move arg =>
@@ -279,6 +322,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     }) {
         .Ok(t) => move t
         .Err(err) => {
+            let _ = stop_writer(move writer)
             let WakerLaunch { wake_ch: wc, wake_fd: wf } = move err.arg
             done_sink.release()
             done_ch.release()
@@ -297,6 +341,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     let urgent_ch = std.sync.Channel.unbounded<MediaWork>()
     let urgent_sink = urgent_ch.sink()
     let urgent_launch = MediaWorkerLaunch {
+        reply_sink: cmd_sink.share()
         job_ch: move urgent_ch
         ev_sink: ev_sink.share()
         wake_tx: wake_sink.share()
@@ -307,7 +352,9 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     }) {
         .Ok(t) => move t
         .Err(err) => {
-            let MediaWorkerLaunch { job_ch: uc, ev_sink: ue, wake_tx: uw } = move err.arg
+            let _ = stop_writer(move writer)
+            let MediaWorkerLaunch { job_ch: uc, ev_sink: ue, wake_tx: uw, reply_sink: ur } = move err.arg
+            ur.release()
             uc.release()
             ue.release()
             uw.release()
@@ -340,6 +387,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     }) {
         .Ok(t) => move t
         .Err(err) => {
+            let _ = stop_writer(move writer)
             let WorkerLaunch { cmd_ch: c, cmd_self_sink: cs, ev_sink: e, wake_tx: ws, done_sink: ds } = move err.arg
             urgent_sink.close()
             urgent_sink.release()
@@ -360,6 +408,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     }
 
     MatrixWorker {
+        writer: move writer
         cmd_sink: move cmd_sink
         urgent_media_sink: move urgent_sink
         ev_ch: move ev_ch
@@ -430,8 +479,10 @@ pub fn MatrixWorker.drain_wake(w: MatrixWorker) needs { std.sys.Net } {
 pub fn MatrixWorker.shutdown(
     move w: MatrixWorker,
     max_wait_ms: Option<u64> = .None,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
-    let MatrixWorker { cmd_sink, urgent_media_sink, ev_ch, done_ch, wake_rx, thread, urgent_media_thread, waker_thread } = move w
+    exit_code: u8 = 0u8,
+) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let MatrixWorker { writer, cmd_sink, urgent_media_sink, ev_ch, done_ch, wake_rx, thread, urgent_media_thread, waker_thread } = move w
+    let status = if stop_writer(move writer) { exit_code } else { 5u8 }
     let _ = cmd_sink.send(.Cmd(.Shutdown))
     cmd_sink.close()
     cmd_sink.release()
@@ -453,7 +504,7 @@ pub fn MatrixWorker.shutdown(
             waited += step_ms
         }
         if !exited {
-            std.sys.Process.exit(0u8)
+            std.sys.Process.exit(status)
         }
     }
 
@@ -461,6 +512,7 @@ pub fn MatrixWorker.shutdown(
     let _ = std.sys.Thread.join(move urgent_media_thread)
     let _ = std.sys.Thread.join(move waker_thread)
     done_ch.release()
+    status
 }
 
 // ---------------------------------------------------------------------------
@@ -542,14 +594,36 @@ priv fn random_8() -> [u8; 8] needs { std.sys.Random } fails { matrix.types.Matr
 
 priv fn save_store_wal(
     mut st: WorkerState,
+    mut cache: matrix.store.ProtectedWriter,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { std.sys.Fs } {
-    if st.db_path.is_empty() { return }
-    match try matrix.store.save_incremental_to_sqlite(mut st.store, st.db_path) {
-        .Ok(_) => {}
-        .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
-            message: "SQLite WAL save failed: ${err}", is_error: true,
+) needs { std.sys.Fs, std.sys.Random } {
+    let blocked = (try persist_cache(mut st, mut cache)).is_err()
+    if blocked || st.storage_blocked {
+        emit_event(ev_sink, wake_tx, .StorageStatus { blocked, session_gen: st.active_session_gen })
+    }
+    st.storage_blocked = blocked
+    if !blocked && move std.mem.replace(mut st.pending_recovery, .None) is .Some(recovered) {
+        emit_event(ev_sink, wake_tx, move recovered)
+    }
+}
+
+/// Keep decrypted updates for the UI until the new keys and cache are
+/// durable. A retry no longer has the original locked placeholders to scan.
+priv fn save_recovery(
+    mut st: WorkerState,
+    mut cache: matrix.store.ProtectedWriter, ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
+    move recovered: atrium.WorkerEvent,
+) needs { std.sys.Fs, std.sys.Random } {
+    if !st.keys_dirty {
+        emit_event(ev_sink, wake_tx, move recovered)
+        return
+    }
+    st.pending_recovery = .Some(move recovered)
+    save_store_wal(mut st, mut cache, ev_sink, wake_tx)
+    if st.storage_blocked {
+        emit_event(ev_sink, wake_tx, .RecoveryErr {
+            message: "Cannot save recovered room keys. Check storage and retry sync.", session_gen: st.active_session_gen
         })
     }
 }
@@ -581,48 +655,11 @@ priv fn decode_seed_32(raw: str) -> Option<[u8; 32]> {
     .Some(out)
 }
 
-/// Loads persisted Ed25519 + Curve25519 identity seeds from `${db_path}.olmkey` when matching
-/// `(user_id, device_id)`.
-priv fn load_persisted_olm_account(
-    user_id: str,
-    device_id: str,
-    db_path: str,
-) -> Option<matrix.crypto.OlmAccount> needs { std.sys.Fs } {
-    let key_path = if !db_path.is_empty() { "${db_path}.olmkey" } else { "" }
-    if key_path.is_empty() { return .None }
-    let raw_opt: Option<str> = try std.sys.Fs.read_text(key_path)
-    let .Some(raw) = raw_opt else { return .None }
-    let .Ok(rec) = try std.json.decode<PersistedOlmIdentity>(raw) else { return .None }
-    if rec.user_id != user_id || rec.device_id != device_id { return .None }
-    let .Some(ed_seed) = decode_seed_32(rec.ed25519_seed) else { return .None }
-    let .Some(cv_seed) = decode_seed_32(rec.curve25519_seed) else { return .None }
-    .Some(matrix.crypto.OlmAccount.from_seeds(user_id, device_id, ed_seed, cv_seed))
-}
-
-/// Persists Ed25519 + Curve25519 identity seeds to `${db_path}.olmkey`.
-priv fn persist_olm_identity(acc: matrix.crypto.OlmAccount, db_path: str) needs { std.sys.Fs } {
-    if db_path.is_empty() { return }
-    let key_path = "${db_path}.olmkey"
-    let rec = PersistedOlmIdentity {
-        user_id: acc.user_id.clone()
-        device_id: acc.device_id.clone()
-        ed25519_seed: std.enc.hex_32(acc.ed25519_seed)
-        curve25519_seed: std.enc.hex_32(acc.curve25519_secret)
-    }
-    let payload = std.bytes.of_str(std.json.encode(rec))
-    match try std.sys.Fs.write(key_path, payload) {
-        .Ok(_) => {}
-        .Err(_) => {}
-    }
-}
-
-/// Queries `/_matrix/client/v3/keys/query` for `(sess.user_id, dev_id)` and returns the
-/// server's published `ed25519:${dev_id}` key, or `""` when no key is published yet.
+/// An unavailable or malformed response does not establish that a Matrix
+/// device has no published identity.
 priv fn query_server_device_ed25519_http(
-    sess: matrix.types.Session,
-    dev_id: str,
-) -> str needs { http.Client } {
-    if sess.user_id.is_empty() || dev_id.is_empty() { return "" }
+    sess: matrix.types.Session, dev_id: str,
+) -> str needs { http.Client } fails { matrix.types.MatrixError } {
     let qw = std.json.Writer.new()
     qw.begin_object()
     qw.key("device_keys")
@@ -632,16 +669,9 @@ priv fn query_server_device_ed25519_http(
     qw.end_array()
     qw.end_object()
     qw.end_object()
-    let (status, body) = match try matrix_post_json(sess, "/_matrix/client/v3/keys/query", qw.finish(), 8_000u64, 2u64 * 1024u64 * 1024u64) {
-        .Ok(v) => move v
-        .Err(_) => return ""
-    }
-    if status < 200u16 || status >= 300u16 { return "" }
-    atrium.recovery.extract_server_device_ed25519(body, sess.user_id, dev_id)
-}
-
-priv fn olm_state_path(db_path: str) -> str {
-    if db_path.is_empty() { "" } else { "${db_path}.olmstate.json" }
+    let (status, body) = matrix_post_json(sess, "/_matrix/client/v3/keys/query", qw.finish(), 8_000u64, 2u64 * 1024u64 * 1024u64)?
+    if status < 200u16 || status >= 300u16 { fail .Store { message: "Cannot verify the device identity with the homeserver." } }
+    atrium.recovery.extract_server_device_ed25519(body, sess.user_id, dev_id)?
 }
 
 /// Serializes the full `OlmAccount` (identity seeds, published/unpublished OTKs, fallback keys,
@@ -749,43 +779,41 @@ pub fn import_olm_state_json(
     let acc = matrix.crypto.OlmAccount.from_seeds(st.user_id, st.device_id, ed_seed, cv_seed)
     acc.next_otk_id = if st.next_otk_id > 0u64 { st.next_otk_id } else { 1u64 }
     for o in st.one_time_keys {
-        if decode_seed_32(o.secret) is .Some(sk) {
-            acc.one_time_keys.insert(o.key_id.clone(), sk)
-            if o.published {
-                acc.published_otk_ids.insert(o.key_id.clone(), true)
-            }
-        }
+        let .Some(sk) = decode_seed_32(o.secret) else { return .None }
+        if o.key_id.is_empty() || acc.one_time_keys.contains_str(o.key_id) { return .None }
+        acc.one_time_keys.insert(o.key_id.clone(), sk)
+        if o.published { let _ = acc.published_otk_ids.insert(o.key_id.clone(), true) }
     }
     if !st.fallback_key_id.is_empty() {
         if decode_seed_32(st.fallback_key_secret) is .Some(fb_sk) {
             acc.fallback_key_id = .Some(st.fallback_key_id.clone())
             acc.fallback_key_secret = .Some(fb_sk)
             acc.fallback_key_published = st.fallback_key_published
-        }
+        } else { return .None }
     }
     if !st.prev_fallback_key_id.is_empty() {
         if decode_seed_32(st.prev_fallback_key_secret) is .Some(pfb_sk) {
             acc.prev_fallback_key_id = .Some(st.prev_fallback_key_id.clone())
             acc.prev_fallback_key_secret = .Some(pfb_sk)
-        }
+        } else { return .None }
     }
 
     let crypto = matrix.crypto.CryptoMachine.new(move acc)
     for peer in st.olm_sessions {
         let slist: Vec<matrix.crypto.OlmSession> = []
         for ps in peer.sessions {
-            let .Some(root_key) = decode_seed_32(ps.root_key) else { continue }
-            let .Some(send_ratchet_secret) = decode_seed_32(ps.send_ratchet_secret) else { continue }
-            let .Some(send_ratchet_pub) = decode_seed_32(ps.send_ratchet_pub) else { continue }
-            let .Some(send_chain_key) = decode_seed_32(ps.send_chain_key) else { continue }
-            let .Some(local_identity_pub) = decode_seed_32(ps.local_identity_pub) else { continue }
-            let .Some(peer_identity_pub) = decode_seed_32(ps.peer_identity_pub) else { continue }
-            let .Some(peer_otk_pub) = decode_seed_32(ps.peer_otk_pub) else { continue }
-            let .Some(base_key_pub) = decode_seed_32(ps.base_key_pub) else { continue }
+            let .Some(root_key) = decode_seed_32(ps.root_key) else { return .None }
+            let .Some(send_ratchet_secret) = decode_seed_32(ps.send_ratchet_secret) else { return .None }
+            let .Some(send_ratchet_pub) = decode_seed_32(ps.send_ratchet_pub) else { return .None }
+            let .Some(send_chain_key) = decode_seed_32(ps.send_chain_key) else { return .None }
+            let .Some(local_identity_pub) = decode_seed_32(ps.local_identity_pub) else { return .None }
+            let .Some(peer_identity_pub) = decode_seed_32(ps.peer_identity_pub) else { return .None }
+            let .Some(peer_otk_pub) = decode_seed_32(ps.peer_otk_pub) else { return .None }
+            let .Some(base_key_pub) = decode_seed_32(ps.base_key_pub) else { return .None }
             let rcs: Vec<matrix.crypto.OlmRecvChain> = []
             for prc in ps.recv_chains {
-                let .Some(rk) = decode_seed_32(prc.ratchet_key) else { continue }
-                let .Some(ck) = decode_seed_32(prc.chain_key) else { continue }
+                let .Some(rk) = decode_seed_32(prc.ratchet_key) else { return .None }
+                let .Some(ck) = decode_seed_32(prc.chain_key) else { return .None }
                 rcs.push(matrix.crypto.OlmRecvChain {
                     ratchet_key: rk
                     chain_key: ck
@@ -794,9 +822,8 @@ pub fn import_olm_state_json(
             }
             let sks: Map<str, [u8; 32]> = Map.new()
             for psk in ps.skipped_keys {
-                if decode_seed_32(psk.key) is .Some(k) {
-                    sks.insert(psk.id.clone(), k)
-                }
+                let .Some(k) = decode_seed_32(psk.key) else { return .None }
+                sks.insert(psk.id.clone(), k)
             }
             let sko: Vec<(str, u32)> = []
             for po in ps.skipped_order {
@@ -824,192 +851,6 @@ pub fn import_olm_state_json(
         }
     }
     .Some(move crypto)
-}
-
-/// Atomically persists the full Olm account and session state to `${db_path}.olmstate.json`.
-priv fn save_persisted_olm_state(
-    crypto: matrix.crypto.CryptoMachine,
-    db_path: str,
-) needs { std.sys.Fs } {
-    let path = olm_state_path(db_path)
-    if path.is_empty() { return }
-    let payload = std.bytes.of_str(export_olm_state_json(crypto))
-    match try std.sys.Fs.write_atomic(path, payload.view_of()) {
-        .Ok(_) => {}
-        .Err(_) => {
-            match try std.sys.Fs.write(path, payload) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
-        }
-    }
-}
-
-priv fn init_and_upload_crypto(
-    sess: matrix.types.Session,
-    db_path: str,
-    ev_sink: std.sync.Sink<atrium.WorkerEvent>,
-    wake_tx: std.sync.Sink<u8>,
-) -> (Option<matrix.crypto.CryptoMachine>, str, str, str) needs {
-    http.Client, std.sys.Random, std.sys.Fs,
-} {
-    let dev_id = if sess.device_id.is_empty() { "ATRIUM_DEV" } else { sess.device_id.clone() }
-
-    // 1. Prefer full persisted Olm state (keeps published OTKs, fallback key, next_otk_id, and Olm sessions).
-    let loaded_from_state = false
-    let created_fresh = false
-    let crypto_opt: Option<matrix.crypto.CryptoMachine> = .None
-    let state_path = olm_state_path(db_path)
-    if !state_path.is_empty() {
-        let raw_opt: Option<str> = try std.sys.Fs.read_text(state_path)
-        if raw_opt is .Some(raw) {
-            if import_olm_state_json(raw, sess.user_id, dev_id) is .Some(restored) {
-                crypto_opt = .Some(move restored)
-                loaded_from_state = true
-            }
-        }
-    }
-
-    let crypto = match move crypto_opt {
-        .Some(c) => move c
-        .None => {
-            let acc = match load_persisted_olm_account(sess.user_id, dev_id, db_path) {
-                .Some(a) => move a
-                .None => {
-                    created_fresh = true
-                    match try matrix.crypto.OlmAccount.create(sess.user_id, dev_id) {
-                        .Ok(a) => move a
-                        .Err(err) => {
-                            emit_event(ev_sink, wake_tx, .StatusToast {
-                                message: "E2EE identity init failed: ${err}", is_error: true,
-                            })
-                            return (.None, "", "", "")
-                        }
-                    }
-                }
-            }
-            // Start OTK IDs from a random high offset on fresh/migrated accounts so newly generated
-            // keys never collide with key IDs previously uploaded to the homeserver.
-            if (try random_32()) is .Ok(rb) {
-                let hi = (rb[0].to_u64() << 16u64) | (rb[1].to_u64() << 8u64) | rb[2].to_u64()
-                acc.next_otk_id = 100_000u64 + (hi % 10_000_000u64)
-            }
-            matrix.crypto.CryptoMachine.new(move acc)
-        }
-    }
-
-    // Matrix E2EE invariant: never upload a newly generated identity keypair for a device_id
-    // that already has published device_keys on the homeserver. Overwriting an existing device's
-    // identity key poisons peer crypto stores and leaves orphaned OTKs on the server.
-    let ed_b64 = crypto.account.ed25519_key_b64()
-    let blocked_by_existing_server_key = false
-    if created_fresh {
-        let existing_server_ed = query_server_device_ed25519_http(sess, dev_id)
-        if !existing_server_ed.is_empty() && existing_server_ed != ed_b64 {
-            blocked_by_existing_server_key = true
-            emit_event(ev_sink, wake_tx, .StatusToast {
-                message: "Local E2EE key missing for device ${dev_id}. Sign out and sign in again for a clean device."
-                is_error: true
-            })
-        } else {
-            persist_olm_identity(crypto.account, db_path)
-        }
-    }
-
-    // 2. Ensure enough local OTKs and a fallback key exist without replacing already-published keys.
-    if !blocked_by_existing_server_key {
-        if crypto.account.one_time_keys.len() < 20u64 {
-            let need = 32u64 - crypto.account.one_time_keys.len()
-            match try crypto.account.generate_one_time_keys(need) {
-                .Ok(_) => {}
-                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
-                    message: "E2EE one-time keygen failed: ${err}", is_error: true,
-                })
-            }
-        }
-        if crypto.account.fallback_key_id.is_none() {
-            match try crypto.account.generate_fallback_key() {
-                .Ok(_) => {}
-                .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
-                    message: "E2EE fallback keygen failed: ${err}", is_error: true,
-                })
-            }
-        }
-    }
-
-    let fp = atrium.theme.format_fingerprint(ed_b64, 0u64)
-    let curve_key = crypto.account.curve25519_key_b64()
-    load_persisted_megolm_sessions(mut crypto, db_path)
-
-    let needs_upload = !blocked_by_existing_server_key && (
-        !loaded_from_state
-        || crypto.account.unpublished_one_time_key_count() > 0u64
-        || !crypto.account.fallback_key_published
-    )
-    if needs_upload {
-        if (try crypto.account.build_keys_upload_json()) is .Ok(payload_json) {
-            let cfg = make_client_cfg(sess, 10_000u64)
-            if (try matrix.api.upload_keys(cfg, payload_json)).is_ok() {
-                crypto.mark_keys_as_published()
-            }
-        }
-    }
-    if !blocked_by_existing_server_key {
-        save_persisted_olm_state(crypto, db_path)
-    }
-    (.Some(move crypto), move fp, move curve_key, move ed_b64)
-}
-
-priv fn megolm_sessions_path(db_path: str) -> str {
-    if db_path.is_empty() { "" } else { "${db_path}.megolm.json" }
-}
-
-/// Loads persisted inbound Megolm room sessions from `${db_path}.megolm.json`.
-priv fn load_persisted_megolm_sessions(
-    mut crypto: matrix.crypto.CryptoMachine,
-    db_path: str,
-) needs { std.sys.Fs } {
-    let path = megolm_sessions_path(db_path)
-    if path.is_empty() { return }
-    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
-    let .Some(raw) = raw_opt else { return }
-    if (try std.json.decode<Vec<atrium.recovery.ImportedRoomKey>>(raw)) is .Ok(keys) {
-        let _ = atrium.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
-    }
-}
-
-/// Atomically persists all inbound Megolm room sessions to `${db_path}.megolm.json`.
-priv fn save_persisted_megolm_sessions(
-    crypto: matrix.crypto.CryptoMachine,
-    db_path: str,
-) needs { std.sys.Fs } {
-    let path = megolm_sessions_path(db_path)
-    if path.is_empty() { return }
-    let recs: Vec<atrium.recovery.ImportedRoomKey> = []
-    for k in crypto.inbound_sessions.keys_view() {
-        if crypto.inbound_sessions.get_view(k) is .Some(sess) {
-            if (try sess.export_session_key_b64(sess.first_index)) is .Ok(exp_b64) {
-                recs.push(atrium.recovery.ImportedRoomKey {
-                    room_id: sess.room_id.clone()
-                    sender_key: sess.sender_key.clone()
-                    session_id: sess.session_id.clone()
-                    session_key: move exp_b64
-                    sender_claimed_ed25519_key: sess.sender_claimed_ed25519_key.clone()
-                    forwarding_chain: sess.forwarding_curve25519_key_chain.clone()
-                })
-            }
-        }
-    }
-    let payload = std.bytes.of_str(std.json.encode(recs))
-    match try std.sys.Fs.write_atomic(path, payload.view_of()) {
-        .Ok(_) => {}
-        .Err(_) => {
-            match try std.sys.Fs.write(path, payload) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
-        }
-    }
 }
 
 /// Retry only locked events. Apply the same updates to the worker cache and
@@ -1374,18 +1215,27 @@ priv fn recovery_err_text(e: atrium.recovery.RecoveryError) -> str {
     }
 }
 
+priv fn key_retry_due(st: WorkerState) -> bool needs { std.sys.Clock } {
+    st.retry_keys_at_ns is .Some(at) && std.sys.Clock.now() >= at
+}
+
 priv fn maybe_replenish_otks(
     mut st: WorkerState,
     sess: matrix.types.Session,
     counts: Map<str, u64>,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client, std.sys.Random, std.sys.Fs } {
-    let cur_count = counts.lookup("signed_curve25519") ?? 0u64
-    if cur_count >= 25u64 { return }
+) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    let retry = st.retry_keys_at_ns.is_some()
+    let count = counts.lookup("signed_curve25519")
+    // Counts are optional and say nothing about publishing the identity
+    // and fallback key. Retry the original batch before generating more.
+    if retry {
+        if !key_retry_due(st) { return }
+    } else if count.is_none() || (count ?? 0u64) >= 25u64 { return }
     let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { return }
     let unpub = crypto.account.unpublished_one_time_key_count()
-    let target = 50u64 - cur_count
+    let target = if retry { unpub } else { 50u64 - (count ?? 0u64) }
     if target > unpub {
         match try crypto.account.generate_one_time_keys(target - unpub) {
             .Ok(_) => {}
@@ -1394,14 +1244,16 @@ priv fn maybe_replenish_otks(
             })
         }
     }
-    if (try crypto.account.build_keys_upload_json()) is .Ok(payload_json) {
-        let cfg = make_client_cfg(sess, 10_000u64)
-        if (try matrix.api.upload_keys(cfg, payload_json)).is_ok() {
-            crypto.mark_keys_as_published()
-            save_persisted_olm_state(crypto, st.db_path)
-        }
+    let payload: Option<str> = .None
+    if (try persist_keys(mut st, crypto, .Olm)).is_ok() {
+        payload = (try crypto.account.build_keys_upload_json()).ok()
     }
     st.crypto = .Some(move crypto)
+    publish_keys(mut st, sess, payload)
+    if st.retry_keys_at_ns.is_some() {
+        // A busy room can generate hundreds of syncs during a server outage.
+        st.retry_keys_at_ns = .Some(std.sys.Clock.now() + 30_000_000_000u64)
+    }
 }
 
 priv fn parse_megolm_envelope(raw_content: str) -> Option<(str, str, str)> {
@@ -1654,8 +1506,8 @@ priv fn maybe_unwedge_olm_peer(
             tdw.end_object()
             tdw.end_object()
             let td_txn = alloc_worker_txn(mut st, "dummy")
-            if (try matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())).is_ok() {
-                save_persisted_olm_state(crypto, st.db_path)
+            if (try persist_keys(mut st, crypto, .Olm)).is_ok() {
+                let _ = try matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())
             }
         }
     }
@@ -1701,7 +1553,7 @@ priv fn process_sync_e2ee(
     is_initial: bool,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) -> (matrix.types.SyncResponse, u64, u64, bool) needs { http.Client, std.sys.Random, std.sys.Fs } {
+) -> (matrix.types.SyncResponse, u64, u64, bool) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     for u in resp.changed_device_lists { let _ = st.peer_keys.remove(u) }
     let left_users: Set<str> = Set.new()
     for u in resp.left_device_lists {
@@ -1794,11 +1646,13 @@ priv fn process_sync_e2ee(
     }
     let megolm_in = crypto.inbound_sessions.len()
     let megolm_out = crypto.outbound_sessions.len()
-    if got_new_keys {
-        save_persisted_megolm_sessions(crypto, st.db_path)
-    }
-    if had_to_device {
-        save_persisted_olm_state(crypto, st.db_path)
+    if got_new_keys || had_to_device {
+        let scope = if got_new_keys { KeyChange.Both } else { KeyChange.Olm }
+        // persist_cache retries any failure before it can advance next_batch.
+        if (try persist_keys(mut st, crypto, scope)).is_err() {
+            st.crypto = .Some(move crypto)
+            return (move resp, megolm_in, megolm_out, got_new_keys)
+        }
     }
     st.crypto = .Some(move crypto)
 
@@ -1809,7 +1663,7 @@ priv fn process_sync_e2ee(
         maybe_request_missing_room_keys(mut st, sess, missing_room_keys)
     }
 
-    if !resp.one_time_keys_count.is_empty() {
+    if st.retry_keys_at_ns.is_some() || !resp.one_time_keys_count.is_empty() {
         maybe_replenish_otks(mut st, sess, resp.one_time_keys_count, ev_sink, wake_tx)
     }
     (move resp, megolm_in, megolm_out, got_new_keys)
@@ -1950,7 +1804,10 @@ priv fn ensure_room_keys_shared(
     let share_key = "${room_id}|${sid}"
     if rotated {
         clear_shared_sessions_for_room(mut st, room_id)
-        save_persisted_megolm_sessions(crypto, st.db_path)
+        if (try persist_keys(mut st, crypto, .Megolm)) is .Err(err) {
+            st.crypto = .Some(move crypto)
+            fail err
+        }
     }
 
     let already = st.shared_sessions.lookup(share_key) ?? Set.new()
@@ -2059,8 +1916,9 @@ priv fn ensure_room_keys_shared(
         }
     }
     if shared_msgs.is_empty() {
-        save_persisted_olm_state(crypto, st.db_path)
+        let saved = try persist_keys(mut st, crypto, .Olm)
         st.crypto = .Some(move crypto)
+        saved?
         return
     }
 
@@ -2088,10 +1946,10 @@ priv fn ensure_room_keys_shared(
     tdw.end_object()
 
     let td_txn = alloc_worker_txn(mut st, "td")
-    let send_res = try matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())
-    save_persisted_olm_state(crypto, st.db_path)
+    let saved = try persist_keys(mut st, crypto, .Olm)
     st.crypto = .Some(move crypto)
-    send_res?
+    saved?
+    matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())?
 
     for (uid, dev_id, _) in shared_msgs { let _ = already.insert("${uid}|${dev_id}") }
     st.shared_sessions.insert(move share_key, move already)
@@ -2301,7 +2159,7 @@ priv fn send_encrypted_room_event(
     if (try ensure_room_keys_shared(mut st, sess, room_id)) is .Err(err) {
         let msg = "${err}"
         emit_event(ev_sink, wake_tx, .SendFailed {
-            room_id: move room_id, txn_id: move txn_id, error: msg.clone(), session_gen: sgen,
+            room_id: move room_id, txn_id: move txn_id, error: msg.clone(), transient: err is .Transport { .. }, session_gen: sgen,
         })
         emit_event(ev_sink, wake_tx, .StatusToast { message: "${err_prefix}: ${msg}", is_error: true })
         return
@@ -2319,7 +2177,7 @@ priv fn send_encrypted_room_event(
         .Err(err) => {
             let msg = "${err}"
             emit_event(ev_sink, wake_tx, .SendFailed {
-                room_id: move room_id, txn_id: move txn_id, error: msg.clone(), session_gen: sgen,
+                room_id: move room_id, txn_id: move txn_id, error: msg.clone(), transient: err is .Transport { .. }, session_gen: sgen,
             })
             emit_event(ev_sink, wake_tx, .StatusToast { message: "Encryption failed: ${msg}", is_error: true })
             return
@@ -2334,7 +2192,7 @@ priv fn send_encrypted_room_event(
             st.force_sync_now = true
         }
         .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed {
-            room_id: move room_id, txn_id: move txn_id, error: "${err}", session_gen: sgen,
+            room_id: move room_id, txn_id: move txn_id, error: "${err}", transient: err is .Transport { .. }, session_gen: sgen,
         })
     }
 }
@@ -2356,6 +2214,8 @@ priv fn send_uploaded_attachment(
         emit_event(ev_sink, wake_tx, .AttachmentUploaded {
             room_id: room_id.clone(), txn_id: txn_id.clone(), content_json: content_json.clone(), session_gen
         })
+        // The outbox commits the MXC and attachment keys before PUT.
+        if st.account.is_some() { return }
     }
     let .Some(sess) = st.session.clone() else {
         emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in", session_gen })
@@ -2377,7 +2237,7 @@ priv fn send_uploaded_attachment(
             emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id, session_gen })
             st.force_sync_now = true
         }
-        .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "${err}", session_gen })
+        .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "${err}", transient: err is .Transport { .. }, session_gen })
     }
 }
 
@@ -2392,7 +2252,9 @@ priv fn activate_session_http(
     sess: matrix.types.Session,
     db_hint: str,
     use_local: bool,
-) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+    move account: Option<atrium.local.Account> = .None,
+    fresh_login: bool = false,
+) needs { http.Client, std.sys.Random, std.sys.Fs } {
     // An explicitly empty path is the worker's in-memory mode. Never
     // redirect an invalid storage path there or write to the login alias.
     let db_path = atrium.platform.authenticated_db_path(db_hint, sess.user_id)
@@ -2415,29 +2277,50 @@ priv fn activate_session_http(
         refresh_token: sess.refresh_token.clone()
     }
 
-    let cached_opt: Option<matrix.store.MatrixStore> = if !db_path.is_empty() {
-        let exists = (try std.sys.Fs.exists(db_path)).ok() ?? false
-        if exists {
-            if (try matrix.store.load_from_sqlite(db_path, norm_sess.user_id)) is .Ok(loaded) {
-                let _ = reconcile_unread_counts(mut loaded)
-                .Some(move loaded)
-            } else { .None }
-        } else { .None }
-    } else { .None }
-
-    st.store = match cached_opt.clone() {
-        .Some(loaded) => move loaded
-        .None => matrix.store.MatrixStore.new(norm_sess.user_id)
+    if !db_path.is_empty() && (norm_sess.device_id.is_empty() || norm_sess.user_id.is_empty()) {
+        emit_event(ev_sink, wake_tx, .LoginErr {
+            message: "The homeserver did not identify this user and device. Sign in with a device-bound session."
+            session_gen: st.active_session_gen
+        })
+        return
     }
-
-    let (crypto_opt, fp, curve_key, ed_b64) = init_and_upload_crypto(norm_sess, db_path, ev_sink, wake_tx)
-    let (in_count, out_count) = match crypto_opt {
-        .Some(c) => (c.inbound_sessions.len(), c.outbound_sessions.len())
-        .None => (0u64, 0u64)
+    if !db_path.is_empty() && account.is_none() {
+        // CredentialHost belongs to the desktop thread. Only the authenticated
+        // session can select the Keychain item and account directory.
+        emit_event(ev_sink, wake_tx, .UnlockAccount {
+            fresh_login, session: move norm_sess, db_path, allow_local_http: use_local, session_gen: st.active_session_gen
+        })
+        return
     }
-    st.crypto = move crypto_opt
-    st.session = .Some(norm_sess.clone())
-    st.db_path = db_path.clone()
+    let (local_state, upload) = try {
+        let restored = open_device(mut st, norm_sess, db_path, move account, fresh_login)?
+        let keys = prepare_keys(mut st)?
+        (move restored, move keys)
+    } catch { err => {
+        let message = match err {
+            .Store { message: detail } => detail.clone()
+            _ => "Cannot initialize this device. Check your connection and account settings."
+        }
+        clear_worker_session_state(mut st)
+        emit_event(ev_sink, wake_tx, .LoginErr { message, session_gen: st.active_session_gen })
+        return
+    } }
+    let .Some(c) = st.crypto else { return }
+    let ed_b64 = c.account.ed25519_key_b64()
+    let curve_key = c.account.curve25519_key_b64()
+    let fp = atrium.theme.format_fingerprint(ed_b64, 0u64)
+    let in_count = c.inbound_sessions.len()
+    let out_count = c.outbound_sessions.len()
+    let cached_opt: Option<matrix.store.MatrixStore> = if local_state.is_some() { .Some(st.store.clone()) } else { .None }
+    if local_state.is_some() {
+        st.session = .None
+        st.pending_session = .Some(PendingSession { session: norm_sess.clone(), upload: move upload })
+    } else {
+        // The in-memory worker has no credentials to commit.
+        publish_keys(mut st, norm_sess, upload)
+        st.session = .Some(norm_sess.clone())
+    }
+    st.db_path = if st.account is .Some(a) { a.database() } else { "" }
     st.allow_local_http = use_local
     st.filter_id = ""
     st.filter_attempted = false
@@ -2455,23 +2338,16 @@ priv fn activate_session_http(
     st.sent_reaction_ids = Map.new()
     st.deferred_media.clear()
     st.deferred_media_head = 0u64
-    st.pending_cache_prune_dir = atrium.platform.media_cache_dir(db_path)
-
-    let prof_cfg = make_client_cfg(norm_sess, 8_000u64)
-    let (display_name, avatar_url) = match try matrix.api.get_profile(prof_cfg, norm_sess.user_id) {
-        .Ok((dn, av)) => (move dn, move av)
-        .Err(_) => ("", "")
-    }
+    st.pending_cache_prune_dir = atrium.platform.media_cache_dir(st.db_path)
 
     emit_event(ev_sink, wake_tx, .LoginOk {
+        local_state: move local_state
         session: move norm_sess
         cached_store: move cached_opt
         device_fingerprint: move fp
         device_curve25519: move curve_key
         device_ed25519_b64: move ed_b64
-        db_path: db_path.clone()
-        display_name: move display_name
-        avatar_url: move avatar_url
+        db_path: st.db_path.clone()
         megolm_inbound_count: in_count
         megolm_outbound_count: out_count
         session_gen: st.active_session_gen
@@ -2480,11 +2356,21 @@ priv fn activate_session_http(
 
 priv fn handle_cmd_http(
     mut st: WorkerState,
+    mut cache: matrix.store.ProtectedWriter,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
     move cmd: atrium.WorkerCmd,
     use_local: bool,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+    if (st.keys_dirty || st.storage_blocked) && !(cmd is .SignOut { .. }) && !(cmd is .StopSession { .. }) {
+        save_store_wal(mut st, mut cache, ev_sink, wake_tx)
+    }
+    if st.storage_blocked && ((cmd is .ImportKeyFile { .. }) || (cmd is .RecoverFromBackup { .. })) {
+        emit_event(ev_sink, wake_tx, .RecoveryErr {
+            message: "Retry sync after fixing storage before importing keys.", session_gen: st.active_session_gen
+        })
+        return
+    }
     if st.session.is_some() && check_outgoing(st, cmd) is .Some(rejection) {
         emit_event(ev_sink, wake_tx, move rejection)
         return
@@ -2493,6 +2379,8 @@ priv fn handle_cmd_http(
         .Shutdown => { st.should_stop = true }
 
         .Login { homeserver, tab, user, password, token, db_path, session_gen, .. } => {
+            cache.reset()
+            clear_worker_session_state(mut st)
             st.active_session_gen = session_gen
             let raw_base = if use_local {
                 normalize_local_homeserver(homeserver)
@@ -2514,6 +2402,7 @@ priv fn handle_cmd_http(
             } else {
                 raw_base
             }
+            let fresh_login = true
             let login_res: Result<matrix.types.Session, matrix.types.MatrixError> = match tab {
                 .Password => try atrium.overlays.live_login(base, .Password, user, password, "")
                 .Token => {
@@ -2522,9 +2411,10 @@ priv fn handle_cmd_http(
                         homeserver: base.clone(), access_token: clean_tok.clone(), timeout_ms: 10_000u64,
                     }
                     if (try matrix.api.whoami(probe_cfg)) is .Ok((uid, dev_id)) {
+                        fresh_login = false
                         .Ok(matrix.types.Session {
                             homeserver: base.clone(), user_id: move uid,
-                            device_id: if dev_id.is_empty() { "ATRIUM_TOKEN" } else { move dev_id },
+                            device_id: move dev_id,
                             access_token: move clean_tok,
                         })
                     } else {
@@ -2534,7 +2424,7 @@ priv fn handle_cmd_http(
             }
             match move login_res {
                 .Ok(sess) => {
-                    activate_session_http(mut st, ev_sink, wake_tx, sess, db_path, use_local)
+                    activate_session_http(mut st, ev_sink, wake_tx, sess, db_path, use_local, .None, fresh_login)
                 }
                 .Err(err) => emit_event(ev_sink, wake_tx, .LoginErr {
                     message: "${err}", session_gen: session_gen,
@@ -2542,9 +2432,20 @@ priv fn handle_cmd_http(
             }
         }
 
-        .StartSession { session, db_path, session_gen, .. } => {
+        .StartSession { session, db_path, session_gen, account, fresh_login, .. } => {
+            if account.is_some() && session_gen != st.active_session_gen { return }
+            cache.reset()
+            if account.is_none() { clear_worker_session_state(mut st) }
             st.active_session_gen = session_gen
-            activate_session_http(mut st, ev_sink, wake_tx, session, db_path, use_local)
+            activate_session_http(mut st, ev_sink, wake_tx, session, db_path, use_local, move account, fresh_login)
+        }
+
+        .SessionCommitted { session_gen } => {
+            if session_gen != st.active_session_gen { return }
+            let .Some(pending) = move st.pending_session.take() else { return }
+            publish_keys(mut st, pending.session, pending.upload)
+            st.session = .Some(move pending.session)
+            if st.keys_dirty { save_store_wal(mut st, mut cache, ev_sink, wake_tx) }
         }
 
         .ManualSync => {
@@ -2579,7 +2480,7 @@ priv fn handle_cmd_http(
                     st.force_sync_now = true
                 }
                 .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed {
-                    room_id, txn_id, error: "${err}", session_gen: st.active_session_gen,
+                    room_id, txn_id, error: "${err}", transient: err is .Transport { .. }, session_gen: st.active_session_gen,
                 })
             }
         }
@@ -2611,7 +2512,7 @@ priv fn handle_cmd_http(
                     emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id, session_gen: sgen })
                     st.force_sync_now = true
                 }
-                .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "${err}", session_gen: sgen })
+                .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "${err}", transient: err is .Transport { .. }, session_gen: sgen })
             }
         }
 
@@ -2647,7 +2548,7 @@ priv fn handle_cmd_http(
                     st.force_sync_now = true
                 }
                 .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed {
-                    room_id, txn_id, error: "${err}", session_gen: sgen,
+                    room_id, txn_id, error: "${err}", transient: err is .Transport { .. }, session_gen: sgen,
                 })
             }
         }
@@ -2811,7 +2712,7 @@ priv fn handle_cmd_http(
                 .Ok(_) => {
                     st.store.remove_room(room_id)
                     let _ = st.loaded_member_rooms.remove(room_id)
-                    save_store_wal(mut st, ev_sink, wake_tx)
+                    save_store_wal(mut st, mut cache, ev_sink, wake_tx)
                     emit_event(ev_sink, wake_tx, .RoomLeft { room_id, session_gen: st.active_session_gen })
                     membership_changed(mut st)
                 }
@@ -2851,7 +2752,7 @@ priv fn handle_cmd_http(
             match try matrix.api.put_account_data(cfg, sess.user_id, "im.ponies.user_emotes", json) {
                 .Ok(_) => {
                     st.store.emotes.set_user_pack(move pack)
-                    save_store_wal(mut st, ev_sink, wake_tx)
+                    save_store_wal(mut st, mut cache, ev_sink, wake_tx)
                 }
                 .Err(err) => {
                     emit_event(ev_sink, wake_tx, .StatusToast { message: "Save emote pack failed: ${err}", is_error: true })
@@ -2895,7 +2796,7 @@ priv fn handle_cmd_http(
                     .Ok(u) => move u.content_uri
                     .Err(err) => {
                         let msg = "${err}"
-                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: move msg, session_gen: sgen })
+                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: move msg, transient: err is .Transport { .. }, session_gen: sgen })
                         return
                     }
                 }
@@ -2910,7 +2811,7 @@ priv fn handle_cmd_http(
                 .Ok(u) => move u.content_uri
                 .Err(err) => {
                     let msg = "${err}"
-                    emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: move msg, session_gen: sgen })
+                    emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: move msg, transient: err is .Transport { .. }, session_gen: sgen })
                     return
                 }
             }
@@ -2990,7 +2891,7 @@ priv fn handle_cmd_http(
             match try matrix.api.set_avatar_url(cfg, sess.user_id, mxc_uri) {
                 .Ok(_) => {
                     if atrium.media.decode_media_bytes(mxc_uri, raw_copy.view_of()) is .Some(asset) {
-                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset })
+                        emit_event(ev_sink, wake_tx, .MediaDecoded { asset: move asset, session_gen: st.active_session_gen })
                     }
                     emit_event(ev_sink, wake_tx, .ProfileUpdated {
                         display_name: .None
@@ -3049,7 +2950,7 @@ priv fn handle_cmd_http(
                         if !uid.is_empty() { let _ = next_ign.insert(uid.clone()) }
                     }
                     st.store.set_ignored_users(move next_ign)
-                    save_store_wal(mut st, ev_sink, wake_tx)
+                    save_store_wal(mut st, mut cache, ev_sink, wake_tx)
                 }
                 .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast {
                     message: "Save ignored users failed: ${err}", is_error: true,
@@ -3073,7 +2974,6 @@ priv fn handle_cmd_http(
             match try ensure_room_keys_shared(mut st, sess, room_id) {
                 .Ok(_) => {
                     let (sid, in_cnt, out_cnt) = if std.mem.replace(mut st.crypto, .None) is .Some(c) {
-                        save_persisted_megolm_sessions(c, st.db_path)
                         let s_id = match c.outbound_sessions.get_view(room_id) {
                             .Some(v) => v.session_id.clone()
                             .None => ""
@@ -3116,7 +3016,7 @@ priv fn handle_cmd_http(
                 return
             } }
             st.store.prepend_history(room_id, merged_page.clone())
-            save_store_wal(mut st, ev_sink, wake_tx)
+            save_store_wal(mut st, mut cache, ev_sink, wake_tx)
             emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move merged_page, session_gen: sgen })
         }
 
@@ -3242,7 +3142,7 @@ priv fn handle_cmd_http(
                     let _ = st.loaded_member_rooms.insert(room_id.clone())
                     if !members.is_empty() {
                         st.store.apply_member_events(room_id, members.view_of())
-                        save_store_wal(mut st, ev_sink, wake_tx)
+                        save_store_wal(mut st, mut cache, ev_sink, wake_tx)
                     }
                     emit_event(ev_sink, wake_tx, .RoomMembersLoaded {
                         room_id: move room_id
@@ -3267,7 +3167,7 @@ priv fn handle_cmd_http(
                 .None => ThreadBatch { next: from_token.clone(), error: "Not signed in" }
             }
             if st.store.merge_room_page(room_id, batch.events.view_of()).changed() {
-                save_store_wal(mut st, ev_sink, wake_tx)
+                save_store_wal(mut st, mut cache, ev_sink, wake_tx)
             }
             // Even an empty or fully cached batch must settle the request.
             emit_event(ev_sink, wake_tx, .ThreadRepliesLoaded {
@@ -3287,7 +3187,7 @@ priv fn handle_cmd_http(
             let cfg = make_client_cfg(sess, 15_000u64)
             match try fetch_event_context(mut st, cfg, room_id, event_id) {
                 .Ok(events) => {
-                    save_store_wal(mut st, ev_sink, wake_tx)
+                    save_store_wal(mut st, mut cache, ev_sink, wake_tx)
                     emit_event(ev_sink, wake_tx, .EventContextLoaded { room_id, event_id, events, session_gen, request_id })
                 }
                 .Err(_) => emit_event(ev_sink, wake_tx, .EventContextLoaded {
@@ -3413,7 +3313,7 @@ priv fn handle_cmd_http(
                 })
                 return
             } }
-            save_store_wal(mut st, ev_sink, wake_tx)
+            save_store_wal(mut st, mut cache, ev_sink, wake_tx)
             emit_event(ev_sink, wake_tx, .JumpToTimestampOk {
                 room_id: move room_id
                 event_id: move target_eid
@@ -3577,7 +3477,7 @@ priv fn handle_cmd_http(
                                                             room_events = move updates
                                                             decrypted = dec_cnt
                                                             let _ = reconcile_unread_counts(mut st.store)
-                                                            save_persisted_megolm_sessions(crypto, st.db_path)
+                                                            st.keys_dirty = true
                                                         } else {
                                                             backup_err = "Decrypted ${keys.len()} backup sessions, but none could be imported"
                                                         }
@@ -3625,8 +3525,7 @@ priv fn handle_cmd_http(
                 .Some(c) => (c.inbound_sessions.len(), c.outbound_sessions.len())
                 .None => (0u64, 0u64)
             }
-            if imported > 0u64 { save_store_wal(mut st, ev_sink, wake_tx) }
-            emit_event(ev_sink, wake_tx, .KeysRecovered {
+            save_recovery(mut st, mut cache, ev_sink, wake_tx, .KeysRecovered {
                 room_events: move room_events
                 imported_keys: imported
                 decrypted_events: decrypted
@@ -3658,12 +3557,11 @@ priv fn handle_cmd_http(
             let imported = atrium.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
             let (decrypted, updates) = redecrypt_store_events(mut crypto, mut st.store)
             let _ = reconcile_unread_counts(mut st.store)
-            save_persisted_megolm_sessions(crypto, st.db_path)
+            st.keys_dirty = true
             let in_count = crypto.inbound_sessions.len()
             let out_count = crypto.outbound_sessions.len()
             st.crypto = .Some(move crypto)
-            save_store_wal(mut st, ev_sink, wake_tx)
-            emit_event(ev_sink, wake_tx, .KeysRecovered {
+            save_recovery(mut st, mut cache, ev_sink, wake_tx, .KeysRecovered {
                 room_events: move updates
                 imported_keys: imported
                 decrypted_events: decrypted
@@ -3674,29 +3572,36 @@ priv fn handle_cmd_http(
         }
 
         .StopSession { session_gen } => {
+            cache.reset()
             st.active_session_gen = session_gen
             clear_worker_session_state(mut st)
         }
 
         .SignOut { session_gen } => {
+            cache.reset()
             st.active_session_gen = session_gen
-            let old_db = st.db_path.clone()
-            if st.session.clone() is .Some(sess) {
-                let cfg = make_client_cfg(sess, 5_000u64)
-                match try matrix.api.logout(cfg) {
-                    .Ok(_) => {}
-                    .Err(_) => {}
-                }
-            }
-            remove_session_local_files(old_db)
+            let confirmed = if st.session is .Some(sess) {
+                (try matrix.api.logout(make_client_cfg(sess, 5_000u64))).is_ok()
+            } else { false }
             clear_worker_session_state(mut st)
-            emit_event(ev_sink, wake_tx, .SignedOut { session_gen: st.active_session_gen })
+            emit_event(ev_sink, wake_tx, .SignedOut { session_gen, confirmed })
         }
     }
 }
 
 priv fn clear_worker_session_state(mut st: WorkerState) {
     st.session = .None
+    st.pending_session = .None
+    st.profile = .AfterSync(0u64)
+    st.retry_keys_at_ns = .None
+    st.last_sync_errored = false
+    st.sync_in_flight_gen = .None
+    st.repeat_in_flight_sync = false
+    st.pending_cache_prune_dir = ""
+    if std.mem.replace(mut st.account, .None) is .Some(a) { a.key.clear() }
+    st.keys_dirty = false
+    st.pending_recovery = .None
+    st.storage_blocked = false
     st.db_path = ""
     st.filter_id = ""
     st.filter_attempted = false
@@ -3718,18 +3623,17 @@ priv fn clear_worker_session_state(mut st: WorkerState) {
     st.deferred_media_head = 0u64
 }
 
-priv fn remove_session_local_files(db_path: str) needs { std.sys.Fs } {
-    if db_path.is_empty() { return }
-    let paths: Vec<str> = [
-        db_path.clone(),
-        "${db_path}-wal",
-        "${db_path}-shm",
-        "${db_path}.olmkey",
-        "${db_path}.olmstate.json",
-        "${db_path}.megolm.json",
-    ]
-    for p in paths {
-        let _ = try std.sys.Fs.remove(p)
+/// A late media job must not recreate its account after logout. Create only
+/// the leaf and use the cache opportunistically if the owner still exists.
+priv fn media_directory(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    match try std.sys.Fs.create_dir_mode(dir, 0o700) {
+        .Ok(_) => true
+        .Err(err) => {
+            if !(err.kind is .Exists) { return false }
+            let .Ok(info) = try std.sys.Fs.lstat(dir) else { return false }
+            info.kind is .Dir
+        }
     }
 }
 
@@ -3750,11 +3654,8 @@ priv fn hashed_attachment_path(
     } else {
         ""
     }
-    if base_dir.is_empty() { return "" }
-    match try std.sys.Fs.make_dir_all(base_dir) {
-        .Ok(_) => std.path.join_in(std.path.host_flavor(), base_dir, "${short_hex}_${safe_name}")
-        .Err(_) => ""
-    }
+    if !media_directory(base_dir) { return "" }
+    std.path.join_in(std.path.host_flavor(), base_dir, "${short_hex}_${safe_name}")
 }
 
 priv fn update_m_direct_account_data(
@@ -3805,6 +3706,7 @@ priv fn update_m_direct_account_data(
 /// Selects local loopback (`LiteralLookup`) vs the outer persistent keep-alive `http.Client.Reactor`.
 priv fn dispatch_cmd(
     mut st: WorkerState,
+    mut cache: matrix.store.ProtectedWriter,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
     move cmd: atrium.WorkerCmd,
@@ -3824,10 +3726,10 @@ priv fn dispatch_cmd(
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         } {
-            handle_cmd_http(mut st, ev_sink, wake_tx, move cmd, true)
+            handle_cmd_http(mut st, mut cache, ev_sink, wake_tx, move cmd, true)
         }
     } else {
-        handle_cmd_http(mut st, ev_sink, wake_tx, move cmd, false)
+        handle_cmd_http(mut st, mut cache, ev_sink, wake_tx, move cmd, false)
     }
 }
 
@@ -3945,7 +3847,7 @@ priv fn maybe_launch_sync(
     sync_req_sink: std.sync.Sink<SyncReq>,
 ) needs { std.sys.Clock } {
     let .Some(sess) = st.session.clone() else { return }
-    if is_sync_in_flight_for_current(st) { return }
+    if st.storage_blocked || is_sync_in_flight_for_current(st) { return }
     let now_ns = std.sys.Clock.now()
     if !st.force_sync_now && st.next_sync_allowed_ns > now_ns { return }
 
@@ -3979,10 +3881,11 @@ priv fn maybe_launch_sync(
 
 priv fn apply_sync_done_http(
     mut st: WorkerState,
+    mut cache: matrix.store.ProtectedWriter,
     move done: SyncDone,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if !finish_sync(mut st, done.session_gen) { return }
     let .Some(sess) = st.session.clone() else { return }
 
@@ -4005,9 +3908,14 @@ priv fn apply_sync_done_http(
             st.last_sync_errored = false
             st.next_sync_allowed_ns = 0u64
 
+            // Schedule on success even if this sync is otherwise empty.
+            if st.profile is .AfterSync(at) && std.sys.Clock.now() >= at {
+                st.profile = .Queued
+            }
+
             // Fast path: an empty incremental `/sync` carries no state, timeline, receipt, or E2EE
             // changes. Skip SQLite WAL writes and UI wakeups so idle CPU and DerivedCache stay warm.
-            if !is_initial && !was_manual && !was_errored && is_empty_incremental_sync(resp) {
+            if !is_initial && !was_manual && !was_errored && !key_retry_due(st) && is_empty_incremental_sync(resp) {
                 if !resp.next_batch.is_empty() {
                     st.store.next_batch = move resp.next_batch
                 }
@@ -4028,7 +3936,7 @@ priv fn apply_sync_done_http(
                 }
             }
             let _ = reconcile_unread_counts(mut st.store)
-            save_store_wal(mut st, ev_sink, wake_tx)
+            save_store_wal(mut st, mut cache, ev_sink, wake_tx)
             st.has_initial_sync = true
             emit_event(ev_sink, wake_tx, .SyncOk {
                 sync: move dec_resp
@@ -4065,6 +3973,7 @@ priv fn apply_sync_done_http(
 
 priv fn apply_sync_done(
     mut st: WorkerState,
+    mut cache: matrix.store.ProtectedWriter,
     move done: SyncDone,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
@@ -4079,16 +3988,23 @@ priv fn apply_sync_done(
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         } {
-            apply_sync_done_http(mut st, move done, ev_sink, wake_tx)
+            apply_sync_done_http(mut st, mut cache, move done, ev_sink, wake_tx)
         }
     } else {
-        apply_sync_done_http(mut st, move done, ev_sink, wake_tx)
+        apply_sync_done_http(mut st, mut cache, move done, ev_sink, wake_tx)
+    }
+}
+
+priv fn retry_profile(mut st: WorkerState, session_gen: u64, retry_at_ns: u64) {
+    if session_gen == st.active_session_gen && st.session.is_some() && st.profile is .Requested {
+        st.profile = .AfterSync(retry_at_ns)
     }
 }
 
 /// Processes a single `WorkerInput` item (prioritizing interactive commands, deferring media).
 priv fn handle_single_input(
     mut st: WorkerState,
+    mut cache: matrix.store.ProtectedWriter,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
     move item: WorkerInput,
@@ -4105,12 +4021,13 @@ priv fn handle_single_input(
                     st.deferred_media.push(.DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only, crop_square })
                 }
                 other => {
-                    dispatch_cmd(mut st, ev_sink, wake_tx, move other)
+                    dispatch_cmd(mut st, mut cache, ev_sink, wake_tx, move other)
                 }
             }
         }
+        .RetryProfile { session_gen, retry_at_ns } => retry_profile(mut st, session_gen, retry_at_ns)
         .SyncDone(done) => {
-            apply_sync_done(mut st, move done, ev_sink, wake_tx)
+            apply_sync_done(mut st, mut cache, move done, ev_sink, wake_tx)
         }
     }
 }
@@ -4120,6 +4037,7 @@ priv fn handle_single_input(
 /// `st.deferred_media` so avatars and emotes never head-of-line block sends, history, or shutdown.
 priv fn drain_priority_inputs(
     mut st: WorkerState,
+    mut cache: matrix.store.ProtectedWriter,
     cmd_ch: std.sync.Channel<WorkerInput>,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
@@ -4146,15 +4064,16 @@ priv fn drain_priority_inputs(
                     other => urgent.push(move other)
                 }
             }
+            .RetryProfile { session_gen, retry_at_ns } => retry_profile(mut st, session_gen, retry_at_ns)
             .SyncDone(done) => syncs.push(move done)
         }
     }
     for cmd in move urgent {
-        dispatch_cmd(mut st, ev_sink, wake_tx, move cmd)
+        dispatch_cmd(mut st, mut cache, ev_sink, wake_tx, move cmd)
         if st.should_stop { return }
     }
     for done in move syncs {
-        apply_sync_done(mut st, move done, ev_sink, wake_tx)
+        apply_sync_done(mut st, mut cache, move done, ev_sink, wake_tx)
         if st.should_stop { return }
     }
 }
@@ -4317,11 +4236,7 @@ priv fn run_media_job_http(
             if t is .Ok(bytes) { .Ok(move bytes) } else { try matrix.api.download_media(cfg, mxc.server, mxc.media_id) }
         }
         if move dl_res is .Ok(raw) {
-            if !raw.is_empty() {
-                match try std.sys.Fs.make_dir_all(job.cache_dir) {
-                    .Ok(_) => {}
-                    .Err(_) => {}
-                }
+            if !raw.is_empty() && media_directory(job.cache_dir) {
                 match try std.sys.Fs.write_atomic(cache_path, raw.view_of()) {
                     .Ok(_) => {}
                     .Err(_) => {}
@@ -4384,11 +4299,7 @@ priv fn run_media_job_http(
                         atrium.media.decode_media_bytes_bounded(mxc_url, plain.view_of(), decode_cap)
                     }
                     if move decoded_opt is .Some(asset) {
-                        if !cache_path.is_empty() && !raw.is_empty() {
-                            match try std.sys.Fs.make_dir_all(job.cache_dir) {
-                                .Ok(_) => {}
-                                .Err(_) => {}
-                            }
+                        if !cache_path.is_empty() && !raw.is_empty() && media_directory(job.cache_dir) {
                             match try std.sys.Fs.write_atomic(cache_path, raw.view_of()) {
                                 .Ok(_) => {}
                                 .Err(_) => {}
@@ -4463,13 +4374,43 @@ pub fn prune_media_cache_dir(
     removed
 }
 
+priv fn run_media_work_http(
+    move work: MediaWork, ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
+    reply_sink: std.sync.Sink<WorkerInput>,
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    match move work {
+        .PruneCache(dir) => { let _ = prune_media_cache_dir(dir) }
+        .Download(job) => run_media_job_http(job, ev_sink, wake_tx)
+        .Profile { session, session_gen, .. } => {
+            let cfg = make_client_cfg(session, 8_000u64)
+            match try matrix.api.get_profile(cfg, session.user_id) {
+                .Ok((display_name, avatar_url)) => {
+                    emit_event(ev_sink, wake_tx, .ProfileLoaded { display_name, avatar_url, session_gen })
+                }
+                .Err(err) => {
+                    let delay_ms = match err {
+                        .Transport { .. } => 5_000u64
+                        .Http { status, retry_after_ms, .. } if status == 429u16 || status >= 500u16 =>
+                            std.num.clamp(retry_after_ms, 30_000u64, 300_000u64)
+                        _ => return
+                    }
+                    let _ = reply_sink.send(.RetryProfile {
+                        session_gen, retry_at_ns: std.sys.Clock.now() + delay_ms * 1_000_000u64
+                    })
+                }
+            }
+        }
+    }
+}
+
 priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
     std.tasks.Tasks,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
-    let MediaWorkerLaunch { job_ch, ev_sink, wake_tx } = move launch
+    let MediaWorkerLaunch { job_ch, ev_sink, wake_tx, reply_sink } = move launch
     defer {
+        reply_sink.release()
         job_ch.release()
         ev_sink.release()
         wake_tx.release()
@@ -4490,22 +4431,20 @@ priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
         while (try job_ch.recv()) is .Ok(work) {
             // Drop remaining buffered media downloads immediately when shutdown closes the pool.
             if job_ch.is_closed() { break }
-            match move work {
-                .PruneCache(cache_dir) => {
-                    let _ = prune_media_cache_dir(cache_dir)
+            let local = match work {
+                .PruneCache(_) => false
+                .Download(job) => job.allow_local_http
+                .Profile { allow_local_http, .. } => allow_local_http
+            }
+            if local {
+                provide {
+                    http.LiteralLookup,
+                    http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                } {
+                    run_media_work_http(move work, ev_sink, wake_tx, reply_sink)
                 }
-                .Download(job) => {
-                    if job.allow_local_http {
-                        provide {
-                            http.LiteralLookup,
-                            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-                        } {
-                            run_media_job_http(job, ev_sink, wake_tx)
-                        }
-                    } else {
-                        run_media_job_http(job, ev_sink, wake_tx)
-                    }
-                }
+            } else {
+                run_media_work_http(move work, ev_sink, wake_tx, reply_sink)
             }
         }
     }
@@ -4528,6 +4467,14 @@ priv fn dispatch_deferred_media_to_pool(
         }
     }
     let .Some(sess) = st.session.clone() else { return }
+    if st.profile is .Queued {
+        st.profile = .Requested
+        // A slow /profile must not stall local restore, initial sync or sending.
+        let _ = media_sinks[media_rr % media_sinks.len()].send(.Profile {
+            session: sess.clone(), session_gen: st.active_session_gen, allow_local_http: st.allow_local_http
+        })
+        media_rr += 1u64
+    }
     let cache_dir = atrium.platform.media_cache_dir(st.db_path)
     let jobs = std.mem.replace(mut st.deferred_media, [])
     st.deferred_media_head = 0u64
@@ -4566,6 +4513,7 @@ priv fn dispatch_deferred_media_to_pool(
 priv fn spawn_media_worker_pool(
     count: u64,
     name_prefix: str,
+    reply_sink: std.sync.Sink<WorkerInput>,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) -> (Vec<std.sync.Sink<MediaWork>>, Vec<std.sys.Thread<()>>) needs {
@@ -4579,6 +4527,7 @@ priv fn spawn_media_worker_pool(
         let jch = std.sync.Channel.unbounded<MediaWork>()
         let jsink = jch.sink()
         let ml = MediaWorkerLaunch {
+            reply_sink: reply_sink.share()
             job_ch: move jch
             ev_sink: ev_sink.share()
             wake_tx: wake_tx.share()
@@ -4590,7 +4539,8 @@ priv fn spawn_media_worker_pool(
                 threads.push(move mt)
             }
             .Err(err) => {
-                let MediaWorkerLaunch { job_ch: c, ev_sink: e, wake_tx: w } = move err.arg
+                let MediaWorkerLaunch { job_ch: c, ev_sink: e, wake_tx: w, reply_sink: r } = move err.arg
+                r.release()
                 c.release()
                 e.release()
                 w.release()
@@ -4615,7 +4565,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     let sync_req_sink = sync_req_ch.sink()
     let sync_launch = SyncWorkerLaunch {
         req_ch: move sync_req_ch
-        reply_sink: move cmd_self_sink
+        reply_sink: cmd_self_sink.share()
     }
     let sync_opts = std.sys.Thread.Options { name: .Some("atrium-sync") }
     let sync_thread_opt: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move sync_launch, sync_opts, { move arg =>
@@ -4633,14 +4583,15 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     // Spawn 16 high-priority interactive media threads (visible picker emotes, avatars, inline images)
     // and 2 isolated low-priority background threads (`cache_only` disk pre-warming + cache pruning)
     // so large custom emoji packs load rapidly without blocking interactive sync.
-    let (media_sinks, media_threads) = spawn_media_worker_pool(16u64, "atrium-media", ev_sink, wake_tx)
-    let (bg_media_sinks, bg_media_threads) = spawn_media_worker_pool(2u64, "atrium-bg-cache", ev_sink, wake_tx)
+    let (media_sinks, media_threads) = spawn_media_worker_pool(16u64, "atrium-media", cmd_self_sink, ev_sink, wake_tx)
+    let (bg_media_sinks, bg_media_threads) = spawn_media_worker_pool(2u64, "atrium-bg-cache", cmd_self_sink, ev_sink, wake_tx)
+    cmd_self_sink.release()
 
+    // The Matrix actor exclusively owns the SQLite writer until logout.
+    let cache = matrix.store.ProtectedWriter.new()
     let st = WorkerState {}
-    if (try random_8()) is .Ok(nb) {
-        let nb_vec: Vec<u8> = [nb[0], nb[1], nb[2], nb[3], nb[4], nb[5], nb[6], nb[7]]
-        let h = std.enc.hex_32(std.crypto.sha256(nb_vec.view_of()))
-        st.txn_nonce = if h.len() >= 8u64 { h[0u64..8u64].clone() } else { move h }
+    if (try random_32()) is .Ok(nb) {
+        st.txn_nonce = std.enc.hex_32(nb)[0u64..32u64].clone()
     }
     let batch: Vec<WorkerInput> = []
     let media_rr: u64 = 0u64
@@ -4660,7 +4611,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     } {
         while !st.should_stop {
             // 1. Drain and run ALL interactive commands immediately, then apply completed `/sync` responses.
-            drain_priority_inputs(mut st, cmd_ch, ev_sink, wake_tx, mut batch)
+            drain_priority_inputs(mut st, mut cache, cmd_ch, ev_sink, wake_tx, mut batch)
             if st.should_stop { break }
             if cmd_ch.is_closed() {
                 st.should_stop = true
@@ -4668,7 +4619,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             // 2. Hand off interactive media to `atrium-media` and background disk warming/pruning to `atrium-bg-cache`.
-            if (!st.deferred_media.is_empty() || !st.pending_cache_prune_dir.is_empty()) && st.session is .Some {
+            if ((st.profile is .Queued) || !st.deferred_media.is_empty() || !st.pending_cache_prune_dir.is_empty()) && st.session is .Some {
                 dispatch_deferred_media_to_pool(
                     mut st,
                     media_sinks.view_of(),
@@ -4679,7 +4630,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             // 3. When logged in and no `/sync` is in flight for the current session, dispatch one on `atrium-sync`.
-            if st.session is .Some && !is_sync_in_flight_for_current(st) {
+            if st.session is .Some && !st.storage_blocked && !is_sync_in_flight_for_current(st) {
                 let now_ns = std.sys.Clock.now()
                 if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
                     let rem_ns = st.next_sync_allowed_ns - now_ns
@@ -4693,11 +4644,13 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             // 4. Block at 0% CPU until either the UI sends an interactive command or `atrium-sync`
             //    posts a completed `/sync` response.
             match move (try cmd_ch.recv()) {
-                .Ok(item) => handle_single_input(mut st, ev_sink, wake_tx, move item)
+                .Ok(item) => handle_single_input(mut st, mut cache, ev_sink, wake_tx, move item)
                 .Err(_) => { st.should_stop = true }
             }
         }
     }
+
+    cache.close()
 
     // Tear down `/sync` worker and parallel media pools cleanly before releasing wake_tx.
     sync_req_sink.close()

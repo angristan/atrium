@@ -15,7 +15,6 @@ pub struct DesktopNotification {
 
 /// Side-effect flags returned by `apply_worker_event` for `run_app` to execute in strict order.
 struct WorkerEventEffects {
-    pub save_keychain: Option<matrix.types.Session> = .None
     pub release_gpu: bool = false
     pub queue_media: bool = false
     pub notifications: Vec<DesktopNotification> = []
@@ -656,6 +655,7 @@ pub fn thread_draft_key(room_id: str, root_id: str) -> str {
 priv fn save_active_thread_draft(mut s: AppState) {
     if s.active_room_id.is_empty() || s.active_thread_root_id.is_empty() { return }
     let key = thread_draft_key(s.active_room_id, s.active_thread_root_id)
+    s.journal.dirty = true
     if s.thread_draft.is_empty() {
         let _ = s.thread_drafts.remove(key)
     } else {
@@ -948,6 +948,7 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
             .Edit { prior_draft, .. } => move prior_draft
             _ => s.draft.clone()
         }
+        s.journal.dirty = true
         if draft_to_save.is_empty() {
             let _ = s.room_drafts.remove(old_room)
         } else {
@@ -1261,6 +1262,7 @@ priv fn request_mxc_if_unseen(
     height: u32,
     encrypted_file: Option<matrix.types.EncryptedFile> = .None,
 ) {
+    if mxc_url.starts_with("mxc://local.atrium/att_") { return }
     if mxc_url.is_empty() || !mxc_url.starts_with("mxc://") { return }
     if s.gpu_images.contains(mxc_url) || s.requested_mxc.contains(mxc_url) { return }
     let _ = s.requested_mxc.insert(mxc_url.clone())
@@ -1666,6 +1668,23 @@ priv fn queue_message_media(mut s: AppState, m: matrix.types.AggregatedMessage) 
     }
 }
 
+/// Keep the process-wide transaction sequence, window state and GPU handles
+/// while replacing one workspace. The host releases old images on transition.
+priv fn replace_workspace(mut s: AppState, move next: AppState) {
+    apply_user_prefs(mut next, user_prefs_from_state(s))
+    next.local_tz_offset_secs = s.local_tz_offset_secs
+    next.clock = s.clock
+    next.chat_pane_width = s.chat_pane_width
+    next.window_focused = s.window_focused
+    next.session_gen = s.session_gen + 1u64
+    next.signout = std.mem.replace(mut s.signout, .Idle)
+    next.txn_nonce = std.mem.take(mut s.txn_nonce)
+    next.next_txn_seq = s.next_txn_seq
+    next.gpu_images = std.mem.replace(mut s.gpu_images, Map.new())
+    next.lightbox_cache = std.mem.take(mut s.lightbox_cache)
+    s = move next
+}
+
 /// Pure state reducer + spring/focus/worker trigger handler for every Atrium `Msg`.
 fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let now = s.clock.now_ns()
@@ -1794,14 +1813,14 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
 
         // --- Login & Session ---
-        .SetLoginTab(tab) => { s.login_tab = tab; if !(s.login_op is .Submitting) { s.login_op = .Idle } }
-        .SetLoginHomeserver(hs) => { s.login_homeserver = move hs; if !(s.login_op is .Submitting) { s.login_op = .Idle } }
-        .SetLoginUser(u) => { s.login_user = move u; if !(s.login_op is .Submitting) { s.login_op = .Idle } }
-        .SetLoginPassword(p) => { s.login_password = move p; if !(s.login_op is .Submitting) { s.login_op = .Idle } }
-        .SetLoginToken(t) => { s.login_token = move t; if !(s.login_op is .Submitting) { s.login_op = .Idle } }
+        .SetLoginTab(tab) => { s.login_tab = tab; if !s.login_op.is_busy() { s.login_op = .Idle } }
+        .SetLoginHomeserver(hs) => { s.login_homeserver = move hs; if !s.login_op.is_busy() { s.login_op = .Idle } }
+        .SetLoginUser(u) => { s.login_user = move u; if !s.login_op.is_busy() { s.login_op = .Idle } }
+        .SetLoginPassword(p) => { s.login_password = move p; if !s.login_op.is_busy() { s.login_op = .Idle } }
+        .SetLoginToken(t) => { s.login_token = move t; if !s.login_op.is_busy() { s.login_op = .Idle } }
         .ToggleLoginRevealSecret => { s.login_reveal_secret = !s.login_reveal_secret }
         .SubmitLogin => {
-            if s.login_op is .Submitting { return move cmds }
+            if s.login_op.is_busy() { return move cmds }
             if s.login_homeserver.trim().is_empty() {
                 s.login_op = .Failed("Enter a homeserver URL or domain (e.g. matrix.org).")
             } else if (s.login_tab is .Password) && (s.login_user.trim().is_empty() || s.login_password.is_empty()) {
@@ -1826,117 +1845,38 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .EnterDemoMode => {
+            if s.journal.account.is_some() && (s.journal.busy || s.journal.dirty || s.journal.failed
+                || !matches_active(s.journal.last, s)) {
+                // Keep the live state until the writer has also saved edits
+                // made while its previous snapshot was in flight.
+                s.journal.switch_to_demo = true
+                if s.journal.failed { s.journal.dirty = true }
+                return move cmds
+            }
             let old_gen = s.session_gen
-            let was_live = !s.demo_mode && (s.session is .Some(_))
-            let saved_prefs = user_prefs_from_state(s)
-            let cur_tz = s.local_tz_offset_secs
-            let cur_clock = s.clock
-            let cur_chat_w = s.chat_pane_width
-            let old_gpu = std.mem.replace(mut s.gpu_images, Map.new())
-            let old_lb = std.mem.take(mut s.lightbox_cache)
-
-            let demo = init_demo_state(ts_ms)
-            s = move demo
-            apply_user_prefs(mut s, saved_prefs)
-            s.local_tz_offset_secs = cur_tz
-            s.clock = cur_clock
-            s.chat_pane_width = cur_chat_w
-            s.session_gen = old_gen + 1u64
-            s.gpu_images = move old_gpu
-            s.lightbox_cache = move old_lb
+            let was_live = !s.demo_mode && (s.session.is_some() || s.login_op.is_busy())
+            replace_workspace(mut s, headless_demo_state(ts_ms))
             if was_live {
-                // Stop background sync cleanly without revoking the user's live access token on the homeserver.
+                // Stop sync without revoking the user's access token.
                 s.pending_worker_cmds.push(.StopSession { session_gen: old_gen })
             }
         }
+        .ExitDemoMode => {
+            if !s.demo_mode { return move cmds }
+            replace_workspace(mut s, init_login_state(ts_ms))
+            s.push_host_action(.ResumeSession)
+        }
         .SignOut => {
-            s.outgoing.clear()
-            s.pending_worker_cmds.clear()
-            s.session_gen += 1u64
-            s.session = .None
-            s.demo_mode = false
-            s.screen = .Login
-            s.nav_history = []
-            s.nav_history_pos = 0u64
-            s.store = matrix.store.MatrixStore.new("")
-            bump_store_rev(mut s)
-            s.crypto = .None
-            s.device_fingerprint = ""
-            s.device_curve25519 = ""
-            s.device_ed25519_b64 = ""
-            s.device_curve25519_b64 = ""
-            s.db_path = ""
-            s.my_display_name = ""
-            s.my_avatar_url = ""
-            s.megolm_inbound_count = 0u64
-            s.megolm_outbound_count = 0u64
-            s.typing_sent_room = ""
-            s.last_typing_sent_ns = 0u64
-            s.profile_busy = false
-            s.sync_phase = .Disconnected
-            s.login_op = .Idle
-            s.login_password = ""
-            s.login_token = ""
-            s.login_reveal_secret = false
-            s.active_space_id = .None
-            s.active_room_id = ""
-            s.unread_divider_event_id = ""
-            s.timeline_stick_bottom = true
-            s.scroll_intent = .None
-            s.prev_timeline_max_scroll = 0.0
-            s.highlighted_event_id = ""
-            s.highlight_until_ns = 0u64
-            s.history_state = .Idle
-            reset_draft(mut s, "")
-            s.room_drafts = Map.new()
-            s.composer_mode = .Normal
-            s.shortcode_query = .None
-            s.shortcode_suggestions = []
-            s.shortcode_index = 0u64
-            s.revealed_spoilers = Set.new()
-            s.drawer_tab = .None
-            s.last_drawer_tab = .None
-            s.active_thread_root_id = ""
-            s.thread_draft = ""
-            s.thread_drafts = Map.new()
-            s.room_search_query = ""
-            dispatch_server_search_if_needed(mut s)
-            s.jump_date_busy = false
-            s.jump_date_error = ""
-            s.picker_open = false
-            s.picker_query = ""
-            s.picker_target = .Composer
-            s.picker_anchor = .None
-            s.picker_selected_ix = 0u64
-            s.active_resize = .None
-            s.modal = .None
-            s.switcher_query = ""
-            s.switcher_index = 0u64
-            s.device_verification = .Unknown
-            s.fresh_login_pending_verify = false
-            s.backup_probe = .Unknown
-            s.recovery_op = .Idle
-            s.unlock_secret = ""
-            s.unlock_file_path = ""
-            s.requested_mxc = Set.new()
-            s.failed_mxc = Set.new()
-            s.fetched_reply_previews = Map.new()
-            s.requested_reply_events = Set.new()
-            s.loaded_members_rooms = Set.new()
-            s.awaiting_room_state = Set.new()
-            s.leaving_rooms = Set.new()
-            s.sent_receipts = Map.new()
-            s.thread_pages = Map.new()
-            cancel_context_jump(mut s)
-            s.thread_reply_to = .None
-            s.pending_uploads = []
+            if s.demo_mode { return handle_msg(mut s, .ExitDemoMode, move cmds) }
+            if (s.signout is .Queued { .. }) || (s.signout is .Waiting(_)) { return move cmds }
+            let device: Option<atrium.local.DeviceFiles> = match s.journal.account {
+                .Some(a) => .Some(a.files())
+                .None => .None
+            }
+            replace_workspace(mut s, init_login_state(ts_ms))
             s.unlock_banner_dismissed = false
             s.prefs_dirty = true
-            s.push_host_action(.ClearKeychain)
-            s.pending_focus = .LoginInput
-            s.pending_worker_cmds.push(.SignOut { session_gen: s.session_gen })
-            atrium.theme.trigger_drawer(mut s, false, now)
-            atrium.theme.trigger_picker(mut s, false, now)
+            s.signout = .Queued { session_gen: s.session_gen, device }
         }
 
         // --- Navigation ---
@@ -2195,7 +2135,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     is_local_echo: !s.demo_mode
                 }
                 if !s.demo_mode {
-                    queue_message(mut s, rid, txn_id, raw, .SendComposed {
+                    queue_message(mut s, rid, txn_id, raw, ev, .SendComposed {
                         room_id: rid.clone()
                         txn_id: txn_id.clone()
                         composed: move composed
@@ -2323,7 +2263,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 }
                 s.store.emotes.record_recent(emote.shortcode)
                 if !s.demo_mode {
-                    queue_message(mut s, rid, txn_id, ev.body, .SendSticker {
+                    queue_message(mut s, rid, txn_id, ev.body, ev, .SendSticker {
                         room_id: rid.clone()
                         txn_id: txn_id.clone()
                         emote: move emote
@@ -2541,7 +2481,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     is_local_echo: !s.demo_mode
                 }
                 if !s.demo_mode {
-                    queue_message(mut s, rid, txn_id, raw, .SendThreadReply {
+                    queue_message(mut s, rid, txn_id, raw, ev, .SendThreadReply {
                         room_id: rid.clone()
                         txn_id: txn_id.clone()
                         root_event_id: root_id.clone()
@@ -2847,12 +2787,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 .OpenEmojiStudio => return handle_msg(mut s, .ShowDrawer(.Emotes), move cmds)
                 .OpenSettings => return handle_msg(mut s, .OpenSettingsModal, move cmds)
                 .ToggleDemoOrLogin => {
-                    if s.demo_mode {
-                        s.screen = .Login
-                        s.pending_focus = .LoginInput
-                    } else {
-                        return handle_msg(mut s, .EnterDemoMode, move cmds)
-                    }
+                    let action = if s.demo_mode { Msg.ExitDemoMode } else { Msg.EnterDemoMode }
+                    return handle_msg(mut s, move action, move cmds)
                 }
             }
         }
@@ -3219,6 +3155,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .TriggerManualSync => {
             if !s.demo_mode {
+                if s.journal.failed { s.journal.dirty = true }
                 if !s.sync_phase.has_initial_sync() {
                     s.sync_phase = .InitialSyncing
                 }
@@ -3808,15 +3745,34 @@ fn apply_worker_event(
 ) -> WorkerEventEffects {
     let eff = WorkerEventEffects {}
     match move ev {
+        .UnlockAccount { session, db_path, allow_local_http, session_gen, fresh_login } => {
+            if session_gen == s.session_gen {
+                s.pending_worker_cmds.push(.StartSession { session, db_path, allow_local_http, session_gen, fresh_login })
+            }
+        }
+        .StorageStatus { session_gen, blocked } => {
+            if session_gen != s.session_gen { return move eff }
+            if s.storage_blocked == blocked { return move eff }
+            s.storage_blocked = blocked
+            s.push_toast(if blocked {
+                "Sync paused: local storage failed. Check free space and permissions, then retry sync."
+            } else { "Local storage restored." }, blocked, now_ns)
+        }
+        .JournalSaved { session_gen, serial, ok } => {
+            if session_gen != s.session_gen || serial != s.journal.serial || !s.journal.busy { return move eff }
+            finish_journal(mut s, ok, now_ns)
+            if s.journal.switch_to_demo {
+                let _ = handle_msg(mut s, .EnterDemoMode, ui.Cmds.new<Msg>())
+            }
+        }
         .LoginOk {
+            local_state,
             session,
             cached_store,
             device_fingerprint,
             device_curve25519,
             device_ed25519_b64,
             db_path,
-            display_name,
-            avatar_url,
             megolm_inbound_count,
             megolm_outbound_count,
             session_gen,
@@ -3834,14 +3790,19 @@ fn apply_worker_event(
             s.device_curve25519_b64 = move device_curve25519
             s.device_ed25519_b64 = move device_ed25519_b64
             s.db_path = move db_path
-            s.my_display_name = move display_name
-            s.my_avatar_url = move avatar_url
+            s.my_display_name = ""
+            s.my_avatar_url = ""
+            s.profile_name_known = false
+            s.profile_avatar_known = false
+            s.signout = .Idle
             s.megolm_inbound_count = megolm_inbound_count
             s.megolm_outbound_count = megolm_outbound_count
             s.profile_busy = false
             s.typing_sent_room = ""
             s.last_typing_sent_ns = 0u64
             s.sync_phase = .InitialSyncing
+            s.storage_blocked = false
+            s.journal = Journal {}
             s.outgoing.clear()
             s.loaded_members_rooms = Set.new()
             s.awaiting_room_state = Set.new()
@@ -3885,7 +3846,6 @@ fn apply_worker_event(
             s.failed_mxc = Set.new()
             s.fetched_reply_previews = Map.new()
             s.requested_reply_events = Set.new()
-            eff.save_keychain = .Some(session.clone())
             let uid = session.user_id.clone()
             s.session = .Some(move session)
             match move cached_store {
@@ -3904,11 +3864,15 @@ fn apply_worker_event(
             s.timeline_stick_bottom = true
             s.scroll_intent = .SnapToBottom
             s.pending_focus = .Composer
+            if move local_state is .Some((a, saved)) { restore_journal(mut s, move a, move saved) }
             eff.release_gpu = true
             eff.queue_media = true
         }
         .LoginErr { message, session_gen } => {
             if session_gen != s.session_gen { return move eff }
+            s.session = .None
+            s.screen = .Login
+            s.sync_phase = .Disconnected
             s.login_op = .Failed("Sign in failed: ${message}")
             s.push_toast("Sign in failed", true, now_ns)
         }
@@ -4158,15 +4122,34 @@ fn apply_worker_event(
                 s.search_server_error = move message
             }
         }
+        .ProfileLoaded { display_name, avatar_url, session_gen } => {
+            if session_gen != s.session_gen { return move eff }
+            // A Settings update may have won the race for just one field.
+            // A cleared avatar is a known value, even though its URL is empty.
+            if !s.profile_name_known {
+                if s.modal is .Settings && s.settings_display_name_draft == own_display_name(s) && !display_name.is_empty() {
+                    s.settings_display_name_draft = display_name.clone()
+                }
+                s.my_display_name = move display_name
+                s.profile_name_known = true
+            }
+            if !s.profile_avatar_known {
+                s.my_avatar_url = move avatar_url
+                s.profile_avatar_known = true
+                eff.queue_media = !s.my_avatar_url.is_empty()
+            }
+        }
         .ProfileUpdated { display_name, avatar_url, session_gen } => {
             if session_gen != s.session_gen { return move eff }
             s.profile_busy = false
             if display_name is .Some(dn) {
+                s.profile_name_known = true
                 s.my_display_name = dn.clone()
                 update_own_member_profile(mut s, .Some(move dn), .None)
                 s.push_toast("Display name updated", false, now_ns)
             }
             if avatar_url is .Some(av) {
+                s.profile_avatar_known = true
                 let cleared = av.is_empty()
                 s.my_avatar_url = av.clone()
                 update_own_member_profile(mut s, .None, .Some(move av))
@@ -4217,6 +4200,10 @@ fn apply_worker_event(
             let .UploadAndSendAttachment { encrypted, .. } = s.outgoing.values_view()[slot].command else { return move eff }
             // Drop the raw bytes as soon as the media server accepts them.
             let entries = s.outgoing.values_view_mut()
+            if s.journal.account.is_some() {
+                entries[slot].phase = .Pending
+                s.journal.dirty = true
+            }
             entries[slot].command = .SendUploadedAttachment {
                 room_id: move room_id, txn_id: move txn_id, content_json: move content_json, encrypted
             }
@@ -4242,7 +4229,7 @@ fn apply_worker_event(
             let _ = s.store.merge_room_events(room_id, red_list.view_of())
             bump_store_rev(mut s)
         }
-        .SendFailed { room_id, txn_id, error, remove_echo, session_gen } => {
+        .SendFailed { room_id, txn_id, error, remove_echo, session_gen, transient } => {
             if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
             if remove_echo {
                 settle_send(mut s, room_id, txn_id)
@@ -4253,7 +4240,17 @@ fn apply_worker_event(
                 let .Some(slot) = s.outgoing.index_of_str_opt(txn_id) else { return move eff }
                 if s.outgoing.values_view()[slot].room_id != room_id { return move eff }
                 let entries = s.outgoing.values_view_mut()
-                entries[slot].failed = true
+                if transient && s.journal.account.is_some() && !entries[slot].retried {
+                    entries[slot].retried = true
+                    entries[slot].phase = .Pending
+                    s.journal.dirty = true
+                    let had_initial = s.sync_phase.has_initial_sync()
+                    s.sync_phase = .Backoff { message: "Message queued", retry_after_ms: 0u64, had_initial }
+                    s.pending_worker_cmds.push(.ManualSync)
+                    return move eff
+                }
+                entries[slot].phase = .Failed
+                s.journal.dirty = true
                 s.store.mark_local_echo_failed(room_id, txn_id)
                 s.push_toast("Send failed: ${error}", true, now_ns)
             }
@@ -4442,9 +4439,25 @@ fn apply_worker_event(
             s.recovery_op = .Failed(move message)
         }
         .StatusToast { message, is_error } => { s.push_toast(message, is_error, now_ns) }
-        .SignedOut { session_gen } => {
-            if session_gen != s.session_gen { return move eff }
-            eff.release_gpu = true
+        .SignedOut { session_gen, confirmed } => {
+            if !(s.signout is .Waiting(gen) && gen == session_gen) { return move eff }
+            s.signout = if confirmed { .Idle } else { .Unconfirmed }
+            if confirmed {
+                // A slow /logout may complete while the quit warning is visible.
+                let kept: Vec<ToastItem> = []
+                for item in move std.mem.take(mut s.toasts) {
+                    if item.message != SIGNOUT_WARNING { kept.push(move item) }
+                }
+                s.toasts = move kept
+            } else {
+                let message = "Sign-out unconfirmed. Revoke this session from another device."
+                if session_gen == s.session_gen && s.login_op is .Idle {
+                    s.login_op = .Failed(message.clone())
+                } else {
+                    s.push_toast(message, true, now_ns)
+                }
+            }
+            eff.release_gpu = session_gen == s.session_gen
         }
     }
     move eff
@@ -4479,45 +4492,42 @@ fn dispatch_attachment(
         if atrium.media.decode_media_bytes(local_mxc, raw_bytes.view_of()) is .Some(asset) {
             width = asset.width
             height = asset.height
-            if app.demo_mode {
-                app.pending_uploads.push(move asset)
-            }
+            app.pending_uploads.push(move asset)
         }
     }
-    if app.demo_mode {
-        let rel = if in_thread {
-            matrix.types.EventRelation {
-                kind: .Thread
-                event_id: th_root.clone()
-                is_falling_back: true
-                reply_to_event_id: th_root.clone()
-            }
-        } else {
-            matrix.types.EventRelation {}
-        }
-        let ev = matrix.types.TimelineEvent {
-            event_id: echo_id(app, "att", txn_id)
-            room_id: rid.clone()
-            sender: app.store.me_user_id.clone()
-            event_type: "m.room.message"
-            origin_server_ts: effective_ts_ms(app)
-            txn_id: move txn_id
-            msgtype: if is_image { .Image } else if is_video { .Video } else { .File }
-            body: filename.clone()
-            media_url: if is_image { move local_mxc } else { "" }
-            media_info: matrix.types.MediaInfo { mimetype: mime_type.clone(), size: size_bytes, w: width, h: height, filename: filename.clone() }
-            relation: move rel
-            is_encrypted: is_enc
-        }
-        append_local_event(mut app, rid, move ev)
-        if in_thread {
-            app.pending_thread_scroll_bottom = true
-        } else {
-            app.timeline_stick_bottom = true
-            app.scroll_intent = .SnapToBottom
+    let rel = if in_thread {
+        matrix.types.EventRelation {
+            kind: .Thread
+            event_id: th_root.clone()
+            is_falling_back: true
+            reply_to_event_id: th_root.clone()
         }
     } else {
-        queue_message(mut app, rid, txn_id, filename, .UploadAndSendAttachment {
+        matrix.types.EventRelation {}
+    }
+    let ev = matrix.types.TimelineEvent {
+        event_id: echo_id(app, "att", txn_id)
+        room_id: rid.clone()
+        sender: app.store.me_user_id.clone()
+        event_type: "m.room.message"
+        origin_server_ts: effective_ts_ms(app)
+        txn_id: txn_id.clone()
+        msgtype: if is_image { .Image } else if is_video { .Video } else { .File }
+        body: filename.clone()
+        media_url: if is_image { move local_mxc } else { "" }
+        media_info: matrix.types.MediaInfo { mimetype: mime_type.clone(), size: size_bytes, w: width, h: height, filename: filename.clone() }
+        relation: move rel
+        is_encrypted: is_enc
+        is_local_echo: !app.demo_mode
+    }
+    if in_thread {
+        app.pending_thread_scroll_bottom = true
+    } else {
+        app.timeline_stick_bottom = true
+        app.scroll_intent = .SnapToBottom
+    }
+    if !app.demo_mode {
+        queue_message(mut app, rid, txn_id, filename, ev, .UploadAndSendAttachment {
             room_id: rid.clone()
             txn_id: txn_id.clone()
             filename: filename.clone()
@@ -4531,6 +4541,7 @@ fn dispatch_attachment(
             thread_root_id: move th_root
         })
     }
+    append_local_event(mut app, rid, move ev)
 }
 
 /// Reads and dispatches a chosen profile avatar image in demo mode (local GPU upload) or live mode (worker upload).

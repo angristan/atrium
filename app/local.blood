@@ -1,0 +1,160 @@
+namespace atrium.local
+
+/// Every device has its own files and Keychain item. Login aliases, lossy path
+/// slugs and access tokens are deliberately absent from the identifier.
+pub struct Account {
+    pub id: str
+    pub dir: str
+    pub key: matrix.vault.Key
+    pub ready: bool
+}
+
+priv const SERVICE: str = "dev.atrium.matrix.storage"
+priv const ACCESS_ERROR: str = "Cannot access protected storage. Unlock the Keychain and check its permissions."
+priv const MISSING_KEY: str = "The key for existing local data is missing. Restore your Keychain before opening this device."
+priv const IO_ERROR: str = "Cannot access protected account files. Check permissions and free space."
+
+pub fn account_id(session: matrix.types.Session) -> str {
+    let identity: Vec<str> = [session.homeserver.clone(), session.user_id.clone(), session.device_id.clone()]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(identity)))
+}
+
+pub fn Account.path(a: Account, name: str) -> str {
+    std.path.join(a.dir, name)
+}
+
+pub fn Account.database(a: Account) -> str {
+    std.path.join(a.path("store"), "timeline.sqlite")
+}
+
+pub fn Account.exists(a: Account, name: str) -> bool needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    exists(a.path(name))?
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    std.sys.Fs.exists(path) catch { _ => fail .Store { message: IO_ERROR } }
+}
+
+priv fn get_secret(id: str) -> Option<Vec<u8>> needs { ui.desktop.CredentialHost } fails { matrix.types.MatrixError } {
+    let bytes = ui.desktop.CredentialHost.get(SERVICE, id) catch {
+        ui.desktop.CredentialError.NotFound => return .None
+        _ => fail .Store { message: ACCESS_ERROR }
+    }
+    .Some(move bytes)
+}
+
+priv fn store_secret(id: str, secret: [u8]) needs { ui.desktop.CredentialHost } fails { matrix.types.MatrixError } {
+    ui.desktop.CredentialHost.set(SERVICE, id, secret) catch { _ => fail .Store { message: ACCESS_ERROR } }
+    let .Some(stored) = get_secret(id)? else { fail .Store { message: ACCESS_ERROR } }
+    defer std.Vec.zeroize(mut stored)
+    if !std.crypto.ct_eq(stored.view_of(), secret) { fail .Store { message: ACCESS_ERROR } }
+}
+
+/// The extra byte records whether the first import committed. Interrupted
+/// imports can resume. A missing file on an established device is an error.
+pub fn unlock(session: matrix.types.Session, legacy_path: str) -> Account
+    needs { ui.desktop.CredentialHost, std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let parent = std.path.parent(legacy_path) catch { _ => fail .Store { message: IO_ERROR } }
+    let id = account_id(session)
+    let dir = std.path.join(parent, "account-${id}")
+    let present = exists(dir)?
+    if present {
+        let stat = std.sys.Fs.lstat(dir) catch { _ => fail .Store { message: IO_ERROR } }
+        if !(stat.kind is .Dir) { fail .Store { message: IO_ERROR } }
+    }
+    let secret = match move get_secret(id)? {
+        .Some(raw) => move raw
+        .None => {
+            if present { fail .Store { message: MISSING_KEY } }
+            let bytes = std.sys.Random.bytes(32u64) catch { _ => fail .Store { message: "Cannot create a storage key." } }
+            if bytes.len() != 32u64 { fail .Store { message: "Cannot create a storage key." } }
+            bytes.push(0u8)
+            store_secret(id, bytes.view_of())?
+            move bytes
+        }
+    }
+    defer std.Vec.zeroize(mut secret)
+    if secret.len() != 33u64 || secret[32] > 1u8 { fail .Store { message: MISSING_KEY } }
+    let ready = secret[32] == 1u8
+    if !present {
+        if ready { fail .Store { message: "Protected account files are missing. Restore your local data." } }
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => fail .Store { message: IO_ERROR } }
+    }
+    let key = matrix.vault.Key.from_bytes(secret.view_of()[0..32])?
+    let account = Account { id, dir, key, ready }
+    if !ready { account.sync_parent()? }
+    account
+}
+
+/// Creating or retiring an account changes the parent directory. A failed
+/// flush must be retried even when an interrupted operation left the name
+/// in place. The account files themselves are flushed by their writers.
+pub fn Account.sync_parent(a: Account) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let dir = std.path.parent(a.dir) catch { _ => fail .Store { message: IO_ERROR } }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { _ => fail .Store { message: IO_ERROR } }
+}
+
+pub fn Account.commit(mut a: Account) needs { ui.desktop.CredentialHost } fails { matrix.types.MatrixError } {
+    if a.ready { return }
+    let .Some(secret) = get_secret(a.id)? else { fail .Store { message: MISSING_KEY } }
+    defer std.Vec.zeroize(mut secret)
+    if secret.len() != 33u64 || secret[32] != 0u8 || !a.key.matches(secret.view_of()[0..32]) {
+        fail .Store { message: MISSING_KEY }
+    }
+    secret[32] = 1u8
+    store_secret(a.id, secret.view_of())?
+    a.ready = true
+}
+
+pub fn Account.read(a: Account, name: str, limit: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(a.path(name), limit + 49u64) catch {
+        _ => fail .Store { message: "Missing or unreadable protected account file." }
+    }
+    matrix.vault.open(a.key, "account/${a.id}/${name}", data.view_of())?
+}
+
+pub fn Account.read_text(a: Account, name: str, limit: u64) -> str
+    needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let bytes = a.read(name, limit)?
+    std.text.from_utf8(bytes) catch { _ => fail .Store { message: "Invalid protected account record." } }
+}
+
+pub fn Account.write(a: Account, name: str, data: [u8], limit: u64)
+    needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    if data.len > limit { fail .Store { message: "Account record exceeds the local storage limit." } }
+    let sealed = matrix.vault.seal(a.key, "account/${a.id}/${name}", data)?
+    std.sys.Fs.write_durable(a.path(name), sealed.view_of(), .Stable) catch {
+        _ => fail .Store { message: IO_ERROR }
+    }
+}
+
+/// Erase the storage key first. Leftover ciphertext from an interrupted
+/// cleanup must never be treated as a fresh device on the next launch.
+pub fn forget_key(id: str) needs { ui.desktop.CredentialHost } fails { matrix.types.MatrixError } {
+    ui.desktop.CredentialHost.delete(SERVICE, id) catch {
+        ui.desktop.CredentialError.NotFound => return
+        _ => fail .Store { message: ACCESS_ERROR }
+    }
+}
+
+/// Keep the path needed for sign-out without retaining the unlocked key.
+pub struct DeviceFiles {
+    pub id: str
+    priv dir: str
+}
+
+pub fn Account.files(a: Account) -> DeviceFiles {
+    DeviceFiles { id: a.id.clone(), dir: a.dir.clone() }
+}
+
+/// Detach the directory before walking it. Late media jobs and the SQLite
+/// connection can still hold open files, but cannot create new ones inside it.
+pub fn DeviceFiles.erase(files: DeviceFiles) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let dir = std.path.parent(files.dir) catch { _ => fail .Store { message: IO_ERROR } }
+    let retired = "${files.dir}.deleting"
+    if exists(retired)? { fail .Store { message: IO_ERROR } }
+    std.sys.Fs.rename(files.dir, retired) catch { _ => fail .Store { message: IO_ERROR } }
+    std.sys.Fs.remove_tree(retired) catch { _ => fail .Store { message: IO_ERROR } }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { _ => fail .Store { message: IO_ERROR } }
+}

@@ -11,15 +11,16 @@ pub const KEYCHAIN_ACCOUNT: str = "primary-session"
 
 /// Persists an authenticated Matrix session into the macOS Keychain as JSON.
 pub fn save_session_keychain(sess: matrix.types.Session) -> bool needs { ui.desktop.CredentialHost } {
-    if sess.homeserver.is_empty() || sess.access_token.is_empty() {
+    if sess.homeserver.is_empty() || sess.access_token.is_empty() || sess.user_id.is_empty() || sess.device_id.is_empty() {
         return false
     }
     let encoded = std.json.encode(sess)
     let raw = std.bytes.of_str(encoded)
-    match try ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, raw.view_of()) {
-        .Ok(_) => true
-        .Err(_) => false
-    }
+    defer std.Vec.zeroize(mut raw)
+    if (try ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, raw.view_of())).is_err() { return false }
+    let .Ok(saved) = try ui.desktop.CredentialHost.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) else { return false }
+    defer std.Vec.zeroize(mut saved)
+    std.crypto.ct_eq(raw.view_of(), saved.view_of())
 }
 
 priv fn decode_keychain_session(bytes: Vec<u8>) -> Option<matrix.types.Session> {
@@ -28,45 +29,40 @@ priv fn decode_keychain_session(bytes: Vec<u8>) -> Option<matrix.types.Session> 
     }
     let sess = (try std.json.decode<matrix.types.Session>(text)).ok()
     let .Some(parsed) = sess else { return .None }
-    if parsed.homeserver.is_empty() || parsed.access_token.is_empty() {
+    if parsed.homeserver.is_empty() || parsed.access_token.is_empty() || parsed.user_id.is_empty() || parsed.device_id.is_empty() {
         return .None
     }
     .Some(move parsed)
 }
 
-/// Loads a previously persisted Matrix session from the macOS Keychain, migrating any legacy
-/// `dev.crimson.matrix` entry transparently on first launch after renaming to Atrium.
-pub fn load_session_keychain() -> Option<matrix.types.Session> needs { ui.desktop.CredentialHost } {
-    match try ui.desktop.CredentialHost.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
-        .Ok(b) => {
-            if decode_keychain_session(b) is .Some(parsed) {
-                return .Some(move parsed)
-            }
+/// Consult the previous service only when there is no Atrium session.
+/// A denied or unreadable item must never select a different account.
+pub fn load_session_keychain() -> Option<matrix.types.Session>
+    needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    let services = [KEYCHAIN_SERVICE, LEGACY_KEYCHAIN_SERVICE]
+    for service in services {
+        let raw = ui.desktop.CredentialHost.get(service, KEYCHAIN_ACCOUNT) catch {
+            ui.desktop.CredentialError.NotFound => continue
+            err => fail err
         }
-        .Err(_) => {}
-    }
-    match try ui.desktop.CredentialHost.get(LEGACY_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
-        .Ok(b) => {
-            if decode_keychain_session(b) is .Some(parsed) {
-                let _ = save_session_keychain(parsed)
-                return .Some(move parsed)
-            }
-        }
-        .Err(_) => {}
+        defer std.Vec.zeroize(mut raw)
+        let .Some(s) = decode_keychain_session(raw) else { fail .Failed }
+        return .Some(move s)
     }
     .None
 }
 
-/// Removes the stored Matrix session from the macOS Keychain (both Atrium and legacy Crimson entries).
-pub fn clear_session_keychain() needs { ui.desktop.CredentialHost } {
-    match try ui.desktop.CredentialHost.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
-        .Ok(_) => {}
-        .Err(_) => {}
+/// Try both services even when the first deletion fails.
+pub fn clear_session_keychain() -> bool needs { ui.desktop.CredentialHost } {
+    let ok = true
+    let services = [KEYCHAIN_SERVICE, LEGACY_KEYCHAIN_SERVICE]
+    for service in services {
+        match try ui.desktop.CredentialHost.delete(service, KEYCHAIN_ACCOUNT) {
+            .Ok(_) | .Err(.NotFound) => continue
+            .Err(_) => { ok = false }
+        }
     }
-    match try ui.desktop.CredentialHost.delete(LEGACY_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
-        .Ok(_) => {}
-        .Err(_) => {}
-    }
+    ok
 }
 
 /// Synchronizes the macOS Dock badge with highlight and unread counts.
@@ -282,34 +278,12 @@ priv fn copy_file_if_missing(src: str, dst: str) needs { std.sys.Fs } {
     }
 }
 
-/// Returns a per-account SQLite WAL database path in user storage,
-/// migrating any existing legacy Crimson SQLite store transparently on first launch.
+/// A path hint only. The worker resolves the authenticated device and reads
+/// legacy data directly, without copying plaintext keys to a new location.
 pub fn default_db_path_for_user(user_id: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let slug = atrium.platform.account_slug(user_id)
     let .Some(dir) = atrium.platform.app_dir(.State) else { return "" }
-    let target = std.path.join_in(std.path.host_flavor(), dir, "${slug}.sqlite")
-    let .Some(legacy_dir) = atrium.platform.crimson_dir() else { return move target }
-    let legacy = "${legacy_dir}/${slug}.sqlite"
-    let marker = "${dir}/.migrated_from_crimson_${slug}"
-    let already_migrated = (try std.sys.Fs.exists(marker)).ok() ?? false
-    if !already_migrated {
-        if !((try std.sys.Fs.exists(target)).ok() ?? false)
-            && ((try std.sys.Fs.exists(legacy)).ok() ?? false)
-        {
-            copy_file_if_missing(legacy, target)
-            copy_file_if_missing("${legacy}-wal", "${target}-wal")
-            copy_file_if_missing("${legacy}-shm", "${target}-shm")
-            copy_file_if_missing("${legacy}.olmkey", "${target}.olmkey")
-            copy_file_if_missing("${legacy}.olmstate.json", "${target}.olmstate.json")
-            copy_file_if_missing("${legacy}.megolm.json", "${target}.megolm.json")
-        }
-        let ok_marker = std.bytes.of_str("1\n")
-        match try std.sys.Fs.write(marker, ok_marker) {
-            .Ok(_) => {}
-            .Err(_) => {}
-        }
-    }
-    target
+    std.path.join_in(std.path.host_flavor(), dir, "${slug}.sqlite")
 }
 
 /// Returns the user preferences JSON file path in user storage,

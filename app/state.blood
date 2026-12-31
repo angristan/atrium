@@ -135,7 +135,7 @@ pub enum PickerAnchor {
 }
 
 /// Explicit target for an MSC3440 in-thread reply (`is_falling_back: false`).
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct ThreadReplyTarget {
     pub event_id: str
     pub sender: str
@@ -146,11 +146,12 @@ pub struct ThreadReplyTarget {
 @derive(Eq, Show)
 pub enum LoginOpState {
     Idle
+    Restoring
     Submitting
     Failed(str)
 }
 
-pub fn LoginOpState.is_busy(st: LoginOpState) -> bool { st is .Submitting }
+pub fn LoginOpState.is_busy(st: LoginOpState) -> bool { (st is .Submitting) || (st is .Restoring) }
 
 pub fn LoginOpState.error_text(st: LoginOpState) -> str {
     match st {
@@ -322,7 +323,7 @@ pub enum HostAction {
     PickAvatar
     PickKeyFile
     PasteClipboardPng
-    ClearKeychain
+    ResumeSession
 }
 
 /// Active modal overlay (at most one full modal open at once).
@@ -538,7 +539,7 @@ pub struct DraftSnap {
 }
 
 /// Reply or edit state attached to the active room composer.
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub enum ComposerMode {
     Normal
     Reply { event_id: str, sender: str, preview: str }
@@ -579,6 +580,7 @@ pub enum Msg {
     ToggleLoginRevealSecret
     SubmitLogin
     EnterDemoMode
+    ExitDemoMode
     SignOut
 
     // Navigation (Spaces, Rooms, Filters, Sections)
@@ -790,11 +792,14 @@ pub enum WorkerCmd {
         session_gen: u64 = 0u64
     }
     StartSession {
+        fresh_login: bool = false
+        account: Option<atrium.local.Account> = .None
         session: matrix.types.Session
         db_path: str
         allow_local_http: bool
         session_gen: u64 = 0u64
     }
+    SessionCommitted { session_gen: u64 }
     ManualSync
     SendComposed {
         room_id: str
@@ -985,15 +990,17 @@ pub enum WorkerCmd {
 
 /// Typed inbound event pushed from the background Matrix worker thread to the UI thread.
 pub enum WorkerEvent {
+    UnlockAccount { fresh_login: bool, session: matrix.types.Session, db_path: str, allow_local_http: bool, session_gen: u64 }
+    StorageStatus { session_gen: u64, blocked: bool }
+    JournalSaved { session_gen: u64, serial: u64, ok: bool }
     LoginOk {
+        local_state: Option<(atrium.local.Account, RecoveredJournal)> = .None
         session: matrix.types.Session
         cached_store: Option<matrix.store.MatrixStore>
         device_fingerprint: str
         device_curve25519: str = ""
         device_ed25519_b64: str = ""
         db_path: str = ""
-        display_name: str = ""
-        avatar_url: str = ""
         megolm_inbound_count: u64 = 0u64
         megolm_outbound_count: u64 = 0u64
         session_gen: u64 = 0u64
@@ -1074,6 +1081,7 @@ pub enum WorkerEvent {
         message: str
         session_gen: u64 = 0u64
     }
+    ProfileLoaded { display_name: str, avatar_url: str, session_gen: u64 }
     ProfileUpdated {
         display_name: Option<str> = .None
         avatar_url: Option<str> = .None
@@ -1121,6 +1129,7 @@ pub enum WorkerEvent {
         session_gen: u64 = 0u64
     }
     SendFailed {
+        transient: bool = false
         room_id: str
         txn_id: str
         error: str
@@ -1207,8 +1216,18 @@ pub enum WorkerEvent {
         is_error: bool
     }
     SignedOut {
-        session_gen: u64 = 0u64
+        session_gen: u64
+        confirmed: bool
     }
+}
+
+/// Local cleanup starts immediately. Keep track of server confirmation
+/// even if the user requests Quit in the same event-loop turn.
+pub enum SignOutState {
+    Idle
+    Queued { session_gen: u64, device: Option<atrium.local.DeviceFiles> }
+    Waiting(u64)
+    Unconfirmed
 }
 
 /// Complete Atrium desktop application state.
@@ -1405,6 +1424,8 @@ pub struct AppState {
     pub settings_display_name_draft: str = ""
     pub settings_pack_name_draft: str = ""
     pub profile_busy: bool = false
+    pub profile_name_known: bool = false
+    pub profile_avatar_known: bool = false
     pub switcher_query: str = ""
     pub switcher_index: u64 = 0u64
     pub create_room_name: str = ""
@@ -1444,8 +1465,11 @@ pub struct AppState {
 
     // Queued desktop & live-Matrix worker commands processed by `run_app`
     pub pending_focus: FocusTarget = .None
+    pub signout: SignOutState = .Idle
     pub pending_host_actions: Vec<HostAction> = []
     pub pending_worker_cmds: Vec<WorkerCmd> = []
+    pub storage_blocked: bool = false
+    pub journal: Journal = Journal {}
     pub outgoing: Map<str, Outgoing> = Map.new()
     /// Join and create acknowledge membership before /sync supplies encryption state.
     pub awaiting_room_state: Set<str> = Set.new()
@@ -2286,8 +2310,14 @@ pub fn AppState.push_host_action(mut s: AppState, move action: HostAction) {
     s.pending_host_actions.push(move action)
 }
 
-/// Human-readable sync status label derived deterministically from `sync_phase` and `demo_mode`.
+/// Stays visible after a transient error toast has expired.
+pub fn AppState.storage_failed(s: AppState) -> bool {
+    s.storage_blocked || s.journal.failed
+}
+
 pub fn AppState.sync_status_text(s: AppState) -> str {
+    if s.journal.failed { return "Drafts and outbox unsaved" }
+    if s.storage_blocked { return "Sync paused: storage error" }
     s.sync_phase.status_label(s.demo_mode)
 }
 
@@ -2307,8 +2337,8 @@ pub fn check_state_invariants(s: AppState) -> Option<str> {
     if s.demo_mode && (s.session is .Some) {
         return .Some("demo_mode cannot coexist with a live session")
     }
-    if (s.screen is .Workspace) && (s.login_op is .Submitting) {
-        return .Some("login_op cannot be Submitting while in Workspace")
+    if (s.screen is .Workspace) && s.login_op.is_busy() {
+        return .Some("login_op cannot be busy while in Workspace")
     }
     if !(s.modal is .None) && s.picker_open {
         return .Some("emoji picker must close whenever a modal is active")

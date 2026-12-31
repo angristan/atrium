@@ -1,0 +1,431 @@
+namespace atrium
+
+priv fn journal_session() -> matrix.types.Session {
+    matrix.types.Session { homeserver: "https://srv", user_id: "@me:srv", device_id: "A", access_token: "unused" }
+}
+
+priv fn open_test_journal() -> AppState needs { std.sys.Random, std.sys.Fs, ui.desktop.CredentialHost }
+    fails { matrix.types.MatrixError } {
+    let a = atrium.local.unlock(journal_session(), "/me.sqlite")?
+    let saved = load_journal(a, "@me:srv")?
+    a.commit()?
+    let s = live_room()
+    s.session = .Some(journal_session())
+    let _ = s.loaded_members_rooms.insert("!a:srv")
+    restore_journal(mut s, move a, move saved)
+    s
+}
+
+priv fn save_test_journal(mut s: AppState) needs { std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+    work.write()?
+    receive(mut s, .JournalSaved { session_gen: work.session_gen, serial: work.serial, ok: true })
+}
+
+priv fn online(mut s: AppState) {
+    receive(mut s, .SyncOk {
+        session_gen: s.session_gen, is_initial: true
+        sync: matrix.types.SyncResponse { next_batch: "after" }
+    })
+    dispatch_saved(mut s)
+}
+
+test "commit gates network dispatch and a restart reconciles a lost PUT acknowledgement" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        s.draft = "**Hello**"
+        let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+        let txn = s.outgoing.keys_view()[0].clone()
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+        assert snapshot_journal(mut s)?.is_none()
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        work.write()?
+        receive(mut s, .JournalSaved { session_gen: 6u64, serial: work.serial, ok: true })
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        receive(mut s, .JournalSaved { session_gen: 7u64, serial: work.serial, ok: true })
+        dispatch_saved(mut s)
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.len() == 1u64
+        assert s.pending_worker_cmds[0] is .SendComposed { txn_id, .. } && txn_id == txn
+        let recovered = open_test_journal()?
+        assert recovered.draft.is_empty()
+        assert recovered.store.aggregated_timeline("!a:srv").len() == 1u64
+        dispatch_saved(mut recovered)
+        assert recovered.pending_worker_cmds.is_empty()
+        receive(mut recovered, .SyncOk {
+            session_gen: 7u64, is_initial: true
+            sync: matrix.types.SyncResponse { next_batch: "s2", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv", timeline_events: [matrix.types.TimelineEvent {
+                    event_id: "$$delivered", room_id: "!a:srv", txn_id: txn.clone()
+                    sender: "@me:srv", event_type: "m.room.message", body: "Hello"
+                }]
+            }] }
+        })
+        dispatch_saved(mut recovered)
+        assert recovered.outgoing.is_empty() && recovered.pending_worker_cmds.is_empty()
+        assert recovered.store.aggregated_timeline("!a:srv").len() == 1u64
+        save_test_journal(mut recovered)?
+        assert open_test_journal()?.outgoing.is_empty()
+    }
+}
+
+test "room edit, reply and thread drafts survive restart and another edit during a save" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.room_drafts.insert("!b:srv", "different room")
+        s.draft = "before"
+        let _ = handle_msg(mut s, .StartEdit { event_id: "$$edit", body: "old" }, ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .SetDraft("edited café"), ui.Cmds.new<Msg>())
+        open_thread(mut s, "$$thread", 0u64, true)
+        let _ = handle_msg(mut s, .StartThreadReplyTo {
+            event_id: "$$other", sender: "Pat", preview: "Question"
+        }, ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .SetThreadDraft("first"), ui.Cmds.new<Msg>())
+        let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+        let _ = handle_msg(mut s, .SetThreadDraft("last"), ui.Cmds.new<Msg>())
+        assert snapshot_journal(mut s)?.is_none()
+        work.write()?
+        finish_journal(mut s, true, 0u64)
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        assert restored.composer_mode is .Edit { event_id: "$$edit", prior_draft: "before", .. }
+        assert restored.draft == "edited café"
+        assert restored.room_drafts.lookup("!b:srv") == .Some("different room")
+        assert restored.active_thread_root_id == "$$thread"
+        assert restored.drawer_tab is .Thread && restored.drawer_w.target() > 0.0
+        assert restored.pending_focus is .ThreadComposer
+        assert restored.pending_worker_cmds[0] is .LoadThreadReplies { need_root: true, .. }
+        assert restored.thread_draft == "last"
+        assert restored.thread_reply_to is .Some(target) && target.event_id == "$$other"
+        assert snapshot_journal(mut restored)?.is_none()
+        assert check_state_invariants(restored).is_none()
+    }
+}
+
+test "a durable upload becomes a durable event PUT before releasing its source" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        dispatch_attachment(mut s, "invoice.txt", "text/plain", [1u8, 2u8, 255u8], false, 1u64)
+        let txn = s.outgoing.keys_view()[0].clone()
+        save_test_journal(mut s)?
+        let .Some(account) = s.journal.account.clone() else { assert false; return }
+        let blob = account.path(upload_name(txn))
+        assert std.sys.Fs.read(blob)?.len() > 3u64
+        s.draft = "typing"
+        let .Some(typing) = snapshot_journal(mut s)? else { assert false; return }
+        assert typing.uploads.is_empty()
+        typing.write()?
+        let resumed = open_test_journal()?
+        online(mut resumed)
+        assert resumed.pending_worker_cmds.len() == 1u64
+        assert resumed.pending_worker_cmds[0] is .UploadAndSendAttachment { data, txn_id, .. }
+            && data.len() == 3u64 && data[2] == 255u8 && txn_id == txn
+        resumed.pending_worker_cmds.clear()
+        let json = r#"{"url":"mxc://srv/123","msgtype":"m.file","body":"invoice.txt"}"#
+        receive(mut resumed, .AttachmentUploaded {
+            room_id: "!a:srv", txn_id: txn.clone(), content_json: json.clone(), session_gen: 7u64
+        })
+        dispatch_saved(mut resumed)
+        assert resumed.pending_worker_cmds.is_empty()
+        save_test_journal(mut resumed)?
+        assert !std.sys.Fs.exists(blob)?
+        let ready = open_test_journal()?
+        online(mut ready)
+        assert ready.pending_worker_cmds.len() == 1u64
+        assert ready.pending_worker_cmds[0] is .SendUploadedAttachment { txn_id, content_json, .. }
+            && txn == txn_id && content_json == json
+        receive(mut ready, .SendConfirmed {
+            room_id: "!a:srv", txn_id: txn, event_id: "$$sent", session_gen: 7u64
+        })
+        save_test_journal(mut ready)?
+        assert open_test_journal()?.outgoing.is_empty()
+    }
+}
+
+test "storage failure holds a message for explicit retry and corruption stops restoration" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        s.draft = "secret text"
+        let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+        let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+        let txn = s.outgoing.keys_view()[0].clone()
+        let dir = work.account.dir.clone()
+        work.account.dir = "/missing/dir"
+        assert (try work.write()).is_err()
+        finish_journal(mut s, false, 42u64)
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty() && s.outgoing.values_view()[0].phase is .Failed
+        assert s.store.aggregated_timeline("!a:srv")[0].event.send_failed
+        recover_send(mut s, txn, .Retry, 43u64)
+        save_test_journal(mut s)?
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.len() == 1u64
+        let path = std.path.join(dir, "outbox")
+        let bytes = std.sys.Fs.read(path)?
+        bytes[33] = bytes[33] ^ 1u8
+        std.sys.Fs.write(path, bytes)?
+        assert (try open_test_journal()).is_err()
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+test "reconnect waits for a successful sync and records the one automatic retry before sending" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        for text in ["first", "second", "third"] {
+            s.draft = text.clone()
+            let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+        }
+        let first = s.outgoing.keys_view()[0].clone()
+        let second = s.outgoing.keys_view()[1].clone()
+        let third = s.outgoing.keys_view()[2].clone()
+        save_test_journal(mut s)?
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.len() == 1u64
+        assert s.pending_worker_cmds[0] is .SendComposed { txn_id, .. } && txn_id == first
+        s.pending_worker_cmds.clear()
+        let lost = WorkerEvent.SendFailed {
+            room_id: "!a:srv", txn_id: first.clone(), error: "timeout", transient: true, session_gen: 7u64
+        }
+        receive(mut s, lost.clone())
+        assert s.pending_worker_cmds.len() == 1u64 && s.pending_worker_cmds[0] is .ManualSync
+        s.pending_worker_cmds.clear()
+        save_test_journal(mut s)?
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        let after = open_test_journal()?
+        assert after.outgoing.values_view()[0].retried
+        online(mut after)
+        assert after.pending_worker_cmds.len() == 1u64
+        assert after.pending_worker_cmds[0] is .SendComposed { txn_id, .. } && txn_id == first
+        after.pending_worker_cmds.clear()
+        receive(mut after, move lost)
+        assert after.outgoing.values_view()[0].phase is .Failed && after.pending_worker_cmds.is_empty()
+        save_test_journal(mut after)?
+        let resumed = open_test_journal()?
+        online(mut resumed)
+        assert resumed.pending_worker_cmds.len() == 1u64
+        assert resumed.pending_worker_cmds[0] is .SendComposed { txn_id, .. } && txn_id == second
+        resumed.pending_worker_cmds.clear()
+        receive(mut resumed, .SendConfirmed {
+            room_id: "!a:srv", txn_id: second, event_id: "$$ok", session_gen: 7u64
+        })
+        dispatch_saved(mut resumed)
+        assert resumed.pending_worker_cmds.len() == 1u64
+        assert resumed.pending_worker_cmds[0] is .SendComposed { txn_id, .. } && txn_id == third
+        recover_send(mut resumed, first, .Discard, 10u64)
+        save_test_journal(mut resumed)?
+        let final = open_test_journal()?
+        assert final.outgoing.len() == 1u64 && final.outgoing.contains_str(third)
+    }
+}
+
+test "recovered encrypted thread replies and stickers keep their targets through edit and discard" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        let room = s.store.rooms.values_view_mut()
+        room[0].is_encrypted = true
+        open_thread(mut s, "$$thread", 0u64, true)
+        let _ = handle_msg(mut s, .StartThreadReplyTo {
+            event_id: "$$other", sender: "Pat", preview: "Question"
+        }, ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .SetThreadDraft("**Answer**"), ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .SendThreadDraft, ui.Cmds.new<Msg>())
+        let txn = s.outgoing.keys_view()[0].clone()
+        s.picker_target = .ThreadComposer
+        let _ = handle_msg(mut s, .SendSticker(matrix.types.CustomEmote {
+            shortcode: "fox", url: "mxc://srv/fox", usage: .Sticker
+        }), ui.Cmds.new<Msg>())
+        let sticker = s.outgoing.keys_view()[1].clone()
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        assert restored.outgoing.values_view()[0].command is .SendThreadReply {
+            encrypted: true, root_event_id: "$$thread", reply_to_event_id: "$$other", formatted_body, ..
+        } && formatted_body.contains("Answer")
+        assert restored.outgoing.values_view()[1].command is .SendSticker {
+            encrypted: true, thread_root_id: "$$thread", emote, ..
+        } && emote.url == "mxc://srv/fox"
+        online(mut restored)
+        assert fail_message(mut restored) == txn
+        save_test_journal(mut restored)?
+        let edit = open_test_journal()?
+        assert edit.outgoing.values_view()[0].phase is .Failed
+        recover_send(mut edit, txn, .Edit, 20u64)
+        save_test_journal(mut edit)?
+        let result = open_test_journal()?
+        assert result.outgoing.len() == 1u64 && result.outgoing.contains_str(sticker)
+        assert result.thread_draft == "**Answer**" && result.active_thread_root_id == "$$thread"
+        assert result.thread_reply_to is .Some(target) && target.event_id == "$$other"
+        receive(mut result, .RoomLeft { room_id: "!a:srv", session_gen: 7u64 })
+        save_test_journal(mut result)?
+        assert open_test_journal()?.outgoing.is_empty()
+    }
+}
+
+test "switching rooms during a save preserves changes even when the visible draft is identical" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.store.rooms.insert("!b:srv", matrix.types.RoomSummary { room_id: "!b:srv", membership: "join" })
+        s.draft = "same"
+        let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+        let _ = handle_msg(mut s, .SelectRoom("!b:srv"), ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .SetDraft("changed"), ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .SelectRoom("!a:srv"), ui.Cmds.new<Msg>())
+        assert s.draft == "same"
+        work.write()?
+        finish_journal(mut s, true, 0u64)
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        assert restored.room_drafts.lookup("!b:srv") == .Some("changed")
+        assert restored.draft == "same"
+    }
+}
+
+test "an unreadable attachment stops restore and leaves every other blob intact" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        for name in ["one", "two"] {
+            dispatch_attachment(mut s, name, "text/plain", [1u8, 2u8], false, 1u64)
+        }
+        save_test_journal(mut s)?
+        let .Some(a) = s.journal.account else { assert false; return }
+        let first = a.path(upload_name(s.outgoing.keys_view()[0]))
+        let second = a.path(upload_name(s.outgoing.keys_view()[1]))
+        let orphan = a.path(upload_name("other"))
+        let data = std.sys.Fs.read(first)?
+        std.sys.Fs.write(orphan, data)?
+        std.sys.Fs.remove(second)?
+        assert (try open_test_journal()).is_err()
+        assert std.sys.Fs.read(first)? == data && std.sys.Fs.read(orphan)? == data
+        std.sys.Fs.write(second, data)?
+        assert (try open_test_journal()).is_err()
+        assert std.sys.Fs.exists(orphan)?
+    }
+}
+
+test "switch to demo waits for the latest outbox snapshot and cancels on failure" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        s.draft = "before"
+        let .Some(first) = snapshot_journal(mut s)? else { assert false; return }
+        s.draft = "sent while saving"
+        let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .EnterDemoMode, ui.Cmds.new<Msg>())
+        assert s.journal.switch_to_demo && !s.demo_mode
+        first.write()?
+        receive(mut s, .JournalSaved { session_gen: 7u64, serial: first.serial, ok: true })
+        assert !s.demo_mode && !s.journal.busy
+        let .Some(last) = snapshot_journal(mut s)? else { assert false; return }
+        receive(mut s, .JournalSaved { session_gen: 7u64, serial: first.serial, ok: true })
+        assert !s.demo_mode && s.journal.busy
+        receive(mut s, .JournalSaved { session_gen: 7u64, serial: last.serial, ok: false })
+        assert !s.demo_mode && !s.journal.switch_to_demo && s.journal.failed
+        assert s.outgoing.len() == 1u64 && s.pending_worker_cmds.is_empty()
+        let _ = handle_msg(mut s, .EnterDemoMode, ui.Cmds.new<Msg>())
+        save_test_journal(mut s)?
+        assert s.demo_mode && s.session_gen == 8u64
+        assert s.pending_worker_cmds.len() == 1u64 && s.pending_worker_cmds[0] is .StopSession { session_gen: 7u64 }
+        let restored = open_test_journal()?
+        assert restored.outgoing.len() == 1u64
+        assert restored.outgoing.values_view()[0].preview == "sent while saving"
+    }
+}
+
+test "quit flushes the latest edit and a failed final save keeps live state available to retry" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-quit-")?
+        defer tmp.close_quiet()
+        let a = atrium.local.unlock(journal_session(), std.path.join(tmp.path(), "alias.sqlite"))?
+        let s = live_room()
+        restore_journal(mut s, a.clone(), load_journal(a, "@me:srv")?)
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { let _ = worker.shutdown() }
+        s.draft = "in flight"
+        save_journal_if_needed(mut s, worker)
+        let first = s.journal.serial
+        s.draft = "final edit"
+        assert save_for_quit(mut s, worker)
+        assert s.journal.serial > first && !s.journal.busy
+        assert load_journal(a, "@me:srv")?.drafts.active.text == "final edit"
+        std.sys.Fs.rename(a.path("outbox"), a.path("old"))?
+        std.sys.Fs.make_dir_all(a.path("outbox"))?
+        s.draft = "keep me"
+        assert !save_for_quit(mut s, worker)
+        assert s.journal.failed && !s.journal.busy && s.draft == "keep me"
+        std.sys.Fs.remove_tree(a.path("outbox"))?
+        std.sys.Fs.rename(a.path("old"), a.path("outbox"))?
+        let _ = handle_msg(mut s, .TriggerManualSync, ui.Cmds.new<Msg>())
+        save_journal_if_needed(mut s, worker)
+        receive(mut s, .JournalSaved { session_gen: s.session_gen, serial: first, ok: true })
+        assert s.journal.busy
+        assert save_for_quit(mut s, worker)
+        assert !s.journal.failed && load_journal(a, "@me:srv")?.drafts.active.text == "keep me"
+    }
+}
+
+test "leaving demo through the Quick Switcher resumes the saved device without clearing credentials or reusing transaction IDs" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:\\Local")
+        let s = open_test_journal()?
+        assert atrium.overlays.save_session_keychain(journal_session())
+        s.txn_nonce = "process"
+        s.draft = "return to this"
+        let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+        let txn = s.outgoing.keys_view()[0].clone()
+        save_test_journal(mut s)?
+        let _ = handle_msg(mut s, .EnterDemoMode, ui.Cmds.new<Msg>())
+        assert s.demo_mode && s.pending_worker_cmds[0] is .StopSession { .. }
+        let _ = handle_msg(mut s, .RunSwitcherAction(.ToggleDemoOrLogin), ui.Cmds.new<Msg>())
+        assert !s.demo_mode && s.screen == .Login && s.pending_worker_cmds.is_empty()
+        assert s.pending_host_actions.len() == 1u64 && s.pending_host_actions[0] is .ResumeSession
+        let .Some(.StartSession { session, session_gen, fresh_login, .. }) = resume_after_demo(mut s) else {
+            assert false; return
+        }
+        assert session == journal_session() && session_gen == 9u64 && !fresh_login
+        assert s.login_op.is_busy() && s.txn_nonce == "process" && s.alloc_txn_id() != txn
+        assert open_test_journal()?.outgoing.contains_str(txn)
+        assert atrium.overlays.clear_session_keychain()
+        let login = init_login_state()
+        assert resume_after_demo(mut login).is_none() && login.login_op is .Idle
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert resume_after_demo(mut login).is_none() && login.login_op is .Failed(_)
+    }
+}
+
+test "sign out and quit erase decrypted media after a queued save even if the network worker has no session" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-signout-")?
+        defer tmp.close_quiet()
+        let sess = journal_session()
+        let a = atrium.local.unlock(sess, tmp.join("alias.sqlite")?)?
+        let saved = load_journal(a, sess.user_id)?
+        a.commit()?
+        assert atrium.overlays.save_session_keychain(sess)
+        let s = live_room()
+        restore_journal(mut s, a.clone(), move saved)
+        let opened = a.path("store/media-cache-files/opened.txt")
+        std.sys.Fs.make_dir_all(a.path("store/media-cache-files"))?
+        std.sys.write_text(opened, "decrypted")?
+        let worker = atrium.worker.MatrixWorker.start()?
+        s.draft = "queued before logout"
+        save_journal_if_needed(mut s, worker)
+        assert s.journal.busy
+        let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+        assert (s.signout is .Queued { .. }) && s.journal.account.is_none()
+        assert dispatch_sign_out(mut s, worker) && s.signout is .Waiting(_)
+        assert save_for_quit(mut s, worker)
+        assert worker.shutdown() == 0u8
+        assert ui.desktop.MemoryCredentialCtrl.count() == 0u64
+        assert !std.sys.Fs.exists(opened)? && !std.sys.Fs.exists(a.dir)?
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+    }
+}

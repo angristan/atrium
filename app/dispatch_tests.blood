@@ -53,17 +53,31 @@ priv fn signed_in_worker() -> WorkerState {
 priv fn dispatch_stubbed(
     mut st: WorkerState, move cmd: atrium.WorkerCmd, key_file: str = "",
 ) -> Vec<atrium.WorkerEvent> needs { http.Client } {
-    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
-    let wake = std.sync.Channel.unbounded<u8>()
-    let event_tx = events.sink()
-    let wake_tx = wake.sink()
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
         std.sys.Random.Fixed, std.sys.MemFs
     } {
         if !key_file.is_empty() { assert (try std.sys.write_text("export.txt", key_file)).is_ok() }
-        handle_cmd_http(mut st, event_tx, wake_tx, move cmd, false)
+        dispatch_with_storage(mut st, move cmd)
     }
+}
+
+priv fn dispatch_with_storage(
+    mut st: WorkerState, move cmd: atrium.WorkerCmd,
+) -> Vec<atrium.WorkerEvent> needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let cache = matrix.store.ProtectedWriter.new()
+    defer cache.close()
+    dispatch_with_writer(mut st, mut cache, move cmd)
+}
+
+priv fn dispatch_with_writer(
+    mut st: WorkerState, mut cache: matrix.store.ProtectedWriter, move cmd: atrium.WorkerCmd,
+) -> Vec<atrium.WorkerEvent> needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let event_tx = events.sink()
+    let wake_tx = wake.sink()
+    handle_cmd_http(mut st, mut cache, event_tx, wake_tx, move cmd, false)
     event_tx.release()
     wake_tx.release()
     let out: Vec<atrium.WorkerEvent> = []
@@ -229,41 +243,47 @@ test "a late Megolm room key updates the same encrypted row in the worker and th
     }
 }
 
+priv fn locked_history(mut st: WorkerState) -> (atrium.AppState, str) needs { std.sys.Random }
+    fails { matrix.types.MatrixError } {
+    let sender = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+        "@bob:srv", "B", [3u8; 32], [4u8; 32]
+    ))
+    let payload = sender.encrypt_room_event("room", "m.room.message", r#"{"msgtype":"m.text","body":"Recovered"}"#)?
+    st.store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "room", timeline_events: [matrix.types.TimelineEvent {
+            event_id: "$$history", room_id: "room", sender: "@bob:srv", event_type: "m.room.encrypted"
+            is_encrypted: true, decrypted_ok: false, msgtype: .Encrypted, raw_content: move payload
+        }]
+    }] })
+    let app = atrium.AppState {
+        store: st.store.clone(), demo_mode: false, active_room_id: "room", session_gen: 7u64, modal: .UnlockKeys
+    }
+    app.store.add_local_echo(matrix.types.TimelineEvent {
+        event_id: "~local:pending", room_id: "room", sender: "@alice:srv", event_type: "m.room.message"
+        txn_id: "pending", body: "Sending", origin_server_ts: 100i64
+    })
+    let .Some(session) = sender.outbound_sessions.get_view_str("room") else { fail .Crypto { message: "Missing test session" } }
+    let json = std.json.Writer.new()
+    json.begin_array()
+    json.begin_object()
+    json.field_str("algorithm", "m.megolm.v1.aes-sha2")
+    json.field_str("room_id", "room")
+    json.field_str("sender_key", sender.account.curve25519_key_b64())
+    json.field_str("session_id", session.session_id)
+    json.field_str("session_key", session.session_key_from_start())
+    json.end_object()
+    json.end_array()
+    let exported = atrium.recovery.key_export_fixture(json.finish(), "test")
+    (move app, move exported)
+}
+
 test "key file recovery delivers readable history without replacing newer local sends" {
     provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
         let st = signed_in_worker()
         st.crypto = .Some(matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
             "@alice:srv", "A", [1u8; 32], [2u8; 32]
         )))
-        let sender = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
-            "@bob:srv", "B", [3u8; 32], [4u8; 32]
-        ))
-        let payload = sender.encrypt_room_event("room", "m.room.message", r#"{"msgtype":"m.text","body":"Recovered"}"#)?
-        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
-            room_id: "room", timeline_events: [matrix.types.TimelineEvent {
-                event_id: "$$history", room_id: "room", sender: "@bob:srv", event_type: "m.room.encrypted"
-                is_encrypted: true, decrypted_ok: false, msgtype: .Encrypted, raw_content: move payload
-            }]
-        }] })
-        let app = atrium.AppState {
-            store: st.store.clone(), demo_mode: false, active_room_id: "room", session_gen: 7u64, modal: .UnlockKeys
-        }
-        app.store.add_local_echo(matrix.types.TimelineEvent {
-            event_id: "~local:pending", room_id: "room", sender: "@alice:srv", event_type: "m.room.message"
-            txn_id: "pending", body: "Sending", origin_server_ts: 100i64
-        })
-        let .Some(session) = sender.outbound_sessions.get_view_str("room") else { assert false; return }
-        let json = std.json.Writer.new()
-        json.begin_array()
-        json.begin_object()
-        json.field_str("algorithm", "m.megolm.v1.aes-sha2")
-        json.field_str("room_id", "room")
-        json.field_str("sender_key", sender.account.curve25519_key_b64())
-        json.field_str("session_id", session.session_id)
-        json.field_str("session_key", session.session_key_from_start())
-        json.end_object()
-        json.end_array()
-        let exported = atrium.recovery.key_export_fixture(json.finish(), "test")
+        let (app, exported) = locked_history(mut st)?
         let events = dispatch_stubbed(mut st, .ImportKeyFile {
             path: "export.txt", passphrase: "test", session_gen: 7u64
         }, exported)

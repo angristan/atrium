@@ -1,0 +1,392 @@
+namespace atrium.worker
+
+priv const KEY_LIMIT: u64 = 256u64 * 1024u64 * 1024u64
+priv const BAD_KEYS: str = "Cannot restore device keys. Check the original local files and Keychain before trying again."
+priv const BAD_OWNER: str = "The existing local files belong to a different account or device."
+
+@derive(Copy)
+priv enum KeyChange { Olm, Megolm, Both }
+
+priv fn save_keys(
+    a: atrium.local.Account, crypto: matrix.crypto.CryptoMachine, change: KeyChange,
+) needs { std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    // Store newly delivered room keys before advancing the receiving Olm
+    // session. Retrying an interrupted import can then reuse the same keys.
+    if !(change is .Olm) {
+        let recs: Vec<atrium.recovery.ImportedRoomKey> = []
+        for sess in crypto.inbound_sessions.values_view() {
+            let exported = sess.export_session_key_b64(sess.first_index)?
+            recs.push(atrium.recovery.ImportedRoomKey {
+                room_id: sess.room_id.clone()
+                sender_key: sess.sender_key.clone()
+                session_id: sess.session_id.clone()
+                session_key: move exported
+                sender_claimed_ed25519_key: sess.sender_claimed_ed25519_key.clone()
+                forwarding_chain: sess.forwarding_curve25519_key_chain.clone()
+            })
+        }
+        a.write("megolm", std.json.encode(recs), KEY_LIMIT)?
+    }
+    if !(change is .Megolm) { a.write("olm", export_olm_state_json(crypto), KEY_LIMIT)? }
+}
+
+priv fn restore_room_keys(mut crypto: matrix.crypto.CryptoMachine, raw: str) fails { matrix.types.MatrixError } {
+    let keys = std.json.decode<Vec<atrium.recovery.ImportedRoomKey>>(raw) catch { _ => fail .Store { message: BAD_KEYS } }
+    if atrium.recovery.import_keys_into_crypto(mut crypto, keys.view_of()) != keys.len() {
+        fail .Store { message: BAD_KEYS }
+    }
+}
+
+priv fn read_keys(a: atrium.local.Account, sess: matrix.types.Session) -> matrix.crypto.CryptoMachine
+    needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let raw = a.read_text("olm", KEY_LIMIT)?
+    let .Some(crypto) = import_olm_state_json(raw, sess.user_id, sess.device_id) else {
+        fail .Store { message: BAD_KEYS }
+    }
+    restore_room_keys(mut crypto, a.read_text("megolm", KEY_LIMIT)?)?
+    crypto
+}
+
+/// Call only while the worker has taken the machine out of st.crypto.
+/// Failed writes block further sync tokens until the same state is durable.
+priv fn persist_keys(mut st: WorkerState, crypto: matrix.crypto.CryptoMachine, change: KeyChange)
+    needs { std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let .Some(a) = st.account else { return }
+    let scope = if st.keys_dirty { KeyChange.Both } else { change }
+    st.keys_dirty = true
+    save_keys(a, crypto, scope)?
+    st.keys_dirty = false
+}
+
+priv fn persist_cache(mut st: WorkerState, mut cache: matrix.store.ProtectedWriter)
+    needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let .Some(a) = st.account else {
+        if !st.db_path.is_empty() { fail .Store { message: "Account storage is locked." } }
+        st.keys_dirty = false
+        return
+    }
+    if st.keys_dirty {
+        let .Some(crypto) = st.crypto else { fail .Store { message: BAD_KEYS } }
+        save_keys(a, crypto, .Both)?
+        st.keys_dirty = false
+    }
+    cache.save(mut st.store, a.database(), a.key)?
+}
+
+priv fn require_regular(path: str) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let st = std.sys.Fs.lstat(path) catch { _ => fail .Store { message: BAD_KEYS } }
+    if !(st.kind is .File) { fail .Store { message: "Unexpected local data file type." } }
+}
+
+priv fn legacy_text(path: str) -> str needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, KEY_LIMIT) catch { _ => fail .Store { message: BAD_KEYS } }
+    bytes.to_str() catch { _ => fail .Store { message: BAD_KEYS } }
+}
+
+priv fn legacy_suffixes() -> Vec<str> {
+    ["-wal", "-shm", "-journal", "", ".megolm.json", ".olmkey", ".olmstate.json"]
+}
+
+priv fn has_legacy(path: str) -> bool needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let any = false
+    for suffix in legacy_suffixes() {
+        let name = "${path}${suffix}"
+        if atrium.local.exists(name)? {
+            require_regular(name)?
+            any = true
+        }
+    }
+    any
+}
+
+priv fn legacy_source(db_path: str, user: str) -> str needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    if has_legacy(db_path)? || !(std.os.target() is .MacOs) { return db_path.clone() }
+    let dir = std.path.parent(db_path) catch { _ => fail .Store { message: BAD_KEYS } }
+    let root = std.path.parent(dir) catch { _ => fail .Store { message: BAD_KEYS } }
+    let slug = atrium.platform.account_slug(user)
+    if atrium.local.exists("${dir}/.migrated_from_crimson_${slug}")? { return db_path.clone() }
+    let legacy = "${root}/Crimson/${slug}.sqlite"
+    if has_legacy(legacy)? { return move legacy }
+    db_path.clone()
+}
+
+/// The old filename folds different Matrix IDs to the same slug. Check the
+/// embedded owner before trusting the SQLite cache or any of its sidecars.
+priv fn read_legacy_identity(
+    path: str, sess: matrix.types.Session,
+) -> Option<matrix.crypto.CryptoMachine> needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let saved: Option<matrix.crypto.CryptoMachine> = .None
+    if atrium.local.exists("${path}.olmstate.json")? {
+        let raw = legacy_text("${path}.olmstate.json")?
+        let .Some(crypto) = import_olm_state_json(raw, sess.user_id, sess.device_id) else {
+            fail .Store { message: BAD_KEYS }
+        }
+        saved = .Some(move crypto)
+    }
+    if atrium.local.exists("${path}.olmkey")? {
+        let raw = legacy_text("${path}.olmkey")?
+        let rec = std.json.decode<PersistedOlmIdentity>(raw) catch { _ => fail .Store { message: BAD_KEYS } }
+        if rec.user_id != sess.user_id || rec.device_id != sess.device_id { fail .Store { message: BAD_OWNER } }
+        let .Some(ed) = decode_seed_32(rec.ed25519_seed) else { fail .Store { message: BAD_KEYS } }
+        let .Some(cv) = decode_seed_32(rec.curve25519_seed) else { fail .Store { message: BAD_KEYS } }
+        if saved is .Some(crypto) {
+            if crypto.account.ed25519_seed != ed || crypto.account.curve25519_secret != cv {
+                fail .Store { message: BAD_KEYS }
+            }
+        } else {
+            let account = matrix.crypto.OlmAccount.from_seeds(sess.user_id, sess.device_id, ed, cv)
+            account.next_otk_id = random_key_offset()?
+            saved = .Some(matrix.crypto.CryptoMachine.new(move account))
+        }
+    }
+    if saved.is_none() && atrium.local.exists("${path}.megolm.json")? { fail .Store { message: BAD_OWNER } }
+    move saved
+}
+
+priv fn random_key_offset() -> u64 needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let rb = random_32()?
+    let hi = (rb[0].to_u64() << 16u64) | (rb[1].to_u64() << 8u64) | rb[2].to_u64()
+    100_000u64 + (hi % 10_000_000u64)
+}
+
+priv fn new_device(sess: matrix.types.Session, persistent: bool) -> matrix.crypto.CryptoMachine
+    needs { http.Client, std.sys.Random } fails { matrix.types.MatrixError } {
+    let dev = if sess.device_id.is_empty() { "ATRIUM_DEV" } else { sess.device_id.clone() }
+    let acc = matrix.crypto.OlmAccount.create(sess.user_id, dev)?
+    acc.next_otk_id = random_key_offset()?
+    // Never mint a replacement for a device that already has an identity.
+    if persistent {
+        let existing = query_server_device_ed25519_http(sess, dev)?
+        if !existing.is_empty() && existing != acc.ed25519_key_b64() {
+            fail .Store { message: "This device already has keys on the server. Restore its local files or sign in as a new device." }
+        }
+    }
+    matrix.crypto.CryptoMachine.new(move acc)
+}
+
+/// SQLite creation can leave a zero-page database or a hot WAL on failure.
+/// Only rename the directory once the initial transaction has committed.
+/// The staging directory has never been used by a signed-in client.
+priv fn seed_cache(
+    a: atrium.local.Account, mut cache: matrix.store.MatrixStore,
+) needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let dir = a.path("importing")
+    if a.exists("importing")? {
+        std.sys.Fs.remove_tree(dir) catch { _ => fail .Store { message: "Cannot resume the cache import." } }
+    }
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => fail .Store { message: "Cannot create the protected cache." } }
+    matrix.store.save_protected_sqlite(mut cache, std.path.join(dir, "timeline.sqlite"), a.key)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { _ => fail .Store { message: "Cannot commit the protected cache." } }
+    std.sys.Fs.rename(dir, a.path("store")) catch { _ => fail .Store { message: "Cannot install the protected cache." } }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(a.dir)) catch { _ => fail .Store { message: "Cannot commit the protected cache." } }
+}
+
+priv const CHANGED_SOURCE: str = "Original account files changed during import. Keep both copies for recovery."
+
+// A recovery import in an older client need not advance the sync token.
+// Compare every surviving original with the source of the protected copy.
+// Stream the database and WAL so verification does not duplicate them in RAM.
+priv fn legacy_digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) { fail std.sys.io(.Invalid, path) }
+    let h = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let left = info.len
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut chunk, 65536u64)?
+        if n == 0u64 { break }
+        if n > left { fail std.sys.io(.Invalid, path) }
+        left -= n
+        h.update(chunk.view_of())
+    }
+    if left != 0u64 { fail std.sys.io(.Invalid, path) }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn legacy_files(legacy: str) -> Map<str, str> needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let files: Map<str, str> = Map.new()
+    if legacy.is_empty() { return files }
+    for suffix in legacy_suffixes() {
+        let path = "${legacy}${suffix}"
+        // The shared-memory index is recreated from the WAL and can change on read.
+        if suffix == "-shm" || !atrium.local.exists(path)? { continue }
+        let hash = legacy_digest(path) catch { _ => fail .Store { message: CHANGED_SOURCE } }
+        files.insert(suffix.clone(), move hash)
+    }
+    files
+}
+
+priv fn verify_legacy(
+    a: atrium.local.Account, legacy: str, retiring: bool,
+) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let now = legacy_files(legacy)?
+    if now.is_empty() && retiring && !a.exists("source")? { return }
+    let raw = a.read_text("source", 4096u64)?
+    let original = std.json.decode<Map<str, str>>(raw) catch { _ => fail .Store { message: CHANGED_SOURCE } }
+    // Only the retirement phase may already have removed some originals.
+    if !retiring && now.len() != original.len() { fail .Store { message: CHANGED_SOURCE } }
+    for i in 0u64..now.len() {
+        let .Some(hash) = original.get_view_str(now.keys_view()[i]) else { fail .Store { message: CHANGED_SOURCE } }
+        if hash != now.values_view()[i] { fail .Store { message: CHANGED_SOURCE } }
+    }
+}
+
+priv fn import_device(
+    a: atrium.local.Account, sess: matrix.types.Session, legacy: str,
+) needs { http.Client, std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let installed = a.exists("store")?
+    if installed {
+        let retiring = a.exists("outbox")?
+        verify_legacy(a, legacy, retiring)?
+        // We opened all three protected files before the first removal.
+        // Partial retirement may already have removed the WAL or identity.
+        if retiring { return }
+    } else {
+        if a.exists("olm")? || a.exists("megolm")? || a.exists("outbox")? { fail .Store { message: BAD_KEYS } }
+        a.write("source", std.json.encode(legacy_files(legacy)?), 4096u64)?
+    }
+    let old: Option<matrix.crypto.CryptoMachine> = if legacy.is_empty() { .None } else { read_legacy_identity(legacy, sess)? }
+    if installed && a.exists("olm")? {
+        if old is .Some(c) {
+            let saved = read_keys(a, sess)?
+            if saved.account.ed25519_key_b64() != c.account.ed25519_key_b64()
+                || saved.account.curve25519_key_b64() != c.account.curve25519_key_b64() {
+                fail .Store { message: BAD_OWNER }
+            }
+        }
+        return
+    }
+
+    // Validate every source before installing the cache. A malformed export
+    // can then be repaired and retried without an obsolete source digest.
+    let cache = matrix.store.MatrixStore.new(sess.user_id)
+    if !installed && !legacy.is_empty() {
+        if atrium.local.exists(legacy)? {
+            cache = matrix.store.load_from_sqlite(legacy, "")?
+            if cache.me_user_id != sess.user_id { fail .Store { message: BAD_OWNER } }
+        } else {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                if atrium.local.exists("${legacy}${suffix}")? {
+                    fail .Store { message: "The original database is missing. Restore it before importing." }
+                }
+            }
+        }
+    }
+    let crypto = match move old {
+        .Some(c) => move c
+        .None => new_device(sess, true)?
+    }
+    if installed && a.exists("megolm")? {
+        // A previous attempt stopped between the room-key and Olm writes.
+        restore_room_keys(mut crypto, a.read_text("megolm", KEY_LIMIT)?)?
+        save_keys(a, crypto, .Olm)?
+    } else {
+        if !legacy.is_empty() && atrium.local.exists("${legacy}.megolm.json")? {
+            restore_room_keys(mut crypto, legacy_text("${legacy}.megolm.json")?)?
+        }
+        if !installed { seed_cache(a, mut cache)? }
+        save_keys(a, crypto, .Both)?
+    }
+}
+
+priv fn retire_legacy(legacy: str) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    for suffix in legacy_suffixes() {
+        let name = "${legacy}${suffix}"
+        if atrium.local.exists(name)? {
+            std.sys.Fs.remove(name) catch {
+                _ => fail .Store { message: "Cannot remove old unencrypted data. Check account file permissions." }
+            }
+        }
+    }
+}
+
+/// The Keychain flag is the import commit point. Reopen every protected file
+/// before retiring matching plaintext originals or uploading any new keys.
+priv fn open_device(
+    mut st: WorkerState, sess: matrix.types.Session, db_path: str, move account: Option<atrium.local.Account>,
+    fresh_login: bool = false,
+) -> Option<(atrium.local.Account, atrium.RecoveredJournal)>
+    needs { http.Client, std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    if db_path.is_empty() {
+        st.account = .None
+        st.store = matrix.store.MatrixStore.new(sess.user_id)
+        st.crypto = .Some(new_device(sess, false)?)
+        return .None
+    }
+    if sess.user_id.is_empty() || sess.device_id.is_empty() { fail .Store { message: BAD_OWNER } }
+    let .Some(a) = move account else { fail .Store { message: BAD_KEYS } }
+    if a.id != atrium.local.account_id(sess) { fail .Store { message: BAD_OWNER } }
+    let first = !a.ready
+    // POST /login requests a new device. A matching filename alone never
+    // authorizes reusing or deleting another device's local session.
+    let legacy = if first && !fresh_login { legacy_source(db_path, sess.user_id)? } else { "" }
+    if first { import_device(a, sess, legacy)? }
+    let crypto = read_keys(a, sess)?
+    let cache = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+    let saved = atrium.load_journal(a, sess.user_id)?
+    if first {
+        verify_legacy(a, legacy, true)?
+        // An interrupted write may have published the outbox name before
+        // its directory flush failed. Confirm the whole set before removal.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(a.dir)) catch {
+            _ => fail .Store { message: "Cannot commit the protected account." }
+        }
+        if legacy == db_path {
+            retire_legacy(db_path)?
+            a.sync_parent()?
+        } else if !legacy.is_empty() {
+            // The original Crimson installation owns its files.
+            let dir = std.path.parent(db_path) catch { _ => fail .Store { message: BAD_KEYS } }
+            let marker = "${dir}/.migrated_from_crimson_${atrium.platform.account_slug(sess.user_id)}"
+            std.sys.Fs.write_durable(marker, b"1\n", .Stable) catch { _ => fail .Store { message: BAD_KEYS } }
+        }
+        let _ = try std.sys.Fs.remove(a.path("source"))
+    }
+    // A restart can land between the durable room-key write and the SQLite
+    // commit. Restore readable history even if sync delivers no further keys.
+    let (unlocked, _) = redecrypt_store_events(mut crypto, mut cache)
+    let _ = reconcile_unread_counts(mut cache)
+    if unlocked > 0u64 { matrix.store.save_protected_sqlite(mut cache, a.database(), a.key)? }
+    st.store = move cache
+    st.crypto = .Some(move crypto)
+    st.account = .Some(a.clone())
+    .Some((move a, move saved))
+}
+
+/// Keep a saved device usable offline. Prepare and persist any new one-time
+/// keys locally, then wait for the desktop to confirm its Keychain write.
+priv fn prepare_keys(mut st: WorkerState) -> Option<str>
+    needs { std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { fail .Store { message: BAD_KEYS } }
+    if crypto.account.one_time_keys.len() < 20u64 {
+        let need = 32u64 - crypto.account.one_time_keys.len()
+        crypto.account.generate_one_time_keys(need)?
+    }
+    if crypto.account.fallback_key_id.is_none() { crypto.account.generate_fallback_key()? }
+    let payload: Option<str> = .None
+    if crypto.account.unpublished_one_time_key_count() > 0u64 || !crypto.account.fallback_key_published {
+        persist_keys(mut st, crypto, .Olm)?
+        payload = .Some(crypto.account.build_keys_upload_json()?)
+    }
+    st.crypto = .Some(move crypto)
+    move payload
+}
+
+/// A failed upload leaves the same unpublished keys ready for the next sync.
+/// A failed local acknowledgement must keep the updated machine for retry.
+priv fn publish_keys(mut st: WorkerState, sess: matrix.types.Session, payload: Option<str>)
+    needs { http.Client, std.sys.Random, std.sys.Fs } {
+    let .Some(json) = payload else { return }
+    if (try matrix.api.upload_keys(make_client_cfg(sess, 10_000u64), json)).is_err() {
+        st.retry_keys_at_ns = .Some(0u64)
+        return
+    }
+    st.retry_keys_at_ns = .None
+    let .Some(crypto) = std.mem.replace(mut st.crypto, .None) else { return }
+    crypto.mark_keys_as_published()
+    let _ = try persist_keys(mut st, crypto, .Olm)
+    st.crypto = .Some(move crypto)
+}

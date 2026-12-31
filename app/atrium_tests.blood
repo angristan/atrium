@@ -107,7 +107,7 @@ test "Toast 4-second auto-dismiss pruning keeps fresh toasts and removes expired
 }
 
 test "SignOut performs full state reset and queues keychain clear and worker signout" {
-    let s = headless_demo_state()
+    let s = live_room()
     let gen_before = s.session_gen
     s.draft = "unsent draft"
     s.room_drafts.insert("!other:example.org", "other draft")
@@ -135,18 +135,10 @@ test "SignOut performs full state reset and queues keychain clear and worker sig
     assert !s.picker_open
     assert s.revealed_spoilers.is_empty()
     assert s.requested_mxc.is_empty()
-    let saw_clear_kc = false
-    for a in s.pending_host_actions {
-        if a is .ClearKeychain { saw_clear_kc = true }
-    }
-    assert saw_clear_kc
+    assert s.signout is .Queued { session_gen, .. } && session_gen == s.session_gen
+    assert s.pending_worker_cmds.is_empty() && s.pending_host_actions.is_empty()
     assert check_state_invariants(s) is .None
     assert s.pending_focus == .LoginInput
-    assert !s.pending_worker_cmds.is_empty()
-    match s.pending_worker_cmds[s.pending_worker_cmds.len() - 1u64] {
-        .SignOut { session_gen } => assert session_gen == s.session_gen
-        _ => assert false
-    }
 }
 
 test "Clipboard copy, JumpToLatest, ToggleLoginRevealSecret, and desktop helpers" {
@@ -278,7 +270,7 @@ test "Stale session_gen WorkerEvents are ignored while matching gen applies clea
     assert !s.sync_phase.has_initial_sync()
 
     // Stale SignedOut (gen 4) must be ignored
-    let stale_out = apply_worker_event(mut s, .SignedOut { session_gen: 4u64 }, 40u64, mut retries)
+    let stale_out = apply_worker_event(mut s, .SignedOut { session_gen: 4u64, confirmed: true }, 40u64, mut retries)
     assert !stale_out.release_gpu
 
     // Stale LoginOk (gen 4) must be ignored
@@ -356,7 +348,7 @@ test "Stale session_gen WorkerEvents are ignored while matching gen applies clea
     assert s.requested_mxc.contains(mxc)
 }
 
-test "EnterDemoMode from live session enqueues SignOut with old session_gen and advances gen" {
+test "EnterDemoMode from live session enqueues StopSession with old session_gen and advances gen" {
     let s = AppState.empty()
     s.demo_mode = false
     s.session_gen = 3u64
@@ -369,7 +361,7 @@ test "EnterDemoMode from live session enqueues SignOut with old session_gen and 
 
     let _ = handle_msg(mut s, .EnterDemoMode, ui.Cmds.new<Msg>())
 
-    assert s.demo_mode
+    assert s.demo_mode && s.pending_uploads.is_empty()
     assert s.session is .None
     assert s.session_gen == 4u64
     assert s.pending_worker_cmds.len() == 1u64
@@ -378,7 +370,7 @@ test "EnterDemoMode from live session enqueues SignOut with old session_gen and 
         _ => assert false
     }
 
-    // Re-entering demo from demo must NOT enqueue SignOut
+    // Re-entering demo from demo does not stop another session
     let _ = handle_msg(mut s, .EnterDemoMode, ui.Cmds.new<Msg>())
     assert s.session_gen == 5u64
     assert s.pending_worker_cmds.is_empty()
@@ -518,6 +510,8 @@ priv const R_SEND: u32 = 5u32
 priv const R_MEDIA_DL: u32 = 6u32
 priv const R_MEDIA_THUMB: u32 = 7u32
 priv const R_LOGOUT: u32 = 8u32
+priv const R_KEYS_QUERY: u32 = 9u32
+priv const R_PROFILE: u32 = 10u32
 
 priv struct MockMatrixState {
     pub sync_seq: u64 = 0u64
@@ -550,6 +544,10 @@ priv fn mock_handle(mut st: MockMatrixState, req: http.Request) -> http.Response
     let rid = req.route_id
     if rid == R_LOGIN {
         return mock_json(200u16, r#"{"user_id":"@alex:127.0.0.1","access_token":"tok_live_rt","device_id":"DEV_RT"}"#)
+    }
+    if rid == R_PROFILE { return mock_json(200u16, r#"{"displayname":"Alex"}"#) }
+    if rid == R_KEYS_QUERY {
+        return mock_json(200u16, r#"{"device_keys":{"@alex:127.0.0.1":{}}}"#)
     }
     if rid == R_KEYS_UPLOAD {
         return mock_json(200u16, r#"{"one_time_key_counts":{"signed_curve25519":32}}"#)
@@ -684,9 +682,11 @@ priv layer MockMatrixApp(png_bytes: Vec<u8>): http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let enc = http.RoutePolicy { encoding: http.ParamEncoding.Encoded }
         b.add(.Post, "/_matrix/client/v3/login", R_LOGIN)?
+        b.add(.Post, "/_matrix/client/v3/keys/query", R_KEYS_QUERY)?
         b.add(.Post, "/_matrix/client/v3/keys/upload", R_KEYS_UPLOAD)?
         b.add(.Post, "/_matrix/client/v3/user/{userId}/filter", R_FILTER, enc)?
         b.add(.Get, "/_matrix/client/v3/sync", R_SYNC)?
+        b.add(.Get, "/_matrix/client/v3/profile/{userId}", R_PROFILE, enc)?
         b.add(.Put, "/_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}", R_SEND, enc)?
         b.add(.Get, "/_matrix/client/v1/media/download/{server}/{mediaId}", R_MEDIA_DL, enc)?
         b.add(.Get, "/_matrix/client/v1/media/thumbnail/{server}/{mediaId}", R_MEDIA_THUMB, enc)?
@@ -720,7 +720,7 @@ priv fn run_mock_server(move arg: MockServerLaunch) needs { std.sys.Net, std.sys
 }
 
 test "MatrixWorker live round-trip over real localhost BoundServer" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let (server, handle) = http.BoundServer.bind(http.ServerConfig {
             addr: http.LOOPBACK
             port: 0u16
@@ -760,16 +760,26 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
         }
         assert handle.is_ready()
 
+        let tmp = std.r#test.TempDir.with_prefix("atrium-worker-")?
+        defer tmp.close_quiet()
+        let alias = std.path.join(tmp.path(), "alias.sqlite")
+        // A password login creates a different device from the owner of the
+        // old user-scoped files. Do not read, relabel or retire its data.
+        let legacy = atrium.platform.authenticated_db_path(alias, "@alex:127.0.0.1")
+        std.sys.write_text("${legacy}.olmstate.json", "other device")?
+        let app = AppState { demo_mode: false, session_gen: 1u64 }
         let worker = atrium.worker.MatrixWorker.start()?
-        defer worker.shutdown()
         let wake_fd = worker.wake_fd()
         if std.os.target() is .Windows {
             assert wake_fd < 0i32
         } else {
             assert wake_fd >= 0i32
-            std.sys.Poll.register(
+            if (try std.sys.Poll.register(
                 mut poller, wake_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable),
-            )?
+            )) is .Err(err) {
+                let _ = worker.shutdown()
+                fail err
+            }
         }
         defer { if wake_fd >= 0i32 { let _ = try std.sys.Poll.deregister(mut poller, wake_fd) } }
 
@@ -780,12 +790,14 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
             user: "@alex:127.0.0.1"
             password: "secret"
             token: ""
-            db_path: ""
+            db_path: alias.clone()
             allow_local_http: true
             session_gen: 1u64
         })
 
         let got_login = false
+        let got_durable = false
+        let txn = ""
         let got_initial_sync = false
         let got_send_ok = false
         let got_echo_sync = false
@@ -797,7 +809,9 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
             worker.drain_wake()
             let evs = worker.drain_events()
             for ev in move evs {
-                match move ev {
+                assert commit_login(mut app, ev, worker)
+                match ev {
+                    .JournalSaved { ok, .. } => { assert ok; got_durable = true }
                     .LoginOk { session, device_fingerprint, device_curve25519, session_gen, .. } => {
                         assert session.user_id == "@alex:127.0.0.1"
                         assert session.access_token == "tok_live_rt"
@@ -824,7 +838,7 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
                     }
                     .SendConfirmed { room_id, txn_id, event_id } => {
                         assert room_id == "!live:127.0.0.1"
-                        assert txn_id == "txn_rt_1"
+                        assert got_durable && txn_id == txn
                         assert !event_id.is_empty()
                         got_send_ok = true
                     }
@@ -837,26 +851,22 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
                     }
                     _ => {}
                 }
+                receive(mut app, move ev)
             }
 
             if got_initial_sync && !sent_msg {
                 sent_msg = true
-                assert worker.send(.SendComposed {
-                    room_id: "!live:127.0.0.1"
-                    txn_id: "txn_rt_1"
-                    composed: matrix.format.ComposedMessage {
-                        body: "Hello from MatrixWorker!"
-                        formatted_body: ""
-                        has_html: false
-                    }
-                    mode: .Normal
-                    encrypted: false
-                })
+                assert app.journal.account.is_some()
+                assert app.active_room_id == "!live:127.0.0.1"
+                app.draft = "Hello from MatrixWorker!"
+                let _ = handle_msg(mut app, .SendDraft, ui.Cmds.new<Msg>())
+                assert app.outgoing.len() == 1u64 && app.outgoing.values_view()[0].phase is .Pending
+                txn = app.outgoing.keys_view()[0].clone()
             }
+            flush_worker_cmds(mut app, worker)
 
             if got_send_ok && !requested_media {
                 requested_media = true
-                let app = AppState {}
                 app.pending_worker_cmds.push(.DownloadMedia {
                     mxc_url: "mxc://127.0.0.1/avatar_png"
                     is_thumbnail: true
@@ -867,17 +877,37 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
                 flush_worker_cmds(mut app, worker)
             }
 
-            if got_login && got_initial_sync && got_send_ok && got_echo_sync && got_media {
+            if got_login && got_initial_sync && got_send_ok && got_echo_sync && got_media && app.profile_name_known && app.profile_avatar_known {
                 break
             }
             let _ = try std.sys.Poll.wait(mut poller, mut poll_evs, .Some(25_000_000u64))
         }
 
         assert got_login
+        assert app.my_display_name == "Alex"
         assert got_initial_sync
         assert got_send_ok
         assert got_echo_sync
         assert got_media
+        assert got_durable && app.outgoing.is_empty()
+        assert ui.desktop.MemoryCredentialCtrl.count() == 2u64
+        // Quit with an earlier snapshot still outstanding and verify that
+        // the final save wins even without draining the acknowledgement.
+        app.draft = "first copy"
+        save_journal_if_needed(mut app, worker)
+        app.draft = "last copy"
+        save_journal_if_needed(mut app, worker, true)
+        assert worker.flush_storage()
+        assert worker.shutdown() == 0u8
+        let .Some(session) = atrium.overlays.load_session_keychain()? else { assert false; return }
+        let a = atrium.local.unlock(session, alias)?
+        assert a.ready && a.database() == app.db_path
+        assert !std.sys.Fs.exists(alias)?
+        assert std.sys.Fs.read_text("${legacy}.olmstate.json")? == "other device"
+        let restored = load_journal(a, session.user_id)?
+        assert restored.outgoing.is_empty() && restored.drafts.active.text == "last copy"
+        let cached = matrix.store.load_protected_sqlite(app.db_path, session.user_id, a.key)?
+        assert cached.find_event_index("!live:127.0.0.1", "$$echo_1").is_some()
     }
 }
 
@@ -2649,8 +2679,49 @@ test "Keyboard shortcuts: Cmd+[/] history, space/unread cycling, sidebar/drawer 
     assert rm2_after.unread_count == 0u64
 }
 
+test "a background profile lookup respects session changes, settings edits and newer profile updates" {
+    let s = live_room()
+    s.my_display_name = ""
+    s.my_avatar_url = ""
+    let _ = handle_msg(mut s, .OpenSettingsModal, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SetSettingsDisplayName("My edit"), ui.Cmds.new<Msg>())
+    let profile = WorkerEvent.ProfileLoaded {
+        display_name: "Old name", avatar_url: "mxc://s/avatar", session_gen: s.session_gen
+    }
+    receive(mut s, .ProfileLoaded { display_name: "Stale", avatar_url: "", session_gen: s.session_gen + 1u64 })
+    assert s.my_display_name.is_empty()
+    receive(mut s, profile.clone())
+    assert s.my_display_name == "Old name" && s.my_avatar_url == "mxc://s/avatar"
+    assert s.settings_display_name_draft == "My edit" && s.toasts.is_empty()
+    let other = live_room()
+    receive(mut other, .ProfileUpdated { display_name: .Some("New name"), session_gen: other.session_gen })
+    receive(mut other, profile.clone())
+    assert other.my_display_name == "New name" && other.my_avatar_url == "mxc://s/avatar"
+    let cleared = live_room()
+    receive(mut cleared, .ProfileUpdated { avatar_url: .Some(""), session_gen: cleared.session_gen })
+    receive(mut cleared, profile.clone())
+    assert cleared.my_display_name == "Old name" && cleared.my_avatar_url.is_empty()
+    let saving = live_room()
+    saving.profile_busy = true
+    receive(mut saving, move profile)
+    receive(mut saving, .ProfileUpdated { display_name: .Some("Saved"), session_gen: saving.session_gen })
+    assert saving.my_display_name == "Saved" && saving.my_avatar_url == "mxc://s/avatar"
+}
 
-
-
-
-
+test "quit requires a warning until the homeserver confirms the matching sign-out" {
+    let s = init_login_state()
+    s.session_gen = 9u64
+    s.signout = .Waiting(9u64)
+    assert quit_warning(s, true).contains("Sign-out unconfirmed")
+    assert quit_warning(s, false).contains("Changes unsaved")
+    receive(mut s, .SignedOut { session_gen: 8u64, confirmed: true })
+    assert s.signout is .Waiting(9u64)
+    s.push_toast(quit_warning(s, true), true, 0u64)
+    receive(mut s, .SignedOut { session_gen: 9u64, confirmed: true })
+    assert quit_warning(s, true).is_empty() && s.toasts.is_empty() && s.login_op is .Idle
+    s.signout = .Waiting(10u64)
+    s.session_gen = 10u64
+    receive(mut s, .SignedOut { session_gen: 10u64, confirmed: false })
+    assert s.signout is .Unconfirmed && !quit_warning(s, true).is_empty()
+    assert s.login_op.error_text().contains("Revoke this session")
+}
