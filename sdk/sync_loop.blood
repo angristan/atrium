@@ -1,0 +1,100 @@
+namespace matrix
+
+/// Options for classic Client-Server /sync. Start offline unless a caller
+/// explicitly chooses a presence. Use a filter ID or inline filter JSON.
+pub struct SyncOptions {
+    pub filter: str = ""
+    pub presence: Option<matrix.types.Presence> = .Some(.Offline)
+    pub poll_ms: u64 = 30_000
+    /// Fetch full room state once, even when resuming from a saved token.
+    pub full_state: bool = false
+    pub max_retries: u32 = 6
+}
+
+pub enum SyncEvent {
+    Batch(matrix.types.SyncResponse)
+    Retry { error: matrix.types.MatrixError, attempt: u32, delay_ms: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SyncControl { Continue, Stop }
+
+/// Only the device identity and the last accepted cursor survive a run.
+/// Keep this value on the thread doing the long polling.
+pub struct SyncLoop {
+    priv server: str
+    priv user: str
+    priv device: str
+    priv since: str
+    priv options: SyncOptions
+}
+
+pub fn SyncLoop.new(
+    session: matrix.types.Session, since: str = "", move options: SyncOptions = SyncOptions {},
+) -> SyncLoop {
+    SyncLoop {
+        server: session.homeserver.clone(), user: session.user_id.clone(), device: session.device_id.clone(),
+        since: since.clone(), options
+    }
+}
+
+pub fn SyncLoop.checkpoint(s: SyncLoop) -> str { s.since.clone() }
+
+/// Retry only failures for which another identical request can make progress.
+/// Return very long server delays to the caller instead of retrying early.
+priv fn sync_delay(error: matrix.types.MatrixError, mut backoff: matrix.api.SyncBackoff) -> Option<u64> {
+    let hint = match error {
+        .Transport { .. } => 0u64
+        .Http { status, retry_after_ms, .. } if status == 408 || status == 429 || (status >= 500 && status < 600) =>
+            retry_after_ms
+        _ => return .None
+    }
+    if hint > 300_000 { return .None }
+    let delay = backoff.next_delay_ms()
+    .Some(if hint > 0 { hint } else { delay })
+}
+
+/// Poll until the callback stops or a non-retryable error occurs. A callback
+/// failure leaves this batch unacknowledged. Persist keys and the batch before
+/// returning either Continue or Stop. Stop on Retry skips the wait entirely.
+/// A new run can use a rotated access token for this same device.
+pub fn SyncLoop.run(
+    mut s: SyncLoop, session: matrix.types.Session,
+    handle: (move SyncEvent) -> SyncControl fails E,
+) needs { http.Client, std.sys.Clock } fails { matrix.types.MatrixError, E } {
+    if session.homeserver != s.server || session.user_id != s.user || session.device_id != s.device
+        || !matrix.api.valid_device_session(session) {
+        fail .InvalidId { kind: "sync session", raw: "" }
+    }
+    let cfg = matrix.api.ClientConfig {
+        homeserver: session.homeserver.clone(), access_token: session.access_token.clone(),
+        sync_timeout_ms: std.num.max(15_000u64, s.options.poll_ms)
+    }
+    let backoff = matrix.api.SyncBackoff {}
+    loop {
+        let start = std.sys.Clock.now()
+        let timeout = if s.since.is_empty() || s.options.full_state { 0u64 } else { s.options.poll_ms }
+        match move (try sync(cfg, s.since, timeout, s.options.filter, s.options.full_state, s.options.presence)) {
+            .Ok(batch) => {
+                let next = batch.next_batch.clone()
+                let result = handle(.Batch(move batch))?
+                let unchanged = next == s.since
+                s.since = move next
+                s.options.full_state = false
+                if result is .Stop { return }
+                backoff.reset()
+                // Some homeservers immediately return the same cursor for
+                // empty polls. Avoid spinning on that response.
+                if unchanged && std.sys.Clock.now() - start < 50_000_000 {
+                    std.sys.Clock.sleep(std.time.millis(50))
+                }
+            }
+            .Err(error) => {
+                if backoff.attempt >= s.options.max_retries { fail error }
+                let .Some(delay_ms) = sync_delay(error, mut backoff) else { fail error }
+                if (handle(.Retry { error, attempt: backoff.attempt, delay_ms })?) is .Stop { return }
+                std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+            }
+        }
+    }
+}

@@ -1,0 +1,151 @@
+namespace matrix
+
+priv const SYNC_PATH: str = "/_matrix/client/v3/sync"
+
+priv fn sync_device() -> matrix.types.Session {
+    matrix.types.Session {
+        homeserver: "https://example.test", user_id: "@alice:example.test"
+        device_id: "WORK", access_token: "test"
+    }
+}
+
+test "managed sync resumes only from an accepted batch and sends presence and filter on each poll" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "${SYNC_PATH}?timeout=0&full_state=true&since=old&filter=a%2Bb&set_presence=offline" },
+            200, r#"{"next_batch":"new:a/b"}"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: "${SYNC_PATH}?timeout=1234&full_state=false&since=new%3Aa%2Fb&filter=a%2Bb&set_presence=offline" },
+            200, r#"{"next_batch":"final"}"#)
+        let session = sync_device()
+        let worker = SyncLoop.new(session, "old", SyncOptions { full_state: true, filter: "a+b", poll_ms: 1234 })
+        let received: Vec<str> = []
+        worker.run(session) { move event =>
+            let .Batch(batch) = event else { assert false; return .Stop }
+            assert batch.full_state == received.is_empty()
+            received.push(batch.next_batch.clone())
+            if received.len() == 2 { .Stop } else { .Continue }
+        }?
+        assert worker.checkpoint() == "final"
+        assert received == ["new:a/b", "final"]
+        assert http.ClientStubCtrl.request_count() == 2
+        assert std.sys.Clock.now() == 0
+    }
+}
+
+priv struct CannotSave {}
+
+test "managed sync replays on consumer failure and keeps the device boundary across token rotation" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "${SYNC_PATH}?timeout=0&full_state=false&set_presence=offline" },
+            200, r#"{"next_batch":"ok"}"#)
+        let session = sync_device()
+        let worker = SyncLoop.new(session)
+        let accepted = false
+        let failed = false
+        worker.run(session) { move event =>
+            if event is .Batch(batch) && batch.full_state { fail CannotSave {} }
+            accepted = true
+            .Stop
+        } catch {
+            CannotSave {} => failed = true
+            _ => assert false
+        }
+        assert failed && !accepted && worker.checkpoint().is_empty()
+        session.device_id = "HOME"
+        assert (try worker.run(session) { move _ => .Stop }).is_err()
+        session = sync_device()
+        session.user_id = "@bob:example.test"
+        assert (try worker.run(session) { move _ => .Stop }).is_err()
+        session = sync_device()
+        session.homeserver = "https://other.example.test"
+        assert (try worker.run(session) { move _ => .Stop }).is_err()
+        assert http.ClientStubCtrl.request_count() == 1
+        session = sync_device()
+        session.access_token = "new"
+        worker.run(session) { move event =>
+            assert event is .Batch(batch) && batch.full_state
+            .Stop
+        }?
+        assert worker.checkpoint() == "ok" && http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "managed sync backs off per batch and accepts cancellation before a retry" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_error(.Get, .Exact { path: SYNC_PATH }, .Connect { detail: "offline" })
+        let session = sync_device()
+        let worker = SyncLoop.new(session, "since")
+        let delays: Vec<u64> = []
+        worker.run(session) { move event =>
+            let .Retry { attempt, delay_ms, .. } = event else { assert false; return .Stop }
+            delays.push(delay_ms)
+            if attempt == 3 { .Stop } else { .Continue }
+        }?
+        assert delays == [1000, 2000, 4000]
+        assert worker.checkpoint() == "since" && std.sys.Clock.now() == 3_000_000_000
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(SYNC_PATH, 429, r#"{"errcode":"M_LIMIT_EXCEEDED","error":"wait","retry_after_ms":2718}"#)
+        let count = 0u64
+        worker.run(session) { move event =>
+            count += 1
+            http.ClientStubCtrl.clear_routes()
+            if count == 1 {
+                assert event is .Retry { attempt: 1, delay_ms: 2718, .. }
+                http.ClientStubCtrl.on_get(SYNC_PATH, 200, r#"{"next_batch":"retry"}"#)
+                return .Continue
+            }
+            if count == 2 {
+                assert event is .Batch(batch) && batch.next_batch == "retry"
+                http.ClientStubCtrl.on_get(SYNC_PATH, 503, r#"{"errcode":"M_UNKNOWN","error":"busy"}"#)
+                return .Continue
+            }
+            assert event is .Retry { attempt: 1, delay_ms: 1000, .. }
+            .Stop
+        }?
+        assert worker.checkpoint() == "retry" && std.sys.Clock.now() == 5_718_000_000
+    }
+}
+
+test "managed sync limits failures and never skips malformed responses or session expiry" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        let session = sync_device()
+        let worker = SyncLoop.new(session, "prior", SyncOptions { max_retries: 1 })
+        let retries = 0u64
+        http.ClientStubCtrl.on_get(SYNC_PATH, 502, "{}")
+        let result = try worker.run(session) { move event =>
+            assert event is .Retry { .. }
+            retries += 1
+            .Continue
+        }
+        assert result is .Err(.Http { status: 502, .. })
+        assert retries == 1 && http.ClientStubCtrl.request_count() == 2
+        for (status, body) in [
+            (401u16, r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired","soft_logout":true}"#),
+            (429, r#"{"errcode":"M_LIMIT_EXCEEDED","retry_after_ms":900000}"#),
+            (200, "{}"), (200, r#"{"next_batch":true}"#), (200, r#"{"next_batch":""}"#),
+            (200, r#"{"next_batch":"a","next_batch":"b"}"#)
+        ] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get(SYNC_PATH, status, body)
+            let before = http.ClientStubCtrl.request_count()
+            let outcome = try worker.run(session) { move _ => assert false; .Stop }
+            assert outcome.is_err() && http.ClientStubCtrl.request_count() == before + 1
+            if status == 401 { assert outcome is .Err(.Http { soft_logout: true, .. }) }
+            if status == 200 { assert outcome is .Err(.Parse { .. }) }
+            assert worker.checkpoint() == "prior"
+        }
+    }
+}
+
+test "immediate unchanged syncs yield without delaying stop" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get(SYNC_PATH, 200, r#"{"next_batch":"old"}"#)
+        let session = sync_device()
+        let worker = SyncLoop.new(session, "old")
+        let received = 0u64
+        worker.run(session) { move _ =>
+            received += 1
+            if received > 1 { .Stop } else { .Continue }
+        }?
+        assert std.sys.Clock.now() == 50_000_000 && received == 2
+    }
+}
