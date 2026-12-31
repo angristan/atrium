@@ -1,0 +1,62 @@
+namespace atrium.worker
+
+test "voice playback checks the current event and verifies encrypted media before handing it to the UI" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.authenticated_media = true
+        let plain = std.bytes.of_str("OggS fixture")
+        let (cipher, file) = matrix.crypto.encrypt_attachment(plain, [1u8; 32], [2u8; 8])
+        file.url = "mxc://srv/audio"
+        let ev = matrix.types.TimelineEvent {
+            room_id: "room", event_id: "note", sender: "@b:srv", event_type: "m.room.message"
+            msgtype: .Audio, media_url: file.url.clone(), encrypted_file: .Some(file.clone())
+            media_info: matrix.types.MediaInfo { voice: .Some(matrix.types.VoiceNote { duration: 1000 }) }
+            is_encrypted: true, decrypted_ok: true
+        }
+        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "n", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [ev] }
+        ] })
+        let .Some(src) = atrium.note_source(st.store, "room", "note") else { fail NotFound {} }
+        let cmd = atrium.WorkerCmd.DownloadNote { session_gen: 7, ticket: 4, room: "room", source: src.clone() }
+        let stale = atrium.WorkerCmd.DownloadNote { session_gen: 6, ticket: 4, room: "room", source: src.clone() }
+        assert dispatch_stubbed(mut st, move stale).is_empty()
+        src.url = "mxc://srv/other"
+        let wrong = dispatch_stubbed(mut st, .DownloadNote { session_gen: 7, ticket: 4, room: "room", source: move src })
+        assert wrong[0] is .NoteLoaded { data, .. } && data.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/_matrix/client/v1/media/download/srv/audio" }, 200, cipher.clone())
+        let loaded = dispatch_stubbed(mut st, cmd.clone())
+        assert loaded[0] is .NoteLoaded { session_gen: 7, ticket: 4, data } && data == plain
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/_matrix/client/v1/media/download/srv/audio" }, 200, [0u8])
+        let broken = dispatch_stubbed(mut st, move cmd)
+        assert broken[0] is .NoteLoaded { data, .. } && data.is_empty()
+    }
+}
+
+test "voice upload in an encrypted room sends opaque bytes and retains metadata for the protected PUT" {
+    provide { http.Client.Stub(.empty()), ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        st.account = .Some(atrium.local.unlock(storage_session(), "/device.sqlite")?)
+        st.crypto = .Some(fixture_identity(storage_session()))
+        let rooms = st.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/_matrix/media/v3/upload" }, 200, r#"{"content_uri":"mxc://srv/audio"}"#)
+        let plain = std.bytes.of_str("OggS fixture")
+        let note = matrix.types.VoiceNote { duration: 700, waveform: [0u16, 512u16] }
+        let out = dispatch_stubbed(mut st, .UploadAndSendAttachment {
+            room_id: "room", txn_id: "txn", filename: "Voice message.ogg", mime_type: "audio/ogg",
+            data: plain.clone(), width: 0, height: 0, is_image: false, encrypted: true, voice: .Some(note.clone())
+        })
+        assert out.len() == 1
+        let .AttachmentUploaded { content_json, .. } = out[0] else { fail NotFound {} }
+        let event = matrix.types.parse_timeline_event_str("room", "{\"type\":\"m.room.message\",\"content\":${content_json}}")?
+        let .Some(file) = event.encrypted_file else { fail NotFound {} }
+        assert event.media_info.voice == .Some(note.clone()) && file.url == "mxc://srv/audio"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1 && requests[0].headers.get("Content-Type") == .Some("application/octet-stream")
+        let .Bytes { data } = requests[0].body else { fail NotFound {} }
+        assert data != plain && matrix.crypto.decrypt_attachment(data, file)? == plain
+    }
+}

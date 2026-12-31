@@ -87,6 +87,24 @@ ATRIUM_VOICE_LOOPBACK=1 BLOOD_NO_VERDICT_CACHE=1 \
 
 The test exchanges audio in both directions using synthetic sources and fake sinks. It needs no account, homeserver or audio device. [Worker tests](../app/call_worker_tests.blood) exercise Matrix signalling separately. Real devices, TURN traversal and calls with another client still need independent testing.
 
+## Voice messages on Linux
+
+The [voice package](#optional-linux-voice-calls) also supports voice messages. In an empty room composer, choose the waveform, check the room and encryption status, then choose **Record** to turn on the microphone. **Stop** opens the review. Choose **Play** to listen, **Cancel** to discard, or **Send** to queue the upload. Opening the recorder never starts capture. Listening for calls, calling and recording are mutually exclusive.
+
+Recording stops at two minutes. Clips shorter than half a second or larger than 4 MiB are rejected. Unsent recordings stay in memory and are discarded when you leave the room, change sessions, hide the window or quit. After **Send**, the protected attachment journal handles retries and restarts. In an unencrypted room the media server receives the audio in plaintext.
+
+The [SDK](../sdk/attachment.blood) sends `m.room.message` with `msgtype: m.audio`, `info.duration` in milliseconds, `org.matrix.msc3245.voice: {}` and an `org.matrix.msc1767.audio` object containing duration and waveform. Clients without voice-specific rendering can read the audio attachment. Atrium plays Ogg Opus directly in memory when you click a voice card. It checks encrypted attachments before playback. Other codecs and longer recordings are outside the current player’s limits. Generic builds and Flatpak show voice messages without recording or playback controls.
+
+To test in the same isolated media environment as the call tests:
+
+```sh
+ATRIUM_VOICE_LOOPBACK=1 BLOOD_NO_VERDICT_CACHE=1 \
+  ./scripts/test.sh app/voice_note_tests.blood app/note_runtime_tests.blood \
+  app/note_download_tests.blood sdk/voice_note_tests.blood
+```
+
+The native test uses `audiotestsrc` and `fakesink`. The other tests use headless controls, fixture bytes and stubbed HTTP. They require no devices, account or homeserver.
+
 ## macOS builds
 
 [Build the app](../README.md#build-and-run) on an Apple Silicon Mac with the Xcode Command Line Tools. The [build script](../scripts/build-app.sh) signs and verifies both bundles. For release builds it also checks arm64 and the macOS 15 deployment target.

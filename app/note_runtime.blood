@@ -1,0 +1,198 @@
+namespace atrium
+
+@derive(Eq)
+pub struct NoteSource {
+    pub event: str
+    pub url: str
+    pub file: Option<matrix.types.EncryptedFile>
+}
+
+pub fn note_source(store: matrix.store.MatrixStore, room: str, event: str) -> Option<NoteSource> {
+    let .Some(index) = store.find_event_index(room, event) else { return .None }
+    let .Some(rows) = store.timelines.get_view_str(room) else { return .None }
+    let .Some(ev) = rows.get_view(index) else { return .None }
+    if ev.event_type != "m.room.message" || ev.event_id != event || ev.room_id != room || ev.msgtype != .Audio || ev.media_info.voice.is_none() ||
+        ev.is_local_echo || ev.media_info.size > atrium.voice.NOTE_LIMIT || ev.media_url.is_empty() ||
+        store.is_user_ignored(ev.sender) || (ev.is_encrypted && ev.encrypted_file.is_none()) ||
+        (ev.encrypted_file is .Some(file) && file.url != ev.media_url) { return .None }
+    .Some(NoteSource { event: event.clone(), url: ev.media_url.clone(), file: ev.encrypted_file.clone() })
+}
+
+@derive(Eq, Show)
+pub enum NoteAction { Open, Record, Stop, Cancel, Preview, Send, Play(str) }
+
+@derive(Copy, Eq)
+pub enum NoteStep { Closed, Ready, Recording, Finishing, Review, Preview, Loading, Playing }
+
+pub struct NotePanel {
+    pub step: NoteStep = .Closed
+    pub ticket: u64 = 0
+    pub elapsed: u64 = 0
+    pub intent: Option<NoteAction> = .None
+}
+
+// The scene never owns audio bytes, file keys or a native handle.
+priv struct NoteRuntime {
+    serial: u64 = 0
+    target: Option<DesktopTarget> = .None
+    encrypted: bool = false
+    audio: Option<atrium.voice.Recorder> = .None
+    clip: Option<atrium.voice.Clip> = .None
+    source: Option<NoteSource> = .None
+    deadline: u64 = 0
+}
+
+priv fn note_allowed(s: AppState) -> bool {
+    s.notes_enabled && s.voice.step == .Closed && s.voice.intent.is_none() && can_attach(s)
+        && voice_room(s) && s.send_block_reason().is_empty()
+}
+
+pub fn can_record_note(s: AppState) -> bool {
+    note_allowed(s) && s.note.step == .Closed && s.draft.is_empty() && s.composer_mode is .Normal
+}
+
+pub fn note_msg(s: AppState, move action: NoteAction) -> Msg {
+    .Note { session_gen: s.session_gen, room: s.active_room_id.clone(), ticket: s.note.ticket, action }
+}
+
+priv fn note_action(mut s: AppState, ticket: u64, action: NoteAction) {
+    if ticket != s.note.ticket || s.note.intent.is_some() { return }
+    let allowed = match action {
+        .Open => can_record_note(s)
+        .Play(_) => s.note.step == .Closed && note_allowed(s)
+        .Record => s.note.step == .Ready
+        .Stop => s.note.step == .Recording || s.note.step == .Preview || s.note.step == .Playing
+        .Cancel => s.note.step != .Closed
+        .Preview | .Send => s.note.step == .Review
+    }
+    if allowed { s.note.intent = .Some(action.clone()) }
+}
+
+priv fn cancel_note(mut h: NoteRuntime, mut s: AppState, message: str = "") needs { atrium.voice.Native } {
+    if h.audio.take() is .Some(audio) { audio.cancel() }
+    h = NoteRuntime { serial: h.serial }
+    s.note = NotePanel {}
+    if !message.is_empty() { s.push_toast(message, true, s.clock.now_ns()) }
+}
+
+priv fn note_current(h: NoteRuntime, s: AppState) -> bool {
+    let .Some(target) = h.target else { return false }
+    if !note_allowed(s) || s.note.ticket != h.serial || !target_matches(s, target) ||
+        room_is_encrypted(s, target.room) != h.encrypted { return false }
+    if h.source is .Some(src) { return note_source(s.store, target.room, src.event) == h.source }
+    s.composer_mode is .Normal && s.draft.is_empty()
+}
+
+priv fn note_loaded(mut h: NoteRuntime, mut s: AppState, generation: u64, ticket: u64, data: [u8])
+    needs { atrium.voice.Native, std.sys.Clock } {
+    if s.note.step != .Loading || generation != s.session_gen || ticket != h.serial || !note_current(h, s) ||
+        s.note.intent.is_some() || std.sys.Clock.now() >= h.deadline { return }
+    let .Ok(player) = try atrium.voice.play_note(data) else {
+        cancel_note(mut h, mut s, "Could not load this Ogg Opus voice message.")
+        return
+    }
+    h.audio = .Some(move player)
+    s.note.step = .Playing
+}
+
+priv fn note_tick(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
+    needs { atrium.voice.Native, std.sys.Clock } fails { atrium.voice.Error } {
+    if quit || (h.target.is_some() && !note_current(h, s)) || s.note.intent is .Some(.Cancel) {
+        cancel_note(mut h, mut s)
+        return true
+    }
+    if s.note.step == .Loading && std.sys.Clock.now() >= h.deadline { fail .MediaFailed }
+    let changed = s.note.intent.is_some()
+    if s.note.intent.take() is .Some(action) {
+        if action is .Open | .Play(_) {
+            if !note_allowed(s) || (action is .Open && !can_record_note(s)) { return false }
+            h.serial += 1
+            h.target = .Some(desktop_target(s))
+            h.encrypted = room_is_encrypted(s, s.active_room_id)
+            s.note.ticket = h.serial
+        }
+        match action {
+            .Open => s.note.step = .Ready
+            .Play(event) => {
+                let .Some(src) = note_source(s.store, s.active_room_id, event) else { fail .MediaFailed }
+                h.source = .Some(src.clone())
+                h.deadline = std.sys.Clock.now() + 30000000000u64
+                s.note.step = .Loading
+                s.pending_worker_cmds.push(.DownloadNote {
+                    room: s.active_room_id.clone(), session_gen: s.session_gen, ticket: h.serial, source: move src
+                })
+            }
+            .Record => {
+                h.audio = .Some(atrium.voice.record_note()?)
+                s.note.step = .Recording
+            }
+            .Stop => {
+                let .Some(audio) = h.audio.take() else { fail .MediaFailed }
+                if s.note.step == .Recording {
+                    audio.finish()
+                    h.audio = .Some(move audio)
+                    s.note.step = .Finishing
+                } else {
+                    audio.cancel()
+                    if h.clip.is_some() { s.note.step = .Review } else { cancel_note(mut h, mut s) }
+                }
+            }
+            .Preview => {
+                let .Some(clip) = h.clip else { fail .MediaFailed }
+                h.audio = .Some(atrium.voice.play_note(clip.data)?)
+                s.note.step = .Preview
+            }
+            .Send => {
+                let .Some(target) = h.target else { fail .MediaFailed }
+                let .Some(clip) = h.clip.take() else { fail .MediaFailed }
+                let now = s.clock.now_ns()
+                if clip.data.len() > upload_space(s) {
+                    h.clip = .Some(move clip)
+                    upload_too_large(mut s, now)
+                    return true
+                }
+                dispatch_attachment_to(mut s, target, "Voice message.ogg", "audio/ogg", move clip.data,
+                    false, now, .Some(move clip.note))
+                cancel_note(mut h, mut s)
+            }
+            .Cancel => ()
+        }
+    }
+    let .Some(audio) = h.audio.take() else { return changed }
+    match move audio.progress()? {
+        .Busy => {
+            if s.note.step == .Recording || s.note.step == .Playing {
+                changed = changed || s.note.elapsed / 1000 != audio.elapsed / 1000
+                s.note.elapsed = audio.elapsed
+            }
+            h.audio = .Some(move audio)
+            changed
+        }
+        .Recorded(clip) => {
+            s.note.step = .Review
+            s.note.elapsed = clip.note.duration
+            h.clip = .Some(move clip)
+            true
+        }
+        .Played => {
+            if h.clip.is_some() { s.note.step = .Review } else { cancel_note(mut h, mut s) }
+            true
+        }
+    }
+}
+
+priv fn note_pump(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
+    needs { atrium.voice.Native, std.sys.Clock } {
+    if h.target.is_none() && s.note.intent.is_none() { return false }
+    note_tick(mut h, mut s, quit) catch { err => {
+        if h.clip.is_some() {
+            s.note.step = .Review
+            s.push_toast("Could not play the recording.", true, s.clock.now_ns())
+        } else {
+            let reason = if err is .Unavailable { "Voice messages need Ogg Opus support and an available audio device." }
+                else { "Could not process audio. Check the device or recording length." }
+            cancel_note(mut h, mut s, reason)
+        }
+        true
+    } }
+}
