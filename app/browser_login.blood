@@ -1,0 +1,158 @@
+namespace atrium.worker
+
+priv struct BrowserLogin {
+    priv origin: str
+    priv db_path: str
+    priv session_gen: u64
+}
+
+/// Accept only a top-level GET to the single callback minted for this attempt.
+/// Never reflect the request, query or a homeserver response into UI or logs.
+priv fn callback_token(head: str, port: u16, nonce: str) -> Option<str> {
+    if head.len() > 16384 || !head.ends_with("\r\n\r\n") { return .None }
+    let lines = head.split("\r\n")
+    let prefix = "GET /atrium/${nonce}?loginToken="
+    let first = lines[0]
+    if !first.starts_with(prefix) || !first.ends_with(" HTTP/1.1") || first.len() <= prefix.len() + 9 { return .None }
+    let encoded = first[prefix.len()..first.len() - 9].clone()
+    if encoded.len() > 4096 || encoded.contains("&") || encoded.contains("#") || encoded.contains(" ") { return .None }
+    let host = false
+    for i in 1..lines.len() - 2 {
+        let line = lines[i]
+        if line.is_empty() || line.contains("\r") || line.contains("\n") { return .None }
+        let .Ok(colon) = try line.find(":") else { return .None }
+        let key = std.text.ascii_lower_str(line[0..colon].clone())
+        if key.is_empty() || key.trim() != key { return .None }
+        let value = line[colon + 1..line.len()].clone().trim()
+        match key {
+            "host" => {
+                if host || value != "127.0.0.1:${port}" { return .None }
+                host = true
+            }
+            "origin" | "transfer-encoding" | "content-length" => return .None
+            "sec-fetch-mode" => { if value != "navigate" { return .None } }
+            "sec-fetch-dest" => { if value != "document" { return .None } }
+            _ => {}
+        }
+    }
+    if !host { return .None }
+    let token = ""
+    std.url.decode_component(encoded, mut token) catch { std.Malformed { .. } => return .None }
+    if token.is_empty() { return .None }
+    for i in 0..token.len() {
+        if token.byte(i) <= 32 || token.byte(i) == 127 { return .None }
+    }
+    .Some(move token)
+}
+
+priv fn read_callback(peer: std.os.Fd, port: u16, nonce: str, deadline: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 16384 && std.sys.Clock.now() < deadline {
+        let n = std.sys.Net.recv_upto(peer, mut buf, 16384 - buf.len()) catch {
+            e => {
+                if e.kind != .WouldBlock { return .None }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+        }
+        if n == 0 { return .None }
+        let text = buf.to_str() ?? ""
+        if !text.contains("\r\n\r\n") { continue }
+        let token = callback_token(text, port, nonce)
+        let status = if token.is_some() { "200 OK" } else { "400 Bad Request" }
+        let reply = "HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\r\nReturn to Atrium to check sign-in."
+        let _ = try std.sys.Net.send(peer, reply)
+        return move token
+    }
+    .None
+}
+
+/// No socket survives the callback, a timeout or cancellation. The actor owns
+/// the channel; leave queued control messages in place for its normal drain.
+priv fn await_browser(
+    cmd_ch: std.sync.Channel<WorkerInput>,
+    ev_sink: std.sync.Sink<atrium.WorkerEvent>,
+    wake_tx: std.sync.Sink<u8>,
+    session_gen: u64,
+    deadline: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let .Ok(random) = try random_32() else { return .None }
+    let nonce = std.enc.hex_32(random)
+    let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {
+        reuse_addr: false, backlog: 4
+    }) else { return .None }
+    defer { let _ = try std.sys.Net.close(move listener) }
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() { return .None }
+    let .Ok(port) = try std.sys.Net.local_port(listener) else { return .None }
+    if cmd_ch.is_closed() || cmd_ch.len() > 0 { return .None }
+    emit_event(ev_sink, wake_tx, .BrowserReady { session_gen, port, nonce: nonce.clone() })
+    while std.sys.Clock.now() < deadline && !cmd_ch.is_closed() && cmd_ch.len() == 0 {
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            e => {
+                if e.kind != .WouldBlock { return .None }
+                std.sys.Clock.sleep(std.time.millis(25))
+                continue
+            }
+        }
+        let until = std.num.min(deadline, std.sys.Clock.now() + 500_000_000u64)
+        let token = read_callback(peer, port, nonce, until)
+        let _ = try std.sys.Net.close(move peer)
+        if token.is_some() && std.sys.Clock.now() < deadline { return move token }
+    }
+    .None
+}
+
+priv fn browser_session(
+    req: BrowserLogin,
+    cmd_ch: std.sync.Channel<WorkerInput>,
+    ev_sink: std.sync.Sink<atrium.WorkerEvent>,
+    wake_tx: std.sync.Sink<u8>,
+) -> Result<matrix.types.Session, str> needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if matrix.api.suggested_login_origin(req.origin) is .Some(target) {
+        return .Err("Domain delegates to ${target}. Verify and enter the full homeserver URL.")
+    }
+    let .Ok(info) = try matrix.api.discover_login(req.origin) else {
+        return .Err("Could not check sign-in methods. Enter the full homeserver origin.")
+    }
+    if !info.methods.contains(.Sso) {
+        return .Err("This server does not offer browser SSO.")
+    }
+    let deadline = std.sys.Clock.now() + 180_000_000_000u64
+    let .Some(token) = await_browser(cmd_ch, ev_sink, wake_tx, req.session_gen, deadline) else {
+        return .Err("Browser sign-in expired or was interrupted. Try again.")
+    }
+    if cmd_ch.is_closed() || cmd_ch.len() > 0 { return .Err("Browser sign-in cancelled.") }
+    // A loginToken is never a bearer credential. Exchange it once, without
+    // whoami, discovery, retry, redirects or a request for refresh privileges.
+    let .Ok(session) = try matrix.api.login_token(info.origin, token, "Atrium") else {
+        return .Err("The homeserver could not complete browser sign-in.")
+    }
+    if session.access_token.is_empty() || session.device_id.is_empty() || (try matrix.types.validate_user_id(session.user_id)).is_err() {
+        return .Err("The server did not return a device-bound session.")
+    }
+    .Ok(move session)
+}
+
+priv fn run_browser_login(
+    mut st: WorkerState,
+    req: BrowserLogin,
+    cmd_ch: std.sync.Channel<WorkerInput>,
+    ev_sink: std.sync.Sink<atrium.WorkerEvent>,
+    wake_tx: std.sync.Sink<u8>,
+) needs { http.Client, tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Dns } {
+    let local = atrium.overlays.is_local_homeserver(req.origin)
+    let result = if local {
+        provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            browser_session(req, cmd_ch, ev_sink, wake_tx)
+        }
+    } else {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
+            browser_session(req, cmd_ch, ev_sink, wake_tx)
+        }
+    }
+    match move result {
+        .Ok(session) => activate_session_http(mut st, ev_sink, wake_tx, session, req.db_path, local, .None, true)
+        .Err(message) => emit_event(ev_sink, wake_tx, .LoginErr { message, session_gen: req.session_gen })
+    }
+}

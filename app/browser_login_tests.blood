@@ -1,0 +1,118 @@
+namespace atrium.worker
+
+test "browser callback requires exactly one token, the bound host and attempt, and a navigation" {
+    let path = "/atrium/test?loginToken=abc%2B%2F%3D"
+    let host = "Host: 127.0.0.1:12345"
+    let request = "GET ${path} HTTP/1.1\r\n${host}\r\n\r\n"
+    assert callback_token(request, 12345, "test") == .Some("abc+/=")
+    assert callback_token(request, 12346, "test").is_none()
+    assert callback_token(request, 12345, "different").is_none()
+    for bad in [
+        request.replace("GET", "POST"), request.replace(path, "http://localhost${path}"),
+        request.replace(host, "Host: other:12345"), request.replace(host, "${host}\r\n${host}"),
+        request.replace(host, "${host}\r\nOrigin: https://other"), request.replace(host, "${host}\r\nSec-Fetch-Dest: iframe"),
+        request.replace(path, "${path}&loginToken=other"), request.replace(path, "${path}&redirectUrl=https://other"),
+        request.replace(path, "${path}%00"), request.replace(path, "${path}%xx"), request.replace(path, "/atrium/test?loginToken="),
+        request.replace(path, "${path}%0D%0A"), request.replace(path, "${path}#other"), request.replace(host, ""),
+    ] {
+        assert callback_token(bad, 12345, "test").is_none()
+    }
+}
+
+priv linear struct TestBrowser {
+    events: std.sync.Channel<atrium.WorkerEvent>
+    commands: std.sync.Sink<WorkerInput>
+    cancel: bool
+}
+
+priv fn mock_browser(move browser: TestBrowser) needs { std.sys.Net } {
+    let TestBrowser { events, commands, cancel } = move browser
+    defer events.release()
+    defer commands.release()
+    let .Ok(.BrowserReady { session_gen, port, nonce }) = events.recv_timeout(3_000_000_000) else { return }
+    if cancel {
+        let _ = commands.send(.Cmd(.StopSession { session_gen: session_gen + 1 }))
+        return
+    }
+    for path in ["wrong", nonce.clone()] {
+        let .Ok(peer) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) else { return }
+        defer { let _ = try std.sys.Net.close(move peer) }
+        let request = "GET /atrium/${path}?loginToken=once%2Bonly HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nSec-Fetch-Mode: navigate\r\n\r\n"
+        assert (try std.sys.Net.send(peer, request)).is_ok()
+        let reply = std.bytes.Bytes.new()
+        assert (std.sys.Net.recv_upto(peer, mut reply, 4096) ?? 0) > 0
+        let text = reply.to_str() ?? ""
+        assert !text.contains("once") && !text.contains(nonce) && text.contains("no-store")
+        assert text.starts_with(if path == "wrong" { "HTTP/1.1 400" } else { "HTTP/1.1 200" })
+    }
+}
+
+test "browser sign-in uses real ephemeral loopback and exchanges only a valid callback once; cancellation skips exchange" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        for cancel in [true, false] {
+            provide { http.Client.Stub(.empty()) } {
+                let origin = "http://127.0.0.1:8008"
+                let url = "${origin}/_matrix/client/v3/login"
+                http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200u16, r#"{"flows":[{"type":"m.login.sso"}]}"#)
+                http.ClientStubCtrl.on(.Post, .Url { url: url.clone() }, 200u16,
+                    r#"{"user_id":"@test:localhost","device_id":"test","access_token":"access","well_known":{"m.homeserver":{"base_url":"https://other"}}}"#)
+                let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+                let commands = std.sync.Channel.unbounded<WorkerInput>()
+                let wake = std.sync.Channel.unbounded<u8>()
+                let tx = events.sink()
+                let pulse = wake.sink()
+                defer commands.release()
+                defer tx.release()
+                defer pulse.release()
+                defer wake.release()
+                let browser = TestBrowser { events: move events, commands: commands.sink(), cancel }
+                let thread = match std.sys.Thread.spawn(move browser, std.sys.Thread.Options {}, { move arg =>
+                    mock_browser(move arg)
+                }) {
+                    .Ok(t) => move t
+                    .Err(err) => {
+                        let TestBrowser { events: rx, commands: sink, .. } = move err.arg
+                        rx.release()
+                        sink.release()
+                        fail err.error
+                    }
+                }
+                let req = BrowserLogin { origin: origin.clone(), session_gen: 7, db_path: "" }
+                let result = browser_session(req, commands, tx, pulse)
+                let _ = std.sys.Thread.join(move thread)
+                let requests = http.ClientStubCtrl.requests()
+                if cancel {
+                    assert result.is_err() && requests.len() == 1
+                    assert commands.try_recv() is .Ok(.Cmd(.StopSession { session_gen: 8 }))
+                } else {
+                    assert result is .Ok(session) && session.homeserver == origin && session.access_token == "access"
+                    assert requests.len() == 2 && requests[1].url == url
+                    assert requests[1].headers.get("Authorization").is_none()
+                    assert requests[1].body is .Json { data } && data == r#"{"type":"m.login.token","token":"once+only","initial_device_display_name":"Atrium"}"#
+                }
+            }
+        }
+    }
+}
+
+test "credential login never sends secrets to delegated origins or repeats server error text" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/.well-known/matrix/client" }, 200u16,
+            r#"{"m.homeserver":{"base_url":"https://localhost:8448"}}"#)
+        let st = WorkerState {}
+        let events = dispatch_stubbed(mut st, .Login {
+            homeserver: "localhost", tab: .Password, user: "test", password: "example", token: "",
+            db_path: "", allow_local_http: false, session_gen: 1
+        })
+        assert events[0] is .LoginErr { message, .. } && message.contains("https://localhost:8448")
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://localhost:8448/_matrix/client/v3/login" }, 403u16,
+            r#"{"errcode":"M_FORBIDDEN","error":"example"}"#)
+        let retry = dispatch_stubbed(mut st, .Login {
+            homeserver: "https://localhost:8448", tab: .Password, user: "test", password: "example", token: "",
+            db_path: "", allow_local_http: false, session_gen: 2
+        })
+        assert retry[0] is .LoginErr { message, .. } && !message.contains("example")
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
