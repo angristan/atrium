@@ -64,13 +64,17 @@ priv fn key_current(s: AppState, generation: u64, step: KeyStep) -> bool {
     }
 }
 
-priv fn queue_login_save(mut lane: KeyLane, s: AppState, move event: WorkerEvent) {
-    let .LoginOk { session_gen, session, local_state: .Some((a, _)), .. } = event else { return }
-    let expected: Option<str> = .None
+priv fn take_login_snapshot(mut lane: KeyLane, session_gen: u64, session: matrix.types.Session) -> Option<str> {
     if lane.opening.take() == .Some((session_gen, session_fingerprint(session)))
         && move lane.checked.take() is .Some((gen, snapshot)) && gen == session_gen {
-        expected = .Some(move snapshot)
+        return .Some(move snapshot)
     }
+    .None
+}
+
+priv fn queue_login_save(mut lane: KeyLane, s: AppState, move event: WorkerEvent) {
+    let .LoginOk { session_gen, session, local_state: .Some((a, _)), .. } = event else { return }
+    let expected = take_login_snapshot(mut lane, session_gen, session)
     let request = KeyRequest.Commit {
         session: session.clone(), account: a.clone(), expected, reopening: s.reauth == .Some(reauth_device(session))
     }
@@ -139,6 +143,24 @@ priv fn resume_keys(mut s: AppState, mut lane: KeyLane, worker: atrium.worker.Ma
     }
 }
 
+priv fn accept_login_check(mut lane: KeyLane, mut s: AppState, generation: u64, approval: bool, move result: KeyReply) -> bool {
+    let .Checked(expected) = move result else {
+        s.login_op = .Failed("Cannot access protected credentials. Unlock your credential store and try again.")
+        s.fresh_login_pending_verify = false
+        return false
+    }
+    // The approved attempt follows discovery in the next generation.
+    // Never replace credentials that changed while the user was deciding.
+    if approval
+        && (generation == 0 || lane.checked != .Some((generation - 1, expected.clone()))) {
+        s.login_op = .Failed("Saved credentials changed. Start OAuth sign-in again.")
+        s.fresh_login_pending_verify = false
+        return false
+    }
+    lane.checked = .Some((generation, move expected))
+    true
+}
+
 priv fn finish_key_job(
     mut lane: KeyLane, mut s: AppState, worker: atrium.worker.MatrixWorker, move result: KeyReply,
 ) -> Option<WorkerEvent> needs { std.sys.Env, std.sys.Fs } {
@@ -148,20 +170,8 @@ priv fn finish_key_job(
         .Restore => if current { resume_keys(mut s, mut lane, worker, move result) }
         .Submit(cmd) => {
             if !current { return .None }
-            let .Checked(expected) = move result else {
-                s.login_op = .Failed("Cannot access protected credentials. Unlock your credential store and try again.")
-                s.fresh_login_pending_verify = false
-                return .None
-            }
-            // The approved attempt follows discovery in the next generation.
-            // Never replace credentials that changed while the user was deciding.
-            if cmd is .BrowserLogin { method: .OAuth(_), .. }
-                && (generation == 0 || lane.checked != .Some((generation - 1, expected.clone()))) {
-                s.login_op = .Failed("Saved credentials changed. Start OAuth sign-in again.")
-                s.fresh_login_pending_verify = false
-                return .None
-            }
-            lane.checked = .Some((generation, move expected))
+            let approval = cmd is .BrowserLogin { method: .OAuth(_), .. }
+            if !accept_login_check(mut lane, mut s, generation, approval, move result) { return .None }
             if !worker.send(move cmd) { s.login_op = .Failed("Cannot start sign-in. Restart Atrium.") }
         }
         .Open(cmd) => {

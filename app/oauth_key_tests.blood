@@ -129,3 +129,65 @@ test "OAuth approval fits the thin zoomed login window with contrast and keyboar
         assert std.text.join(findings, "\n") == ""
     }
 }
+
+test "synchronous OAuth refuses a changed credential at approval and both hosts refuse changes during the browser" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-approval-")?
+        defer tmp.close_quiet()
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let s = init_login_state()
+        let lane = KeyLane {}
+        s.login_homeserver = "https://srv"
+        let _ = handle_msg(mut s, .BeginOAuth, ui.Cmds.new<Msg>())
+        let discovery = s.pending_worker_cmds.pop()?
+        assert discovery is .BrowserLogin { method: .DiscoverOAuth, .. }
+        assert check_browser_login(mut s, mut lane, s.session_gen, .DiscoverOAuth)
+        receive(mut s, .OAuthProvider { issuer: "https://id.example", session_gen: s.session_gen })
+        assert atrium.overlays.save_session_keychain(journal_session())
+        let _ = handle_msg(mut s, .ApproveOAuth, ui.Cmds.new<Msg>())
+        dispatch_commands(mut s, worker, mut lane, false)
+        assert s.login_op is .Failed("Saved credentials changed. Start OAuth sign-in again.")
+        assert s.pending_host_actions.is_empty() && !s.fresh_login_pending_verify
+
+        let next = key_oauth_session()
+        let changed = journal_session()
+        changed.access_token = "concurrent"
+        let path = tmp.join("alias.sqlite")?
+        for linux in [false, true] {
+            assert atrium.overlays.save_session_keychain(journal_session())
+            let login = init_login_state()
+            let keys = KeyLane {}
+            login.session_gen = 7
+            login.login_op = .Browser(next.homeserver.clone())
+            assert check_browser_login(mut login, mut keys, 6, .DiscoverOAuth)
+            assert check_browser_login(mut login, mut keys, 7, .OAuth("https://id.example"))
+            assert atrium.overlays.save_session_keychain(changed)
+            receive(mut login, .UnlockAccount {
+                session_gen: 7, session: next.clone(), db_path: path.clone(), allow_local_http: false, fresh_login: true
+            })
+            dispatch_commands(mut login, worker, mut keys, linux)
+            let a = atrium.local.unlock(next, path)?
+            if linux {
+                let open = keys.pending.pop()?
+                keys.active = .Some((7, open.step))
+                assert finish_key_job(mut keys, mut login, worker, .Unlocked(a.clone())).is_none()
+            }
+            assert keys.opening == .Some((7, session_fingerprint(next)))
+            let saved = load_journal(a, next.user_id)?
+            let ev = WorkerEvent.LoginOk {
+                session_gen: 7, session: next.clone(), local_state: .Some((a, saved)), cached_store: .None, device_fingerprint: ""
+            }
+            if linux {
+                queue_login_save(mut keys, login, move ev)
+                let job = keys.pending.pop()?
+                keys.active = .Some((7, job.step))
+                assert finish_key_job(mut keys, mut login, worker, key_operation(move job.request)).is_none()
+            } else {
+                assert !commit_login(mut login, ev, worker, mut keys)
+            }
+            assert login.session_gen == 8 && login.login_op is .Failed(_) && login.session.is_none()
+            assert atrium.overlays.load_session_keychain()? == .Some(changed.clone())
+        }
+    }
+}
