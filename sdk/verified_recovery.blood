@@ -1,0 +1,208 @@
+namespace matrix.api
+
+/// Public evidence only. A recovered account identity does not by itself
+/// mean that this device has been cross-signed.
+pub struct VerifiedRecovery {
+    priv pins: CrossSigningCheckpoint
+    priv backup: Option<BackupVersion>
+    priv signed: bool
+}
+
+pub fn VerifiedRecovery.identity(result: VerifiedRecovery) -> CrossSigningIdentity { result.pins.identity.clone() }
+
+pub fn VerifiedRecovery.checkpoint(result: VerifiedRecovery) -> CrossSigningCheckpoint { result.pins.clone() }
+
+pub fn VerifiedRecovery.backup(result: VerifiedRecovery) -> Option<BackupVersion> { result.backup.clone() }
+
+pub fn VerifiedRecovery.device_signed(result: VerifiedRecovery) -> bool { result.signed }
+
+// Reject ambiguous objects before canonicalizing for the second read. Only
+// Matrix's explicit M_NOT_FOUND can establish an absent backup secret.
+priv fn recovery_record(sess: matrix.types.Session, name: str)
+    -> Option<str> needs { http.Client } fails { SecretStorageError } {
+    let path = "user/${matrix.types.url_encode_component(sess.user_id)}/account_data/${matrix.types.url_encode_component(name)}"
+    let req = build_request(.Get, "${sess.homeserver}/_matrix/client/v3/$path", sess.access_token, 12000, STORAGE_LIMIT) catch { _ => fail .Identity }
+    let resp = execute_checked(req) catch {
+        matrix.types.MatrixError.Http { status: 404, errcode: "M_NOT_FOUND", .. } => return .None
+        e => fail storage_error(e)
+    }
+    if resp.status != 200 { fail .Conflict }
+    signing_response(resp.bytes()) catch { _ => fail .Conflict }
+    let raw = response_text(resp) catch { _ => fail .Conflict }
+    .Some(matrix.crypto.canonical_json(raw) catch { _ => fail .Conflict })
+}
+
+@derive(Eq)
+priv struct RecoverySnapshot {
+    priv selection: str
+    priv id: str
+    priv description: str
+    priv master: str
+    priv self_signing: str
+    priv user_signing: str
+    priv backup: Option<str>
+}
+
+priv fn recovery_required(sess: matrix.types.Session, name: str)
+    -> str needs { http.Client } fails { SecretStorageError } {
+    let .Some(raw) = recovery_record(sess, name)? else { fail .Conflict }
+    raw
+}
+
+priv fn recovery_snapshot(sess: matrix.types.Session) -> RecoverySnapshot needs { http.Client } fails { SecretStorageError } {
+    let selection = recovery_required(sess, DEFAULT_STORAGE_KEY)?
+    let id = try { std.json.Cursor.new(std.bytes.of_str(selection)).field("key")?.as_str()? } catch { _ => fail .Conflict }
+    if id.is_empty() || id.len() > 255 { fail .Conflict }
+    let description = recovery_required(sess, "m.secret_storage.key.$id")?
+    RecoverySnapshot {
+        selection: move selection, id: move id, description: move description
+        master: recovery_required(sess, MASTER_SECRET)?
+        self_signing: recovery_required(sess, SELF_SECRET)?
+        user_signing: recovery_required(sess, USER_SECRET)?
+        backup: recovery_record(sess, BACKUP_SECRET)?
+    }
+}
+
+priv fn recovery_wrapping_key(input: std.Redacted<str>, description: str)
+    -> [u8; 32] fails { SecretStorageError } {
+    let meta = std.json.Cursor.new(std.bytes.of_str(description))
+    let (iv, mac) = try {
+        if meta.field("algorithm")?.as_str()? != "m.secret_storage.v1.aes-hmac-sha2" { fail .Conflict }
+        (meta.field("iv")?.as_str()?, meta.field("mac")?.as_str()?)
+    } catch { _ => fail .Conflict }
+    if input.expose().is_empty() { fail .WrongKey }
+    if input.expose().len() <= 128 {
+        let candidate = try matrix.recovery.decode_recovery_key(input.expose())
+        match move candidate {
+            .Ok(key) => {
+                if matrix.recovery.verify_ssss_key(key, iv, mac) ?? false { return key }
+                std.mem.volatile_zero(mut key)
+            }
+            .Err(_) => {}
+        }
+    }
+    let .Some(pass) = meta.get_field("passphrase") catch { _ => fail .Conflict } else { fail .WrongKey }
+    let (salt, count) = try {
+        if pass.field("algorithm")?.as_str()? != "m.pbkdf2" || pass.u64_or("bits", 256)? != 256 { fail .Conflict }
+        (pass.field("salt")?.as_str()?, pass.field("iterations")?.as_u64()?)
+    } catch { _ => fail .Conflict }
+    if salt.is_empty() || count == 0 || count > 5_000_000 { fail .Conflict }
+    let key = matrix.recovery.derive_ssss_key_from_passphrase(input.expose(), salt, count.to_u32()) catch { _ => fail .WrongKey }
+    errdefer std.mem.volatile_zero(mut key)
+    if !(matrix.recovery.verify_ssss_key(key, iv, mac) ?? false) { fail .WrongKey }
+    key
+}
+
+// Use only the selected default key. Never treat user input as a signing
+// seed or a backup private key, even if it matches a server candidate.
+priv fn recovered_public(key: [u8; 32], id: str, name: str, body: str) -> [u8; 32] fails { SecretStorageError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(body))
+    let plain = try {
+        let c = root.field("encrypted")?.field(id)?
+        matrix.recovery.decrypt_ssss_secret(key, name, c.field("iv")?.as_str()?,
+            c.field("ciphertext")?.as_str()?, c.field("mac")?.as_str()?)?
+    } catch { _ => fail .Conflict }
+    defer std.Vec.zeroize(mut plain)
+    if plain.len() != 43 && plain.len() != 44 { fail .Conflict }
+    let seed = [0u8; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let alphabet = if plain.len() == 43 { std.enc.Base64.StandardNoPad } else { std.enc.Base64.Standard }
+    let n = std.enc.base64_decode_into(plain.view_of(), alphabet, mut seed) catch { _ => fail .Conflict }
+    if n != 32 || std.crypto.ct_eq(seed, key) || std.crypto.ct_eq(seed, [0u8; 32]) { fail .Conflict }
+    if name == BACKUP_SECRET { return std.crypto.x25519_public(seed) }
+    std.crypto.ed25519_public(seed)
+}
+
+// Keep the unlocked data within this local operation, away from HTTP waits.
+priv fn recovery_bindings(user: str, input: std.Redacted<str>, data: RecoverySnapshot)
+    -> (CrossSigningIdentity, Option<[u8; 32]>) fails { SecretStorageError } {
+    let key = recovery_wrapping_key(input, data.description)?
+    defer std.mem.volatile_zero(mut key)
+    let identity = CrossSigningIdentity {
+        user_id: user.clone()
+        master: signing_b64(recovered_public(key, data.id, MASTER_SECRET, data.master)?)
+        self_signing: signing_b64(recovered_public(key, data.id, SELF_SECRET, data.self_signing)?)
+        user_signing: signing_b64(recovered_public(key, data.id, USER_SECRET, data.user_signing)?)
+    }
+    let recipient: Option<[u8; 32]> = .None
+    if data.backup is .Some(body) {
+        recipient = .Some(recovered_public(key, data.id, BACKUP_SECRET, body)?)
+    }
+    (move identity, recipient)
+}
+
+priv fn recovery_query(sess: matrix.types.Session) -> str needs { http.Client } fails { SecretStorageError } {
+    own_key_query(sess, sess.homeserver) catch {
+        matrix.types.MatrixError.Crypto { .. } => fail .Identity
+        matrix.types.MatrixError.Parse { .. } => fail .SigningMismatch
+        e => fail storage_error(e)
+    }
+}
+
+priv fn recovery_device(query: str, pins: CrossSigningIdentity, device: matrix.crypto.SasDevice)
+    -> bool fails { SecretStorageError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(query))
+    let raw = checked_record(root, device) catch { _ => fail .Identity }
+    check_identity(root, pins, device) catch { _ => fail .SigningMismatch }
+    let record = std.json.Cursor.new(std.bytes.of_str(raw))
+    let signed = try {
+        record.field("signatures")?.field(pins.user_id)?.get_field("ed25519:${pins.self_signing}")?.is_some()
+    } catch { _ => fail .SigningMismatch }
+    if signed && !(signed_by(record, pins.user_id, pins.self_signing, pins.self_signing) ?? false) { fail .SigningMismatch }
+    signed
+}
+
+priv fn recovery_backup(sess: matrix.types.Session, recipient: Option<[u8; 32]>, expected: Option<BackupVersion>)
+    -> Option<BackupVersion> needs { http.Client } fails { SecretStorageError } {
+    let version = ""
+    if expected is .Some(prior) {
+        if prior.server != sess.homeserver || prior.user != sess.user_id { fail .Identity }
+        if recipient != .Some(prior.recipient) { fail .Backup { reason: .BackupChanged } }
+        version = prior.id()
+    }
+    let .Some(public) = recipient else {
+        require_backup_missing(sess) catch {
+            BackupError.AlreadyExists => fail .Conflict
+            BackupError.Http { status: 401, .. } => fail .Authentication
+            e => fail .Backup { reason: e }
+        }
+        return .None
+    }
+    .Some(check_backup(sess, public, version) catch {
+        BackupError.Http { status: 401, .. } => fail .Authentication
+        e => fail .Backup { reason: e }
+    })
+}
+
+/// Read-only. Supply the saved Matrix recovery key or passphrase, plus any
+/// previously authenticated pins. The first successful read pins the live
+/// version for this operation; SSSS itself authenticates only the recipient.
+/// Persist results only after checking the active account and device again.
+/// No device signature, trust change, backup upload or key import occurs.
+pub fn verify_recovery(
+    sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, input: std.Redacted<str>,
+    expected_identity: Option<CrossSigningIdentity> = .None, expected_backup: Option<BackupVersion> = .None,
+) -> VerifiedRecovery needs { http.Client } fails { SecretStorageError } {
+    let base = signing_session(sess, olm) catch { _ => fail .Identity }
+    if base != sess.homeserver { fail .Identity }
+    let device = matrix.crypto.SasDevice {
+        user_id: sess.user_id.clone(), device_id: sess.device_id.clone()
+        ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
+    }
+    let query = recovery_query(sess)?
+    let data = recovery_snapshot(sess)?
+    let (identity, recipient) = recovery_bindings(sess.user_id, input, data)?
+    if expected_identity is .Some(prior) && prior != identity { fail .SigningMismatch }
+    let signed = recovery_device(query, identity, device)?
+    let backup = recovery_backup(sess, recipient, expected_backup)?
+    if recovery_snapshot(sess)? != data { fail .Conflict }
+    if recovery_device(recovery_query(sess)?, identity, device)? != signed { fail .SigningMismatch }
+    let current = recovery_backup(sess, recipient, backup)?
+    VerifiedRecovery {
+        pins: CrossSigningCheckpoint {
+            identity: move identity, homeserver: move base, device_id: device.device_id,
+            ed25519: device.ed25519, curve25519: device.curve25519
+        }
+        backup: move current, signed
+    }
+}

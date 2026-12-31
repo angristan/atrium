@@ -1,0 +1,170 @@
+namespace matrix.api
+
+// Change one record only on readback. The stub would otherwise return the
+// original response for every request to the same endpoint.
+priv layer RotateRecoveryRecord(path: str, body: str): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url.ends_with(path) {
+            for prior in http.ClientStubCtrl.requests() {
+                if prior.url == req.url {
+                    http.ClientStubCtrl.clear_routes()
+                    http.ClientStubCtrl.on_get(path, 200, body)
+                    break
+                }
+            }
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn restore_routes(plan: PreparedStorage, query: str, version: str = "1", skip: str = "")
+    needs { http.ClientStubCtrl } {
+    signing_routes(query, r#"{"user_id":"@alice:example.org","device_id":"A"}"#)
+    if version.is_empty() { http.ClientStubCtrl.on_get(VERSION_PATH, 404, ENROLL_MISSING) }
+    else { http.ClientStubCtrl.on_get(VERSION_PATH, 200, backup_fixture(version)) }
+    for row in plan.records {
+        if row.name == skip { http.ClientStubCtrl.on_get(storage_path(row.name), 404, ENROLL_MISSING) }
+        else { http.ClientStubCtrl.on_get(storage_path(row.name), 200, row.body) }
+    }
+}
+
+test "saved recovery authenticates all three roles on an unsigned device and pins the backup" {
+    provide { http.Client.Stub(.empty()), std.sim.SimTapeStore(), std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(91)
+        let sess = backup_account()
+        let olm = backup_machine().account
+        let query = setup_query(olm, storage_query_fixture(false)?)?
+        let plan = storage_fixture(.Some(storage_signing_fixture()))?
+        let input = matrix.recovery.format_recovery_key(STORAGE_KEY)
+        restore_routes(plan, query)
+        let restored = verify_recovery(sess, olm, input)?
+        let pins = restored.identity()
+        assert pins.user_id == sess.user_id && !restored.device_signed()
+        assert pins.master == signing_b64(std.crypto.ed25519_public([11u8; 32]))
+        assert pins.self_signing == signing_b64(std.crypto.ed25519_public([12u8; 32]))
+        assert pins.user_signing == signing_b64(std.crypto.ed25519_public([13u8; 32]))
+        assert restored.checkpoint().device_id == sess.device_id
+        let .Some(backup) = restored.backup() else { assert false; return }
+        assert backup.id() == "1" && backup.public_key() == plan.backup.public_key()
+        assert enrollment_writes() == 0
+        for req in http.ClientStubCtrl.requests() {
+            assert req.headers.get("Authorization") == .Some("Bearer fixture")
+            assert !req.url.contains(input.expose()) && !body_str(req).contains(input.expose())
+        }
+        restore_routes(plan, query)
+        provide { RotateRecoveryRecord(VERSION_PATH, backup_fixture("2")) } {
+            assert (try verify_recovery(sess, olm, input)) is .Err(.Backup { reason: .VersionChanged })
+        }
+        assert enrollment_writes() == 0
+        restore_routes(plan, query)
+        provide { RotateRecoveryRecord(storage_path(BACKUP_SECRET), "{}") } {
+            assert (try verify_recovery(sess, olm, input)) is .Err(.Conflict)
+        }
+        assert enrollment_writes() == 0
+        restore_routes(plan, query, "2")
+        assert (try verify_recovery(sess, olm, input, .Some(pins.clone()), .Some(backup))) is .Err(.Backup { reason: .VersionChanged })
+        assert enrollment_writes() == 0
+        let changed = pins.clone()
+        changed.master = "different"
+        assert (try verify_recovery(sess, olm, input, .Some(changed))) is .Err(.SigningMismatch)
+        restore_routes(plan, query, "", BACKUP_SECRET)
+        let only = verify_recovery(sess, olm, input, .Some(pins.clone()))?
+        assert only.identity() == pins && only.backup().is_none() && !only.device_signed()
+        assert enrollment_writes() == 0
+        restore_routes(plan, query, "1", BACKUP_SECRET)
+        assert (try verify_recovery(sess, olm, input)) is .Err(.Conflict)
+        restore_routes(plan, query, "")
+        assert (try verify_recovery(sess, olm, input)) is .Err(.Backup { reason: .Missing })
+        assert enrollment_writes() == 0
+    }
+}
+
+test "recovery requires authenticated default storage and rejects partial, changed or candidate-only records" {
+    provide { http.Client.Stub(.empty()), std.sim.SimTapeStore(), std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(92)
+        let sess = backup_account()
+        let olm = backup_machine().account
+        let roles = storage_query_fixture(false)?
+        let query = setup_query(olm, roles)?
+        let plan = storage_fixture(.Some(storage_signing_fixture()))?
+        let input = matrix.recovery.format_recovery_key(STORAGE_KEY)
+        restore_routes(plan, query)
+        assert (try verify_recovery(sess, olm, matrix.recovery.format_recovery_key(TEST_BACKUP_KEY))) is .Err(.WrongKey)
+        assert (try verify_recovery(sess, olm, std.Redacted.new("wrong"))) is .Err(.WrongKey)
+        for row in plan.records {
+            restore_routes(plan, query, "1", row.name)
+            assert (try verify_recovery(sess, olm, input)).is_err()
+            assert enrollment_writes() == 0
+        }
+        let id = std.json.Cursor.new(std.bytes.of_str(plan.records[5].body)).field("key")?.as_str()?
+        for i in 0..5 {
+            let changed = plan.clone()
+            changed.records[i].body = changed.records[i].body.replace("\"mac\":", "\"mac\":\"broken\",\"old\":")
+            restore_routes(changed, query)
+            assert (try verify_recovery(sess, olm, input)).is_err()
+            assert enrollment_writes() == 0
+        }
+        let other = plan.clone()
+        other.records[3] = storage_record(STORAGE_KEY, "other", SELF_SECRET, [12u8; 32])?
+        restore_routes(other, query)
+        assert (try verify_recovery(sess, olm, input)) is .Err(.Conflict)
+        other.records[3] = storage_record(STORAGE_KEY, id, SELF_SECRET, [21u8; 32])?
+        restore_routes(other, query)
+        assert (try verify_recovery(sess, olm, input)) is .Err(.SigningMismatch)
+        other = plan.clone()
+        other.records[1] = storage_record(STORAGE_KEY, id, BACKUP_SECRET, [35u8; 32])?
+        restore_routes(other, query)
+        assert (try verify_recovery(sess, olm, input)) is .Err(.Backup { reason: .WrongKey })
+        let replaced = matrix.crypto.OlmAccount.from_seeds(sess.user_id, sess.device_id, [1u8; 32], [8u8; 32])
+        for bad in [setup_query(replaced, roles)?, setup_query(olm)?, setup_query(olm, storage_query_fixture(true)?)?,
+            query.replace("\"device_keys\":", "\"device_keys\":{},\"device_keys\":")] {
+            restore_routes(plan, bad)
+            assert (try verify_recovery(sess, olm, input)).is_err()
+            assert enrollment_writes() == 0
+        }
+        signing_routes(query)
+        assert (try verify_recovery(sess, olm, input)) is .Err(.Identity)
+        assert http.ClientStubCtrl.request_count() == 1
+        let wrong = sess.clone()
+        wrong.user_id = "@other:example.org"
+        assert (try verify_recovery(wrong, olm, input)) is .Err(.Identity)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "recovery accepts an authenticated passphrase, checks device signatures and preserves typed failures" {
+    provide { http.Client.Stub(.empty()), std.sim.SimTapeStore(), std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(93)
+        let sess = backup_account()
+        let olm = backup_machine().account
+        let query = setup_query(olm, storage_query_fixture(false)?)?
+        let password = std.Redacted.new("test only")
+        let key = matrix.recovery.derive_ssss_key_from_passphrase(password.expose(), "salt", 5)?
+        let plan = prepare_secret_storage(sess, storage_fixture()?.backup, key, TEST_BACKUP_KEY, .Some(storage_signing_fixture()))?
+        let meta = r#""passphrase":{"algorithm":"m.pbkdf2","iterations":5,"salt":"salt"},"algorithm":"#
+        plan.records[0].body = plan.records[0].body.replace("\"algorithm\":", meta)
+        let sig = matrix.crypto.sign_json_object(fixture_record(olm)?, [12u8; 32])?
+        let prefix = "\"signatures\":{\"@alice:example.org\":{\"ed25519:A\":"
+        let self_key = signing_b64(std.crypto.ed25519_public([12u8; 32]))
+        let signed = query.replace(prefix, "\"signatures\":{\"@alice:example.org\":{\"ed25519:$self_key\":\"$sig\",\"ed25519:A\":")
+        restore_routes(plan, signed)
+        assert verify_recovery(sess, olm, password)?.device_signed()
+        assert (try verify_recovery(sess, olm, std.Redacted.new("incorrect"))) is .Err(.WrongKey)
+        assert enrollment_writes() == 0
+        restore_routes(plan, signed.replace(sig, "invalid"))
+        assert (try verify_recovery(sess, olm, password)) is .Err(.SigningMismatch)
+        restore_routes(plan, signed)
+        provide { FailRepeatedRead(SETUP_QUERY) } {
+            assert (try verify_recovery(sess, olm, password)) is .Err(.Unavailable)
+        }
+        assert enrollment_writes() == 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(STORAGE_WHOAMI, 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        assert (try verify_recovery(sess, olm, password)) is .Err(.Authentication)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(STORAGE_WHOAMI, 429, r#"{"errcode":"M_LIMIT_EXCEEDED","retry_after_ms":345}"#)
+        assert (try verify_recovery(sess, olm, password)) is .Err(.Http { status: 429, retry_after_ms: 345 })
+        assert enrollment_writes() == 0
+    }
+}
