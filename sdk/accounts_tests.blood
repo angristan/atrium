@@ -1,0 +1,88 @@
+namespace matrix.api
+
+priv fn legacy_fixture() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_get("/_matrix/client/v1/auth_metadata", 404, r#"{"errcode":"M_UNRECOGNIZED"}"#)
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/login", 200, r#"{"flows":[{"type":"m.login.password"}]}"#)
+}
+
+priv fn signup_fixture() -> Registration {
+    Registration { username: "alice", password: std.Redacted.new("fake\"password") }
+}
+
+test "registration inhibits login and only follows supported UIA stages" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        legacy_fixture()
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/_matrix/client/v3/register" }, 401,
+            r#"{"flows":[{"stages":["m.login.registration_token","m.login.dummy"]}],"session":"s"}"#)
+        assert register_account("https://example.org", signup_fixture())? is .TokenRequired("s")
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3
+        assert body_str(requests[2]) == r#"{"username":"alice","password":"fake\"password","inhibit_login":true}"#
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        legacy_fixture()
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/_matrix/client/v3/register" }, 401,
+            r#"{"flows":[{"stages":["m.login.registration_token","m.login.dummy"]}],"completed":["m.login.registration_token"],"session":"s"}"#)
+        let auth = RegistrationAuth.Token { session: "s", token: std.Redacted.new("invite") }
+        assert register_account("https://example.org", signup_fixture(), auth)? is .DummyRequired("s")
+        assert body_str(http.ClientStubCtrl.requests()[2]).contains(r#""type":"m.login.registration_token","session":"s","token":"invite""#)
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        legacy_fixture()
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/_matrix/client/v3/register" }, 200, r#"{"user_id":"@different:example.org"}"#)
+        assert register_account("https://example.org", signup_fixture(), .Dummy("s"))? is .Registered("@different:example.org")
+        assert body_str(http.ClientStubCtrl.requests()[2]).contains(r#""type":"m.login.dummy","session":"s""#)
+    }
+}
+
+test "preferred SSO and uncertain discovery never send registration passwords" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/login", 200,
+            r#"{"flows":[{"type":"m.login.password"},{"type":"m.login.sso","oauth_aware_preferred":true}]}"#)
+        assert (try register_account("https://example.org", signup_fixture())).is_err()
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/auth_metadata", 404, "{}")
+        assert (try account_management("https://example.org")).is_err()
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/auth_metadata", 200, r#"{"account_management_uri":"https://id.example.org/manage"}"#)
+        assert account_management("https://example.org")? == .Browser("https://id.example.org/manage")
+        assert (try change_password(device_test_session(), std.Redacted.new("new"), false)).is_err()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "password management respects capabilities and never auto retries" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        legacy_fixture()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/capabilities", 200, r#"{"capabilities":{"m.change_password":{"enabled":false}}}"#)
+        assert (try change_password(device_test_session(), std.Redacted.new("new"), false)).is_err()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        legacy_fixture()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/capabilities", 200, r#"{"capabilities":{}}"#)
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/_matrix/client/v3/account/password" }, 401,
+            r#"{"flows":[{"stages":["m.login.password","m.login.sso"]}],"session":"s"}"#)
+        assert change_password(device_test_session(), std.Redacted.new("new"), false)? is .UnsupportedAuth
+        assert body_str(http.ClientStubCtrl.requests()[2]) == r#"{"new_password":"new","logout_devices":false}"#
+    }
+}
+
+test "deactivation requires exact identity and password, validates response and never retries" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let account = device_test_session()
+        let auth = DevicePassword { session: "s", password: std.Redacted.new("fake") }
+        assert (try deactivate_account(account, "@other:example.org", true, auth)).is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+        legacy_fixture()
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/_matrix/client/v3/account/deactivate" }, 200, "{}")
+        assert (try deactivate_account(account, account.user_id, false, auth)).is_err()
+        assert http.ClientStubCtrl.request_count() == 2
+        let body = body_str(http.ClientStubCtrl.requests()[1])
+        assert body.contains(r#""erase":false"#) && body.contains(r#""user":"@alice:example.org""#)
+        assert body.contains(r#""session":"s""#)
+    }
+}
