@@ -1,0 +1,121 @@
+namespace atrium
+
+test "profile selection rejects ambiguous launches and keeps Linux URI operands opaque" {
+    let .Some(base) = desktop_options(["--open-uri"], true) else { assert false; return }
+    assert base.profile.is_default() && base.link_uri.is_empty()
+    let uri = "matrix:u/alice:srv"
+    let .Some(link) = desktop_options(["--profile", "work-2", "--open-uri", uri.clone()], true) else { assert false; return }
+    assert link.link_uri == uri && link.profile.title() == "Atrium [work-2] — Matrix"
+    let .Some(mac) = desktop_options(["--login", "--profile", "home"], false) else { assert false; return }
+    assert mac.start_login && mac.profile.label == "home"
+    for bad in ["", "default", ".", "..", "a/b", "/work", "a\\b", "Work", "é", "a b", "--demo", "012", "abcdefghijklmnopqrstuvwxyz0123456"] {
+        assert desktop_options(["--profile", bad.clone()], true).is_none()
+    }
+    assert desktop_options(["--profile"], false).is_none()
+    assert desktop_options(["--profile=work"], true).is_none()
+    assert desktop_options(["--theme", "--profile", "home"], false).is_none()
+    assert desktop_options(["--profile", "work", "--profile", "work"], true).is_none()
+    assert desktop_options(["--open-uri", "--profile", "work"], true).is_none()
+    assert desktop_options(["--profile", "work", "--open-uri", "--demo"], true).is_none()
+}
+
+test "desktop profiles separate preferences and protected files even for the same device" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Live, ui.desktop.CredentialHost.Memory } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        let .Some(work) = named_profile("work") else { assert false; return }
+        let .Some(home) = named_profile("home") else { assert false; return }
+        let profiles = [DesktopProfile {}, work, home]
+        let session = journal_session()
+        for i in 0..profiles.len() {
+            let p = profiles[i]
+            let path = atrium.overlays.default_db_path_for_user(session.user_id, p)
+            assert !path.is_empty()
+            assert atrium.overlays.load_user_prefs(p).zoom_percent == 100
+            atrium.overlays.save_user_prefs(UserPrefs { zoom_percent: 110 + i }, p)
+            let .Unlocked(a) = move profile_key_operation(p, .Unlock {
+                session: session.clone(), path, reopening: false
+            }) else { assert false; return }
+            assert a.allow_legacy == (i == 0)
+            provide { ProfileCredentials(p) } {
+                assert !a.ready
+                a.write("draft", "private-$i", 32)?
+                a.commit()?
+            }
+        }
+        for i in 0..profiles.len() {
+            let p = profiles[i]
+            assert atrium.overlays.load_user_prefs(p).zoom_percent == 110 + i
+            let path = atrium.overlays.default_db_path_for_user(session.user_id, p)
+            provide { ProfileCredentials(p) } {
+                let a = atrium.local.unlock(session, path, true, p)?
+                assert a.read_text("draft", 32)? == "private-$i"
+                if i == 0 { atrium.local.forget_key(a.id)? }
+            }
+        }
+    }
+}
+
+test "missing named credentials never resume another profile or the default Crimson login" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory } {
+        let .Some(work) = named_profile("work") else { assert false; return }
+        let .Some(home) = named_profile("home") else { assert false; return }
+        let old = journal_session()
+        let next = old.clone()
+        next.access_token = "rotated"
+        ui.desktop.CredentialHost.set("dev.crimson.matrix", "primary-session", std.json.encode(old))?
+        provide { ProfileCredentials(DesktopProfile {}) } {
+            assert atrium.overlays.load_session_keychain()? == .Some(old.clone())
+            assert atrium.overlays.save_session_keychain(old)
+        }
+        assert profile_key_operation(work, .Restore) is .Restored { session: .None, marker: .None }
+        provide { ProfileCredentials(work) } { assert atrium.overlays.save_session_keychain(old) }
+        assert profile_key_operation(work, .Refresh { previous: old.clone(), replacement: next.clone() }) is .Done
+        assert profile_key_operation(work, .Retire {
+            session: next.clone(), soft: true, erase: false, rotated: .None
+        }) is .Done
+        provide { ProfileCredentials(home) } {
+            assert key_operation(.Restore) is .Restored { session: .None, marker: .None }
+            assert atrium.overlays.save_session_keychain(next)
+        }
+        provide { ProfileCredentials(work) } {
+            assert key_operation(.Restore) is .Restored { session: .None, marker: .Some(_) }
+            assert clear_reauth(atrium.local.account_id(next))
+            assert atrium.overlays.clear_session_keychain()
+            assert atrium.overlays.load_session_keychain()?.is_none()
+        }
+        provide { ProfileCredentials(home) } {
+            assert atrium.overlays.load_session_keychain()? == .Some(next.clone())
+        }
+        assert atrium.overlays.load_session_keychain()? == .Some(old.clone())
+        ui.desktop.CredentialHost.delete("dev.atrium.matrix", "primary-session")?
+        assert atrium.overlays.load_session_keychain()? == .Some(old.clone())
+    }
+}
+
+test "desktop locks permit concurrent profiles and notification routes reject another process" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-profile-")?
+        defer tmp.close_quiet()
+        let .Some(work) = named_profile("work") else { assert false; return }
+        let .Some(home) = named_profile("home") else { assert false; return }
+        let base = tmp.path()
+        let left = work.directory(base)
+        let right = home.directory(base)
+        std.sys.Fs.make_dir_all(left)?
+        std.sys.Fs.make_dir_all(right)?
+        let lock = std.path.join(left, ".desktop.lock")
+        let other = std.path.join(right, ".desktop.lock")
+        assert std.sys.Fs.with_lock(lock.clone(), .ExclusiveNonBlocking, || -> bool {
+            if (try std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, || -> bool { true })).is_ok() { return false }
+            std.sys.Fs.with_lock(other, .ExclusiveNonBlocking, || -> bool { true }) ?? false
+        })?
+        assert work.scoped("!a:srv") != home.scoped("!a:srv")
+        let a = live_room()
+        let b = live_room()
+        a.txn_nonce = "left"
+        b.txn_nonce = "right"
+        let token = alert_token(mut a, "!a:srv")
+        assert token != alert_token(mut b, "!a:srv")
+        assert !activate_alert(mut b, token, 1)
+    }
+}
