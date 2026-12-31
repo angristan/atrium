@@ -1,0 +1,196 @@
+namespace atrium
+
+// Stored only in the device journal. Sender and thread IDs let us apply
+// ignores and reopen a reply even after its timeline window was replaced.
+@derive(std.Json)
+priv struct FollowUp {
+    room: str
+    event: str
+    sender: str
+    thread: str
+    saved: bool = false
+    due: i64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum FollowAction { Save, Remove, Hour, Day, Cancel }
+
+@derive(Copy)
+pub struct FollowControls {
+    pub saved: bool = false
+    pub scheduled: bool = false
+}
+
+@derive(Copy)
+pub struct ReminderClock {
+    revision: Option<u64> = .None
+    next: i64 = 0
+    latest: i64 = 0
+    count: u64 = 0
+}
+
+priv fn follow_key(room: str, event: str) -> str {
+    "${room.len()}:${room}${event}"
+}
+
+priv fn follow_room(s: AppState, room: str) -> bool {
+    !s.leaving_rooms.contains_str(room) && !s.awaiting_room_state.contains_str(room)
+        && s.store.rooms.get_view_str(room) is .Some(r) && r.membership == "join" && r.kind != .Space
+}
+
+priv fn follow_source(s: AppState, room: str, event: str) -> Option<FollowUp> {
+    if !follow_room(s, room) || is_pending_in(s, room, event) || s.store.known_redaction(room, event) { return .None }
+    let .Some(i) = s.store.find_event_index(room, event) else { return .None }
+    let .Some(events) = s.store.timelines.get_view_str(room) else { return .None }
+    let .Some(ev) = events.get_view(i) else { return .None }
+    if ev.room_id != room || ev.event_id != event || ev.sender.is_empty() || ev.send_failed
+        || ev.msgtype == .Redacted || s.store.is_user_ignored(ev.sender) || ev.state_key.is_some()
+        || ev.relation.kind == .Replace || ev.relation.kind == .Annotation
+        || (ev.event_type != "m.room.message" && ev.event_type != "m.sticker" && ev.event_type != matrix.poll.START)
+        || (ev.is_encrypted && !ev.decrypted_ok) { return .None }
+    .Some(FollowUp {
+        room: room.clone(), event: event.clone(), sender: ev.sender.clone(),
+        thread: if ev.relation.kind == .Thread { ev.relation.event_id.clone() } else { "" },
+    })
+}
+
+priv fn follow_visible(s: AppState, item: FollowUp) -> bool {
+    if !follow_room(s, item.room) || s.store.is_user_ignored(item.sender)
+        || s.store.known_redaction(item.room, item.event) { return false }
+    if s.store.find_event_index(item.room, item.event).is_none() { return true }
+    follow_source(s, item.room, item.event) is .Some(ev) && ev.sender == item.sender && ev.thread == item.thread
+}
+
+priv fn invalidate_followups(mut s: AppState) {
+    s.inbox.revision = .None
+    s.reminders.revision = .None
+}
+
+priv fn forget_followups(mut s: AppState, room: str) {
+    let keys: Vec<str> = []
+    for item in s.journal.followups.values_view() {
+        if item.room == room { keys.push(follow_key(room, item.event)) }
+    }
+    for key in keys {
+        let _ = s.journal.followups.remove(key)
+        s.journal.dirty = true
+    }
+    invalidate_followups(mut s)
+}
+
+// The cached interval also handles sleep and backwards wall-clock changes.
+priv fn refresh_reminders(mut s: AppState) -> bool {
+    let now = s.wall_time_ms
+    if s.reminders.revision == .Some(s.store_revision)
+        && (s.reminders.latest == 0 || now >= s.reminders.latest)
+        && (s.reminders.next == 0 || now < s.reminders.next) { return false }
+    let clock = ReminderClock { revision: .Some(s.store_revision) }
+    if s.screen is .Workspace && s.pending_final_save.is_none() {
+        for item in s.journal.followups.values_view() {
+            if item.due == 0 || !follow_visible(s, item) { continue }
+            if item.due <= now {
+                clock.count += 1
+                clock.latest = std.num.max(clock.latest, item.due)
+            } else if clock.next == 0 || item.due < clock.next { clock.next = item.due }
+        }
+    }
+    let changed = clock.count != s.reminders.count || clock.next != s.reminders.next
+    s.reminders = move clock
+    if changed { s.inbox.revision = .None }
+    changed
+}
+
+pub fn AppState.due_count(s: AppState) -> u64 { s.reminders.count }
+
+pub fn AppState.follow_controls(s: AppState, room: str, event: str) -> Option<FollowControls> {
+    if s.demo_mode || s.journal.account.is_none() || !(s.signout is .Idle) { return .None }
+    if s.journal.followups.get_view_str(follow_key(room, event)) is .Some(item) {
+        if follow_visible(s, item) { return .Some(FollowControls { saved: item.saved, scheduled: item.due > 0 }) }
+    } else if follow_source(s, room, event).is_some() { return .Some(FollowControls {}) }
+    .None
+}
+
+pub fn AppState.follow_msg(s: AppState, room: str, event: str, action: FollowAction) -> Msg {
+    .Inbox(.Follow { gen: s.session_gen, room: room.clone(), event: event.clone(), action })
+}
+
+priv fn change_followup(mut s: AppState, room: str, event: str, action: FollowAction, now: u64) {
+    if s.follow_controls(room, event).is_none() { return }
+    let key = follow_key(room, event)
+    let item = s.journal.followups.lookup_str(key)
+    if item.is_none() { item = follow_source(s, room, event) }
+    let .Some(entry) = move item else { return }
+    let label = match action {
+        .Save => { entry.saved = true; "Saved to Inbox on this device" }
+        .Remove => { entry.saved = false; "Removed from Saved" }
+        .Cancel => { entry.due = 0; "Reminder cleared" }
+        .Hour | .Day => {
+            let delay = if action == .Hour { 3_600_000i64 } else { 86_400_000i64 }
+            if s.wall_time_ms <= 0 || s.wall_time_ms > std.i64.MAX - delay {
+                s.push_toast("Check your clock before setting a reminder.", true, now)
+                return
+            }
+            entry.due = s.wall_time_ms + delay
+            if action == .Hour { "Inbox reminder in 1 hour" } else { "Inbox reminder in 24 hours" }
+        }
+    }
+    if entry.saved || entry.due > 0 { s.journal.followups.insert(move key, move entry) }
+    else { let _ = s.journal.followups.remove(key) }
+    s.journal.dirty = true
+    invalidate_followups(mut s)
+    refresh_inbox(mut s)
+    s.push_toast(label, false, now)
+}
+
+// Resolve only the requested IDs. A missing event can still be opened via
+// /context, without keeping any copy of its text in the journal.
+priv fn add_followups(s: AppState, mut inbox: Inbox) {
+    let groups: Map<str, Vec<str>> = Map.new()
+    for item in s.journal.followups.values_view() {
+        let include = match inbox.filter {
+            .Saved => item.saved
+            .Reminders => item.due > 0
+            .All => item.due > 0 && item.due <= s.wall_time_ms
+            _ => false
+        }
+        if !include || !follow_visible(s, item) { continue }
+        if !groups.contains_str(item.room) { groups.insert(item.room.clone(), []) }
+        let .Some(slot) = groups.index_of_str_opt(item.room) else { continue }
+        let lists = groups.values_view_mut()
+        lists[slot].push(item.event.clone())
+    }
+    for i in 0u64..groups.len() {
+        let room = groups.keys_view()[i]
+        let batch = groups.values_view()[i]
+        let previews = s.store.message_previews(room, batch.view_of())
+        for id in batch {
+            let .Some(item) = s.journal.followups.get_view_str(follow_key(room, id)) else { continue }
+            let due = item.due > 0 && item.due <= s.wall_time_ms
+            let kind = if due { "Reminder due" } else if item.due > 0 { "Reminder" } else { "Saved" }
+            let row = InboxRow {
+                room: room.clone(), event: item.event.clone(), thread: item.thread.clone(),
+                kind, timestamp: item.due, due, detail: "Open to load message history",
+            }
+            if s.store.find_event_index(room, item.event) is .Some(idx)
+                && s.store.timelines.get_view_str(room) is .Some(events) && idx < events.len() {
+                let ev = events[idx]
+                if item.due == 0 { row.timestamp = ev.origin_server_ts }
+                let body = if previews.suppressed.contains_str(item.event) { "Message unavailable" }
+                    else if previews.edits.get_view_str(item.event) is .Some(edit) { edit.body.clone() }
+                    else { ev.body.clone() }
+                let plain = matrix.format.strip_reply_fallback_body(body)
+                let end = plain.floor_char_boundary(std.num.min(plain.len(), 320u64))
+                row.detail = "${item.sender}: ${plain[0u64..end]}".replace("\n", " ").replace("\r", " ")
+            }
+            if inbox.filter == .All { inbox_add(mut inbox, move row) }
+            else { inbox.rows.push(move row) }
+        }
+    }
+    if inbox.filter == .Saved || inbox.filter == .Reminders {
+        let ascending = inbox.filter == .Reminders
+        inbox.rows.sort_by { a, b =>
+            if a.timestamp == b.timestamp { std.text.cmp(a.event, b.event) }
+            else if (a.timestamp < b.timestamp) == ascending { .Less } else { .Greater }
+        }
+    }
+}

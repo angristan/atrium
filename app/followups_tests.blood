@@ -1,0 +1,263 @@
+namespace atrium
+
+priv fn follow_fixture() -> AppState needs { std.sys.Random, std.sys.Fs, ui.desktop.CredentialHost }
+    fails { matrix.types.MatrixError } {
+    let s = open_test_journal()?
+    s.wall_time_ms = 1_767_268_800_000
+    s.store.apply_sync(matrix.types.SyncResponse {
+        next_batch: "n", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!a:srv", timeline_events: [inbox_event("private-id")],
+        }],
+    })
+    bump_store_rev(mut s)
+    s
+}
+
+priv fn follow_click(mut s: AppState, action: FollowAction) {
+    let msg = s.follow_msg("!a:srv", "private-id", action)
+    inbox_msg(mut s, move msg)
+}
+
+test "private reminders cross one deadline, snooze, clear independently and never post an alert" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = follow_fixture()?
+        follow_click(mut s, .Save)
+        follow_click(mut s, .Hour)
+        inbox_msg(mut s, .Inbox(.Open))
+        assert s.inbox.rows.is_empty() && s.due_count() == 0
+        assert s.reminders.next == s.wall_time_ms + 3_600_000
+        s.wall_time_ms = s.reminders.next - 1
+        let scene = ui.Scene.open<Msg>(256, 900.0, 750.0)
+        s.toasts.clear()
+        atrium.theme.settle_all_motion(mut s)
+        let sh = ui.Window.headless(.Light)
+        scene.prefer(.Instant)
+        let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}) { state, mut v =>
+            draw_inbox(state, atrium.theme.palette(.Light), mut v)
+        }
+        assert compute_idle_wait_ms(s, scene, 0) == 1
+        s.wall_time_ms += 1
+        refresh_inbox(mut s)
+        assert s.inbox.rows.len() == 1 && s.inbox.rows[0].due && s.due_count() == 1
+        assert s.reminders.next == 0 && !refresh_reminders(mut s)
+        s.wall_time_ms -= 1
+        refresh_inbox(mut s)
+        assert s.inbox.rows.is_empty() && s.due_count() == 0
+        s.wall_time_ms += 1
+        refresh_inbox(mut s)
+        follow_click(mut s, .Day)
+        assert s.inbox.rows.is_empty() && s.reminders.next == s.wall_time_ms + 86_400_000
+        inbox_msg(mut s, .Inbox(.Filter(.Reminders)))
+        assert s.inbox.rows.len() == 1 && !s.inbox.rows[0].due
+        follow_click(mut s, .Cancel)
+        assert s.inbox.rows.is_empty()
+        inbox_msg(mut s, .Inbox(.Filter(.Saved)))
+        assert s.inbox.rows.len() == 1 && s.inbox.rows[0].detail.contains("Are you there?")
+        follow_click(mut s, .Remove)
+        assert s.inbox.rows.is_empty() && s.journal.followups.is_empty()
+        assert s.pending_worker_cmds.is_empty() && s.pending_host_actions.is_empty()
+    }
+}
+
+test "encrypted journal keeps only private references per device and resolves unloaded history on demand" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = follow_fixture()?
+        follow_click(mut s, .Save)
+        let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+        follow_click(mut s, .Hour)
+        work.write()?
+        finish_journal(mut s, true, 0)
+        save_test_journal(mut s)?
+        let a = work.account
+        let raw = a.read_text("outbox", JOURNAL_LIMIT)?
+        assert raw.contains("private-id") && !raw.contains("Are you there?")
+        let bytes = std.sys.Fs.read(a.path("outbox"))?
+        assert !std.text.from_utf8_lossy(bytes.view_of()).contains("private-id")
+        for device in [true, false] {
+            let other = journal_session()
+            if device { other.device_id = "B" } else { other.user_id = "@someone:srv" }
+            let account = atrium.local.unlock(other, "/me.sqlite")?
+            assert account.id != a.id && load_journal(account, other.user_id)?.followups.is_empty()
+        }
+        let restored = open_test_journal()?
+        restored.wall_time_ms = s.wall_time_ms + 3_600_000
+        inbox_msg(mut restored, .Inbox(.Open))
+        assert restored.due_count() == 1 && restored.inbox.rows.len() == 1
+        assert restored.inbox.rows[0].detail.contains("load message history")
+        assert restored.pending_worker_cmds.is_empty()
+        inbox_msg(mut restored, .Inbox(.Visit { room: "!a:srv", event: "private-id" }))
+        assert restored.pending_context_event == "private-id"
+        receive(mut restored, .EventContextLoaded {
+            room_id: "!a:srv", event_id: "private-id", session_gen: 7, request_id: restored.context_request_id,
+            events: [inbox_event("private-id")],
+        })
+        inbox_msg(mut restored, .Inbox(.Open))
+        inbox_msg(mut restored, .Inbox(.Filter(.Saved)))
+        assert restored.inbox.rows.len() == 1 && restored.inbox.rows[0].detail.contains("Are you there?")
+    }
+}
+
+test "private inbox rechecks stale controls, pending leave, ignores, redaction and membership" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = follow_fixture()?
+        let stale = s.follow_msg("!a:srv", "private-id", .Remove)
+        follow_click(mut s, .Save)
+        follow_click(mut s, .Hour)
+        s.session_gen += 1
+        s.wall_time_ms += 3_600_000
+        inbox_msg(mut s, move stale)
+        inbox_msg(mut s, .Inbox(.Open))
+        inbox_msg(mut s, .Inbox(.Filter(.Saved)))
+        assert s.inbox.rows.len() == 1 && s.due_count() == 1
+        request_leave(mut s, "!a:srv")
+        refresh_inbox(mut s)
+        assert s.inbox.rows.is_empty() && s.due_count() == 0
+        receive(mut s, .LeaveFailed { session_gen: s.session_gen, room_id: "!a:srv", message: "offline" })
+        refresh_inbox(mut s)
+        assert s.inbox.rows.len() == 1 && s.due_count() == 1
+        s.store.apply_ignore_list(r#"{"ignored_users":{"@other:srv":{}}}"#)
+        bump_store_rev(mut s)
+        inbox_msg(mut s, .Inbox(.Visit { room: "!a:srv", event: "private-id" }))
+        assert s.main_pane is .Inbox && s.inbox.rows.is_empty() && s.due_count() == 0
+        s.store.apply_ignore_list(r#"{"ignored_users":{}}"#)
+        bump_store_rev(mut s)
+        refresh_inbox(mut s)
+        assert s.inbox.rows.len() == 1
+        s.store.record_redaction("!a:srv", "private-id", "delete")
+        bump_store_rev(mut s)
+        refresh_inbox(mut s)
+        assert s.inbox.rows.is_empty() && s.due_count() == 0
+        detach_room(mut s, "!a:srv")
+        assert s.journal.followups.is_empty()
+    }
+}
+
+test "failed private save remains retryable on disconnected login and rejects late changes" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = follow_fixture()?
+        follow_click(mut s, .Save)
+        let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+        work.account.dir = "/missing/dir"
+        assert (try work.write()).is_err()
+        finish_journal(mut s, false, 1)
+        assert s.journal.failed && open_test_journal()?.journal.followups.is_empty()
+        hold_final_save(mut s, true)
+        follow_click(mut s, .Remove)
+        assert s.pending_final_save.is_some() && s.inbox.rows.is_empty() && s.due_count() == 0
+        let .Some(retry) = snapshot_journal(mut s, true)? else { assert false; return }
+        retry.write()?
+        assert open_test_journal()?.journal.followups.len() == 1
+        expire_workspace(mut s, journal_session(), false, true)
+        assert s.journal.followups.is_empty() && s.journal.account.is_none()
+    }
+}
+
+test "real context menu saves a message and Inbox keys snooze and clear the selected row" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = follow_fixture()?
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(2048, 1120.0, 750.0)
+        w.prefer(.Instant)
+        let text = ui.OutlineText { advance: 7.5 }
+        s.refresh_derived_cache()
+        atrium.theme.settle_all_motion(mut s)
+        inbox_msg(mut s, .OpenContextMenu(ContextMenuState {
+            x: 400.0, y: 680.0, target: .Message {
+                room_id: "!a:srv", event_id: "private-id", sender: "@other:srv", body: "Are you there?",
+                is_own: false, is_text: true, is_local_echo: false, is_pinned: false, thread_root_id: "",
+            },
+        }))
+        let _ = w.step_with(s, mut sh, text, draw)
+        let root = ui.Id.root().child("atrium-root")
+        let menu = root.child("cm-overlay").child("cm-pos").child("cm-card")
+        let .Some(box) = w.rect_of(menu.child("cm-save")) else { assert false; return }
+        assert box.y + box.h < 750.0
+        w.input_with(mut s, .Down { x: box.x + 10.0, y: box.y + 10.0 }, draw, handle_msg)
+        w.input_with(mut s, .Up { x: box.x + 10.0, y: box.y + 10.0 }, draw, handle_msg)
+        assert s.context_menu.is_none() && s.journal.followups.len() == 1
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, .Key { key: .Char { ch: 105u32 }, mods: ui.Mods { cmd: true, shift: true } }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert s.main_pane is .Inbox
+        assert s.modal is .None && s.drawer_tab is .None && s.context_menu.is_none()
+        assert s.inbox.filter == .All
+        w.input_with(mut s, .Key { key: .Left }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert s.inbox.filter == .Reminders
+        w.input_with(mut s, .Key { key: .Left }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert s.inbox.filter == .Saved
+        w.input_with(mut s, .Key { key: .Char { ch: 104u32 } }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert s.reminders.next == s.wall_time_ms + 3_600_000
+        s.wall_time_ms = s.reminders.next
+        s.refresh_derived_cache()
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, draw)
+        let labels = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+        assert labels.contains("Reminder due") && labels.contains("Done") && labels.contains("Snooze 24h")
+        w.input_with(mut s, .Key { key: .Char { ch: 99u32 } }, draw, handle_msg)
+        assert s.due_count() == 0 && s.inbox.rows.len() == 1 && s.main_pane is .Inbox
+        let _ = w.step_with(s, mut sh, text, draw)
+        let actions = root.child("workspace").child("chat-pane").child("feed-0").child("page")
+            .child("item-6:!a:srvprivate-id-false").child("summary").child("actions")
+        let .Some(remove) = w.rect_of(actions.child("Unsave")) else { assert false; return }
+        w.input_with(mut s, .Down { x: remove.x + 8.0, y: remove.y + 8.0 }, draw, handle_msg)
+        w.input_with(mut s, .Up { x: remove.x + 8.0, y: remove.y + 8.0 }, draw, handle_msg)
+        assert s.main_pane is .Inbox && s.journal.followups.is_empty() && s.inbox.rows.is_empty()
+    }
+}
+
+test "saved history includes older thread replies beyond both Inbox limits and clears on logout" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = follow_fixture()?
+        let events: Vec<matrix.types.TimelineEvent> = []
+        for i in 0u64..105u64 {
+            let item = inbox_event("reply-${i}")
+            item.origin_server_ts = 100 + i.to_i64()
+            item.relation = matrix.types.EventRelation { kind: .Thread, event_id: "private-id" }
+            events.push(move item)
+        }
+        let _ = s.store.merge_room_page("!a:srv", events.view_of())
+        bump_store_rev(mut s)
+        for ev in events {
+            let msg = s.follow_msg("!a:srv", ev.event_id, .Save)
+            inbox_msg(mut s, move msg)
+        }
+        inbox_msg(mut s, .Inbox(.Open))
+        inbox_msg(mut s, .Inbox(.Filter(.Saved)))
+        assert !s.inbox.limited && s.inbox.rows.len() == 105 && s.inbox.rows[104].event == "reply-0"
+        inbox_msg(mut s, .Inbox(.Visit { room: "!a:srv", event: "reply-0" }))
+        assert s.drawer_tab is .Thread && s.active_thread_root_id == "private-id" && s.pending_thread_jump == "reply-0"
+        inbox_msg(mut s, .SignOut)
+        assert s.screen is .Login && s.journal.followups.is_empty() && s.inbox.rows.is_empty()
+    }
+}
+
+test "Inbox reminders retain usable contrast and layout in both themes" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = follow_fixture()?
+        follow_click(mut s, .Save)
+        follow_click(mut s, .Hour)
+        s.wall_time_ms += 3_600_000
+        s.toasts.clear()
+        inbox_msg(mut s, .Inbox(.Open))
+        inbox_msg(mut s, .Inbox(.Filter(.Reminders)))
+        s.refresh_derived_cache()
+        for theme in ["light", "dark"] {
+            let findings = audit_one(s, AuditCase { name: "due", args: ["--theme", theme.clone()], w: 960.0, h: 640.0 })
+            assert std.text.join(findings, "\n") == ""
+        }
+    }
+}
+
+test "pre-reminders journal loads with no references and preserves the previous draft" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        let .Some(a) = s.journal.account else { assert false; return }
+        let old = r#"{"version":1,"drafts":{"active":{"room":"!a:srv","text":"old draft"}},"sends":[]}"#
+        a.write("outbox", old, JOURNAL_LIMIT)?
+        let restored = open_test_journal()?
+        assert restored.draft == "old draft" && restored.journal.followups.is_empty()
+    }
+}
