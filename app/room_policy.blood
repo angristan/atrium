@@ -31,6 +31,52 @@ pub struct PolicyRequest {
     pub action: PolicyAction
 }
 
+/// The audience may already have changed on the server while /sync still
+/// reports the old event. Keep this warning independent of the active panel.
+pub struct PendingVisibility {
+    pub request_id: u64
+    pub requested: matrix.types.HistoryVisibility
+    pub before: str = ""
+    pub event_id: str = ""
+}
+
+priv fn visibility_result(mut s: AppState, req: PolicyRequest, event_id: str, error: str, now: u64) {
+    let .Some(slot) = s.pending_visibility.index_of_str_opt(req.room_id) else { return }
+    let entries = s.pending_visibility.values_view_mut()
+    if entries[slot].request_id != req.request_id || !entries[slot].event_id.is_empty() { return }
+    if !error.is_empty() {
+        let _ = s.pending_visibility.remove(req.room_id)
+        let room = matrix.store.room_display_name(s.store, req.room_id)
+        s.push_toast("${room}: ${error}", true, now)
+        return
+    }
+    entries[slot].event_id = event_id.clone()
+    if s.store.rooms.get_view_str(req.room_id) is .Some(r) {
+        // Only a matching echo can settle a write before acknowledgement.
+        // A different event already seen cannot serve as later confirmation.
+        entries[slot].before = r.policy.history_id.clone()
+        if !event_id.is_empty() && r.policy.history_id == event_id {
+            let _ = s.pending_visibility.remove(req.room_id)
+        }
+    }
+}
+
+priv fn reconcile_visibility(mut s: AppState, sync: matrix.types.SyncResponse) {
+    if s.pending_visibility.is_empty() { return }
+    for jr in sync.joined_rooms {
+        let .Some(pending) = s.pending_visibility.get_view_str(jr.room_id) else { continue }
+        let .Some(room) = s.store.rooms.get_view_str(jr.room_id) else { continue }
+        if pending.event_id.is_empty() { continue }
+        let current = room.policy.history_id
+        // The worker discards any outstanding pre-PUT poll. A different new
+        // state event in the next sync supersedes our write; unrelated deltas
+        // and replays of the previous audience cannot confirm it.
+        if current == pending.event_id || (!current.is_empty() && current != pending.before) || sync.full_state {
+            let _ = s.pending_visibility.remove(jr.room_id)
+        }
+    }
+}
+
 pub struct PolicyPanel {
     pub review: Option<PolicyRequest> = .None
     pub pending: Option<PolicyRequest> = .None
@@ -103,6 +149,7 @@ priv fn policy_action(mut s: AppState, move req: PolicyRequest, now: u64) {
         return
     }
     if s.demo_mode || s.policy_panel.pending.is_some() { return }
+    if (req.action is .History | .Choose(_) | .Save(_)) && s.pending_visibility.contains_str(req.room_id) { return }
     match req.action {
         .Join(link) | .ReviewJoin(link) => {
             if !s.policy_ready(link.target) || !can_join_upgrade(s.store, link) { return }
@@ -122,7 +169,13 @@ priv fn policy_action(mut s: AppState, move req: PolicyRequest, now: u64) {
     s.policy_panel.review = .None
     s.policy_request_id += 1u64
     req.request_id = s.policy_request_id
-    s.policy_panel.pending = .Some(req.clone())
+    if req.action is .Save(value) {
+        s.pending_visibility.insert(req.room_id.clone(), PendingVisibility {
+            request_id: req.request_id, requested: value
+        })
+    } else {
+        s.policy_panel.pending = .Some(req.clone())
+    }
     s.pending_worker_cmds.push(.ApplyPolicy(move req))
 }
 
@@ -138,8 +191,13 @@ priv fn reconcile_policy(mut s: AppState) {
     }
 }
 
-priv fn policy_result(mut s: AppState, req: PolicyRequest, error: str, now: u64) {
-    if req.session_gen != s.session_gen || req.room_id != s.active_room_id
+priv fn policy_result(mut s: AppState, req: PolicyRequest, event_id: str, error: str, now: u64) {
+    if req.session_gen != s.session_gen { return }
+    if req.action is .Save(_) {
+        visibility_result(mut s, req, event_id, error, now)
+        return
+    }
+    if req.room_id != s.active_room_id
         || !(s.policy_panel.pending is .Some(pending) && pending == req) { return }
     reconcile_policy(mut s)
     if s.policy_panel.pending.is_none() { return }
