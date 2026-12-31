@@ -1,0 +1,76 @@
+namespace atrium.worker
+
+/// Retain the exact event body, including Megolm ciphertext. Never repeat
+/// attachment upload, key sharing or encryption for a bearer retry.
+priv struct RoomPut {
+    priv room_id: str
+    priv txn_id: str
+    priv event_type: str
+    priv content_json: str
+}
+
+priv fn put_room_event(
+    mut st: WorkerState, ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
+    sess: matrix.types.Session, move put: RoomPut, retry: bool = false,
+) needs { http.Client } {
+    let session_gen = st.active_session_gen
+    let sent = if put.event_type == "m.room.message" {
+        try atrium.overlays.live_send_composed(sess, put.room_id, put.txn_id, put.content_json)
+    } else {
+        try matrix.api.send_event(make_client_cfg(sess), put.room_id, put.event_type, put.txn_id, put.content_json)
+    }
+    match move sent {
+        .Ok(event_id) => {
+            emit_event(ev_sink, wake_tx, .SendConfirmed {
+                room_id: move put.room_id, txn_id: move put.txn_id, event_id, session_gen
+            })
+            st.force_sync_now = true
+        }
+        .Err(err) => {
+            if err is .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } && sess.refresh_token.is_some() {
+                // All further authenticated commands now wait behind this PUT.
+                st.refresh_required = true
+                if !retry {
+                    st.rejected_put = .Some(move put)
+                    return
+                }
+            }
+            emit_event(ev_sink, wake_tx, .SendFailed {
+                room_id: move put.room_id, txn_id: move put.txn_id, error: "${err}",
+                transient: err is .Transport { .. }, session_gen
+            })
+        }
+    }
+}
+
+priv fn retry_rejected_put(
+    mut st: WorkerState, ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Clock } {
+    if st.rejected_put.is_none() { return }
+    if bearer_blocked(st, atrium.overlays.wall_time_ms()) {
+        st.refresh_required = true
+        return
+    }
+    let .Some(sess) = st.session.clone() else { return }
+    let .Some(put) = move st.rejected_put.take() else { return }
+    let encrypted = put.event_type == "m.room.encrypted"
+    if check_room_put(st, put.room_id, put.txn_id, encrypted) is .Some(rejection) {
+        emit_event(ev_sink, wake_tx, move rejection)
+        return
+    }
+    // A poll can retire the outbound session while the PUT waits, e.g.
+    // when a member leaves. Never submit ciphertext under a retired key.
+    if encrypted {
+        let c = std.json.Cursor.new(std.bytes.of_str(put.content_json))
+        let id = c.str_or("session_id", "") ?? ""
+        if !(st.crypto is .Some(crypto) && crypto.outbound_sessions.get_view_str(put.room_id) is .Some(active)
+            && active.session_id == id) {
+            emit_event(ev_sink, wake_tx, .SendFailed {
+                room_id: move put.room_id, txn_id: move put.txn_id,
+                error: "Room keys changed. Retry the message.", session_gen: st.active_session_gen
+            })
+            return
+        }
+    }
+    put_room_event(mut st, ev_sink, wake_tx, sess, move put, true)
+}

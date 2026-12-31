@@ -1,0 +1,135 @@
+namespace atrium.worker
+
+priv fn reject_put(path: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Put, .Exact { path: path.clone() }, 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+}
+
+test "rejected event PUT waits for rotation and reuses the original transaction and bytes exactly once" {
+    for encrypted in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let sess = renewable()
+            st.session = .Some(sess.clone())
+            st.sync_in_flight_gen = .Some(7)
+            let kind = if encrypted { "m.room.encrypted" } else { "m.room.message" }
+            let path = "/_matrix/client/v3/rooms/room/send/${kind}/original"
+            reject_put(path)
+            if encrypted {
+                let crypto = fixture_identity(sess)
+                let _ = crypto.ensure_outbound_session("room")?
+                st.crypto = .Some(move crypto)
+                st.peer_keys.insert(sess.user_id.clone(), [])
+                let _ = st.loaded_member_rooms.insert("room")
+                let rooms = st.store.rooms.values_view_mut()
+                rooms[0].is_encrypted = true
+            }
+            let out = dispatch_stubbed(mut st, .SendComposed {
+                room_id: "room", txn_id: "original", encrypted, mode: .Normal,
+                content_json: matrix.api.message_content("queued")
+                composed: matrix.format.ComposedMessage { body: "queued", formatted_body: "" }
+            })
+            assert out.is_empty() && st.refresh_required && http.ClientStubCtrl.request_count() == 1
+            assert begin_refresh(mut st, 1).is_none()
+            assert dispatch_stubbed(mut st, .ManualSync).is_empty()
+            let _ = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "next" }, filter_id: "" })
+            let .Some(due) = begin_refresh(mut st, 1) else { assert false; return }
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"replacement"}"#)
+            let events = finish_poll(mut st, due.outcome)
+            let .RefreshReady { serial, .. } = events[0] else { assert false; return }
+            assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: serial + 1 }).is_empty()
+            assert http.ClientStubCtrl.request_count() == 2
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Put, .Exact { path: path.clone() }, 200, r#"{"event_id":"$sent"}"#)
+            let ack = atrium.WorkerCmd.RefreshSaved { session_gen: 7, serial }
+            let sent = dispatch_stubbed(mut st, ack.clone())
+            assert sent.len() == 1 && sent[0] is .SendConfirmed { txn_id: "original", .. }
+            assert dispatch_stubbed(mut st, move ack).is_empty()
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 3 && reqs[0].url == reqs[2].url
+            assert reqs[0].headers.get("Authorization") == .Some("Bearer first")
+            assert reqs[2].headers.get("Authorization") == .Some("Bearer replacement")
+            let .Json { data } = reqs[0].body else { assert false; return }
+            assert reqs[2].body is .Json { data: replay } && replay == data
+            assert data.contains("ciphertext") == encrypted
+        }
+    }
+}
+
+test "rejected event PUT cannot loop or cross a sign-out, session replacement or room change" {
+    for mode in ["twice", "logout", "replace", "encrypt"] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            st.session = .Some(renewable())
+            st.sync_in_flight_gen = .Some(7)
+            reject_put("/_matrix/client/v3/rooms/room/send/m.room.message/t")
+            assert dispatch_stubbed(mut st, held_send("t")).is_empty()
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"replacement"}"#)
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/logout", 200, "{}")
+            let events = finish_poll(mut st, .UnknownToken { soft_logout: true })
+            let .RefreshReady { serial, .. } = events[0] else { assert false; return }
+            if mode == "logout" { let _ = dispatch_stubbed(mut st, .SignOut { session_gen: 8 }) }
+            if mode == "replace" {
+                let _ = dispatch_stubbed(mut st, .StopSession { session_gen: 7 })
+                st.active_session_gen = 9
+                st.session = .Some(renewable())
+            }
+            if mode == "encrypt" {
+                let rooms = st.store.rooms.values_view_mut()
+                rooms[0].is_encrypted = true
+            }
+            let ack = atrium.WorkerCmd.RefreshSaved { session_gen: 7, serial }
+            let out = dispatch_stubbed(mut st, ack.clone())
+            if mode == "twice" || mode == "encrypt" {
+                assert out.len() == 1 && out[0] is .SendFailed { txn_id: "t", transient: false, .. }
+            } else { assert out.is_empty() }
+            assert dispatch_stubbed(mut st, move ack).is_empty()
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == (if mode == "twice" || mode == "logout" { 3 } else { 2 })
+            if mode == "logout" { assert reqs[2].url.ends_with("/logout") }
+        }
+    }
+}
+
+test "a rejected attachment PUT preserves upload and queue order through a slow save" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.session = .Some(renewable())
+        let prefix = "/_matrix/client/v3/rooms/room/send/m.room.message/"
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/media/v3/upload?filename=note.txt" },
+            200, r#"{"content_uri":"mxc://srv/123"}"#)
+        reject_put("${prefix}file")
+        let first = dispatch_stubbed(mut st, .UploadAndSendAttachment {
+            room_id: "room", txn_id: "file", filename: "note.txt", mime_type: "text/plain", data: [1u8],
+            width: 0, height: 0, is_image: false
+        })
+        assert first.len() == 1
+        let .AttachmentUploaded { content_json, .. } = first[0] else { assert false; return }
+        assert dispatch_stubbed(mut st, held_send("later")).is_empty()
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"second"}"#)
+        let .Some(due) = begin_refresh(mut st, 1) else { assert false; return }
+        let ready = finish_poll(mut st, due.outcome)
+        let .RefreshReady { serial, replacement, .. } = ready[0] else { assert false; return }
+        let stale = replacement.clone()
+        stale.expires_at_ms = .Some(0)
+        st.pending_refresh = .Some(move stale)
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial }).is_empty()
+        assert http.ClientStubCtrl.request_count() == 3 && st.rejected_put.is_some()
+        let .Some(backoff) = begin_refresh(mut st, 1) else { assert false; return }
+        assert finish_poll(mut st, backoff.outcome)[0] is .SyncErr { .. }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"third"}"#)
+        for id in ["file", "later"] {
+            http.ClientStubCtrl.on(.Put, .Exact { path: "${prefix}${id}" }, 200, r#"{"event_id":"$sent"}"#)
+        }
+        let _ = dispatch_stubbed(mut st, .ManualSync)
+        let .Some(next) = begin_refresh(mut st, 1) else { assert false; return }
+        let accepted = finish_poll(mut st, next.outcome)
+        let .RefreshReady { serial: last, .. } = accepted[0] else { assert false; return }
+        let out = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: last })
+        assert out.len() == 2 && out[0] is .SendConfirmed { txn_id: "file", .. }
+        assert out[1] is .SendConfirmed { txn_id: "later", .. }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 6 && reqs[1].url == reqs[4].url
+        assert reqs[4].body is .Json { data } && data == content_json
+    }
+}
