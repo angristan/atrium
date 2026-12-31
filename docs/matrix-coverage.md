@@ -2,7 +2,7 @@
 
 **Atrium does not yet meet the Desktop profile.** Voice calls and structured mentions are missing, and room upgrades stop at storing the tombstone. The [Client-Server API feature table](https://spec.matrix.org/v1.20/client-server-api/#summary) marks the modules a desktop client must implement as **Required**. **Optional** modules may be omitted; when implemented, their own requirements still apply. In particular, MatrixRTC is optional and distinct from required Voice over IP.
 
-The profile applies to the [desktop client](../README.md#desktop-client-comparison). The [SDK](../sdk/matrix/README.md#sdk-comparison) column shows what other Blood clients can reuse. Each row describes the paths found in source. **Gap** means no dedicated implementation was found. Generic JSON access alone does not count. The last column pairs representative tests with work still to do. The [Synapse scenario](../README.md#test-against-synapse) verifies a subset against a real homeserver. It uses Atrium on both ends. Cross-client interoperability and full conformance remain unverified.
+The profile applies to the [desktop client](../README.md#desktop-client-comparison). The [SDK](../sdk/matrix/README.md#sdk-comparison) column shows what other Blood clients can reuse. Each row describes the paths found in source. **Gap** means no dedicated implementation was found. Generic JSON access alone does not count. The last column pairs representative tests with work still to do. The [Synapse scenario](development.md#test-against-synapse) verifies a subset against a real homeserver. It uses Atrium on both ends. Cross-client interoperability and full conformance remain unverified.
 
 ## Required for Desktop
 
