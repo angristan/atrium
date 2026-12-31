@@ -28,13 +28,18 @@ fn effective_ts_ms(s: AppState) -> i64 {
     if s.wall_time_ms > 0i64 { s.wall_time_ms } else { s.next_txn_seq.to_i64() * 1_000i64 }
 }
 
+priv fn hidden_composer_target(s: AppState, id: str) -> bool {
+    s.store.known_redaction(s.active_room_id, id)
+        || (!s.store.ignored_users.is_empty() && s.store.is_user_ignored(reply_sender_id(s, id)))
+}
+
 fn bump_store_rev(mut s: AppState) {
     s.store_revision += 1u64
-    if s.store.ignored_users.is_empty() { return }
-    if s.composer_mode is .Reply { event_id, .. } && s.store.is_user_ignored(reply_sender_id(s, event_id)) {
+    discard_redacted_previews(mut s)
+    if s.composer_mode is .Reply { event_id, .. } && hidden_composer_target(s, event_id) {
         s.composer_mode = .Normal
     }
-    if s.thread_reply_to is .Some(rt) && s.store.is_user_ignored(reply_sender_id(s, rt.event_id)) {
+    if s.thread_reply_to is .Some(rt) && hidden_composer_target(s, rt.event_id) {
         s.thread_reply_to = .None
     }
 }
@@ -1550,9 +1555,31 @@ priv fn missing_sidebar_avatars(s: AppState, secs: matrix.store.SidebarSections)
 
 /// Keep the stable identity even when a late response must discard its text.
 pub struct ReplyPreview {
+    pub room_id: str
     pub sender_id: str
     pub display: str = ""
     pub body: str = ""
+}
+
+// A redaction can arrive via sync, pagination or a successful local PUT,
+// including when the parent has never been in our timeline.
+priv fn discard_redacted_previews(mut s: AppState) {
+    let removed: Vec<str> = []
+    for id in s.fetched_reply_previews.keys_view() {
+        if s.fetched_reply_previews.get_view_str(id) is .Some(p) && s.store.known_redaction(p.room_id, id) {
+            removed.push(id.clone())
+        }
+    }
+    for id in removed { let _ = s.fetched_reply_previews.remove(id) }
+    removed.clear()
+    for id in s.requested_reply_events.keys_view() {
+        if s.requested_reply_events.get_view_str(id) is .Some(room) && s.store.known_redaction(room, id) {
+            removed.push(id.clone())
+        }
+    }
+    if removed.is_empty() { return }
+    for id in removed { let _ = s.requested_reply_events.remove(id) }
+    s.pending_worker_cmds.retain { cmd => !(cmd is .FetchEventPreview { event_id, .. } && removed.contains(event_id)) }
 }
 
 priv fn queue_reply_preview(mut s: AppState, m: matrix.types.AggregatedMessage) {
@@ -1561,8 +1588,8 @@ priv fn queue_reply_preview(mut s: AppState, m: matrix.types.AggregatedMessage) 
     if id.is_empty() || s.requested_reply_events.contains_str(id)
         || atrium.timeline.hidden_reply(s, m, id) { return }
     if s.fetched_reply_previews.get_view_str(id) is .Some(p) && !p.body.is_empty() { return }
-    let _ = s.requested_reply_events.insert(id.clone())
-    s.pending_worker_cmds.push(.FetchEventPreview { room_id: s.active_room_id.clone(), event_id: move id })
+    s.requested_reply_events.insert(id.clone(), m.event.room_id.clone())
+    s.pending_worker_cmds.push(.FetchEventPreview { room_id: m.event.room_id.clone(), event_id: move id })
 }
 
 /// Queues background downloads for all visible room/space avatars, active room members,
@@ -2380,7 +2407,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .StartReply { event_id, sender, preview } => {
-            if is_pending_target(s, event_id) || s.store.is_user_ignored(reply_sender_id(s, event_id)) { return move cmds }
+            if is_pending_target(s, event_id) || hidden_composer_target(s, event_id) { return move cmds }
             if std.mem.replace(mut s.composer_mode, .Normal) is .Edit { prior_draft, .. } {
                 restore_prior_draft(mut s, move prior_draft)
                 refresh_shortcode_autocomplete(mut s)
@@ -2748,7 +2775,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             refresh_mentions(mut s, true)
         }
         .StartThreadReplyTo { event_id, sender, preview } => {
-            if is_pending_target(s, event_id) || s.store.is_user_ignored(reply_sender_id(s, event_id)) { return move cmds }
+            if is_pending_target(s, event_id) || hidden_composer_target(s, event_id) { return move cmds }
             s.thread_reply_to = .Some(ThreadReplyTarget { event_id: move event_id, sender: move sender, preview: matrix.format.preview_without_reply(move preview) })
             s.pending_focus = .ThreadComposer
         }
@@ -4195,7 +4222,7 @@ fn apply_worker_event(
             s.requested_mxc = Set.new()
             s.failed_mxc = Set.new()
             s.fetched_reply_previews = Map.new()
-            s.requested_reply_events = Set.new()
+            s.requested_reply_events = Map.new()
             let uid = session.user_id.clone()
             s.session = .Some(move session)
             s.invites = InviteEditor {}
@@ -4809,7 +4836,11 @@ fn apply_worker_event(
             if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
             if sender.is_empty() || event_id.is_empty() { return move eff }
             let _ = s.requested_reply_events.remove(event_id)
-            let preview = ReplyPreview { sender_id: sender.clone() }
+            if s.store.known_redaction(room_id, event_id) {
+                let _ = s.fetched_reply_previews.remove(event_id)
+                return move eff
+            }
+            let preview = ReplyPreview { room_id: room_id.clone(), sender_id: sender.clone() }
             if !s.store.is_user_ignored(sender) {
                 preview.display = sender.clone()
                 if s.store.members.get_view_str(room_id) is .Some(rmap)
@@ -4819,7 +4850,7 @@ fn apply_worker_event(
                 preview.body = matrix.format.preview_without_reply(move body)
             }
             s.fetched_reply_previews.insert(event_id, move preview)
-            bump_store_rev(mut s)
+            s.store_revision += 1u64
         }
         .EventsDecrypted { room_events, megolm_session_count, megolm_outbound_count, session_gen, .. } => {
             if session_gen != s.session_gen { return move eff }
