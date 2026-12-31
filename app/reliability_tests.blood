@@ -64,6 +64,217 @@ test "background sync leaves the room and thread unread until the reader returns
     assert receipt_count(s, "$$root") == 1u64
 }
 
+priv fn background_thread() -> AppState {
+    let s = live_room()
+    s.window_focused = false
+    s.drawer_tab = .Thread
+    s.drawer_w = ui.motion.Track.rest(356.0)
+    s.active_thread_root_id = "$$root"
+    let replies: Vec<matrix.types.TimelineEvent> = []
+    for i in 0u64..32u64 {
+        replies.push(matrix.types.TimelineEvent {
+            room_id: "!a:srv", event_id: "$$reply${i}", event_type: "m.room.message"
+            sender: "@other:srv", body: "Reply ${i}", origin_server_ts: 6000i64 + i.to_i64()
+            relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+        })
+    }
+    receive(mut s, .SyncOk {
+        session_gen: 7u64, is_initial: false
+        sync: matrix.types.SyncResponse { next_batch: "b2", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!a:srv", timeline_events: move replies
+        }] }
+    })
+    s.refresh_derived_cache()
+    s
+}
+
+test "background thread growth keeps the latest reply in view without sending a receipt" {
+    let s = background_thread()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(2048u64, WIN_W, WIN_H)
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let .Some(range) = scroll_range_for(w, thread_scroll_id(s).bits) else { assert false; return }
+    // A layout pass at the old offset would lose the follow state.
+    assert !thread_at_bottom(s, range.most, 0.0)
+    assert receipt_count(s, "$$root") == 0u64
+    assert s.pending_thread_scroll_bottom
+    assert thread_at_bottom(s, range.most, range.most)
+    focus_window(mut s)
+    assert receipt_count(s, "$$root") == 1u64
+    assert s.store.receipt_for("!a:srv", "@me:srv", "$$root") is .Some(r) && r.event_id == "$$reply31"
+}
+
+test "dismissing a dialog catches up only the open thread at its latest reply" {
+    for latest in [true, false] {
+        let s = live_room()
+        s.drawer_tab = .Thread
+        s.active_thread_root_id = "$$root"
+        s.thread_stick_bottom = latest
+        s.modal = .Settings
+        receive_messages(mut s)
+        assert receipt_count(s, "$$root") == 0u64
+        let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+        assert receipt_count(s, "$$root") == (if latest { 1u64 } else { 0u64 })
+        assert s.pending_thread_scroll_bottom == latest
+    }
+}
+
+test "a background first thread page waits for focus and reopening a cached thread catches up" {
+    let s = live_room()
+    s.window_focused = false
+    let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+    s.pending_thread_scroll_bottom = false
+    receive(mut s, .ThreadRepliesLoaded {
+        room_id: "!a:srv", root_event_id: "$$root", request_id: s.thread_request_id, session_gen: 7u64
+        events: [matrix.types.TimelineEvent {
+            room_id: "!a:srv", event_id: "$$older", event_type: "m.room.message", sender: "@other:srv"
+            body: "Older", origin_server_ts: 3000i64
+            relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+        }]
+    })
+    assert s.pending_thread_scroll_bottom && receipt_count(s, "$$root") == 0u64
+    focus_window(mut s)
+    assert receipt_count(s, "$$root") == 1u64
+
+    let _ = handle_msg(mut s, .CloseDrawer, ui.Cmds.new<Msg>())
+    s.pending_worker_cmds.clear()
+    s.pending_thread_scroll_bottom = false
+    receive_messages(mut s)
+    assert !s.pending_thread_scroll_bottom && receipt_count(s, "$$root") == 0u64
+    let _ = handle_msg(mut s, .ShowDrawer(.Thread), ui.Cmds.new<Msg>())
+    assert s.thread_request_id == 1u64
+    assert s.pending_thread_scroll_bottom && receipt_count(s, "$$root") == 1u64
+    assert s.store.receipt_for("!a:srv", "@me:srv", "$$root") is .Some(r) && r.event_id == "$$reply"
+}
+
+test "keyboard dismissals resume receipts without overriding the next scroll" {
+    for quick in [false, true] {
+        let s = live_room()
+        s.drawer_tab = .Thread
+        s.active_thread_root_id = "$$root"
+        if quick {
+            let _ = handle_msg(mut s, .OpenQuickSwitcher, ui.Cmds.new<Msg>())
+        } else {
+            let _ = handle_msg(mut s, .ToggleShortcutsModal, ui.Cmds.new<Msg>())
+        }
+        receive_messages(mut s)
+        assert s.pending_thread_scroll_bottom && receipt_count(s, "$$root") == 0u64
+        // The layout already consumed the scroll while the dialog was open.
+        s.pending_thread_scroll_bottom = false
+        if quick {
+            let _ = handle_msg(mut s, .RunSwitcherAction(.ToggleTheme), ui.Cmds.new<Msg>())
+        } else {
+            let _ = handle_msg(mut s, .ToggleShortcutsModal, ui.Cmds.new<Msg>())
+        }
+        assert s.modal is .None
+        assert receipt_count(s, "main") == 1u64 && receipt_count(s, "$$root") == 1u64
+        assert !s.pending_thread_scroll_bottom
+    }
+}
+
+test "focus alone does not force the thread to scroll" {
+    let s = live_room()
+    s.drawer_tab = .Thread
+    s.active_thread_root_id = "$$root"
+    s.window_focused = false
+    focus_window(mut s)
+    assert !s.pending_thread_scroll_bottom
+}
+
+test "scrolling over a dialog leaves the thread pinned until the reader scrolls the thread" {
+    let s = background_thread()
+    s.window_focused = true
+    s.modal = .Settings
+    s.modal_scale = ui.motion.Track.rest(1.0)
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(2048u64, WIN_W, WIN_H)
+    let text = ui.OutlineText { advance: 7.5 }
+    let _ = w.step_with(s, mut sh, text, draw)
+    let id = thread_scroll_id(s)
+    let .Some(vp) = w.rect_of(id) else { assert false; return }
+    let .Some(range) = scroll_range_for(w, id.bits) else { assert false; return }
+    // A reply arrived since the previous layout, so the viewport is now short of the end.
+    assert range.most > 36.0
+    assert w.eph.scroll_by(id, range.most * 0.5, range.most, w.now_ns)
+    let before = w.scroll_of(id)
+    let wheel = ui.Input.Wheel { x: vp.x + vp.w * 0.5, y: vp.y + vp.h * 0.5, dy: -100.0 }
+    route_wheel(mut s, mut w, wheel)
+    assert w.scroll_of(id) == before && s.pending_thread_scroll_bottom
+    let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, draw)
+    route_wheel(mut s, mut w, wheel)
+    assert w.scroll_of(id) < before && !s.pending_thread_scroll_bottom
+}
+
+test "a date jump resumes only the followed thread on success and local fallback" {
+    for fallback in [false, true] {
+        let s = live_room()
+        s.drawer_tab = .Thread
+        s.active_thread_root_id = "$$root"
+        let _ = handle_msg(mut s, .OpenJumpToDate, ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .JumpDateInputChanged("2026-03-01"), ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .SubmitJumpToDate, ui.Cmds.new<Msg>())
+        receive_messages(mut s)
+        assert receipt_count(s, "$$root") == 0u64
+        if fallback {
+            receive(mut s, .JumpToTimestampErr {
+                room_id: "!a:srv", session_gen: 7u64, request_id: s.jump_date_request_id, message: "Unsupported"
+            })
+        } else {
+            receive(mut s, .JumpToTimestampOk {
+                room_id: "!a:srv", event_id: "$$root", session_gen: 7u64, request_id: s.jump_date_request_id, events: []
+            })
+        }
+        assert s.modal is .None && !s.timeline_stick_bottom
+        assert receipt_count(s, "main") == 0u64 && receipt_count(s, "$$root") == 1u64
+    }
+}
+
+test "newly readable replies keep followers at the bottom and leave older replies alone" {
+    for recovery in [true, false] {
+        for latest in [true, false] {
+            let s = live_room()
+            s.drawer_tab = .Thread
+            s.active_thread_root_id = "$$root"
+            s.thread_stick_bottom = latest
+            let reply = matrix.types.TimelineEvent {
+                room_id: "!a:srv", event_id: "$$clear", event_type: "m.room.message"
+                sender: "@other:srv", body: "A newly readable reply", origin_server_ts: 6000i64
+                is_encrypted: true, decrypted_ok: true
+                relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+            }
+            if recovery {
+                s.modal = .UnlockKeys
+                let store = s.store.clone()
+                let _ = store.merge_room_events("!a:srv", [reply])
+                receive(mut s, .KeysRecovered {
+                    store: move store, imported_keys: 1u64, decrypted_events: 1u64, session_gen: 7u64
+                })
+            } else {
+                receive(mut s, .EventsDecrypted {
+                    room_events: [("!a:srv", [reply])], decrypted_count: 1u64, session_gen: 7u64
+                })
+            }
+            assert s.modal is .None && s.pending_thread_scroll_bottom == latest
+            assert receipt_count(s, "$$root") == (if latest { 1u64 } else { 0u64 })
+        }
+    }
+}
+
+test "a rejected leave resumes the visible conversation without refetching a cached thread" {
+    let s = live_room()
+    s.modal = .ConfirmLeaveRoom { room_id: "!a:srv", room_name: "A" }
+    receive_messages(mut s)
+    let _ = handle_msg(mut s, .ConfirmLeaveRoom, ui.Cmds.new<Msg>())
+    s.thread_pages.insert(thread_draft_key("!a:srv", "$$root"), .Complete)
+    let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+    assert receipt_count(s, "$$root") == 0u64 && receipt_count(s, "main") == 0u64
+    receive(mut s, .LeaveFailed { room_id: "!a:srv", message: "Offline", session_gen: 7u64 })
+    assert s.thread_request_id == 0u64
+    assert receipt_count(s, "$$root") == 1u64 && receipt_count(s, "main") == 1u64
+}
+
 test "focus respects scroll position and the all-threads pane" {
     let s = live_room()
     s.window_focused = false
