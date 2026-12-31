@@ -14,7 +14,7 @@ Check the plan before building offline. If it lists missing sources or
 bootstrap tools, populate the build cache first. The build uses the same
 generic CPU target as `default.nix`. It replaces the Nix interpreter and
 library search paths, bundles `wl-paste`, `xclip`, WebGPU, libportal,
-libsecret, libXmu and the emoji font, and uses the Freedesktop runtime
+libsecret, libXmu and both emoji fonts, and uses the Freedesktop runtime
 for system libraries and graphics drivers. End users need no Nix store.
 
 The build fixes both the OSTree commit time and the unsigned delta time.

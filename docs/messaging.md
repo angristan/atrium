@@ -2,11 +2,11 @@
 
 ## Upgrading
 
-Quit older versions of Atrium. Back up `~/Library/Application Support/Atrium` and keep the matching Keychain entries. Save your Matrix recovery key separately. Reopen Atrium with your saved session to migrate the same Matrix device. The first run may need a connection to verify its identity.
+Quit older versions of Atrium. Back up `~/Library/Application Support/Atrium` on macOS or `${XDG_STATE_HOME:-$HOME/.local/state}/Atrium` on Linux. Keep the matching Keychain or Secret Service entries. Save your Matrix recovery key separately. Reopen Atrium with your saved session to migrate the same Matrix device. The first run may need a connection to verify its identity.
 
 Atrium checks the owner of the previous cache and keys, imports them and reopens the encrypted files before removing the originals. If the originals changed during import, keep both copies. Atrium stops the migration to avoid discarding newer data.
 
-Signing in with a password or login token creates a new device and leaves the older device’s files in place, possibly in plaintext. An access token for an existing device must identify it through `/account/whoami`. Atrium leaves the original Crimson database and keys, shared media caches and external backups in place.
+A fresh password or browser sign-in creates a new device and leaves the older device’s files in place, possibly in plaintext. An access token for an existing device must identify it through `/account/whoami`. Atrium leaves the original Crimson database and keys, shared media caches and external backups in place.
 
 ## Offline delivery
 
@@ -46,15 +46,17 @@ When a room key arrives, Atrium decrypts matching messages in place. You can sea
 
 ## What stays on disk
 
-macOS Keychain holds the session and a separate random storage key. Each combination of homeserver, user and device has its own directory. The [SQLite cache](../sdk/secure_store.blood) encrypts history, room data and sync tokens. [Device keys](../app/device_storage.blood), drafts, pending messages and upload data use the same [authenticated record format](../sdk/vault.blood).
+Atrium saves the session and a separate random storage key in macOS Keychain or Linux Secret Service. Each combination of homeserver, user and device has its own directory. The [SQLite cache](../sdk/secure_store.blood) encrypts history, room data and sync tokens. [Device keys](../app/device_storage.blood), drafts, pending messages and upload data use the same [authenticated record format](../sdk/vault.blood).
 
 Preferences, ordinary image caches and files opened for viewing can be readable on disk. Encrypted image downloads stay encrypted in the cache, but opening an attachment or playing a video can create a decrypted copy. Notifications can show message previews. Restoring an older, internally consistent copy of the account can roll back its state.
 
 ## Save and sign-in errors
 
-If Atrium cannot open a saved account, check Keychain access, directory permissions and free space. Atrium won’t generate replacement keys for an existing device. Restore the matching credentials and files together. A Matrix recovery key cannot replace the [local storage key](../app/local.blood#L65-L83) in Keychain.
+If Atrium cannot open a saved account, unlock the system credential store and check directory permissions and free space. Atrium won’t generate replacement keys for an existing device. Restore the matching credentials and files together. A Matrix recovery key cannot replace the [local storage key](../app/local.blood#L65-L83) in the credential store.
 
 If a save fails, fix the storage problem and click **Retry save** in the sidebar. Retry any message still marked **Not sent** separately. If saving fails during quit, the window stays open. Quitting again within eight seconds can discard unsaved changes.
+
+When a session expires, Atrium tries to refresh it if the server issued a refresh token. A soft logout can let you reopen the same device with your password. If saving fails during recovery, keep Atrium open and retry after fixing storage. Discarding changes or forcing the process to quit can lose drafts and pending messages.
 
 ## Demo mode and sign-out
 
@@ -62,4 +64,4 @@ Demo mode keeps the account on disk. Choose **Return to Live Account** in Settin
 
 Signing out removes this device’s drafts, outbox, keys and cached files. Quitting waits for local cleanup. If the homeserver hasn’t confirmed sign-out and you quit again within eight seconds, revoke the session from another device.
 
-If cleanup fails, check permissions in `~/Library/Application Support/Atrium`. A leftover `account-<device hash>.deleting` directory can contain opened media. Atrium won’t overwrite it or retry its removal automatically. File deletion cannot guarantee physical erasure.
+If cleanup fails, check permissions in the account directory for [your platform](development.md#desktop-support). A leftover `account-<device hash>.deleting` directory can contain opened media. Atrium won’t overwrite it or retry its removal automatically. File deletion cannot guarantee physical erasure.

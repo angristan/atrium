@@ -5,8 +5,8 @@
 <h1 align="center">Atrium</h1>
 
 <p align="center">
-  A native <a href="https://matrix.org">Matrix</a> client for macOS 15+ on Apple Silicon.<br />
-  Written in <a href="https://github.com/anomalyco/blood">Blood</a> and rendered with Metal.
+  A native <a href="https://matrix.org">Matrix</a> client for macOS and Linux.<br />
+  Written in <a href="https://github.com/anomalyco/blood">Blood</a> and rendered with Metal or Vulkan.
 </p>
 
 <p align="center">
@@ -23,6 +23,18 @@
 
 ## Build and run
 
+### Linux x86-64
+
+With Nix and a Vulkan driver, run the demo on Wayland or X11:
+
+```sh
+"$(nix build --no-link --print-out-paths -f .)/bin/atrium" --demo
+```
+
+For sign-in, unlock your Secret Service keyring. File dialogs and browser login use desktop portals. [Linux builds and tests](docs/development.md#linux-builds) · [Flatpak](docs/flatpak.md)
+
+### macOS 15+ on Apple Silicon
+
 Install the Xcode Command Line Tools (Clang 16+) and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). From the repository root:
 
 ```sh
@@ -31,9 +43,13 @@ blood pkg fetch
 open ./Atrium.app --args --demo
 ```
 
-Omit `--demo` to sign in or reopen your saved account. Build a release with `./scripts/build-app.sh`.
+Build a release with `./scripts/build-app.sh`.
 
-Before upgrading, back up your data and recovery keys. Reopen your saved session to [migrate the existing device](docs/messaging.md#upgrading). Signing in with a password creates a new device.
+### Sign in
+
+On either platform, omit `--demo` to sign in or reopen your saved account. Use your homeserver’s HTTPS address. Choose **Sign In with Browser (SSO)** if your server supports it.
+
+Before upgrading, back up your data and recovery keys. Reopen your saved session to [migrate the existing device](docs/messaging.md#upgrading). A fresh password login creates a new device.
 
 ## Screenshots
 
@@ -46,6 +62,8 @@ Before upgrading, back up your data and recovery keys. Reopen your saved session
 | ![Emoji and sticker picker](docs/screenshots/emoji-picker.png) | ![Quick Switcher](docs/screenshots/quick-switcher.png) |
 
 ## Keyboard shortcuts
+
+On Linux, use `Ctrl` for `⌘`, `Alt` for `⌥` and `Shift` for `⇧`.
 
 | Keys | Action |
 | --- | --- |
@@ -68,7 +86,7 @@ Before upgrading, back up your data and recovery keys. Reopen your saved session
 ./scripts/check.sh   # Type-check, lint and run the full suite
 ```
 
-[Local development](docs/development.md) · [Synapse tests](docs/development.md#test-against-synapse) · [Benchmarks](docs/benchmarks.md) · [MIT license](LICENSE)
+[Local development](docs/development.md) · [Synapse tests](docs/development.md#test-against-synapse) · [Desktop benchmarks](docs/desktop-benchmarks.md) · [SDK benchmarks](docs/benchmarks.md) · [MIT license](LICENSE)
 
 <a name="matrix-feature-coverage"></a>
 

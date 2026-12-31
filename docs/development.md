@@ -1,6 +1,6 @@
 # Development
 
-The [Blood workspace](../workspace.blood) contains three packages. The [desktop app](../app/) and [benchmarks](../bench/) depend on the [Matrix SDK](../sdk/README.md). The SDK has no dependency on either. The app’s [native code](../app/native/) handles macOS notifications.
+The [Blood workspace](../workspace.blood) contains three packages. The [desktop app](../app/) and [benchmarks](../bench/) depend on the [Matrix SDK](../sdk/README.md). The SDK has no dependency on either. The app’s [native code](../app/native/) handles macOS notifications and Linux desktop services.
 
 ## Local tests
 
@@ -26,6 +26,8 @@ Explicit arguments override Git selection. A source file selects sibling tests a
 For quick feedback, keep the same checkout and Blood cache. Use `-k` with part of a test name. Selecting a widely used file can take as long as running the full suite.
 
 ### Local timings
+
+These baseline measurements predate the Linux graphical client and the expanded protocol suite.
 
 These medians used four workers on the [Linux benchmark machine](benchmarks.md#release-measurements). The two filtered runs included an edit on each iteration. The other runs reused a warm checkout without edits.
 
@@ -53,7 +55,7 @@ unshare --user --map-root-user --net -- sh -ec '
 '
 ```
 
-The [launcher](../scripts/test-synapse.py) refuses other interfaces, runs Synapse on `127.0.0.1` and removes the temporary homeserver and client files on exit. The default scenario uses Atrium on both ends and keeps credentials in memory. To check a different boundary, replace the `exec` line above with one of these commands.
+The [launcher](../scripts/test-synapse.py) refuses other interfaces, runs Synapse on `127.0.0.1` and removes the temporary homeserver and client files on exit. The default scenario uses Atrium on both ends and keeps credentials in memory. It also checks device revocation, queued work through token rotation and refresh expiry. To check a different boundary, replace the `exec` line above with one of these commands.
 
 | Command inside the namespace | What it checks |
 | --- | --- |
@@ -74,18 +76,48 @@ Tested with Synapse 1.165.0 and Blood 0.0.28. All client connections use local H
 ./scripts/build-app.sh --release
 ```
 
+## Linux builds
+
+On x86-64 Linux, the [Nix package](../default.nix) builds the native Wayland and X11 client with the pinned Blood toolchain, wgpu-native and Vulkan. It includes both Unifont emoji faces and the clipboard helpers. Use a graphical session with a Vulkan driver, a desktop portal backend and an unlocked Secret Service keyring. Demo mode works without a keyring.
+
+```sh
+nix build --no-link --print-out-paths -f .
+nix build --no-link -f . tests.graphics
+```
+
+The [graphics test](../scripts/test-graphics.py) uses software Vulkan, Xvfb and headless Weston. It checks deterministic 1× and 2× captures, input, window identity, redraw and shutdown. It runs without a logged-in desktop. Generic Linux CI checks that the program links; the Nix test exercises the graphical build. See the [Flatpak instructions and runtime checks](flatpak.md) and [desktop benchmarks](desktop-benchmarks.md).
+
+### Desktop integration tests
+
+Run these separately from the fast Blood tests. Use a disposable Linux environment with only loopback, the compiler and dependencies from the [Linux package](../nix/atrium.nix). Set `binary` to the absolute path of the graphical executable. With Nix, build it before entering the isolated environment:
+
+```sh
+binary="$(nix build --no-link --print-out-paths -f .)/bin/atrium"
+```
+
+| Command | What it checks |
+| --- | --- |
+| `python3 -IB scripts/test-graphics.py "$binary"` | Offscreen scenes and X11 and Wayland presentation. Add `--offscreen-only` for snapshots alone. |
+| `python3 -IB scripts/test-clipboard.py "$binary"` | External owners, Unicode, copy, cut and PNG attachments in rooms and threads on both displays. |
+| `python3 -IB scripts/test-keyring.py` | Save, restore and remove binary credentials with an isolated GNOME Keyring. |
+| `python3 -PB scripts/test-keyring-bus.py` | Dismissed and stalled prompts on a private D-Bus. |
+| `python3 -PB scripts/test-services.py` | Desktop portals and notifications with test services on a private D-Bus. |
+| `python3 -IB scripts/test-desktop.py "$binary"` | Graphical sign-in, room navigation, replies, sign-out and bidirectional encrypted messages between two desktops. Checks offline restoration after shutdown. |
+
+The display tests use Xvfb, `xvfb-run`, `xdotool`, `xprop`, Weston, Mesa’s Vulkan driver, ImageMagick, `wl-clipboard` and `xclip`. The service tests build probes with Blood. Install D-Bus, GNOME Keyring and Python with Jeepney for the private services. The end-to-end test also requires Synapse. Use synthetic profiles only.
+
 ## Desktop support
 
-Atrium supports macOS 15+ on Apple Silicon. CI links the Linux executable, which can run headlessly. Unit tests cover Windows paths and wakeups. The Windows build and graphical sessions on Linux and Windows remain unverified.
+| Service | macOS 15+ on Apple Silicon | Linux x86-64 |
+| --- | --- | --- |
+| Rendering | Metal | Vulkan on Wayland or X11 |
+| Account data | `~/Library/Application Support/Atrium` | `$XDG_STATE_HOME/Atrium` |
+| Preferences | Same directory as account data | `$XDG_CONFIG_HOME/Atrium` |
+| Credentials | Keychain | Secret Service via libsecret |
+| Notifications | User Notifications | Desktop Notifications over D-Bus |
+| Attachments | Native file panels, open or reveal | File chooser and open or reveal through desktop portals |
 
-| Service | macOS | Linux | Windows |
-| --- | --- | --- | --- |
-| Account data | `~/Library/Application Support/Atrium` | `$XDG_STATE_HOME/Atrium` | `%LOCALAPPDATA%\Atrium` |
-| Preferences | Same directory as account data | `$XDG_CONFIG_HOME/Atrium` | `%APPDATA%\Atrium` |
-| Worker wakeup | Unix socket | Unix socket | Poll at most 16 ms apart while idle |
-| Attachments | Open or reveal | `xdg-open` for recognized file types | Reveal in Explorer |
-
-On Linux the default state and config roots are `~/.local/state` and `~/.config`. Atrium blocks sign-in if it cannot create or locate the account directory. Live sign-in also requires a credential provider. [Blood 0.0.28](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/pkg/ui/desktop/README.md) provides credentials and notifications only on macOS. Its Linux host also lacks file reveal.
+On Linux the default state and configuration roots are `~/.local/state` and `~/.config`. Atrium blocks sign-in if it cannot open protected storage. The Linux desktop entry registers `matrix:` links. Atrium asks before navigating and requires a separate confirmation to join a room.
 
 ## CI
 
