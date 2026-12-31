@@ -91,3 +91,45 @@ test "local and synced leaves retire outbound keys before losing the recipient l
         }
     }
 }
+
+priv fn peer_send_state() needs { http.ClientStubCtrl } {
+    let state = send_state(true).replace("]", r#",{"type":"m.room.member","state_key":"@bob:remote","content":{"membership":"join"}}]"#)
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/room/state", 200, state)
+}
+
+test "bearer replay checks the original session against freshly joined peers without sharing or reencrypting" {
+    for mode in ["self", "own device", "different session", "covered"] {
+        provide { std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let rooms = st.store.rooms.values_view_mut()
+            rooms[0].is_encrypted = true
+            let crypto = fixture_identity(storage_session())
+            let body = crypto.encrypt_room_event("room", "m.room.message", matrix.api.message_content("hello"))?
+            let sid = crypto.outbound_sessions.get("room")?.session_id
+            st.crypto = .Some(move crypto)
+            st.rejected_put = .Some(RoomPut {
+                room_id: "room", txn_id: "retry", event_type: "m.room.encrypted", content_json: body.clone()
+            })
+            if mode != "self" {
+                let shares: Set<str> = Set.new()
+                let _ = shares.insert(if mode == "own device" { "@alice:srv|A2" } else { "@bob:remote|B" })
+                st.shared_sessions.insert(if mode == "different session" { "room|old" } else { "room|${sid}" }, move shares)
+                st.peer_keys.insert("@bob:remote", [PeerDevice {
+                    user_id: "@bob:remote", device_id: "B", curve25519_b64: "curve", ed25519_b64: "ed"
+                }])
+            }
+            st.pending_refresh = .Some(renewable())
+            peer_send_state()
+            http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/m.room.encrypted/retry", 200, r#"{"event_id":"$sent"}"#)
+            let result = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+            let requests = http.ClientStubCtrl.requests()
+            assert result.len() == 1 && st.rejected_put.is_none() && requests[0].url.ends_with("/state")
+            if mode == "covered" {
+                assert result[0] is .SendConfirmed { txn_id: "retry", .. }
+                assert requests.len() == 2 && requests[1].body is .Json { data } && data == body
+            } else {
+                assert requests.len() == 1 && result[0] is .SendFailed { txn_id: "retry", transient: false, .. }
+            }
+        }
+    }
+}
