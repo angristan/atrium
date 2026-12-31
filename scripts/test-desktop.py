@@ -355,18 +355,19 @@ def encrypted_scenario(binary, root, left, right):
                 _, keys_before, rows_before = receive_state(directory, receiver, user, device)
                 available = one_time_keys(directory, user, device)
                 send_blocks(sender, pattern)
-                sender.wait(lambda: encrypted_events(expected), f"Missing encrypted {label}")
                 try:
+                    sender.wait(lambda: encrypted_events(expected), f"Missing encrypted {label}")
                     receiver.wait(lambda: receiver.shows(pattern), f"Encrypted {label} not visible")
                 except RuntimeError as error:
-                    if receiver.process.poll() is not None:
+                    if sender.process.poll() is not None or receiver.process.poll() is not None:
                         raise
                     pending, keys, rows = receive_state(directory, receiver, user, device)
                     claimed = one_time_keys(directory, user, device) < available
                     raise RuntimeError(f"{error}; one-time key count fell={claimed}, pending to-device={pending}, "
                                        f"Megolm store grew={keys > keys_before}, "
                                        f"timeline grew={rows > rows_before}, "
-                                       f"verification visible={receiver.verification_visible()}, "
+                                       f"sender verification visible={sender.verification_visible()}, "
+                                       f"receiver verification visible={receiver.verification_visible()}, "
                                        f"message dimmed={receiver.shows(pattern, dimmed=True)}") from None
 
             exchange(a, b, bob, question, [alice], "question")
