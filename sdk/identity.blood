@@ -1,0 +1,145 @@
+namespace matrix.api
+
+/// A short-lived proof for Matrix OpenID userinfo. No exchange is performed.
+@derive(Show)
+pub struct OpenIdCredentials {
+    pub access_token: std.Redacted<str>
+    pub token_type: str
+    pub matrix_server_name: str
+    /// Seconds, not the milliseconds used by Matrix login.
+    pub expires_in: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThirdPartyMedium {
+    Email
+    Msisdn
+}
+
+/// The homeserver receives both the address and the identity service's own token.
+@derive(Show)
+pub struct ThirdPartyInvite {
+    pub medium: ThirdPartyMedium
+    pub address: std.Redacted<str>
+    pub id_server: str
+    pub id_access_token: std.Redacted<str>
+}
+
+priv fn identity_origin(account: matrix.types.Session) -> str fails { matrix.types.MatrixError } {
+    let .Some(base) = login_origin(account.homeserver) else {
+        fail .Parse { message: "Invalid homeserver origin" }
+    }
+    if !valid_device_session(account) {
+        fail .Parse { message: "Invalid signed-in session" }
+    }
+    move base
+}
+
+// Error text and even unknown error codes can echo the request body.
+priv fn identity_post(req: http.ClientRequest) -> str needs { http.Client } fails { matrix.types.MatrixError } {
+    let resp = execute_checked(req) catch {
+        matrix.types.MatrixError.Http { status, errcode, retry_after_ms, soft_logout, .. } => {
+            let code = match errcode {
+                "M_INVITE_BLOCKED" | "M_FORBIDDEN" | "M_LIMIT_EXCEEDED" | "M_UNKNOWN_TOKEN"
+                | "M_MISSING_TOKEN" | "M_NOT_FOUND" | "M_UNAUTHORIZED" | "M_UNRECOGNIZED" => errcode.clone()
+                _ => ""
+            }
+            fail .Http { status, errcode: code, message: "Identity request denied", retry_after_ms, soft_logout }
+        }
+        _ => fail .Transport { message: "Identity request failed" }
+    }
+    let invalid = matrix.types.MatrixError.Parse { message: "Invalid identity response" }
+    if resp.status != 200 { fail invalid }
+    let text = response_text(resp)?
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject }) catch { _ => fail invalid }
+    let fields = std.json.Cursor.new(doc.raw())
+    let seen: Set<str> = Set.new()
+    loop {
+        let next = fields.next_field() catch { _ => fail invalid }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail invalid }
+        if key == "errcode" || key == "error" || !seen.insert(move key) { fail invalid }
+    }
+    move text
+}
+
+/// Request a token only for the session owner, including on delegated homeservers.
+/// Supply an HTTP client without automatic redirect middleware.
+pub fn request_openid_token(account: matrix.types.Session) -> OpenIdCredentials
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let base = identity_origin(account)?
+    let (_, server) = matrix.types.split_user_id(account.user_id)?
+    let user = matrix.types.url_encode_component(account.user_id)
+    let url = "${base}/_matrix/client/v3/user/${user}/openid/request_token"
+    let req = build_request(.Post, url, account.access_token, 30_000, 65_536)?.with_json_body("{}")
+    let text = identity_post(req)?
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let invalid = matrix.types.MatrixError.Parse { message: "Invalid Matrix OpenID credentials" }
+    let token = root.str_or("access_token", "") catch { _ => fail invalid }
+    let kind = root.str_or("token_type", "") catch { _ => fail invalid }
+    let name = root.str_or("matrix_server_name", "") catch { _ => fail invalid }
+    let expiry = root.field("expires_in") catch { _ => fail invalid }
+    let seconds = expiry.as_u64() catch { _ => fail invalid }
+    if !valid_access_token(token) || token == account.access_token || token == (account.refresh_token ?? "")
+        || kind != "Bearer" || name != server || !matrix.types.valid_server_name(name) || seconds == 0 {
+        fail invalid
+    }
+    OpenIdCredentials {
+        access_token: std.Redacted.new(move token), token_type: kind, matrix_server_name: name, expires_in: seconds
+    }
+}
+
+priv fn valid_invite_address(medium: ThirdPartyMedium, address: str) -> bool {
+    if address.is_empty() { return false }
+    match medium {
+        .Email => {
+            // Accept a single unquoted mailbox; reject display names and lists.
+            if address.len() > 254 { return false }
+            let parts = address.split("@")
+            if parts.len() != 2 || parts[0].is_empty() || parts[0].starts_with(".")
+                || parts[0].len() > 64 || parts[0].ends_with(".") || parts[0].contains("..") || parts[1].contains(":")
+                || !matrix.types.valid_server_name(parts[1]) { return false }
+            for i in 0..parts[0].len() {
+                let b = parts[0].byte(i)
+                if b <= 32 || b == 127 || b == ',' || b == '<' || b == '>' || b == ';' || b == ':'
+                    || b == '(' || b == ')' || b == '[' || b == ']' || b == '"' || b == '\\' { return false }
+            }
+        }
+        .Msisdn => {
+            if address.len() > 15 || address.starts_with("0") { return false }
+            for i in 0..address.len() {
+                if !std.text.is_ascii_digit(address.byte(i)) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Invite via the configured homeserver only. Use a non-redirecting HTTP client.
+/// The SDK does not look up the address or contact the identity service.
+pub fn invite_third_party(account: matrix.types.Session, room_id: str, invite: ThirdPartyInvite)
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let base = identity_origin(account)?
+    let token = invite.id_access_token.expose()
+    if (try room_id.find(":")) is .Ok(colon) {
+        if colon <= 1 || !matrix.types.valid_server_name(room_id[colon + 1..room_id.len()]) {
+            fail .Parse { message: "Invalid invite room" }
+        }
+    }
+    if (try matrix.types.validate_room_id(room_id)).is_err() || room_id.len() > 255
+        || !matrix.types.valid_server_name(invite.id_server) || !valid_access_token(token)
+        || token == account.access_token || token == (account.refresh_token ?? "")
+        || !valid_invite_address(invite.medium, invite.address.expose()) {
+        fail .Parse { message: "Invalid third-party invite" }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("address", invite.address.expose())
+    w.field_str("id_access_token", token)
+    w.field_str("id_server", invite.id_server)
+    w.field_str("medium", match invite.medium { .Email => "email", .Msisdn => "msisdn" })
+    w.end_object()
+    let url = "${base}/_matrix/client/v3/rooms/${matrix.types.url_encode_component(room_id)}/invite"
+    let req = build_request(.Post, url, account.access_token, 30_000, 65_536)?.with_json_body(w.finish())
+    let _ = identity_post(req)?
+}

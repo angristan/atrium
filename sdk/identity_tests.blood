@@ -1,0 +1,141 @@
+namespace matrix.api
+
+priv fn identity_account() -> matrix.types.Session {
+    matrix.types.Session {
+        homeserver: "https://hs.example.org/proxy/", user_id: "@a/b:example.org", device_id: "DEVICE"
+        access_token: "matrix-secret", refresh_token: .Some("refresh-secret")
+    }
+}
+
+priv fn email_invite() -> ThirdPartyInvite {
+    ThirdPartyInvite {
+        medium: .Email, address: std.Redacted.new("alice+tag@example.net")
+        id_server: "id.example.net:8448", id_access_token: std.Redacted.new("identity-secret")
+    }
+}
+
+priv const OPENID_URL: str = "https://hs.example.org/proxy/_matrix/client/v3/user/%40a%2Fb%3Aexample.org/openid/request_token"
+priv const INVITE_URL: str = "https://hs.example.org/proxy/_matrix/client/v3/rooms/%21room%2F1%3Aexample.org/invite"
+priv const OPENID_RESULT: str = r#"{"access_token":"proof-secret","expires_in":3600,"matrix_server_name":"example.org","token_type":"Bearer"}"#
+
+test "OpenID is bound to the session user and delegated homeserver" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Url { url: OPENID_URL }, 200, OPENID_RESULT)
+        let proof = request_openid_token(identity_account())?
+        assert proof.access_token.eq_str("proof-secret") && proof.expires_in == 3600
+        assert proof.token_type == "Bearer" && proof.matrix_server_name == "example.org"
+        assert !std.text.show(proof).contains("proof-secret")
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].headers.get("Authorization") == .Some("Bearer matrix-secret")
+        assert body_str(requests[0]) == "{}"
+    }
+}
+
+test "OpenID rejects malformed proofs and session credentials in the response" {
+    for body in [
+        "{}", "[]", "${OPENID_RESULT} garbage", OPENID_RESULT.replace("3600", "0"),
+        OPENID_RESULT.replace("3600", "-1"), OPENID_RESULT.replace("3600", "\"3600\""),
+        OPENID_RESULT.replace("Bearer", "Other"), OPENID_RESULT.replace("example.org", "hs.example.org"),
+        OPENID_RESULT.replace("proof-secret", ""), OPENID_RESULT.replace("proof-secret", "matrix-secret"),
+        OPENID_RESULT.replace("proof-secret", "refresh-secret"), OPENID_RESULT.replace("proof-secret", "a b"),
+        OPENID_RESULT.replace("3600", "3600,\"expires_in\":42")
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Post, .Url { url: OPENID_URL }, 200, body)
+            let .Err(err) = try request_openid_token(identity_account()) else { assert false; return }
+            assert err is .Parse { .. }
+            assert !std.text.show(err).contains("secret")
+        }
+    }
+}
+
+test "third-party invites keep the identity credential in JSON and Matrix bearer on the homeserver" {
+    provide { http.Client.Stub(.empty()) } {
+        let invite = email_invite()
+        assert !std.text.show(invite).contains("identity-secret") && !std.text.show(invite).contains("alice")
+        http.ClientStubCtrl.on(.Post, .Url { url: INVITE_URL }, 200, "{}")
+        invite_third_party(identity_account(), "!room/1:example.org", invite)?
+        invite.medium = .Msisdn
+        invite.address = std.Redacted.new("33612345678")
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/proxy/_matrix/client/v3/rooms/%21modern/invite" }, 200, "{}")
+        invite_third_party(identity_account(), "!modern", invite)?
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        for req in requests {
+            assert req.headers.get("Authorization") == .Some("Bearer matrix-secret")
+            assert !req.url.contains("secret")
+        }
+        assert body_str(requests[0]) == r#"{"address":"alice+tag@example.net","id_access_token":"identity-secret","id_server":"id.example.net:8448","medium":"email"}"#
+        assert body_str(requests[1]) == r#"{"address":"33612345678","id_access_token":"identity-secret","id_server":"id.example.net:8448","medium":"msisdn"}"#
+    }
+}
+
+test "invalid identities, destinations and reused credentials fail before sending" {
+    provide { http.Client.Stub(.empty()) } {
+        let account = identity_account()
+        let invite = email_invite()
+        for token in ["", "matrix-secret", "refresh-secret", "bad\nsecret"] {
+            invite.id_access_token = std.Redacted.new(token.clone())
+            assert (try invite_third_party(account, "!r", invite)).is_err()
+        }
+        for server in ["", "https://id.example", "id.example:0", "id.example/path", "user@id.example"] {
+            let bad = email_invite()
+            bad.id_server = server.clone()
+            assert (try invite_third_party(account, "!r", bad)).is_err()
+        }
+        for email in ["", "alice", "@example.org", "alice@@example.org", "a b@example.org", "a@example.org\n"] {
+            let bad = email_invite()
+            bad.address = std.Redacted.new(email.clone())
+            let .Err(err) = try invite_third_party(account, "!r", bad) else { assert false; return }
+            assert !std.text.show(err).contains("alice")
+        }
+        for room in ["#alias:s", "!:example.org", "!room:", "!room:host/path"] {
+            assert (try invite_third_party(account, room, email_invite())).is_err()
+        }
+        invite = email_invite()
+        invite.medium = .Msisdn
+        assert (try invite_third_party(account, "!r", invite)).is_err()
+        account.user_id = "invalid"
+        assert (try request_openid_token(account)).is_err()
+        account = identity_account()
+        account.access_token = ""
+        assert (try request_openid_token(account)).is_err()
+        account = identity_account()
+        account.homeserver = "https://hs.example.org@evil.example"
+        assert (try request_openid_token(account)).is_err()
+        assert (try invite_third_party(account, "!r", email_invite())).is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "identity denials preserve known codes and retry delay without echoing server input" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Url { url: INVITE_URL }, 403, r#"{"errcode":"M_INVITE_BLOCKED","error":"alice+tag@example.net identity-secret"}"#)
+        let .Err(denied) = try invite_third_party(identity_account(), "!room/1:example.org", email_invite()) else { assert false; return }
+        assert denied is .Http { status: 403, errcode: "M_INVITE_BLOCKED", .. }
+        assert !std.text.show(denied).contains("alice") && !std.text.show(denied).contains("secret")
+        http.ClientStubCtrl.on(.Post, .Url { url: OPENID_URL }, 429, r#"{"errcode":"M_LIMIT_EXCEEDED","error":"matrix-secret","retry_after_ms":2000}"#)
+        let .Err(limited) = try request_openid_token(identity_account()) else { assert false; return }
+        assert limited is .Http { status: 429, errcode: "M_LIMIT_EXCEEDED", retry_after_ms: 2000, .. }
+        assert !std.text.show(limited).contains("secret")
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "third-party invites reject malformed acknowledgements, redirects and arbitrary error text" {
+    for body in ["", "[]", "null", "{}{}", r#"{"errcode":"identity-secret"}"#] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Post, .Url { url: INVITE_URL }, 200, body)
+            assert (try invite_third_party(identity_account(), "!room/1:example.org", email_invite())).is_err()
+        }
+    }
+    for status in [204u16, 307u16, 403u16] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Post, .Url { url: INVITE_URL }, status, r#"{"errcode":"identity-secret","error":"matrix-secret"}"#)
+            let .Err(err) = try invite_third_party(identity_account(), "!room/1:example.org", email_invite()) else { assert false; return }
+            assert !std.text.show(err).contains("secret")
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
