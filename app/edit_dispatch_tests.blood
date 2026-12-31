@@ -1,5 +1,77 @@
 namespace atrium.worker
 
+priv fn fixture_edit(encrypted: bool) -> atrium.WorkerCmd {
+    .SendComposed {
+        room_id: "room", txn_id: "edit", encrypted, recheck: true
+        mode: .Edit { event_id: "$$target", original_body: "original" }
+        composed: matrix.format.ComposedMessage { body: "replacement", formatted_body: "" }
+        content_json: matrix.api.message_content("replacement", "", matrix.types.EventRelation {
+            kind: .Replace, event_id: "$$target"
+        })
+    }
+}
+
+priv fn redacted_edit_target() -> matrix.types.SyncResponse {
+    matrix.types.SyncResponse { next_batch: "deleted", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [matrix.types.TimelineEvent {
+            room_id: "room", event_id: "$$redact", sender: "@mod:srv", event_type: "m.room.redaction", redacts: "$$target"
+        }] }
+    ] }
+}
+
+test "a rejected replacement retains its target across refresh and rechecks the synced timeline" {
+    for encrypted in [false, true] {
+        for scenario in ["already deleted", "deleted during refresh", "unchanged", "held"] {
+            provide { std.sys.Host, http.Client.Stub(.empty()) } {
+                let st = signed_in_worker()
+                st.session = .Some(renewable())
+                if encrypted {
+                    let rooms = st.store.rooms.values_view_mut()
+                    rooms[0].is_encrypted = true
+                    st.peer_keys.insert("@alice:srv", [])
+                    let _ = st.loaded_member_rooms.insert("room")
+                    st.crypto = .Some(fixture_identity(renewable()))
+                }
+                let kind = if encrypted { "m.room.encrypted" } else { "m.room.message" }
+                let path = "/_matrix/client/v3/rooms/room/send/${kind}/edit"
+                if scenario == "held" { st.pending_refresh = st.session.clone() }
+                stub_send_state(encrypted)
+                reject_put(path)
+                assert dispatch_stubbed(mut st, fixture_edit(encrypted)).is_empty()
+                let initial = http.ClientStubCtrl.request_count()
+                assert initial == (if scenario == "held" { 0u64 } else { 2u64 })
+                if scenario == "already deleted" {
+                    st.sync_in_flight_gen = .Some(7)
+                    let _ = finish_poll(mut st, .Ok { resp: redacted_edit_target(), filter_id: "" })
+                    assert st.store.known_redaction("room", "$$target")
+                }
+                st.pending_refresh = st.session.clone()
+                http.ClientStubCtrl.clear_routes()
+                stub_send_state(encrypted)
+                http.ClientStubCtrl.on_put(path, 200, r#"{"event_id":"$sent"}"#)
+                assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 }).is_empty()
+                st.sync_in_flight_gen = .Some(7)
+                let _ = finish_poll(mut st, .Err { message: "offline", retry_after_ms: 10 })
+                assert http.ClientStubCtrl.request_count() == initial
+                st.sync_in_flight_gen = .Some(7)
+                let resp = if scenario == "deleted during refresh" || scenario == "held" { redacted_edit_target() }
+                    else { matrix.types.SyncResponse { next_batch: "after" } }
+                let events = finish_poll(mut st, .Ok { resp, filter_id: "" })
+                let requests = http.ClientStubCtrl.requests()
+                if scenario == "unchanged" {
+                    assert events[events.len() - 1] is .SendConfirmed { txn_id: "edit", .. }
+                    assert requests.len() == 4 && requests[1].url == requests[3].url
+                    assert requests[1].body is .Json { data: before } && requests[3].body is .Json { data: after } && before == after
+                } else {
+                    assert events[events.len() - 1] is .SendFailed { txn_id: "edit", transient: false, .. }
+                    assert requests.len() == initial
+                }
+                assert st.after_refresh.is_empty() && st.rejected_put.is_none()
+            }
+        }
+    }
+}
+
 test "a newer worker timeline prevents dispatch of a replacement targeting a location" {
     provide { http.Client.Stub(.empty()) } {
         let st = signed_in_worker()
