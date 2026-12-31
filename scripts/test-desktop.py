@@ -232,6 +232,7 @@ def scenario(binary, root, env):
                     {"msgtype": "m.text", "body": body}, bob["access_token"])
 
         rooms = {}
+        links = {}
         for name, marker in (("Observatory", (2, 4, 3, 5)), ("Garden", (5, 3, 4, 2))):
             room = request(port, "POST", "createRoom", {
                 "name": name, "invite": [alice["user_id"]],
@@ -240,6 +241,7 @@ def scenario(binary, root, env):
             request(port, "POST", path + "join", {}, alice["access_token"])
             post(path, name, marker)
             rooms[marker] = name, path
+            links[marker] = "matrix:roomid/" + quote(room[1:], safe="") + "?via=atrium.test"
 
         def devices():
             result = request(port, "GET", "devices", token=alice["access_token"])
@@ -291,6 +293,58 @@ def scenario(binary, root, env):
             reply = (3, 5, 2, 4)
             post(path, "reply", reply)
             app.wait(lambda: app.shows(reply), "Bob's reply did not render")
+
+            # The second launcher must never open the store or create a
+            # second window. The original process asks before changing rooms.
+            endpoint = state / ".matrix.sock"
+            if not endpoint.is_socket() or endpoint.stat().st_mode & 0o077:
+                raise RuntimeError("Missing or non-private desktop link socket")
+
+            def second(operand, expected):
+                result = subprocess.run([binary, "--open-uri", operand], timeout=6,
+                                        env=env, stdin=subprocess.DEVNULL, **synapse["QUIET"])
+                if result.returncode != expected:
+                    raise RuntimeError(f"Unexpected desktop handoff status {result.returncode}")
+
+            second("matrix:r/public:atrium.test?via=bad@server", 2)
+            second("https://example.org/", 2)
+            second("--demo", 2)
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(3)
+                client.connect(str(endpoint))
+                client.sendall(b"matrix:roomid/abc?via=bad%00server")
+                client.shutdown(socket.SHUT_WR)
+                if client.recv(1):
+                    raise RuntimeError("Invalid local link was acknowledged")
+            second(links[first], 0)
+            app.wait(lambda: app.shows(reply, dimmed=True), "Missing Matrix link confirmation")
+            second(links[target], 5)  # Cannot replace the target behind a visible prompt.
+            app.x("key", "Escape")
+            app.wait(lambda: app.shows(reply), "Cancelled link changed rooms")
+            second(links[first], 0)
+            app.wait(lambda: app.shows(reply, dimmed=True), "Repeated link missing")
+            app.click(686, 416)
+            app.wait(lambda: app.shows(first), "Confirmed link did not navigate")
+            if len(devices() - {alice["device_id"]}) != 1:
+                raise RuntimeError("Link launch created a second device")
+            app.quit()
+        if endpoint.exists():
+            raise RuntimeError("Desktop link socket survived shutdown")
+
+        # Simulate the socket left by an interrupted instance. Only the next
+        # process holding the profile lock may remove it.
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(str(endpoint))
+
+        # Launch via the same desktop entry with no running instance.
+        # Resize the normal window to the fixture geometry for pixel checks.
+        with daemon([binary, "--open-uri", links[target]], env=env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as child:
+            app = Desktop(child, env)
+            app.x("windowsize", "--sync", app.window, "960", "720")
+            app.wait(lambda: app.shows(first, dimmed=True), "Startup link was not confirmed")
+            app.click(686, 416)
+            app.wait(lambda: app.shows(reply), "Startup link did not reach the saved workspace")
             app.quit()
 
     # With the listener gone the only source of the reply is local storage.

@@ -1,0 +1,182 @@
+namespace atrium
+
+priv const LINK_LIMIT: u64 = 4096
+
+priv fn link_server(server: str) -> bool {
+    if server.is_empty() || server.len() > 255 { return false }
+    let end = server.len()
+    if server.starts_with("[") {
+        let .Ok(close) = try server.find("]") else { return false }
+        if (try std.sys.Ipv6Addr.parse(server[1..close])).is_err() { return false }
+        end = close + 1
+    } else {
+        end = server.find(":") ?? server.len()
+        let host = server[0..end].clone()
+        if host.is_empty() || host.len() > 253 { return false }
+        let numeric = true
+        for label in host.split(".") {
+            if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+            for i in 0..label.len() {
+                let b = std.text.ascii_lower(label.byte(i))
+                if b >= '0' && b <= '9' { continue }
+                if b != '-' && (b < 'a' || b > 'z') { return false }
+                numeric = false
+            }
+        }
+        if numeric && (try std.sys.Ipv4Addr.parse(host)).is_err() { return false }
+    }
+    if end == server.len() { return true }
+    if server.byte(end) != ':' || server.len() - end > 6 { return false }
+    let port = server[end + 1..server.len()].clone()
+    for i in 0..port.len() {
+        if port.byte(i) < '0' || port.byte(i) > '9' { return false }
+    }
+    let n = std.num.parse_u64(port) ?? 0u64
+    n > 0 && n <= 65535
+}
+
+// Desktop links are an untrusted, narrower subset of the in-message parser.
+// Keep identifiers printable and unambiguous in the confirmation dialog.
+priv fn link_id(id: str) -> bool {
+    if id.len() < 2 || id.len() > 255 { return false }
+    let colon = id.find(":") ?? id.len()
+    if colon <= 1 || (colon < id.len() && !link_server(id[colon + 1..id.len()])) { return false }
+    let local = id[1..colon].clone()
+    if local == "." || local == ".." { return false }
+    for i in 0..local.len() {
+        let b = std.text.ascii_lower(local.byte(i))
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') { continue }
+        if b == '-' || b == '_' || b == '.' || b == '=' || b == '+' { continue }
+        if b == '/' && (id.starts_with("@") || id.starts_with("$")) { continue }
+        return false
+    }
+    if id.starts_with("@") { return (try matrix.types.validate_user_id(id)).is_ok() }
+    if id.starts_with("#") { return (try matrix.types.validate_room_alias(id)).is_ok() }
+    if id.starts_with("!") { return (try matrix.types.validate_room_id(id)).is_ok() }
+    (try matrix.types.validate_event_id(id)).is_ok()
+}
+
+priv fn desktop_link(uri: str) -> Option<MatrixPermalink> {
+    if uri.len() > LINK_LIMIT || !std.text.ascii_lower_str(uri).starts_with("matrix:") { return .None }
+    let parts = uri[7..uri.len()].clone().split("?")
+    if parts.len() > 2 || uri.contains("#") { return .None }
+    let path = parts[0].split("/")
+    if path.len() != 2 && path.len() != 4 { return .None }
+    let kind = match path[0] {
+        "user" | "u" => "u"
+        "room" | "r" => "r"
+        "roomid" => "roomid"
+        _ => return .None
+    }
+    if path[1].is_empty() { return .None }
+    let canonical = "matrix:${kind}/${path[1]}"
+    if path.len() == 4 {
+        if kind == "u" || (path[2] != "e" && path[2] != "event") || path[3].is_empty() { return .None }
+        canonical.push("/e/${path[3]}")
+    }
+    if parts.len() == 2 { canonical.push("?${parts[1]}") }
+    let .Some(target) = parse_matrix_permalink(canonical) else { return .None }
+    let valid = match target {
+        .Room { room, .. } => link_id(room)
+        .RoomEvent { room, event_id, .. } => link_id(room) && link_id(event_id)
+        .User { user_id } => link_id(user_id)
+    }
+    if !valid || uri.trim() != uri || parts[0].trim() != parts[0] { return .None }
+    // Reject invalid hints even beyond the routing cap. A room link can only
+    // prefill the Join form; sending the request needs a separate confirmation.
+    if parts.len() == 2 {
+        let action = false
+        for field in parts[1].split("&") {
+            if field.starts_with("via=") && !(target is .User { .. }) {
+                let server = ""
+                if (try std.enc.push_percent_decode(mut server, field[4..field.len()])).is_err()
+                    || !link_server(server) { return .None }
+            } else if !action && ((field == "action=join" && !(target is .User { .. }))
+                || (field == "action=chat" && target is .User { .. })) {
+                action = true
+            } else { return .None }
+        }
+    }
+    .Some(move target)
+}
+
+priv struct LinkRequest {
+    pub target: MatrixPermalink
+    pub generation: u64
+    pub account: str
+}
+
+// A cold, signed-out launch may wait for the first manual login only.
+// A restore/login attempt owns its request even if that attempt fails.
+priv fn bind_link(s: AppState, target: MatrixPermalink, restoring: str = "") -> Option<LinkRequest> {
+    if s.demo_mode || !(s.signout is .Idle) || s.login_op is .Failed(_) { return .None }
+    let account = match s.session { .Some(sess) => sess.user_id.clone(), .None => restoring.clone() }
+    let login = (s.screen is .Login) && (s.login_op is .Idle)
+    .Some(LinkRequest {
+        target: target.clone(), account, generation: if login { s.session_gen + 1 } else { s.session_gen }
+    })
+}
+
+priv fn eligible_link(s: AppState, generation: u64, account: str) -> bool {
+    let .Some(sess) = s.session else { return false }
+    s.session_gen == generation && !s.demo_mode && (s.screen is .Workspace)
+        && (s.signout is .Idle) && !s.storage_blocked && !s.journal.switch_to_demo
+        && (s.sync_phase is .Live { .. }) && !account.is_empty()
+        && sess.user_id == account && s.store.me_user_id == account
+}
+
+priv fn present_link(mut s: AppState, mut pending: Option<LinkRequest>, now: u64) -> bool {
+    let .Some(req) = pending else { return false }
+    if s.demo_mode || s.session_gen > req.generation || !(s.signout is .Idle)
+        || (s.session_gen == req.generation && s.login_op is .Failed(_)) {
+        pending = .None
+        return false
+    }
+    let .Some(sess) = s.session else { return false }
+    if !req.account.is_empty() && req.account != sess.user_id {
+        pending = .None
+        return false
+    }
+    // The worker emits SyncOk before it probes the new device. Leave
+    // the modal slot free for verification until that probe finishes.
+    if s.fresh_login_pending_verify && s.backup_probe is .Unknown { return false }
+    if !eligible_link(s, req.generation, sess.user_id) || !(s.modal is .None)
+        || s.picker_open || s.context_menu.is_some() { return false }
+    s.modal = .ConfirmLink { target: req.target.clone(), generation: req.generation, account: sess.user_id.clone() }
+    pending = .None
+    atrium.theme.trigger_modal_pop(mut s, now)
+    true
+}
+
+priv fn confirm_link(mut s: AppState, move cmds: ui.Cmds<Msg>, now: u64) -> ui.Cmds<Msg> {
+    let .ConfirmLink { target, generation, account } = s.modal.clone() else { return move cmds }
+    s.modal = .None
+    if !eligible_link(s, generation, account) {
+        s.push_toast("Session changed or offline. Reopen the link when connected.", true, now)
+        return move cmds
+    }
+    match target {
+        .User { user_id } => {
+            // StartDmWith can create a room and invite someone. Only
+            // navigate to a direct room with a matching joined member.
+            for r in s.store.rooms.values_view() {
+                if r.kind is .Direct && r.membership == "join"
+                    && s.store.members.get_view_str(r.room_id) is .Some(members)
+                    && members.get_view_str(user_id) is .Some(member) && member.membership == "join"
+                    && user_id != account {
+                    return handle_msg(mut s, .SelectRoom(r.room_id.clone()), move cmds)
+                }
+            }
+            s.push_toast("No existing conversation with this user.", false, now)
+            return move cmds
+        }
+        .Room { room, .. } | .RoomEvent { room, .. } => {
+            if resolve_known_room_id(s, room) is .Some(id)
+                && s.store.rooms.get_view_str(id) is .Some(summary) && summary.membership != "join" {
+                s.push_toast("You have not joined this room.", false, now)
+                return move cmds
+            }
+        }
+    }
+    return navigate_permalink(mut s, move target, move cmds, now)
+}

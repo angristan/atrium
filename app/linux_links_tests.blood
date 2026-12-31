@@ -1,0 +1,139 @@
+namespace atrium
+
+test "Linux Matrix URI validates paths, escaped identifiers and server hints" {
+    assert desktop_link("matrix:r/public%3Aexample.org?action=join&via=example.org&via=%5B%3A%3A1%5D%3A8448")
+        == .Some(.Room { room: "#public:example.org", via: ["example.org", "[::1]:8448"] })
+    assert desktop_link("MATRIX:roomid/abc-DEF_3/e/aa%2Fbb%2Bcc?via=127.0.0.1:8008")
+        == .Some(.RoomEvent { room: "!abc-DEF_3", event_id: "$$aa/bb+cc", via: ["127.0.0.1:8008"] })
+    assert desktop_link("matrix:u/jane%3Achat.example?action=chat") == .Some(.User { user_id: "@jane:chat.example" })
+    assert desktop_link("matrix:room/public:s/event/abc") == .Some(.RoomEvent { room: "#public:s", event_id: "$$abc" })
+    assert desktop_link("matrix:user/bob:s") == .Some(.User { user_id: "@bob:s" })
+    for bad in [
+        "matrix:", "matrix:u/bob:s ?action=chat", "", "https://matrix.to/#/!room:server", "matrix://u/jane:server", "matrix:r/alias",
+        "matrix:u/:server", "matrix:u/jane:", "matrix:u/jane:server/e/id", "matrix:roomid/",
+        "matrix:roomid/a/e/", "matrix:r/a:s/e/id/extra", "matrix:roomid/a/e/%00",
+        "matrix:r/a%0d%0a:s", "matrix:u/b%FF:s", "matrix:r/%2e%2e:s", "matrix:r/a%3As#fragment",
+        "matrix:r/name:s?via=", "matrix:r/name:s?via=one&via=bad@server", "matrix:r/name:s?via=x%2fy",
+        "matrix:r/name:s?via=%", "matrix:roomid/x?via=bad..org", "matrix:roomid/x?via=[gg::1]",
+        "matrix:r/name:s?via=host:0", "matrix:r/name:s?via=host:65536", "matrix:roomid/x?via=h:2:3",
+        "matrix:roomid/abc?via=host&action=join&action=join", "matrix:u/b:s?action=join",
+        "matrix:r/public:s?redirect=https://example.org", "matrix:roomid/abc?action=login",
+        "matrix:roomid/abc?via=good&", "matrix:r/alias:server?via=bad%00name", "matrix:u/@x:s",
+    ] {
+        assert desktop_link(bad).is_none()
+    }
+    let long = "matrix:roomid/"
+    for _ in 0..255 { long.push("x") }
+    assert desktop_link(long).is_none()
+}
+
+priv fn link_workspace() -> AppState {
+    let s = init_login_state()
+    s.screen = .Workspace
+    s.session_gen = 1
+    s.session = .Some(matrix.types.Session {
+        user_id: "@me:s", device_id: "DEVICE", homeserver: "https://s", access_token: "fixture"
+    })
+    s.store = matrix.store.MatrixStore.new("@me:s")
+    s.store.rooms.insert("!abc:s", matrix.types.RoomSummary {
+        room_id: "!abc:s", membership: "join", canonical_alias: "#public:s"
+    })
+    s.sync_phase = .Live { megolm_in: 0, megolm_out: 0 }
+    s
+}
+
+test "Linux Matrix link waits for manual login, sync and modal dismissal; confirmation opens a joined event" {
+    let s = init_login_state()
+    let target = MatrixPermalink.RoomEvent { room: "#public:s", event_id: "$$event" }
+    let pending = bind_link(s, target)
+    assert !present_link(mut s, mut pending, 1)
+    assert s.pending_worker_cmds.is_empty() && s.pending_host_actions.is_empty()
+    s = link_workspace()
+    s.sync_phase = .InitialSyncing
+    assert !present_link(mut s, mut pending, 2)
+    s.sync_phase = .Live { megolm_in: 0, megolm_out: 0 }
+    s.fresh_login_pending_verify = true
+    assert !present_link(mut s, mut pending, 3)
+    s.fresh_login_pending_verify = false
+    s.modal = .UnlockKeys
+    assert !present_link(mut s, mut pending, 3)
+    s.modal = .None
+    assert present_link(mut s, mut pending, 4)
+    assert s.modal is .ConfirmLink { .. }
+    assert s.pending_worker_cmds.is_empty() && s.active_room_id.is_empty() && pending.is_none()
+    let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
+    assert s.active_room_id == "!abc:s" && s.pending_context_event == "$$event"
+    assert s.pending_host_actions.is_empty()
+}
+
+test "Linux Matrix link cannot follow a failed restore, logout, demo or account change" {
+    let s = init_login_state()
+    s.session_gen = 1
+    s.login_op = .Restoring
+    let target = MatrixPermalink.Room { room: "!abc:s" }
+    let pending = bind_link(s, target, "@other:s")
+    s = link_workspace()
+    assert !present_link(mut s, mut pending, 1) && pending.is_none()
+    pending = bind_link(s, target)
+    s.session_gen += 1
+    assert !present_link(mut s, mut pending, 2) && pending.is_none()
+    pending = bind_link(s, target)
+    assert present_link(mut s, mut pending, 3)
+    s.session_gen += 1
+    let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
+    assert s.active_room_id.is_empty() && s.pending_worker_cmds.is_empty()
+    s.demo_mode = true
+    assert bind_link(s, target).is_none()
+    s = init_login_state()
+    pending = bind_link(s, target)
+    s.session_gen = 1
+    s.login_op = .Failed("failed")
+    assert !present_link(mut s, mut pending, 4) && pending.is_none()
+}
+
+test "Linux Matrix link never accepts invites, creates DMs or joins unknown rooms" {
+    let s = link_workspace()
+    s.store.rooms.insert("!invite:s", matrix.types.RoomSummary { room_id: "!invite:s", membership: "invite" })
+    for uri in ["matrix:roomid/invite:s?action=join", "matrix:u/bob:s?action=chat", "matrix:r/new:s?action=join"] {
+        let .Some(target) = desktop_link(uri) else { assert false; return }
+        let pending = bind_link(s, target)
+        assert present_link(mut s, mut pending, 1)
+        let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
+        assert s.pending_worker_cmds.is_empty() && s.pending_host_actions.is_empty() && s.active_room_id.is_empty()
+    }
+    assert s.modal is .CreateJoinRoom && s.join_room_alias == "#new:s"
+}
+
+test "Linux Matrix user link opens only a joined direct room with matching membership" {
+    let s = link_workspace()
+    s.store.rooms.insert("!direct:s", matrix.types.RoomSummary {
+        room_id: "!direct:s", name: "@bob:s", membership: "join", kind: .Direct
+    })
+    let target = MatrixPermalink.User { user_id: "@bob:s" }
+    let pending = bind_link(s, target)
+    assert present_link(mut s, mut pending, 1)
+    let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
+    assert s.active_room_id.is_empty() && s.pending_worker_cmds.is_empty()
+    let members = Map.new<str, matrix.types.RoomMember>()
+    members.insert("@bob:s", matrix.types.RoomMember { user_id: "@bob:s" })
+    s.store.members.insert("!direct:s", move members)
+    pending = bind_link(s, target)
+    assert present_link(mut s, mut pending, 2)
+    let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
+    assert s.active_room_id == "!direct:s" && s.pending_host_actions.is_empty()
+}
+
+test "a desktop link forwards deduplicated routing hints only after both confirmations" {
+    let s = link_workspace()
+    let .Some(link) = desktop_link("matrix:roomid/opaque?via=a%3A8448&via=b&via=a%3A8448&action=join") else { assert false; return }
+    let pending = bind_link(s, link)
+    assert present_link(mut s, mut pending, 4)
+    assert s.modal is .ConfirmLink { .. } && s.pending_worker_cmds.is_empty()
+    let _ = handle_msg(mut s, .ConfirmLink, ui.Cmds.new<Msg>())
+    assert s.modal is .CreateJoinRoom && s.join_room_alias == "!opaque"
+    assert s.join_room_via == ["a:8448", "b"] && s.pending_worker_cmds.is_empty()
+    let _ = handle_msg(mut s, .SubmitJoinRoom, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 1
+    let .JoinRoom { via, room_id_or_alias, .. } = s.pending_worker_cmds[0] else { assert false; return }
+    assert room_id_or_alias == "!opaque" && via == ["a:8448", "b"]
+}

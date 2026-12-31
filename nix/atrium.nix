@@ -110,7 +110,8 @@ blood.buildBloodPackage {
       name = "atrium";
       desktopName = "Atrium";
       genericName = "Matrix Client";
-      exec = "atrium";
+      exec = "atrium --open-uri %u";
+      mimeTypes = [ "x-scheme-handler/matrix" ];
       icon = "atrium";
       categories = [
         "Network"

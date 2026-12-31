@@ -1,0 +1,76 @@
+namespace atrium
+
+// The caller holds .desktop.lock from before listen through close. Rebind
+// on account transitions: a queued stream belongs to the old generation.
+priv fn open_links(path: str) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    if path.is_empty() { return .None }
+    if (try std.sys.Fs.stat(path)) is .Ok(info) {
+        // Only reclaim a socket left by a crashed lock owner.
+        if (info.mode & 0o170000) != 0o140000 { return .None }
+        if (try std.sys.Fs.remove(path)).is_err() { return .None }
+    }
+    let .Ok(fd) = move (try std.sys.Unix.listen_with_mode(path, 4, 0o600)) else { return .None }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        close_links(path, .Some(move fd))
+        return .None
+    }
+    .Some(move fd)
+}
+
+priv fn close_links(path: str, move listener: Option<std.os.Fd>) needs { std.sys.Net, std.sys.Fs } {
+    if move listener is .Some(fd) {
+        let _ = try std.sys.Net.close(move fd)
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+priv fn watch_links(sh: ui.Window, listener: Option<std.os.Fd>) -> Option<ui.FdWake> needs { ui.WindowHost } {
+    let .Some(fd) = listener else { return .None }
+    sh.watch_fd(fd.borrow().raw_fd())
+}
+
+priv fn same_user(fd: std.os.Fd) -> bool needs { std.sys.Unix } {
+    let .Ok(peer) = try std.sys.Unix.peer(fd) else { return false }
+    std.os.current_euid() == .Some(peer.uid())
+}
+
+priv fn link_readable(fd: std.os.Fd, ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+    (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms) ?? 0i32) > 0i32
+}
+
+// One bounded UTF-8 URI per stream, delimited by EOF. Only acknowledge
+// requests accepted by the primary, never just a successful connect.
+priv fn forward_link(path: str, uri: str) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let .Ok(fd) = move (try std.os.unix_connect_nonblocking(path)) else { return false }
+    defer { let _ = try std.sys.Net.close(move fd) }
+    if !same_user(fd) || (try std.sys.Net.send(fd, uri)).is_err()
+        || (try std.sys.Net.shutdown_write(fd)).is_err() || !link_readable(fd, 3000) { return false }
+    let ack = std.bytes.Bytes.new()
+    (std.sys.Net.recv_upto(fd, mut ack, 1) ?? 0u64) == 1 && ack.view_of()[0] == 1
+}
+
+priv fn receive_link(listener: Option<std.os.Fd>, s: AppState, restoring: str, busy: bool) -> Option<LinkRequest>
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let .Some(server) = listener else { return .None }
+    let .Ok(fd) = move (try std.sys.Net.accept_nonblocking(server)) else { return .None }
+    defer { let _ = try std.sys.Net.close(move fd) }
+    if busy || !same_user(fd) { return .None }
+    let buf = std.bytes.Bytes.new()
+    // Bound the UI thread's work even for a slow or incomplete local writer.
+    // The launcher sends the complete small frame in one write.
+    for _ in 0..3 {
+        if !link_readable(fd, 5) { return .None }
+        let room = LINK_LIMIT + 1 - buf.len()
+        let .Ok(n) = try std.sys.Net.recv_upto(fd, mut buf, room) else { return .None }
+        if buf.len() > LINK_LIMIT { return .None }
+        if n == 0 {
+            let .Ok(uri) = try buf.to_str() else { return .None }
+            let .Some(target) = desktop_link(uri) else { return .None }
+            let .Some(req) = bind_link(s, target, restoring) else { return .None }
+            if (try std.sys.Net.send(fd, [1u8])).is_err() { return .None }
+            return .Some(move req)
+        }
+    }
+    .None
+}
