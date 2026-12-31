@@ -6,7 +6,9 @@
   dbus,
   fontconfig,
   freetype,
+  glib,
   harfbuzz,
+  libsecret,
   libxcb,
   libxkbcommon,
   makeDesktopItem,
@@ -33,6 +35,9 @@ let
     ++ [
       "${lib.getDev dbus}/include/dbus-1.0"
       "${lib.getLib dbus}/lib/dbus-1.0/include"
+      "${lib.getDev glib}/include/glib-2.0"
+      "${lib.getLib glib}/lib/glib-2.0/include"
+      "${lib.getDev libsecret}/include/libsecret-1"
     ];
   cc = runCommand "atrium-clang" { } ''
     mkdir -p "$out"/{bin,include,lib,lib64}
@@ -45,7 +50,8 @@ let
     #!${runtimeShell}
     exec ${blood.cc}/bin/clang -isystem "$out/include" \
       -isystem "$out/include/freetype2" -isystem "$out/include/harfbuzz" \
-      -DUI_LINUX_HAS_SHELL=1 -DUI_LINUX_HAS_TEXT=1 -DUI_LINUX_HAS_WGPU=1 "\$@"
+      -DUI_LINUX_HAS_SHELL=1 -DUI_LINUX_HAS_TEXT=1 -DUI_LINUX_HAS_WGPU=1 \
+      -DATRIUM_LINUX_DESKTOP=1 "\$@"
     EOF
     chmod +x "$out/bin/clang"
   '';
@@ -83,6 +89,8 @@ blood.buildBloodPackage {
   buildInputs = [
     blood-ui
     dbus
+    glib
+    libsecret
   ];
   env = {
     BLOOD_CC = "${cc}/bin/clang";
