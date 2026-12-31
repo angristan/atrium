@@ -1,0 +1,84 @@
+namespace matrix.store
+
+/// Older manifests lack a create ID. Backfill with a full-state incremental sync.
+pub fn MatrixStore.needs_room_state(s: MatrixStore) -> bool {
+    for room in s.rooms.values_view() {
+        if room.membership == "join" && room.policy.create_id.is_empty() { return true }
+    }
+    false
+}
+
+priv fn clear_tombstone(mut room: matrix.types.RoomSummary) {
+    room.tombstone_body = ""
+    room.tombstone_replacement = ""
+    room.policy.tombstone_id = ""
+    room.policy.replacement_via = ""
+}
+
+priv fn reset_policy(mut room: matrix.types.RoomSummary) {
+    clear_tombstone(mut room)
+    room.policy = matrix.types.RoomPolicy {}
+}
+
+priv fn sender_server(sender: str) -> str {
+    let .Ok((_, server)) = try matrix.types.split_user_id(sender) else { return "" }
+    server
+}
+
+priv fn read_predecessor(mut room: matrix.types.RoomSummary, ev: matrix.types.TimelineEvent) {
+    room.policy.predecessor = ""
+    room.policy.predecessor_event = ""
+    room.policy.predecessor_via = ""
+    room.policy.create_id = ev.event_id.clone()
+    let bytes = std.bytes.of_str(ev.raw_content)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let .Ok(prev) = try root.field("predecessor") else { return }
+    let id = prev.str_or("room_id", "") ?? ""
+    if id == room.room_id || !(try matrix.types.validate_room_id(id)).is_ok() { return }
+    let event = ""
+    if (try prev.field("event_id")) is .Ok(field) {
+        event = field.as_str() ?? ""
+        if !(try matrix.types.validate_event_id(event)).is_ok() { return }
+    } else {
+        // Room v12 dropped the requirement to link to a specific tombstone.
+        let version = root.str_or("room_version", "1") ?? "1"
+        if (std.num.parse_u64(version) ?? 0u64) < 12u64 { return }
+    }
+    room.policy.predecessor = move id
+    room.policy.predecessor_event = move event
+    room.policy.predecessor_via = sender_server(ev.sender)
+}
+
+priv fn apply_policy(mut room: matrix.types.RoomSummary, ev: matrix.types.TimelineEvent) {
+    if !(ev.state_key is .Some("")) || (!ev.room_id.is_empty() && ev.room_id != room.room_id) { return }
+    match ev.event_type {
+        "m.room.create" => {
+            if json_str_field(ev.raw_content, "type", "") == "m.space" { room.kind = .Space }
+            read_predecessor(mut room, ev)
+        }
+        "m.room.tombstone" => {
+            clear_tombstone(mut room)
+            if ev.msgtype == .Redacted { return }
+            let target = json_str_field(ev.raw_content, "replacement_room", "")
+            if target == room.room_id || !(try matrix.types.validate_room_id(target)).is_ok() { return }
+            room.tombstone_body = json_str_field(ev.raw_content, "body", ev.body)
+            room.tombstone_replacement = move target
+            room.policy.tombstone_id = ev.event_id.clone()
+            room.policy.replacement_via = sender_server(ev.sender)
+        }
+        "m.room.history_visibility" => {
+            // Matrix redaction preserves history_visibility.
+            room.policy.history = json_str_field(ev.raw_content, "history_visibility", "")
+            room.policy.history_id = ev.event_id.clone()
+        }
+        _ => {}
+    }
+}
+
+pub fn verified_upgrade(old: matrix.types.RoomSummary, next: matrix.types.RoomSummary) -> bool {
+    old.membership == "join" && next.membership == "join" && old.upgraded()
+        && old.tombstone_replacement == next.room_id && next.policy.predecessor == old.room_id
+        && (try matrix.types.validate_event_id(old.policy.tombstone_id)).is_ok()
+        && (try matrix.types.validate_event_id(next.policy.create_id)).is_ok()
+        && (next.policy.predecessor_event.is_empty() || next.policy.predecessor_event == old.policy.tombstone_id)
+}

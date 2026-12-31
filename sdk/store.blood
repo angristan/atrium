@@ -306,6 +306,10 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
 
     for jr in resp.joined_rooms {
         ensure_room(mut s, jr.room_id, "join")
+        if resp.full_state && s.rooms.index_of_str_opt(jr.room_id) is .Some(i) {
+            let rooms = s.rooms.values_view_mut()
+            reset_policy(mut rooms[i])
+        }
         mark_room_dirty(mut s, jr.room_id)
 
         // When timeline.limited == true, reset reached_room_start and truncate the stale cached
@@ -1491,7 +1495,7 @@ priv fn load_from_sqlite_in_tx(
     }?
 }
 
-/// Older v2 caches predate the optional position hint. Keep them readable
+/// Older v2 caches predate several optional columns. Keep them readable
 /// before their next write, and preserve compatibility with older readers.
 priv fn has_cache_column(mut d: bsqlite.Database, table: str, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let columns = d.query("PRAGMA table_info(${table})")?
@@ -1524,6 +1528,9 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
     let _ = d.exec(
         "CREATE TABLE IF NOT EXISTS timeline_events (room_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, sender TEXT NOT NULL, event_type TEXT NOT NULL, state_key TEXT, origin_server_ts INTEGER NOT NULL, txn_id TEXT NOT NULL, msgtype TEXT NOT NULL, body TEXT NOT NULL, formatted_body TEXT NOT NULL, media_url TEXT NOT NULL, media_info_json TEXT NOT NULL, encrypted_file_json TEXT NOT NULL, relation_kind TEXT NOT NULL, relation_event_id TEXT NOT NULL, relation_key TEXT NOT NULL, relation_falling_back INTEGER NOT NULL, relation_reply_to TEXT NOT NULL, redacts TEXT NOT NULL, is_encrypted INTEGER NOT NULL, decrypted_ok INTEGER NOT NULL, is_local_echo INTEGER NOT NULL, send_failed INTEGER NOT NULL, bundled_edit_body TEXT NOT NULL, bundled_edit_formatted TEXT NOT NULL, bundled_thread_count INTEGER NOT NULL, raw_content TEXT NOT NULL, provisional_order INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (room_id, event_id))"
     )?
+    if !has_cache_column(mut d, "rooms", "policy_json")? {
+        let _ = d.exec("ALTER TABLE rooms ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'")?
+    }
     if !has_cache_column(mut d, "timeline_events", "provisional_order")? {
         let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN provisional_order INTEGER NOT NULL DEFAULT 0")?
     }
@@ -1808,9 +1815,10 @@ priv fn upsert_room_row(mut d: bsqlite.Database, r: matrix.types.RoomSummary) ne
         bsqlite.OwnedVal.Real(r.tag_order),
         bsqlite.OwnedVal.text(std.json.encode(r.pinned_event_ids)),
         bsqlite.OwnedVal.text(r.prev_batch),
+        bsqlite.OwnedVal.text(std.json.encode(r.policy)),
     ]
     let _ = d.exec_params(
-        "INSERT OR REPLACE INTO rooms (room_id, name, canonical_alias, topic, avatar_url, kind, membership, is_encrypted, is_favourite, is_low_priority, unread_count, highlight_count, last_message_sender, last_message_body, last_message_ts, parent_spaces_json, child_rooms_json, typing_users_json, member_count, joined_member_count, invited_member_count, heroes_json, tombstone_body, tombstone_replacement, fully_read_event_id, marked_unread, tag_order, pinned_event_ids_json, prev_batch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO rooms (room_id, name, canonical_alias, topic, avatar_url, kind, membership, is_encrypted, is_favourite, is_low_priority, unread_count, highlight_count, last_message_sender, last_message_body, last_message_ts, parent_spaces_json, child_rooms_json, typing_users_json, member_count, joined_member_count, invited_member_count, heroes_json, tombstone_body, tombstone_replacement, fully_read_event_id, marked_unread, tag_order, pinned_event_ids_json, prev_batch, policy_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
@@ -2111,8 +2119,9 @@ priv fn load_inside_db(
         }
     }
 
+    let policy_column = if has_cache_column(mut db, "rooms", "policy_json")? { "policy_json" } else { "'{}'" }
     let room_rows = db.query(
-        "SELECT room_id, name, canonical_alias, topic, avatar_url, kind, membership, is_encrypted, is_favourite, is_low_priority, unread_count, highlight_count, last_message_sender, last_message_body, last_message_ts, parent_spaces_json, child_rooms_json, typing_users_json, member_count, joined_member_count, invited_member_count, heroes_json, tombstone_body, tombstone_replacement, fully_read_event_id, marked_unread, tag_order, pinned_event_ids_json, prev_batch FROM rooms"
+        "SELECT room_id, name, canonical_alias, topic, avatar_url, kind, membership, is_encrypted, is_favourite, is_low_priority, unread_count, highlight_count, last_message_sender, last_message_body, last_message_ts, parent_spaces_json, child_rooms_json, typing_users_json, member_count, joined_member_count, invited_member_count, heroes_json, tombstone_body, tombstone_replacement, fully_read_event_id, marked_unread, tag_order, pinned_event_ids_json, prev_batch, ${policy_column} FROM rooms"
     )?
     for r in 0u64..room_rows.len() {
         let rid = col_str(room_rows, r, 0u64)
@@ -2152,6 +2161,7 @@ priv fn load_inside_db(
             tag_order: col_f64(room_rows, r, 26u64, 0.5)
             pinned_event_ids: move pe
             prev_batch: col_str(room_rows, r, 28u64)
+            policy: std.json.decode<matrix.types.RoomPolicy>(col_str(room_rows, r, 29u64)) ?? matrix.types.RoomPolicy {}
         }
         s.rooms.insert(rid, move summary)
     }
@@ -2577,6 +2587,7 @@ priv fn ensure_room(mut s: MatrixStore, room_id: str, membership: str) {
         })
     } else if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
         let vals = s.rooms.values_view_mut()
+        if membership != "join" || vals[slot].membership != "join" { reset_policy(mut vals[slot]) }
         vals[slot].membership = membership.clone()
         if vals[slot].kind != .Space && s.direct_room_ids.contains(room_id) {
             vals[slot].kind = .Direct
@@ -2633,14 +2644,12 @@ priv fn apply_history_state_event(mut s: MatrixStore, room_id: str, ev: matrix.t
 }
 
 priv fn apply_state_event(mut s: MatrixStore, room_id: str, ev: matrix.types.TimelineEvent) {
-    if ev.event_type == "m.room.create" {
-        remember_creators(mut s, room_id, ev)
-        let rtype = json_str_field(ev.raw_content, "type", "")
-        if rtype == "m.space" {
-            if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
-                let vals = s.rooms.values_view_mut()
-                vals[slot].kind = .Space
-            }
+    if ev.event_type == "m.room.create" || ev.event_type == "m.room.tombstone" || ev.event_type == "m.room.history_visibility" {
+        if !ev.room_id.is_empty() && ev.room_id != room_id { return }
+        if ev.event_type == "m.room.create" { remember_creators(mut s, room_id, ev) }
+        if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
+            let rooms = s.rooms.values_view_mut()
+            apply_policy(mut rooms[slot], ev)
         }
     } else if ev.event_type == "m.room.name" {
         let name = json_str_field(ev.raw_content, "name", ev.body)
@@ -2665,14 +2674,6 @@ priv fn apply_state_event(mut s: MatrixStore, room_id: str, ev: matrix.types.Tim
         if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
             let vals = s.rooms.values_view_mut()
             vals[slot].canonical_alias = alias
-        }
-    } else if ev.event_type == "m.room.tombstone" {
-        let body = json_str_field(ev.raw_content, "body", ev.body)
-        let replacement = json_str_field(ev.raw_content, "replacement_room", "")
-        if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
-            let vals = s.rooms.values_view_mut()
-            vals[slot].tombstone_body = body
-            vals[slot].tombstone_replacement = replacement
         }
     } else if ev.event_type == "m.room.encryption" {
         let algo = json_str_field(ev.raw_content, "algorithm", "")
@@ -2912,6 +2913,12 @@ priv fn clear_redacted_event_fields(mut ev: matrix.types.TimelineEvent) {
 }
 
 priv fn redact_cached_event(mut s: MatrixStore, room_id: str, target: str) -> bool {
+    if !target.is_empty() && s.rooms.index_of_str_opt(room_id) is .Some(i)
+        && s.rooms.values_view()[i].policy.tombstone_id == target {
+        let rooms = s.rooms.values_view_mut()
+        clear_tombstone(mut rooms[i])
+        mark_room_dirty(mut s, room_id)
+    }
     let .Some(idx) = s.find_event_index(room_id, target) else { return false }
     let .Some(slot) = s.timelines.index_of_str_opt(room_id) else { return false }
     let rows = s.timelines.values_view_mut()

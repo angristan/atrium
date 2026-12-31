@@ -1,0 +1,109 @@
+namespace matrix.store
+
+priv fn upgraded_store() -> MatrixStore {
+    let s = MatrixStore.new("@me:s")
+    let tomb = make_state_ev("!old:s", "@a:via:443", "m.room.tombstone", "", r#"{"replacement_room":"!next","body":"Moved"}"#)
+    tomb.event_id = "$$move"
+    s.apply_sync(matrix.types.SyncResponse {
+        next_batch: "x"
+        joined_rooms: [
+            matrix.types.JoinedRoomSync {
+                room_id: "!old:s"
+                state_events: [make_state_ev("!old:s", "@a:s", "m.room.create", "", "{}")]
+                timeline_events: [move tomb]
+            },
+            matrix.types.JoinedRoomSync {
+                room_id: "!next"
+                state_events: [
+                    make_state_ev("!next", "@b:via", "m.room.create", "", r#"{"room_version":"12","predecessor":{"room_id":"!old:s"}}"#),
+                    make_state_ev("!next", "@b:s", "m.room.history_visibility", "", r#"{"history_visibility":"world_readable"}"#),
+                ]
+            },
+        ]
+    })
+    move s
+}
+
+test "upgrade links require reciprocal current state and matching event IDs" {
+    let s = upgraded_store()
+    let old = s.rooms.get("!old:s")?
+    let next = s.rooms.get("!next")?
+    assert !s.needs_room_state() && verified_upgrade(old, next)
+    assert old.policy.replacement_via == "via:443" && next.policy.predecessor_via == "via"
+    next.policy.predecessor_event = "$$fake"
+    assert !verified_upgrade(old, next)
+    next.policy.predecessor_event = "$$move"
+    assert verified_upgrade(old, next)
+    next.membership = "invite"
+    assert !verified_upgrade(old, next)
+    let create = make_state_ev("!next", "@b:s", "m.room.create", "", r#"{"room_version":"11","predecessor":{"room_id":"!old:s"}}"#)
+    apply_policy(mut next, create)
+    assert next.policy.predecessor.is_empty()
+    create.raw_content = "{\"predecessor\":{\"room_id\":\"!old:s\",\"event_id\":\"$$move\"}}"
+    apply_policy(mut next, create)
+    assert next.policy.predecessor_event == "$$move"
+    let bad = make_state_ev("!old:s", "@a:s", "m.room.tombstone", "other", "{}")
+    apply_policy(mut old, bad)
+    assert old.upgraded()
+    bad.state_key = .Some("")
+    bad.raw_content = r#"{"replacement_room":"!old:s"}"#
+    apply_policy(mut old, bad)
+    assert !old.upgraded() && old.tombstone_body.is_empty()
+    s.apply_sync(matrix.types.SyncResponse {
+        next_batch: "y"
+        joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!old:s"
+            timeline_events: [matrix.types.TimelineEvent {
+                event_id: "$$r", room_id: "!old:s", sender: "@a:s", event_type: "m.room.redaction", redacts: "$$move"
+            }]
+        }]
+    })
+    assert !s.rooms.get("!old:s")?.upgraded()
+}
+
+test "history audience defaults and unknowns use shared; pagination cannot change current policy" {
+    let s = upgraded_store()
+    let r = matrix.types.RoomSummary { room_id: "!next" }
+    assert r.policy.visibility() == .Shared
+    let values: Vec<matrix.types.HistoryVisibility> = [.Joined, .Invited, .Shared, .WorldReadable]
+    for v in values {
+        let ev = make_state_ev("!next", "@b:s", "m.room.history_visibility", "", "{\"history_visibility\":\"${v.wire()}\"}")
+        apply_policy(mut r, ev)
+        assert r.policy.visibility() == v
+    }
+    let unknown = make_state_ev("!next", "@b:s", "m.room.history_visibility", "", r#"{"history_visibility":"future"}"#)
+    apply_policy(mut r, unknown)
+    assert r.policy.visibility() == .Shared && r.policy.history == "future"
+    s.prepend_history("!next", matrix.types.MessagesPage { start: "p", end: "q", chunk: [], state: [unknown] })
+    assert s.rooms.get("!next")?.policy.visibility() == .WorldReadable
+    s.apply_sync(matrix.types.SyncResponse {
+        next_batch: "reset", full_state: true, joined_rooms: [matrix.types.JoinedRoomSync { room_id: "!next" }]
+    })
+    assert s.rooms.get("!next")?.policy == matrix.types.RoomPolicy {}
+    assert s.needs_room_state()
+}
+
+test "room policy survives both caches and legacy rows request a state refresh" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-policy-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "rooms.sqlite")
+        let sealed = std.path.join(dir.path(), "secure.sqlite")
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let s = upgraded_store()
+        save_to_sqlite(s, path)?
+        save_protected_sqlite(mut s, sealed, key)?
+        let plain = load_from_sqlite(path, "@me:s")?
+        let loaded = load_protected_sqlite(sealed, "@me:s", key)?
+        for id in ["!old:s", "!next"] {
+            assert plain.rooms.get(id)?.policy == s.rooms.get(id)?.policy
+            assert loaded.rooms.get(id)?.policy == s.rooms.get(id)?.policy
+        }
+        let _ = cache_probe(path, "ALTER TABLE rooms DROP COLUMN policy_json")?
+        assert load_from_sqlite(path, "@me:s")?.needs_room_state()
+        save_to_sqlite(plain, path)?
+        assert !load_from_sqlite(path, "@me:s")?.needs_room_state()
+        let legacy = std.json.decode<matrix.types.RoomSummary>(r#"{"room_id":"!legacy:s"}"#)?
+        assert legacy.policy.create_id.is_empty()
+    }
+}
