@@ -451,16 +451,19 @@ test "a journal commit delayed by disconnection rechecks the room even on the fi
     }
 }
 
+priv fn queue_pair(mut s: AppState) -> (str, str) {
+    for text in ["first", "second"] {
+        s.draft = text.clone()
+        let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    }
+    (s.outgoing.keys_view()[0].clone(), s.outgoing.keys_view()[1].clone())
+}
+
 test "a retry saved during a later PUT waits for that transaction after restart" {
     provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
         let s = open_test_journal()?
         online(mut s)
-        for text in ["first", "second"] {
-            s.draft = text.clone()
-            let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
-        }
-        let first = s.outgoing.keys_view()[0].clone()
-        let second = s.outgoing.keys_view()[1].clone()
+        let (first, second) = queue_pair(mut s)
         save_test_journal(mut s)?
         dispatch_saved(mut s)
         assert s.pending_worker_cmds[0] is .SendComposed { txn_id, .. } && txn_id == first
@@ -468,6 +471,9 @@ test "a retry saved during a later PUT waits for that transaction after restart"
         receive(mut s, .SendFailed {
             room_id: "!a:srv", txn_id: first.clone(), error: "rejected", transient: false, session_gen: 7u64
         })
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        save_test_journal(mut s)?
         dispatch_saved(mut s)
         assert s.pending_worker_cmds[0] is .SendComposed { txn_id, .. } && txn_id == second
         recover_send(mut s, first, .Retry, 10u64)
@@ -483,5 +489,106 @@ test "a retry saved during a later PUT waits for that transaction after restart"
         dispatch_saved(mut restarted)
         assert restarted.pending_worker_cmds.len() == 1u64
         assert restarted.pending_worker_cmds[0] is .SendComposed { txn_id, .. } && txn_id == first
+    }
+}
+
+test "the retried send waits for the snapshot retiring the outstanding room head" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        let (first, second) = queue_pair(mut s)
+        save_test_journal(mut s)?
+        dispatch_saved(mut s)
+        assert fail_message(mut s) == first
+        save_test_journal(mut s)?
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.pop()? is .SendComposed { txn_id, .. } && txn_id == second
+        recover_send(mut s, first, .Retry, 10u64)
+        save_test_journal(mut s)?
+        receive(mut s, .SendFailed {
+            room_id: "!a:srv", txn_id: second.clone(), error: "rejected", transient: false, session_gen: 7u64
+        })
+        let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+        let before = open_test_journal()?
+        online(mut before)
+        assert before.pending_worker_cmds.pop()? is .SendComposed { txn_id, .. } && txn_id == second
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        work.write()?
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        receive(mut s, .JournalSaved { session_gen: 7, serial: work.serial, ok: true })
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.pop()? is .SendComposed { txn_id, .. } && txn_id == first
+        let after = open_test_journal()?
+        online(mut after)
+        assert after.pending_worker_cmds.pop()? is .SendComposed { txn_id, .. } && txn_id == first
+        assert after.outgoing.get(second)?.phase == .Failed
+    }
+}
+
+test "a rejection during a draft write survives discard and stale saves without blocking other rooms" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        let (_, second) = queue_pair(mut s)
+        s.store.rooms.insert("!b:srv", matrix.types.RoomSummary { room_id: "!b:srv" })
+        s.active_room_id = "!b:srv"
+        s.draft = "independent"
+        let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+        s.active_room_id = "!a:srv"
+        let _ = s.awaiting_room_state.insert("!b:srv")
+        save_test_journal(mut s)?
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.len() == 1u64
+        s.draft = "typing"
+        let .Some(old) = snapshot_journal(mut s)? else { assert false; return }
+        let first = fail_message(mut s)
+        recover_send(mut s, first, .Discard, 10u64)
+        assert !s.outgoing.contains_str(first)
+        let _ = s.awaiting_room_state.remove("!b:srv")
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.len() == 1u64
+        assert s.pending_worker_cmds.pop()? is .SendComposed { room_id: "!b:srv", .. }
+        old.write()?
+        receive(mut s, .JournalSaved { session_gen: 7, serial: old.serial, ok: true })
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        let .Some(latest) = snapshot_journal(mut s)? else { assert false; return }
+        receive(mut s, .JournalSaved { session_gen: 7, serial: old.serial, ok: true })
+        receive(mut s, .JournalSaved { session_gen: 6, serial: latest.serial, ok: true })
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        latest.write()?
+        receive(mut s, .JournalSaved { session_gen: 7, serial: latest.serial, ok: true })
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.len() == 1u64
+        assert s.pending_worker_cmds.pop()? is .SendComposed { txn_id, .. } && txn_id == second
+    }
+}
+
+test "an unconfirmed removal cannot release a room on a failed journal save" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        let (first, second) = queue_pair(mut s)
+        save_test_journal(mut s)?
+        dispatch_saved(mut s)
+        s.pending_worker_cmds.clear()
+        receive(mut s, .SendFailed {
+            room_id: "!a:srv", txn_id: first.clone(), error: "cancelled", remove_echo: true, session_gen: 7
+        })
+        assert !s.outgoing.contains_str(first)
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+        receive(mut s, .JournalSaved { session_gen: 7, serial: work.serial, ok: false })
+        receive(mut s, .JournalSaved { session_gen: 7, serial: work.serial, ok: true })
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty()
+        s.draft = "retry storage"
+        save_test_journal(mut s)?
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.pop()? is .SendComposed { txn_id, .. } && txn_id == second
     }
 }
