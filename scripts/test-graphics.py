@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import signal
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -42,17 +43,67 @@ def wait_for(child, condition, message):
     raise RuntimeError(f"{message} (process status: {child.poll()})")
 
 
-def pixels(path, width=960, height=640):
+def pixels(path, width=960, height=640, *, size="96x64"):
     info = run("magick", "identify", "-format", "%m %w %h", path).decode()
     if info != f"PNG {width} {height}":
         raise RuntimeError(f"{path}: unexpected image {info}")
     # Area averages keep the checks insensitive to font hinting and antialiasing.
     return run("magick", path, "-background", "black", "-alpha", "remove",
-               "-scale", "96x64!", "-depth", "8", "gray:-")
+               "-scale", size + "!", "-depth", "8", "gray:-")
 
 
 def difference(a, b):
     return sum(abs(x - y) for x, y in zip(a, b, strict=True)) / len(a)
+
+
+def region(image, box):
+    # All offscreen fixtures use the minimum window size in logical pixels.
+    left, top, right, bottom = box
+    return b"".join(image[y * 960 + left:y * 960 + right] for y in range(top, bottom))
+
+
+def check_ink(scene, image, label, box, minimum, *, light=False):
+    # Use broad text bands and count contrasting pixels, allowing glyphs to
+    # move within each band as font metrics and hinting change.
+    band = region(image, box)
+    background = median(band)
+    ink = sum(p < background - 70 if light else p > background + 70 for p in band)
+    if ink < minimum:
+        raise RuntimeError(f"{scene}: {label} at {box}: {ink} contrasting pixels, "
+                           f"expected at least {minimum} (background {background})")
+
+
+def check_workspace(scene, image, *, light=False):
+    for label, box, minimum in (
+        ("room search", (83, 63, 212, 90), 60),
+        ("inbox and threads", (102, 134, 207, 207), 160),
+        ("selected room name", (106, 310, 264, 339), 160),
+        ("account", (118, 578, 255, 630), 140),
+        ("room title", (398, 2, 550, 28), 220),
+        ("timeline message", (540, 150, 880, 300), 450),
+        ("composer placeholder", (397, 576, 650, 612), 180),
+    ):
+        check_ink(scene, image, label, box, minimum, light=light)
+
+    # The first favorite is active. Compare its fill with the next row,
+    # away from avatars and badges. Selection reverses polarity in light mode.
+    selected = median(region(image, (218, 314, 285, 335)))
+    neighbor = median(region(image, (218, 345, 285, 363)))
+    contrast = neighbor - selected if light else selected - neighbor
+    if contrast < 10:
+        raise RuntimeError(f"{scene}: selected room fill {selected} blends into row below {neighbor}")
+
+
+def check_switcher(home, switcher):
+    check_ink("switcher", switcher, "search prompt", (263, 120, 596, 158), 260)
+    check_ink("switcher", switcher, "first result", (269, 174, 600, 218), 320)
+    check_ink("switcher", switcher, "lower results", (269, 328, 600, 513), 900)
+    check_ink("switcher", switcher, "keyboard hints", (248, 540, 633, 568), 220)
+    # The sidebar should still be visible through the dimmed backdrop.
+    sidebar = (0, 0, 180, 640)
+    ratio = sum(region(switcher, sidebar)) / sum(region(home, sidebar))
+    if not 0.45 < ratio < 0.9:
+        raise RuntimeError(f"switcher: expected a dimmed sidebar, brightness ratio {ratio:.2f}")
 
 
 def render(binary):
@@ -66,26 +117,32 @@ def render(binary):
         path = Path(name + ".png")
         run(binary, *args, "--width", "960", "--height", "640", "--frames", "4",
             "--screenshot", path, "--screenshot-scale", str(scale))
-        return pixels(path, 960 * scale, 640 * scale)
+        return pixels(path, 960 * scale, 640 * scale, size="960x640")
 
     dark = capture("dark", "--demo", "--dark")
     light = capture("light", "--demo", "--light")
     login = capture("login", "--login", "--dark")
     switcher = capture("switcher", "--demo", "--dark", "--switcher")
     hidpi = capture("hidpi", "--demo", "--dark", scale=2)
+    draft = capture("draft", "--demo", "--dark", "--draft",
+                    "Review the release\nCheck the attachments\nSend to the team")
+    check_workspace("dark", dark)
+    check_workspace("light", light, light=True)
+    check_workspace("dark 2×", hidpi)
+    for line, top in enumerate((540, 561, 582), start=1):
+        check_ink("draft", draft, f"composer line {line}", (397, top, 650, top + 21), 180)
+    check_ink("login", login, "heading", (312, 31, 570, 68), 300)
+    check_ink("login", login, "homeserver", (332, 134, 553, 162), 80)
+    check_ink("login", login, "username hint", (332, 202, 553, 233), 100)
+    check_ink("login", login, "sign-in label", (389, 320, 568, 350), 80)
+    check_switcher(dark, switcher)
     if difference(dark, light) < 120 or difference(dark, hidpi) > 12:
         raise RuntimeError("Unexpected theme or backing scale")
     if difference(dark, login) < 4 or difference(dark, switcher) < 4:
         raise RuntimeError("Login, workspace and quick switcher must be distinct")
-    for mode, image in (("dark", dark), ("light", light)):
-        for start, end in ((0, 33), (36, 96)):
-            region = [image[y * 96 + x] for y in range(5, 58) for x in range(start, end)]
-            ink = sum(p > 55 if mode == "dark" else p < 208 for p in region)
-            if ink < 40:
-                raise RuntimeError(f"Missing content in {mode} workspace at x={start * 10}")
     if Path("state/Atrium").exists() or Path("config/Atrium").exists():
         raise RuntimeError("Capturing a fixture touched the user profile")
-    print("Offscreen: login, room list, timeline, themes, quick switcher, 1× and 2×")
+    print("Offscreen: login, room selection, timeline, composer, themes, quick switcher, 1× and 2×")
 
 
 def x11(binary):
