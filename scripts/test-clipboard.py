@@ -70,9 +70,24 @@ def exercise(binary, wayland):
         text = "élève 東京 🐈\nשלום".encode()
         mime = "text/plain;charset=utf-8" if wayland else "UTF8_STRING"
 
+        # Compare the placeholder itself, away from the blinking caret. The
+        # focused card's pink top border crosses the first line when empty.
+        def placeholder():
+            return region("205x26+408+580")
+
+        def empty():
+            pixels = placeholder()
+            # Wait for the muted placeholder glyphs before saving the baseline.
+            return pixels if sum(100 < p < 180 for p in pixels[1::3]) > 120 else None
+
+        baseline = wait_for(app, empty, "Missing empty room composer")
+
         def multiline():
-            # The first line sits above the one-line placeholder.
-            return max(region("160x16+401+562")) > 160
+            # Count bright glyphs on BOTH lines. Requiring all channels
+            # excludes the pink border, and the caret alone is too small.
+            pixels = region("210x52+403+556")
+            ink = [min(r, g, b) > 190 for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3])]
+            return sum(ink[:210 * 26]) > 50 and sum(ink[210 * 26:]) > 25
 
         with selection(wayland, mime, text) as owner:
             key("ctrl+v")
@@ -86,28 +101,46 @@ def exercise(binary, wayland):
         # A blocking read here would deadlock against the application's own
         # event loop. Cut also checks that the composer really cleared.
         key("BackSpace")
-        wait_for(app, lambda: not multiline(), "Selection was not deleted")
+        wait_for(app, lambda: placeholder() == baseline, "Selection was not deleted")
         key("ctrl+v")
         wait_for(app, multiline, "Could not paste Atrium's own selection")
-        key("ctrl+a", "ctrl+x")
-        wait_for(app, lambda: not multiline(), "Cut left text in the composer")
-        if read(wayland, mime) != text:
-            raise RuntimeError("External client received different cut text")
+        # Replace the previous clipboard so a delete without a fresh copy
+        # cannot masquerade as Cut.
+        with selection(wayland, mime, b"before cut") as owner:
+            key("ctrl+a", "ctrl+x")
+            wait_for(app, lambda: placeholder() == baseline, "Cut left text in the composer")
+            wait_for(app, lambda: owner.poll() is not None, "Cut did not replace the selection")
+            if read(wayland, mime) != text:
+                raise RuntimeError("External client received different cut text")
 
-        png = run("magick", "-size", "192x100", "xc:#fa01b3", "png32:-")
+        # Cover the full timelines between the header and composer, excluding
+        # the divider. Images can move when the composer or status line grows.
+        room = "540x490+340+64"
+        thread = "350x490+890+64"
+        pasted = bytes([250, 1, 179])
+        confirmed = bytes([2, 250, 148])
+        cancelled = bytes([3, 184, 251])
 
-        def image_visible(geometry):
-            return region(geometry).count(bytes([250, 1, 179])) > 15000
+        def visible(geometry, color):
+            return region(geometry).count(color) > 15000
 
-        room = "470x350+380+160"
-        thread = "340x405+890+138"
-        if image_visible(room) or image_visible(thread):
-            raise RuntimeError("PNG fixture already visible")
-        # Offer a path which does not exist until the review is visible.
-        # A premature read would fail. The offer itself expires before Send.
-        fixture = Path.cwd() / ("Wayland file.png" if wayland else "X11 file.png")
-        offer = (fixture.as_uri() + "\r\n").encode()
-        file_png = run("magick", "-size", "192x100", "xc:#02fa94", "png32:-")
+        def absent(color, reason):
+            for pane in (room, thread):
+                if region(pane).count(color) > 100:
+                    raise RuntimeError(reason)
+
+        for color in (pasted, confirmed, cancelled):
+            absent(color, "Fixture already visible")
+
+        # Cancellation gets its own readable image: an accidental send would
+        # be visible even after the second review. The confirmed file only
+        # exists after review, and its clipboard owner exits before Send.
+        backend = "Wayland" if wayland else "X11"
+        cancel_path = Path.cwd() / f"{backend} cancel.png"
+        send_path = Path.cwd() / f"{backend} send.png"
+
+        def image(color):
+            return run("magick", "-size", "192x100", "xc:#" + color.hex(), "png32:-")
 
         def send_button():
             # The only large accent rectangle in the middle of the workspace
@@ -119,38 +152,40 @@ def exercise(binary, wayland):
             if len(rows) >= 18:
                 return 320 + (rows[0] + rows[-1]) // 2
 
-        def file_visible(geometry):
-            return region(geometry).count(bytes([2, 250, 148])) > 15000
-
-        for cancel in (True, False):
+        cancel_path.write_bytes(image(cancelled))
+        for fixture in (cancel_path, send_path):
+            offer = (fixture.as_uri() + "\r\n").encode()
             run("xdotool", "mousemove", "--window", window, "1000", "600", "click", "1")
             with selection(wayland, "text/uri-list", offer):
                 key("ctrl+shift+o")
                 y = wait_for(app, send_button, "Missing file review")
-            if cancel:
+            if fixture == cancel_path:
                 key("Escape")
                 wait_for(app, lambda: not send_button(), "File review stayed visible")
-                continue
-            fixture.write_bytes(file_png)
-            run("xdotool", "mousemove", "--window", window, "815", str(y), "click", "1")
-            wait_for(app, lambda: file_visible(thread), "Missing confirmed file in thread")
-            if file_visible(room):
-                raise RuntimeError("Thread file appeared in room")
-            fixture.unlink()
+                absent(cancelled, "Cancelled file was sent")
+            else:
+                fixture.write_bytes(image(confirmed))
+                run("xdotool", "mousemove", "--window", window, "815", str(y), "click", "1")
+                wait_for(app, lambda: visible(thread, confirmed), "Missing confirmed file in thread")
+                absent(cancelled, "Cancelled file was sent")
+                if region(room).count(confirmed) > 100:
+                    raise RuntimeError("Thread file appeared in room")
+        cancel_path.unlink()
+        send_path.unlink()
 
         run("xdotool", "mousemove", "--window", window, "1000", "600", "click", "1")
-        with selection(wayland, "image/png", png):
+        with selection(wayland, "image/png", image(pasted)):
             key("ctrl+v")
-            wait_for(app, lambda: image_visible(thread), "Missing pasted image in thread")
-            if image_visible(room):
+            wait_for(app, lambda: visible(thread, pasted), "Missing pasted image in thread")
+            if region(room).count(pasted) > 100:
                 raise RuntimeError("Thread attachment appeared in room")
             # Search removes the focused editor without necessarily sending
             # blur. The next room paste must not follow the hidden thread.
             key("ctrl+f")
-            wait_for(app, lambda: not image_visible(thread), "Thread stayed visible")
+            wait_for(app, lambda: region(thread).count(pasted) < 100, "Thread stayed visible")
             run("xdotool", "mousemove", "--window", window, "550", "589", "click", "1")
             key("ctrl+v")
-            wait_for(app, lambda: image_visible(room), "Missing pasted image in room")
+            wait_for(app, lambda: visible(room, pasted), "Missing pasted image in room")
         key("ctrl+q")
         if app.wait(timeout=5) != 0:
             raise RuntimeError("Unclean exit")
