@@ -1,0 +1,100 @@
+namespace matrix.api
+
+test "protected peer storage rejects changed credentials, malformed state, tampering and missing files" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("peer-store-")?
+        defer { let _ = try dir.close() }
+        let path = dir.join("peers")?
+        let key = matrix.vault.Key.from_bytes([4u8; 32])?
+        let account = device_test_session()
+        let olm = signing_fixture()
+        let store = PeerTrust.create(path, key, account, olm)?
+        let peer = matrix.crypto.SasDevice {
+            user_id: account.user_id.clone(), device_id: "TABLET",
+            ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
+        }
+        assert (try store.check(matrix.vault.Key.from_bytes([5u8; 32])?, account, olm, peer)) is .Err(.Storage)
+        let changed = account.clone()
+        changed.homeserver = "https://elsewhere.org"
+        assert (try store.check(key, changed, olm, peer)) is .Err(.Storage)
+        changed = account.clone()
+        changed.device_id = "OTHER"
+        let other = matrix.crypto.OlmAccount.from_seeds(changed.user_id, changed.device_id, [11u8; 32], [22u8; 32])
+        assert (try store.check(key, changed, other, peer)) is .Err(.Storage)
+        changed = account.clone()
+        changed.user_id = "@bob:example.org"
+        let bob = matrix.crypto.OlmAccount.from_seeds(changed.user_id, changed.device_id, [11u8; 32], [22u8; 32])
+        assert (try store.check(key, changed, bob, peer)) is .Err(.Storage)
+        let replacement = matrix.crypto.OlmAccount.from_seeds(account.user_id, account.device_id, [11u8; 32], [23u8; 32])
+        assert (try store.check(key, account, replacement, peer)) is .Err(.Storage)
+        let bytes = std.sys.Fs.read(path)?
+        bytes[30] = bytes[30] ^ 1
+        std.sys.Fs.write(path, bytes)?
+        store.revision = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        assert (try store.check(key, account, olm, peer)) is .Err(.Storage)
+        for malformed in [
+            r#"{"version":2,"records":[]}"#,
+            r#"{"version":1,"version":1,"records":[]}"#,
+            r#"{"version":1,"records":[{"device_id":"B","ed25519":"bad","curve25519":"bad","identity":null}]}"#,
+            "not JSON",
+        ] {
+            let sealed = matrix.vault.seal(key, peer_binding(account, olm)?, malformed)?
+            std.sys.Fs.write(path, sealed)?
+            store.revision = std.enc.hex_32(std.crypto.sha256(sealed.view_of()))
+            assert (try store.check(key, account, olm, peer)).is_err()
+        }
+        store.path = dir.join("missing")?
+        assert (try store.forget(key, account, olm, "TABLET")) is .Err(.Storage)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "stored cross-signing evidence verifies exact peer against authenticated setup pins on every read" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("peer-signing-")?
+        defer { let _ = try dir.close() }
+        let path = dir.join("peers")?
+        let key = matrix.vault.Key.from_bytes([6u8; 32])?
+        let account = device_test_session()
+        let olm = signing_fixture()
+        let local = fixture_record(olm)?
+        signing_routes(fixture_query(local)?)
+        let setup = CrossSigningSetup.begin(account, olm, .None)?
+        defer setup.wipe()
+        signing_routes(fixture_query(local)?)
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 200, "{}")
+        assert setup.advance(account, olm, .None)? is .KeysSubmitted
+        let keys = body_str(http.ClientStubCtrl.requests()[2])
+        let pins = setup.identity()
+        let tablet = matrix.crypto.OlmAccount.from_seeds(olm.user_id, "TABLET", [44u8; 32], [55u8; 32])
+        let record = fixture_record(tablet)?
+        let peer = matrix.crypto.SasTarget { user_id: account.user_id.clone(), device_id: "TABLET", record: record.clone() }.checked_device()?
+        let sig = matrix.crypto.sign_json_with_secret(record, setup.self_signing)?
+        let updated = record.replace("\"signatures\":{\"@alice:example.org\":{", "\"signatures\":{\"@alice:example.org\":{\"ed25519:${pins.self_signing}\":\"$sig\",")
+        let full = fixture_query(local, keys)?.replace("\"HERE\":{", "\"TABLET\":$updated,\"HERE\":{")
+        signing_routes(full)
+        let store = PeerTrust.create(path, key, account, olm)?
+        let changed = pins.clone()
+        changed.master = olm.curve25519_key_b64()
+        assert (try store.remember_cross_signed(key, account, olm, peer, changed)) is .Err(.Changed)
+        store.remember_cross_signed(key, account, olm, peer, pins)?
+        let reopened = PeerTrust { path: path.clone(), revision: store.revision.clone() }
+        assert reopened.saved_peers(key, account, olm)? == [peer.clone()]
+        assert reopened.check(key, account, olm, peer)? == .CrossSigned(pins.clone())
+        for bad in [
+            full.replace(sig, "bad"),
+            full.replace(pins.master, changed.master),
+            full.replace("self_signing_keys", "missing"),
+            full.replace("user_signing_keys", "missing"),
+            full.replace("\"TABLET\":{", "\"OTHER\":{"),
+            full.replace(tablet.ed25519_key_b64(), olm.ed25519_key_b64()),
+        ] {
+            signing_routes(bad)
+            assert (try reopened.check(key, account, olm, peer)) is .Err(.Changed)
+        }
+        signing_routes(full, r#"{"user_id":"@alice:example.org","device_id":"OTHER"}"#)
+        assert (try reopened.check(key, account, olm, peer)) is .Err(.QueryFailed)
+        assert reopened.forget(key, account, olm, peer.device_id)?
+        assert reopened.check(key, account, olm, peer)? is .Unknown
+    }
+}

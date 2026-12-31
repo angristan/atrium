@@ -1,0 +1,79 @@
+namespace matrix.crypto
+
+priv fn peer_delivery(mut comparison: SasVerification, message: SasMessage) -> Vec<SasMessage> {
+    comparison.step(.Receive(matrix.types.ToDeviceEvent {
+        sender: "@alice:example.org", event_type: message.event_type.clone(), content_json: message.content.clone()
+    }), SAS_NOW)
+}
+
+priv fn peer_routes(local: SasTarget, peer: SasTarget) needs { http.ClientStubCtrl } {
+    let query = "{\"device_keys\":{\"@alice:example.org\":{\"A\":${local.record},\"B\":${peer.record}}}}"
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:example.org","device_id":"A"}"#)
+    http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200, query)
+}
+
+test "durable SAS trust requires both confirmations and exact current same-account device keys" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("peer-sas-")?
+        defer { let _ = try dir.close() }
+        let path = dir.join("trust")?
+        let key = matrix.vault.Key.from_bytes([3u8; 32])?
+        let local = sas_fixture("A", 10)
+        let account = matrix.types.Session {
+            homeserver: "https://example.org", user_id: local.user_id.clone(), device_id: "A", access_token: "fixture"
+        }
+        let peer = sas_target(sas_fixture("B", 20))?
+        let expected = peer.checked_device()?
+        let store = matrix.api.PeerTrust.create(path, key, account, local)?
+        assert (try matrix.api.PeerTrust.create(path, key, account, local)).is_err()
+        let stale = store.clone()
+        let (a, b) = sas_pair()?
+        assert (try store.remember_sas(key, account, local, a, SAS_NOW)) is .Err(.InvalidEvidence)
+        let second = sas_exchange(mut a, mut b)
+        let _ = peer_delivery(mut a, second)
+        assert a.display() == b.display() && a.display().is_some()
+        let first = a.step(.Confirm, SAS_NOW)
+        let _ = peer_delivery(mut b, first[0])
+        let replies = b.step(.Confirm, SAS_NOW)
+        let done = peer_delivery(mut a, replies[0])
+        assert (try store.remember_sas(key, account, local, a, SAS_NOW)) is .Err(.InvalidEvidence)
+        let _ = peer_delivery(mut a, replies[1])
+        let _ = peer_delivery(mut b, done[0])
+        assert a.verified_device() == .Some(expected.clone())
+        assert (try store.remember_sas(key, account, local, b, SAS_NOW)) is .Err(.InvalidEvidence)
+        assert (try store.remember_sas(key, account, local, a, a.deadline_ms())) is .Err(.InvalidEvidence)
+        assert http.ClientStubCtrl.request_count() == 0
+        peer_routes(sas_target(local)?, sas_target(sas_fixture("B", 21))?)
+        assert (try store.remember_sas(key, account, local, a, SAS_NOW)) is .Err(.Changed)
+        assert store.revision == stale.revision
+        peer_routes(sas_target(local)?, peer)
+        store.remember_sas(key, account, local, a, SAS_NOW)?
+        assert (try stale.check(key, account, local, expected)) is .Err(.Stale)
+        let disk = std.sys.Fs.read(path)?
+        assert !std.enc.hex_str(disk.view_of()).contains(std.enc.hex_str(expected.ed25519))
+        let restarted = matrix.api.PeerTrust { path: path.clone(), revision: store.revision.clone() }
+        assert restarted.saved_peers(key, account, local)? == [expected.clone()]
+        assert restarted.check(key, account, local, expected)? is .Compared
+        let changed = expected.clone()
+        changed.curve25519 = local.curve25519_key_b64()
+        assert (try restarted.check(key, account, local, changed)) is .Err(.Changed)
+        changed = expected.clone()
+        changed.user_id = "@bob:example.org"
+        assert (try restarted.check(key, account, local, changed)) is .Err(.InvalidEvidence)
+        changed = expected.clone()
+        changed.device_id = "C"
+        assert restarted.check(key, account, local, changed)? is .Unknown
+        let replaced = OlmAccount.from_seeds(local.user_id, "B", [20u8; 32], [42u8; 32])
+        peer_routes(sas_target(local)?, sas_target(replaced)?)
+        assert (try restarted.check(key, account, local, expected)) is .Err(.Changed)
+        peer_routes(sas_target(sas_fixture("A", 12))?, peer)
+        assert (try restarted.check(key, account, local, expected)) is .Err(.Changed)
+        assert restarted.forget(key, account, local, "B")?
+        assert restarted.saved_peers(key, account, local)?.is_empty()
+        assert !restarted.forget(key, account, local, "B")?
+        assert restarted.check(key, account, local, expected)? is .Unknown
+        std.sys.Fs.write(path, disk)?
+        assert (try restarted.check(key, account, local, expected)) is .Err(.Stale)
+    }
+}

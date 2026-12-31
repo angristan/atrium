@@ -1,0 +1,231 @@
+namespace matrix.api
+
+/// A single writer in a private directory. Persist revision in separate
+/// authenticated storage after every successful change and supply it again
+/// on restart. Never derive the expected revision from the file being opened.
+pub struct PeerTrust {
+    pub path: str
+    pub revision: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum PeerTrustError {
+    Storage
+    Stale
+    InvalidEvidence
+    Changed
+    QueryFailed
+}
+
+@derive(Eq, std.Json)
+pub enum PeerEvidence {
+    Unknown
+    Compared
+    CrossSigned(CrossSigningIdentity)
+}
+
+@derive(std.Json)
+priv struct PeerRecord {
+    device_id: str
+    ed25519: str
+    curve25519: str
+    evidence: PeerEvidence
+}
+
+@derive(std.Json)
+priv struct PeerSnapshot {
+    version: u64
+    records: Vec<PeerRecord>
+}
+
+priv const PEER_LIMIT: u64 = 262144
+
+priv fn peer_binding(account: matrix.types.Session, olm: matrix.crypto.OlmAccount) -> str fails { PeerTrustError } {
+    let base = signing_session(account, olm) catch { _ => fail .Changed }
+    let parts: Vec<str> = [base, account.user_id.clone(), account.device_id.clone(), olm.ed25519_key_b64(), olm.curve25519_key_b64()]
+    "matrix/peer-trust/v1/${std.json.encode(parts)}"
+}
+
+priv fn validate_peers(snapshot: PeerSnapshot, olm: matrix.crypto.OlmAccount) fails { PeerTrustError } {
+    if snapshot.version != 1 || snapshot.records.len() > 256 { fail .Storage }
+    let seen: Set<str> = Set.new()
+    let identity: Option<CrossSigningIdentity> = .None
+    for row in snapshot.records {
+        if row.device_id.trim().is_empty() || row.device_id.len() > 255 || row.device_id == "*"
+            || row.device_id == olm.device_id || !seen.insert(row.device_id.clone())
+            || row.ed25519 == olm.ed25519_key_b64() || row.curve25519 == olm.curve25519_key_b64() {
+            fail .InvalidEvidence
+        }
+        let _ = signing_key(row.ed25519) catch { _ => fail .InvalidEvidence }
+        let _ = signing_key(row.curve25519) catch { _ => fail .InvalidEvidence }
+        if row.evidence is .Unknown { fail .InvalidEvidence }
+        if row.evidence is .CrossSigned(pins) {
+            if identity is .Some(previous) && previous != pins { fail .Changed }
+            identity = .Some(pins.clone())
+        }
+    }
+    if identity is .Some(pins) {
+        if pins.user_id != olm.user_id || pins.master == pins.self_signing
+            || pins.master == pins.user_signing || pins.self_signing == pins.user_signing { fail .InvalidEvidence }
+        for pin in [pins.master.clone(), pins.self_signing.clone(), pins.user_signing.clone()] {
+            let _ = signing_key(pin) catch { _ => fail .InvalidEvidence }
+            if seen.contains(pin) || pin == olm.device_id || pin == olm.ed25519_key_b64() { fail .InvalidEvidence }
+            for row in snapshot.records {
+                if row.ed25519 == pin { fail .InvalidEvidence }
+            }
+        }
+    }
+}
+
+priv fn PeerTrust.current(store: PeerTrust) -> std.bytes.Bytes needs { std.sys.Fs } fails { PeerTrustError } {
+    let sealed = std.sys.Fs.read_regular_bounded_nofollow(store.path, PEER_LIMIT + 49) catch { _ => fail .Storage }
+    if std.enc.hex_32(std.crypto.sha256(sealed.view_of())) != store.revision { fail .Stale }
+    move sealed
+}
+
+priv fn PeerTrust.read(
+    store: PeerTrust, key: matrix.vault.Key, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+) -> PeerSnapshot needs { std.sys.Fs } fails { PeerTrustError } {
+    let context = peer_binding(account, olm)?
+    let sealed = store.current()?
+    let plain = matrix.vault.open(key, context, sealed.view_of()) catch { _ => fail .Storage }
+    defer std.Vec.zeroize(mut plain)
+    let raw = std.text.from_utf8(plain) catch { _ => fail .Storage }
+    let snapshot = std.json.decode<PeerSnapshot>(raw) catch { _ => fail .Storage }
+    // Reject duplicate fields, unknown schema changes and lossy decodes.
+    if std.json.encode(snapshot) != raw { fail .Storage }
+    validate_peers(snapshot, olm)?
+    move snapshot
+}
+
+priv fn PeerTrust.publish(
+    mut store: PeerTrust, key: matrix.vault.Key, context: str, snapshot: PeerSnapshot,
+) needs { std.sys.Fs, std.sys.Random } fails { PeerTrustError } {
+    let raw = std.json.encode(snapshot)
+    if raw.len() > PEER_LIMIT { fail .Storage }
+    let sealed = matrix.vault.seal(key, context, raw) catch { _ => fail .Storage }
+    if store.revision.is_empty() {
+        match try std.sys.Fs.lstat(store.path) {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+            _ => fail .Storage
+        }
+    } else {
+        let _ = store.current()?
+    }
+    std.sys.Fs.write_durable(store.path, sealed.view_of(), .Stable) catch { _ => fail .Storage }
+    store.revision = std.enc.hex_32(std.crypto.sha256(sealed.view_of()))
+}
+
+/// Only for first use. Never recreate a missing store with a known revision.
+pub fn PeerTrust.create(
+    path: str, key: matrix.vault.Key, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+) -> PeerTrust needs { std.sys.Fs, std.sys.Random } fails { PeerTrustError } {
+    let store = PeerTrust { path: path.clone(), revision: "" }
+    store.publish(key, peer_binding(account, olm)?, PeerSnapshot { version: 1, records: [] })?
+    move store
+}
+
+// Validate both published endpoints against the current authenticated session.
+// A direct comparison never confers trust on the peer's other devices.
+priv fn current_peer(
+    account: matrix.types.Session, olm: matrix.crypto.OlmAccount, peer: matrix.crypto.SasDevice,
+    evidence: PeerEvidence,
+) needs { http.Client } fails { PeerTrustError } {
+    if peer.user_id != account.user_id || peer.device_id == account.device_id { fail .InvalidEvidence }
+    let base = signing_session(account, olm) catch { _ => fail .Changed }
+    let query = signing_query(account, base) catch { _ => fail .QueryFailed }
+    let root = std.json.Cursor.new(std.bytes.of_str(query))
+    let local = matrix.crypto.SasDevice {
+        user_id: olm.user_id.clone(), device_id: olm.device_id.clone(),
+        ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
+    }
+    let _ = checked_record(root, local) catch { _ => fail .Changed }
+    if evidence is .CrossSigned(pins) {
+        verify_own_device(query, pins, peer) catch { _ => fail .Changed }
+    } else {
+        let _ = checked_record(root, peer) catch { _ => fail .Changed }
+    }
+}
+
+priv fn PeerTrust.record(
+    mut store: PeerTrust, key: matrix.vault.Key, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+    peer: matrix.crypto.SasDevice, move evidence: PeerEvidence,
+) needs { std.sys.Fs, std.sys.Random, http.Client } fails { PeerTrustError } {
+    let snapshot = store.read(key, account, olm)?
+    for row in snapshot.records {
+        if row.device_id == peer.device_id { fail .Changed }
+    }
+    current_peer(account, olm, peer, evidence)?
+    snapshot.records.push(PeerRecord {
+        device_id: peer.device_id.clone(), ed25519: peer.ed25519.clone(), curve25519: peer.curve25519.clone(),
+        evidence: move evidence
+    })
+    validate_peers(snapshot, olm)?
+    store.publish(key, peer_binding(account, olm)?, snapshot)?
+}
+
+/// Call immediately after successful completion, using the SAS clock in ms.
+/// Existing records must be explicitly removed before replacing any evidence.
+pub fn PeerTrust.remember_sas(
+    mut store: PeerTrust, key: matrix.vault.Key, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+    comparison: matrix.crypto.SasVerification, now_ms: u64,
+) needs { std.sys.Fs, std.sys.Random, http.Client } fails { PeerTrustError } {
+    let .Some(peer) = comparison.verified_device() else { fail .InvalidEvidence }
+    if !comparison.uses_account(olm) || now_ms >= comparison.deadline_ms() { fail .InvalidEvidence }
+    store.record(key, account, olm, peer, .Compared)?
+}
+
+/// The caller must independently authenticate all three pins, e.g. from a
+/// verified local setup checkpoint. A homeserver response alone is insufficient.
+pub fn PeerTrust.remember_cross_signed(
+    mut store: PeerTrust, key: matrix.vault.Key, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+    peer: matrix.crypto.SasDevice, trusted: CrossSigningIdentity,
+) needs { std.sys.Fs, std.sys.Random, http.Client } fails { PeerTrustError } {
+    store.record(key, account, olm, peer, .CrossSigned(trusted.clone()))?
+}
+
+/// Historical bindings for lookup or removal, including vanished devices.
+/// Never display these as verified without a successful current check.
+pub fn PeerTrust.saved_peers(
+    store: PeerTrust, key: matrix.vault.Key, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+) -> Vec<matrix.crypto.SasDevice> needs { std.sys.Fs } fails { PeerTrustError } {
+    let snapshot = store.read(key, account, olm)?
+    let peers: Vec<matrix.crypto.SasDevice> = []
+    for row in move snapshot.records {
+        peers.push(matrix.crypto.SasDevice {
+            user_id: account.user_id.clone(), device_id: move row.device_id,
+            ed25519: move row.ed25519, curve25519: move row.curve25519
+        })
+    }
+    move peers
+}
+
+/// Only a successful positive result authenticates the exact supplied keys,
+/// for this lookup. Discard results on any device-list or session change.
+pub fn PeerTrust.check(
+    store: PeerTrust, key: matrix.vault.Key, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+    peer: matrix.crypto.SasDevice,
+) -> PeerEvidence needs { std.sys.Fs, http.Client } fails { PeerTrustError } {
+    let snapshot = store.read(key, account, olm)?
+    if peer.user_id != account.user_id || peer.device_id == account.device_id { fail .InvalidEvidence }
+    for row in snapshot.records {
+        if row.device_id != peer.device_id { continue }
+        if row.ed25519 != peer.ed25519 || row.curve25519 != peer.curve25519 { fail .Changed }
+        current_peer(account, olm, peer, row.evidence)?
+        let _ = store.current()?
+        return row.evidence.clone()
+    }
+    .Unknown
+}
+
+/// Local removal also works when a peer vanished or its keys changed.
+pub fn PeerTrust.forget(
+    mut store: PeerTrust, key: matrix.vault.Key, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+    device_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Random } fails { PeerTrustError } {
+    let snapshot = store.read(key, account, olm)?
+    let records = snapshot.records.filter { row => row.device_id != device_id }
+    if records.len() == snapshot.records.len() { return false }
+    store.publish(key, peer_binding(account, olm)?, PeerSnapshot { version: 1, records: move records })?
+    true
+}
