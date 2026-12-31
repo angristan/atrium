@@ -6,11 +6,11 @@ APP_DIR="${ROOT_DIR}/Atrium.app"
 BIN_PATH="${APP_DIR}/Contents/MacOS/atrium"
 RES_DIR="${APP_DIR}/Contents/Resources"
 
-export PATH="$HOME/.blood/bin:$PATH"
+export PATH="$PATH:$HOME/.blood/bin"
 cd "$ROOT_DIR"
 
 echo "Building Atrium native Metal binary (release)..."
-blood build atrium.main --release -o "${ROOT_DIR}/atrium"
+blood --frozen build atrium.main --release -o "${ROOT_DIR}/atrium"
 
 echo "Assembling ${APP_DIR}..."
 rm -rf "$APP_DIR"

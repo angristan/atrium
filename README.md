@@ -101,10 +101,9 @@ atrium/
 ### Commands
 
 ```sh
-# Typecheck, lint, and run all 256 SDK + app tests
-blood check
-blood lint
-blood test
+# Download the dependencies pinned in package.lock, then check, lint and test offline
+blood pkg fetch
+./scripts/check.sh
 
 # Build and sign Atrium.app
 ./scripts/build-app.sh
@@ -119,6 +118,8 @@ open ./Atrium.app
 # Capture an offscreen Metal GPU screenshot
 ./atrium --demo --dark --width 1360 --height 860 --frames 6 --screenshot /tmp/atrium.png
 ```
+
+CI verifies the compiler archive against its SHA-256 digest and runs the same checks on Linux x86-64 and Apple Silicon. The macOS job also builds the app and verifies its ad-hoc signature.
 
 ## License
 
