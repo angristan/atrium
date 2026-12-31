@@ -1,0 +1,50 @@
+namespace atrium.worker
+
+test "presence worker keeps desktop sync private until an acknowledged manual update" {
+    provide { http.Client.Stub(.empty()), std.sys.Host } {
+        let st = signed_in_worker()
+        st.filter_attempted = true
+        st.auth_media_probed = true
+        let queue = std.sync.Channel.unbounded<SyncReq>()
+        let tx = queue.sink()
+        defer { tx.release(); queue.release() }
+        maybe_launch_sync(mut st, tx)
+        let .Ok(first) = queue.try_recv() else { assert false; return }
+        assert first.sync_presence == .Offline
+        let path = "/_matrix/client/v3/presence/%40alice%3Asrv/status"
+        http.ClientStubCtrl.on(.Get, .Exact { path: path.clone() }, 200u16, r#"{"presence":"online","status_msg":"other"}"#)
+        http.ClientStubCtrl.on(.Put, .Exact { path }, 200u16, "{}")
+        let update = atrium.PresenceUpdate { state: .Unavailable, message: "brb" }
+        assert dispatch_stubbed(mut st, .Presence { session_gen: 6u64, update: .Some(update.clone()) }).is_empty()
+        assert http.ClientStubCtrl.request_count() == 0u64
+        let got = dispatch_stubbed(mut st, .Presence { session_gen: 7u64, update: .None })
+        assert got[0] is .PresenceResult { result: .Ok(pe), .. } && pe.status_msg == "other"
+        assert st.sync_presence == .Offline
+        let saved = dispatch_stubbed(mut st, .Presence { session_gen: 7u64, update: .Some(move update) })
+        assert saved[0] is .PresenceResult { result: .Ok(pe), .. } && pe.presence == "unavailable"
+        assert st.sync_presence == .Unavailable && !finish_sync(mut st, 7u64)
+        maybe_launch_sync(mut st, tx)
+        let .Ok(next) = queue.try_recv() else { assert false; return }
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/sync?timeout=0&full_state=false&set_presence=unavailable" }, 200u16, r#"{"next_batch":"next"}"#)
+        assert exec_sync_req_http(next).outcome is .Ok { .. }
+        clear_worker_session_state(mut st)
+        assert st.sync_presence == .Offline
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "presence worker never enables publishing when the server rejects an update" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/presence/%40alice%3Asrv/status" }, 429u16, "{}")
+        let update = atrium.PresenceUpdate { state: .Online, message: "" }
+        let failed = dispatch_stubbed(mut st, .Presence { session_gen: 7u64, update: .Some(move update) })
+        assert failed[0] is .PresenceResult { result: .Err(message), .. } && message.contains("rate limited")
+        assert st.sync_presence == .Offline && st.store.presence.is_empty()
+        st.sync_presence = .Online
+        let hide = atrium.PresenceUpdate { state: .Offline, message: "" }
+        let rejected = dispatch_stubbed(mut st, .Presence { session_gen: 7u64, update: .Some(move hide) })
+        assert rejected[0] is .PresenceResult { result: .Err(_), .. }
+        assert st.sync_presence == .Offline && st.store.presence.is_empty()
+    }
+}
