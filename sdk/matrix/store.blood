@@ -470,6 +470,7 @@ pub fn MatrixStore.apply_member_events(
 pub fn MatrixStore.add_local_echo(mut s: MatrixStore, move ev: matrix.types.TimelineEvent) {
     let item = move ev
     item.is_local_echo = true
+    item.awaiting_sync = false
     item.send_failed = false
     let room_id = item.room_id.clone()
     let ev_id = item.event_id.clone()
@@ -501,44 +502,41 @@ pub fn MatrixStore.add_local_echo(mut s: MatrixStore, move ev: matrix.types.Time
     }
 }
 
-/// Mark a pending local-echo event (matched by `room_id` and `txn_id`) as failed to send.
-pub fn MatrixStore.mark_local_echo_failed(mut s: MatrixStore, room_id: str, txn_id: str) {
-    s.set_local_echo_failed(room_id, txn_id, true)
+priv fn local_echo_index(s: MatrixStore, room_id: str, txn_id: str) -> Option<u64> {
+    if txn_id.is_empty() { return .None }
+    let .Some(list) = s.timelines.get_view_str(room_id) else { return .None }
+    if s.txn_indices.get_view_str(room_id) is .Some(txns)
+        && txns.lookup_str(txn_id) is .Some(i) && i < list.len()
+        && list[i].is_local_echo && list[i].txn_id == txn_id { return .Some(i) }
+    list.find_index { ev => ev.is_local_echo && ev.txn_id == txn_id }
 }
 
-/// Update an optimistic message in place so retries keep their original
-/// position and transaction ID. An already-confirmed event is never changed.
-pub fn MatrixStore.set_local_echo_failed(mut s: MatrixStore, room_id: str, txn_id: str, failed: bool) {
-    if txn_id.is_empty() {
-        return
-    }
-    let idx_opt: Option<u64> = if s.txn_indices.get_view_str(room_id) is .Some(tmap) {
-        tmap.lookup_str(txn_id)
-    } else {
-        .None
-    }
+/// Mark an optimistic event as failed unless /sync already confirmed it.
+pub fn MatrixStore.mark_local_echo_failed(mut s: MatrixStore, room_id: str, txn_id: str) {
+    let .Some(idx) = local_echo_index(s, room_id, txn_id) else { return }
+    let .Some(slot) = s.timelines.index_of_str_opt(room_id) else { return }
+    let lists = s.timelines.values_view_mut()
+    lists[slot][idx].send_failed = true
+    let eid = lists[slot][idx].event_id.clone()
+    mark_room_dirty(mut s, room_id)
+    mark_event_dirty(mut s, room_id, eid)
+    recompute_last_message(mut s, room_id)
+}
 
-    let failed_eid = ""
-    if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
-        let vals = s.timelines.values_view_mut()
-        if idx_opt is .Some(idx) {
-            if idx < vals[slot].len() && vals[slot][idx].txn_id == txn_id && vals[slot][idx].is_local_echo {
-                vals[slot][idx].send_failed = failed
-                failed_eid = vals[slot][idx].event_id.clone()
-            }
-        }
-        if failed_eid.is_empty() {
-            for i in 0u64..vals[slot].len() {
-                if vals[slot][i].txn_id == txn_id && vals[slot][i].is_local_echo {
-                    vals[slot][i].send_failed = failed
-                    failed_eid = vals[slot][i].event_id.clone()
-                }
-            }
-        }
-    }
-    if !failed_eid.is_empty() {
-        mark_room_dirty(mut s, room_id)
-        mark_event_dirty(mut s, room_id, failed_eid)
+/// The retry is a new send attempt with the same transaction. Place it after
+/// messages that arrived during the failure, including across a limited sync.
+pub fn MatrixStore.retry_local_echo(mut s: MatrixStore, room_id: str, txn_id: str, now_ms: i64) {
+    let .Some(idx) = local_echo_index(s, room_id, txn_id) else { return }
+    let .Some(slot) = s.timelines.index_of_str_opt(room_id) else { return }
+    let lists = s.timelines.values_view_mut()
+    if !lists[slot][idx].send_failed { return }
+    let .Some(echo) = lists[slot].try_remove(idx) else { return }
+    let shifted = idx < lists[slot].len()
+    echo.origin_server_ts = now_ms
+    s.add_local_echo(move echo)
+    if shifted {
+        rebuild_room_event_index(mut s, room_id)
+        let _ = s.dirty_timeline_replaced.insert(room_id.clone())
     }
 }
 
@@ -555,30 +553,7 @@ pub fn MatrixStore.confirm_local_echo(
         return false
     }
 
-    let echo_idx: Option<u64> = .None
-    if s.txn_indices.get_view_str(room_id) is .Some(tmap) {
-        if tmap.lookup_str(txn_id) is .Some(idx) {
-            if s.timelines.get_view_str(room_id) is .Some(list) {
-                if idx < list.len() && list[idx].txn_id == txn_id && list[idx].is_local_echo {
-                    echo_idx = .Some(idx)
-                }
-            }
-        }
-    }
-    if echo_idx.is_none() {
-        if s.timelines.get_view_str(room_id) is .Some(list) {
-            for i in 0u64..list.len() {
-                if list[i].txn_id == txn_id && list[i].is_local_echo {
-                    echo_idx = .Some(i)
-                    break
-                }
-            }
-        }
-    }
-
-    let .Some(idx) = echo_idx else {
-        return false
-    }
+    let .Some(idx) = local_echo_index(s, room_id, txn_id) else { return false }
 
     // If /sync already inserted the server event separately without matching txn_id,
     // drop the redundant local echo so the timeline never contains duplicate event_ids.
@@ -607,6 +582,7 @@ pub fn MatrixStore.confirm_local_echo(
             old_eid = vals[slot][idx].event_id.clone()
             vals[slot][idx].event_id = real_event_id.clone()
             vals[slot][idx].is_local_echo = false
+            vals[slot][idx].awaiting_sync = true
             vals[slot][idx].send_failed = false
         }
         // Rewrite any pending local echoes that referenced the temporary local event_id.
@@ -644,38 +620,10 @@ pub fn MatrixStore.remove_local_echo(mut s: MatrixStore, room_id: str, txn_id: s
     if room_id.is_empty() || txn_id.is_empty() {
         return false
     }
-    let echo_idx: Option<u64> = .None
-    if s.txn_indices.get_view_str(room_id) is .Some(tmap) {
-        if tmap.lookup_str(txn_id) is .Some(idx) {
-            if s.timelines.get_view_str(room_id) is .Some(list) {
-                if idx < list.len() && list[idx].txn_id == txn_id && list[idx].is_local_echo {
-                    echo_idx = .Some(idx)
-                }
-            }
-        }
-    }
-    if echo_idx.is_none() {
-        if s.timelines.get_view_str(room_id) is .Some(list) {
-            for i in 0u64..list.len() {
-                if list[i].txn_id == txn_id && list[i].is_local_echo {
-                    echo_idx = .Some(i)
-                    break
-                }
-            }
-        }
-    }
-    let .Some(idx) = echo_idx else {
-        return false
-    }
-    if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
-        let vals = s.timelines.values_view_mut()
-        if idx < vals[slot].len() {
-            match (try vals[slot].remove(idx)) {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
-        }
-    }
+    let .Some(idx) = local_echo_index(s, room_id, txn_id) else { return false }
+    let .Some(slot) = s.timelines.index_of_str_opt(room_id) else { return false }
+    let lists = s.timelines.values_view_mut()
+    let _ = lists[slot].try_remove(idx)
     rebuild_room_event_index(mut s, room_id)
     recompute_last_message(mut s, room_id)
     mark_room_dirty(mut s, room_id)
@@ -813,7 +761,7 @@ pub fn MatrixStore.merge_room_events(
     let previous = ""
     if !s.history_heads.contains_str(room_id) {
         for ev in existing {
-            if !ev.is_local_echo && !ev.event_id.is_empty() {
+            if !ev.is_local_echo && !ev.awaiting_sync && !ev.event_id.is_empty() {
                 previous = ev.event_id.clone()
                 break
             }
@@ -2776,6 +2724,7 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
     let item = ev.clone()
     item.room_id = room_id.clone()
     item.is_local_echo = false
+    item.awaiting_sync = false
     item.send_failed = false
 
     let is_redaction = item.event_type == "m.room.redaction"
@@ -2841,11 +2790,21 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
     }
 
     let final_idx = 0u64
+    let shifted = false
     if s.timelines.index_of_str_opt(room_id) is .Some(slot) {
         let vals = s.timelines.values_view_mut()
         if replace_idx is .Some(idx) {
             final_idx = idx
-            let _ = std.mem.replace(mut vals[slot][idx], move item)
+            // Only a provisional position may move. Ordinary duplicate events
+            // retain their server order even when their timestamps disagree.
+            if vals[slot][idx].is_local_echo || vals[slot][idx].awaiting_sync {
+                for j in (idx + 1u64)..vals[slot].len() {
+                    if !vals[slot][j].is_local_echo && !vals[slot][j].awaiting_sync { final_idx = j }
+                }
+                for j in idx..final_idx { vals[slot].swap(j, j + 1u64) }
+                shifted = final_idx != idx
+            }
+            let _ = std.mem.replace(mut vals[slot][final_idx], move item)
         } else {
             final_idx = vals[slot].len()
             vals[slot].push(move item)
@@ -2856,6 +2815,10 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
         s.timelines.insert(room_id.clone(), move list)
     }
 
+    if shifted {
+        rebuild_room_event_index(mut s, room_id)
+        let _ = s.dirty_timeline_replaced.insert(room_id.clone())
+    }
     if !replaced_local_echo_eid.is_empty() && replaced_local_echo_eid != ev_id {
         unindex_event_id(mut s, room_id, replaced_local_echo_eid)
         unindex_txn_id(mut s, room_id, txn_id)
