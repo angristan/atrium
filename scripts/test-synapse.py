@@ -115,7 +115,7 @@ def run(directory, interop):
             stage = "startup"
             for marker in result.stdout.splitlines():
                 if marker in (b"login", b"join", b"exchange", b"restore",
-                              b"upload", b"put", b"reconcile", b"leave", b"logout"):
+                              b"upload", b"put", b"reconcile", b"threads", b"leave", b"logout"):
                     stage = marker.decode()
             sys.exit(f"Synapse scenario failed during {stage}.")
 
