@@ -130,14 +130,14 @@ test "worker gates SDP and ICE on acceptance and strips the UI and store copy" {
 }
 
 test "worker delivers a Megolm call via authenticated room and to-device transport" {
-    provide { std.sys.Random.Live } { encrypted_call_release(false)? }
+    encrypted_call_release(false)?
 }
 
 test "ordinary release rotates an exhausted Megolm session and delivers hangup" {
-    provide { std.sys.Random.Live } { encrypted_call_release(true)? }
+    encrypted_call_release(true)?
 }
 
-priv fn encrypted_call_release(rotate: bool) needs { std.sys.Random } fails { NotFound, matrix.types.MatrixError, std.json.Bad, std.Malformed } {
+priv fn encrypted_call_release(rotate: bool) fails { NotFound, matrix.types.MatrixError, std.json.Bad, std.Malformed } {
     provide { http.Client.Stub(.empty()) } {
         let st = call_fixture_worker()
         st.store.rooms.insert("!r:hs", matrix.types.RoomSummary { room_id: "!r:hs", is_encrypted: true })
@@ -496,5 +496,49 @@ test "release during select authorization keeps the call available for hangup" {
         assert dispatch_stubbed(mut st, move release).is_empty()
         let requests = http.ClientStubCtrl.requests()
         assert requests[requests.len() - 1].url.ends_with("/m.call.hangup/call_2")
+    }
+}
+
+test "shutdown waits for a delayed active hangup but bounds stalls and releases the budget immediately" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        stub_call_room("")
+        http.ClientStubCtrl.on(.Put, .Target { target: "/_matrix/client/v3/rooms/%21r%3Ahs/send/m.call.invite/call_1" },
+            200u16, r#"{"event_id":"$call"}"#)
+        let st = call_fixture_worker()
+        assert call_dispatch(mut st, watch())?.phase == .Idle
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, tls.Unaudited } {
+            let gate = new_login_gate()
+            let cache = matrix.store.ProtectedWriter.new()
+            let input = std.sync.Channel.unbounded<WorkerInput>()
+            let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+            let wake = std.sync.Channel.unbounded<u8>()
+            let tx = events.sink()
+            let pulse = wake.sink()
+            defer {
+                input.release()
+                cache.close()
+                tx.release()
+                pulse.release()
+                events.release()
+                wake.release()
+                release_login_gate(move gate)
+            }
+            let batch: Vec<WorkerInput> = [.Cmd(queued_dial())]
+            drain_priority_inputs(gate, mut st, mut cache, input, tx, pulse, mut batch)
+            assert st.call is .Some(c) && c.state == .Offering
+            close_login_gate(gate)
+            // Model a 200 ms delay before the worker can finish its authorization.
+            assert (shutdown_wait(gate, 120) { std.sys.Clock.now() >= 200_000_000 })
+            assert !(shutdown_wait(gate, 120) { false })
+            assert std.sys.Clock.now() == 2_450_000_000
+            batch.push(.Cmd(.Call { session_gen: 7, action: .Release }))
+            batch.push(.Cmd(.Shutdown))
+            drain_priority_inputs(gate, mut st, mut cache, input, tx, pulse, mut batch)
+            assert st.should_stop && st.call.is_none()
+            let requests = http.ClientStubCtrl.requests()
+            assert requests[requests.len() - 1].url.ends_with("/m.call.hangup/call_2")
+            assert !(shutdown_wait(gate, 120) { false })
+            assert std.sys.Clock.now() == 2_570_000_000
+        }
     }
 }
