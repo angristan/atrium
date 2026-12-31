@@ -58,6 +58,7 @@ pub struct ActiveThreadEntry {
 /// Cached per-room `m.room.power_levels` snapshot (`users_default` and per-user overrides).
 @derive(std.Json, Eq, Show)
 pub struct RoomPowerLevels {
+    pub notify_room: i64 = 50i64
     pub users_default: i64 = 0i64
     pub users: Map<str, i64> = Map.new()
 }
@@ -1491,10 +1492,10 @@ priv fn load_from_sqlite_in_tx(
 
 /// Older v2 caches predate the optional position hint. Keep them readable
 /// before their next write, and preserve compatibility with older readers.
-priv fn has_provisional_order_column(mut d: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let columns = d.query("PRAGMA table_info(timeline_events)")?
+priv fn has_cache_column(mut d: bsqlite.Database, table: str, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let columns = d.query("PRAGMA table_info(${table})")?
     for i in 0u64..columns.len() {
-        if col_str(columns, i, 1u64) == "provisional_order" { return true }
+        if col_str(columns, i, 1u64) == name { return true }
     }
     false
 }
@@ -1522,7 +1523,7 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
     let _ = d.exec(
         "CREATE TABLE IF NOT EXISTS timeline_events (room_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, sender TEXT NOT NULL, event_type TEXT NOT NULL, state_key TEXT, origin_server_ts INTEGER NOT NULL, txn_id TEXT NOT NULL, msgtype TEXT NOT NULL, body TEXT NOT NULL, formatted_body TEXT NOT NULL, media_url TEXT NOT NULL, media_info_json TEXT NOT NULL, encrypted_file_json TEXT NOT NULL, relation_kind TEXT NOT NULL, relation_event_id TEXT NOT NULL, relation_key TEXT NOT NULL, relation_falling_back INTEGER NOT NULL, relation_reply_to TEXT NOT NULL, redacts TEXT NOT NULL, is_encrypted INTEGER NOT NULL, decrypted_ok INTEGER NOT NULL, is_local_echo INTEGER NOT NULL, send_failed INTEGER NOT NULL, bundled_edit_body TEXT NOT NULL, bundled_edit_formatted TEXT NOT NULL, bundled_thread_count INTEGER NOT NULL, raw_content TEXT NOT NULL, provisional_order INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (room_id, event_id))"
     )?
-    if !has_provisional_order_column(mut d)? {
+    if !has_cache_column(mut d, "timeline_events", "provisional_order")? {
         let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN provisional_order INTEGER NOT NULL DEFAULT 0")?
     }
     let _ = d.exec(
@@ -1534,6 +1535,12 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
     let _ = d.exec(
         "CREATE TABLE IF NOT EXISTS power_levels (room_id TEXT PRIMARY KEY, users_default INTEGER NOT NULL, users_json TEXT NOT NULL)"
     )?
+    if !has_cache_column(mut d, "power_levels", "notify_room")? {
+        let _ = d.exec("ALTER TABLE power_levels ADD COLUMN notify_room INTEGER NOT NULL DEFAULT 50")?
+    }
+    if !has_cache_column(mut d, "timeline_events", "bundled_mentions")? {
+        let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN bundled_mentions TEXT NOT NULL DEFAULT '{}'")?
+    }
     let _ = d.exec(
         "CREATE TABLE IF NOT EXISTS account_data (event_type TEXT PRIMARY KEY, content_json TEXT NOT NULL)"
     )?
@@ -1853,9 +1860,10 @@ priv fn upsert_timeline_event_row(
             .AwaitingSync => 1i64
             .Detached => 2i64
         }),
+        bsqlite.OwnedVal.text(std.json.encode(ev.bundled_mentions)),
     ]
     let _ = d.exec_params(
-        "INSERT OR REPLACE INTO timeline_events (room_id, event_id, seq, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, provisional_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO timeline_events (room_id, event_id, seq, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, provisional_order, bundled_mentions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
@@ -1959,9 +1967,10 @@ priv fn sync_room_power_levels_row(
             bsqlite.OwnedVal.text(room_id),
             bsqlite.OwnedVal.Int(pls.users_default),
             bsqlite.OwnedVal.text(encode_power_level_users_json(pls.users)),
+            bsqlite.OwnedVal.Int(pls.notify_room),
         ]
         let _ = d.exec_params(
-            "INSERT OR REPLACE INTO power_levels (room_id, users_default, users_json) VALUES (?, ?, ?)",
+            "INSERT OR REPLACE INTO power_levels (room_id, users_default, users_json, notify_room) VALUES (?, ?, ?, ?)",
             params.view_of(),
         )?
     }
@@ -2142,9 +2151,10 @@ priv fn load_inside_db(
         s.rooms.insert(rid, move summary)
     }
 
-    let position_column = if has_provisional_order_column(mut db)? { "provisional_order" } else { "0" }
+    let mention_column = if has_cache_column(mut db, "timeline_events", "bundled_mentions")? { "bundled_mentions" } else { "'{}'" }
+    let position_column = if has_cache_column(mut db, "timeline_events", "provisional_order")? { "provisional_order" } else { "0" }
     let ev_rows = db.query(
-        "SELECT room_id, event_id, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, ${position_column} FROM timeline_events ORDER BY room_id, seq ASC"
+        "SELECT room_id, event_id, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, ${position_column}, ${mention_column} FROM timeline_events ORDER BY room_id, seq ASC"
     )?
     for r in 0u64..ev_rows.len() {
         let rid = col_str(ev_rows, r, 0u64)
@@ -2183,6 +2193,7 @@ priv fn load_inside_db(
             decrypted_ok: col_bool(ev_rows, r, 20u64)
             is_local_echo: local
             send_failed: col_bool(ev_rows, r, 22u64)
+            bundled_mentions: (try std.json.decode<matrix.types.Mentions>(col_str(ev_rows, r, 28u64))).ok() ?? matrix.types.Mentions {}
             bundled_edit_body: col_str(ev_rows, r, 23u64)
             bundled_edit_formatted: col_str(ev_rows, r, 24u64)
             bundled_thread_count: col_u64(ev_rows, r, 25u64)
@@ -2213,7 +2224,8 @@ priv fn load_inside_db(
     }
 
     // Load per-room `power_levels` table.
-    let pl_rows = db.query("SELECT room_id, users_default, users_json FROM power_levels")?
+    let level_column = if has_cache_column(mut db, "power_levels", "notify_room")? { "notify_room" } else { "50" }
+    let pl_rows = db.query("SELECT room_id, users_default, users_json, ${level_column} FROM power_levels")?
     for r in 0u64..pl_rows.len() {
         let rid = col_str(pl_rows, r, 0u64)
         if !rid.is_empty() {
@@ -2221,6 +2233,7 @@ priv fn load_inside_db(
             let users_map = decode_power_level_users_json(col_str(pl_rows, r, 2u64), users_default)
             s.power_levels.insert(rid, RoomPowerLevels {
                 users_default: users_default
+                notify_room: col_i64(pl_rows, r, 3u64)
                 users: move users_map
             })
         }
@@ -2804,6 +2817,7 @@ priv fn apply_power_levels(mut s: MatrixStore, room_id: str, raw_content: str) {
 
     s.power_levels.insert(room_id.clone(), RoomPowerLevels {
         users_default: default_pl
+        notify_room: notification_level(root)
         users: move user_pls
     })
 }
@@ -2879,6 +2893,7 @@ priv fn clear_redacted_event_fields(mut ev: matrix.types.TimelineEvent) {
     ev.media_info = matrix.types.MediaInfo {}
     ev.encrypted_file = .None
     ev.raw_content = ""
+    ev.bundled_mentions = matrix.types.Mentions {}
     ev.bundled_edit_body = ""
     ev.bundled_edit_formatted = ""
 }
@@ -3413,6 +3428,7 @@ priv fn resolve_member_profile_cached(
 // ============================================================================
 
 priv struct EditRecord {
+    mentions: matrix.types.Mentions
     body: str
     formatted_body: str
     msgtype: Option<matrix.types.MsgType> = .None
@@ -3537,6 +3553,7 @@ priv fn build_aggregation_state(
                 if keep {
                     let (new_body, new_fmt, new_mt) = extract_edit_content(ev)
                     edits.insert(target_id.clone(), EditRecord {
+                        mentions: matrix.types.content_mentions(ev.raw_content, true)
                         body: new_body
                         formatted_body: new_fmt
                         msgtype: new_mt
@@ -3726,11 +3743,13 @@ priv fn build_aggregated_message(
 
     let edited = false
     let edited_ts = 0i64
+    let mentions = matrix.types.Mentions {}
 
     if is_redacted {
         clear_redacted_event_fields(mut out_ev)
     } else if agg.edits.get_view_str(ev.event_id) is .Some(ed) {
         edited = true
+        mentions = ed.mentions.clone()
         edited_ts = ed.ts
         out_ev.body = ed.body.clone()
         out_ev.formatted_body = ed.formatted_body.clone()
@@ -3744,6 +3763,9 @@ priv fn build_aggregated_message(
         }
         // Always overwrite formatted_body so a plain-text bundled edit clears stale HTML.
         out_ev.formatted_body = ev.bundled_edit_formatted.clone()
+        mentions = ev.bundled_mentions.clone()
+    } else if !ev.is_encrypted || ev.decrypted_ok {
+        mentions = matrix.types.content_mentions(ev.raw_content)
     }
 
     let rx: Vec<matrix.types.ReactionGroup> = if is_redacted {
@@ -3812,6 +3834,7 @@ priv fn build_aggregated_message(
     let (sender_name, sender_avatar) = resolve_member_profile_cached(s, room_id, ev.sender, mut profile_cache)
 
     matrix.types.AggregatedMessage {
+        mentions: move mentions
         event: move out_ev
         sender_name: move sender_name
         sender_avatar: move sender_avatar
