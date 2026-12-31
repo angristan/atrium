@@ -1,0 +1,187 @@
+namespace matrix.calls
+
+// https://spec.matrix.org/v1.20/client-server-api/#voice-over-ip
+// SDP and candidate text belong to WebRTC. Do not log them or render as chat.
+@derive(Eq)
+pub struct Candidate {
+    pub candidate: str
+    pub mid: Option<str> = .None
+    pub line: Option<u64> = .None
+}
+
+@derive(Eq)
+pub enum Signal {
+    Invite { invitee: Option<str>, lifetime: u64, sdp: str }
+    Answer { sdp: str }
+    Select { selected: str }
+    Candidates { items: Vec<Candidate> }
+    Reject
+    Hangup { reason: str }
+}
+
+pub struct Event {
+    pub call_id: str
+    // Empty only for numeric version 0, whose endpoints cannot select a party.
+    pub party_id: str
+    pub signal: Signal
+}
+
+/// Supply these fields unchanged to send_event or encrypt_room_event.
+pub struct Payload {
+    pub event_type: str
+    pub content_json: str
+}
+
+pub fn fresh_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(16)?)
+}
+
+// https://spec.matrix.org/v1.20/appendices/#opaque-identifiers
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 255 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 ||
+            b == 45 || b == 46 || b == 95 || b == 126) { return false }
+    }
+    true
+}
+
+priv fn valid(signal: Signal) -> bool {
+    match signal {
+        .Invite { invitee, lifetime, sdp } => {
+            if invitee is .Some(user) {
+                if (try matrix.types.validate_user_id(user)).is_err() { return false }
+            }
+            lifetime > 0 && lifetime <= 9007199254740991 && !sdp.is_empty()
+        }
+        .Answer { sdp } => !sdp.is_empty()
+        .Select { selected } => valid_id(selected)
+        .Candidates { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                if item.candidate.is_empty() {
+                    if i + 1 != items.len() { return false }
+                } else if item.mid.is_none() && item.line.is_none() { return false }
+                if (item.line ?? 0u64) > 65535 { return false }
+            }
+            !items.is_empty() && items.len() <= 256
+        }
+        .Reject => true
+        .Hangup { reason } => !reason.is_empty()
+    }
+}
+
+priv fn description(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let desc = c.field(key)?
+    if desc.field("type")?.as_str()? != key { return "" }
+    desc.field("sdp")?.as_str()?
+}
+
+priv fn parse(kind: str, c: std.json.Cursor) -> Option<Event> fails { std.json.Bad } {
+    let version = c.field("version")?
+    let legacy = match version.kind()? {
+        .Number => version.as_i64()? == 0
+        .Str => false
+        _ => return .None
+    }
+    let id = c.field("call_id")?.as_str()?
+    let party = if legacy { "" } else { c.field("party_id")?.as_str()? }
+    if !valid_id(id) || (!legacy && !valid_id(party)) { return .None }
+    let signal: Signal = match kind {
+        "m.call.invite" => {
+            let invitee: Option<str> = .None
+            if c.get_field("invitee")? is .Some(user) { invitee = .Some(user.as_str()?) }
+            .Invite { invitee: move invitee, lifetime: c.field("lifetime")?.as_u64()?, sdp: description(c, "offer")? }
+        }
+        "m.call.answer" => .Answer { sdp: description(c, "answer")? }
+        "m.call.select_answer" if !legacy => .Select { selected: c.field("selected_party_id")?.as_str()? }
+        "m.call.reject" if !legacy => .Reject
+        "m.call.hangup" => .Hangup { reason: c.str_or("reason", "user_hangup")? }
+        "m.call.candidates" => {
+            let array = c.field("candidates")?
+            let items: Vec<Candidate> = []
+            while true {
+                let .Some(item) = array.next_elem()? else { break }
+                if items.len() >= 256 { return .None }
+                items.push(Candidate {
+                    candidate: item.field("candidate")?.as_str()?
+                    mid: item.opt_str("sdpMid")?
+                    line: item.opt_u64("sdpMLineIndex")?
+                })
+            }
+            .Candidates { items: move items }
+        }
+        _ => return .None
+    }
+    if !valid(signal) { return .None }
+    .Some(Event { call_id: move id, party_id: move party, signal: move signal })
+}
+
+pub fn decode(event_type: str, content_json: str) -> Option<Event> {
+    if !event_type.starts_with("m.call.") || content_json.len() > 65536 { return .None }
+    let bytes = std.bytes.of_str(content_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    parse(event_type, doc) ?? .None
+}
+
+priv fn write_description(mut w: std.json.Writer, kind: str, sdp: str) {
+    w.key(kind)
+    w.begin_object()
+    w.field_str("type", kind)
+    w.field_str("sdp", sdp)
+    w.end_object()
+}
+
+pub fn encode(call_id: str, party_id: str, signal: Signal) -> Option<Payload> {
+    if !valid_id(call_id) || !valid_id(party_id) || !valid(signal) { return .None }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("version", "1")
+    w.field_str("call_id", call_id)
+    w.field_str("party_id", party_id)
+    let kind = match signal {
+        .Invite { invitee, lifetime, sdp } => {
+            if invitee is .Some(user) { w.field_str("invitee", user) }
+            w.field_u64("lifetime", lifetime)
+            write_description(mut w, "offer", sdp)
+            "m.call.invite"
+        }
+        .Answer { sdp } => {
+            write_description(mut w, "answer", sdp)
+            "m.call.answer"
+        }
+        .Select { selected } => {
+            w.field_str("selected_party_id", selected)
+            "m.call.select_answer"
+        }
+        .Candidates { items } => {
+            w.key("candidates")
+            w.begin_array()
+            for item in items {
+                w.begin_object()
+                w.field_str("candidate", item.candidate)
+                if item.mid is .Some(mid) { w.field_str("sdpMid", mid) }
+                if item.line is .Some(line) { w.field_u64("sdpMLineIndex", line) }
+                w.end_object()
+            }
+            w.end_array()
+            "m.call.candidates"
+        }
+        .Reject => "m.call.reject"
+        .Hangup { reason } => {
+            match reason {
+                "ice_failed" | "ice_timeout" | "invite_timeout" | "user_hangup" |
+                "user_media_failed" | "user_busy" | "unknown_error" => w.field_str("reason", reason)
+                _ => return .None
+            }
+            "m.call.hangup"
+        }
+    }
+    w.end_object()
+    let content = w.finish()
+    if content.len() > 65536 { return .None }
+    .Some(Payload { event_type: kind, content_json: move content })
+}
