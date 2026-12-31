@@ -26,6 +26,16 @@ Wait for confirmation before replying or reacting to a pending message. Leaving 
 
 The outbox holds up to **128 MiB** of pending files across all rooms. After saving an upload’s media URL, Atrium can retry the message without uploading the file again. A crash before that save can repeat the upload. Only the message request carries a transaction ID.
 
+If a room is upgraded, Atrium stops sending to the old room. Check the proposed replacement before joining. Drafts, interrupted edits and failed sends stay with the original room. Atrium never forwards them to the replacement.
+
+## Catching up
+
+Open **Inbox** in the sidebar. Use ↑ and ↓ to select an item and Enter to open it. Filter by **Mentions**, **Replies**, **Invites** or **Unread**. You can mark rooms read or unread here. Atrium syncs the unread flag with your other devices.
+
+The [Inbox](../app/inbox.blood) skips muted rooms and shows up to 100 items per filter. To find mentions and replies, it checks the [latest 96 cached events per room](../sdk/inbox_store.blood). Mentions need Matrix mention metadata. Replies need the original message in the cache. Use **Threads** for older conversations.
+
+To ignore someone, open the room’s member list and confirm **Ignore**. To undo this, use Settings. Ignoring someone also hides their messages in reply previews and search results.
+
 ## History
 
 Messages stay unread while the window is in the background. Returning to the latest messages marks them read. Opening an uncached search result fetches the surrounding messages. The thread drawer can fetch earlier replies and retry a failed page.

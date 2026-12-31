@@ -59,7 +59,7 @@ The [launcher](../scripts/test-synapse.py) refuses other interfaces, runs Synaps
 | --- | --- |
 | `exec python3 -IB scripts/test-synapse.py --interop` | A [separate Python peer](../scripts/synapse_peer.py) exchanges messages, edits, mentions, reactions and thread replies with [Atrium’s worker and reducer](../app/interop.blood). Checks ordering after offline restore and resumed sync. |
 | `exec python3 -PB scripts/test-synapse.py --vodozemac` | The same exchange with encrypted rooms and [python-vodozemac 0.10.0](../scripts/synapse_vodozemac.py) in the peer. Use a private environment containing that module. |
-| `exec python3 -IB scripts/test-federation.py` | Two [local Synapse servers](../scripts/test-federation.py) federate over TLS with temporary certificates. Requires OpenSSL 3. |
+| `exec python3 -IB scripts/test-federation.py` | Two [local Synapse servers](../scripts/test-federation.py) federate over TLS with temporary certificates. Checks joins by remote alias and invitation in v12 rooms, then encrypted messaging and key delivery. Requires OpenSSL 3. |
 
 Tested with Synapse 1.165.0 and Blood 0.0.28. All client connections use local HTTP. The peer exercises a specific set of Matrix operations; testing other desktop clients is a separate step.
 
