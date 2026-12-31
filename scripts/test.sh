@@ -25,7 +25,7 @@ while IFS= read -r change; do
     case "$path" in
         *.md|docs/*|LICENSE) continue ;;
         */package.blood) all_tests "Package manifest changed" ;;
-        app/*.blood|sdk/matrix/*.blood|bench/*.blood) ;;
+        app/*.blood|sdk/*.blood|bench/*.blood) ;;
         *) all_tests "Changes outside Blood sources" ;;
     esac
     case "${change:0:2}" in

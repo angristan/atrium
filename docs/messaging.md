@@ -36,7 +36,7 @@ When a room key arrives, Atrium decrypts matching messages in place. You can sea
 
 ## What stays on disk
 
-macOS Keychain holds the session and a separate random storage key. Each combination of homeserver, user and device has its own directory. The [SQLite cache](../sdk/matrix/secure_store.blood) encrypts history, room data and sync tokens. [Device keys](../app/device_storage.blood), drafts, pending messages and upload data use the same [authenticated record format](../sdk/matrix/vault.blood).
+macOS Keychain holds the session and a separate random storage key. Each combination of homeserver, user and device has its own directory. The [SQLite cache](../sdk/secure_store.blood) encrypts history, room data and sync tokens. [Device keys](../app/device_storage.blood), drafts, pending messages and upload data use the same [authenticated record format](../sdk/vault.blood).
 
 Preferences, ordinary image caches and files opened for viewing can be readable on disk. Encrypted image downloads stay encrypted in the cache, but opening an attachment or playing a video can create a decrypted copy. Notifications can show message previews. Restoring an older, internally consistent copy of the account can roll back its state.
 

@@ -1,6 +1,6 @@
 # matrix
 
-A [Matrix Client-Server SDK](https://spec.matrix.org/v1.20/client-server-api/) written in [Blood](https://github.com/anomalyco/blood). It runs independently of [Atrium](../../README.md), with no UI or macOS dependencies.
+A [Matrix Client-Server SDK](https://spec.matrix.org/v1.20/client-server-api/) written in [Blood](https://github.com/anomalyco/blood). It runs independently of [Atrium](../README.md), with no UI or macOS dependencies.
 
 [HTTP API](api.blood) · [Event types](types.blood) · [Formatting](format.blood) · [Emoji packs](emote_registry.blood) · [Store](store.blood) · [Encryption](crypto_megolm.blood)
 
@@ -8,7 +8,7 @@ A [Matrix Client-Server SDK](https://spec.matrix.org/v1.20/client-server-api/) w
 
 ## Sync
 
-Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../../app/worker.blood#L1611-L1655) before [calling `apply_sync`](../../app/worker.blood#L3925-L3939). [Save key changes](../../app/device_storage.blood#L61-L73) before persisting `next_batch`.
+Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1611-L1655) before [calling `apply_sync`](../app/worker.blood#L3925-L3939). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
 
 Create a store with `matrix.store.MatrixStore.new(session.user_id)`. Set `homeserver` and `access_token` on [`ClientConfig`](api.blood). The first request uses an empty `next_batch`; `apply_sync` sets it for the next one.
 
@@ -35,11 +35,11 @@ for batch in updates {
 }
 ```
 
-[Reuse the writer](../../docs/benchmarks.md#protected-sqlite-writes) across batches. A failed save leaves changes available for retry. Call `writer.reset()` before moving or deleting the database.
+[Reuse the writer](../docs/benchmarks.md#protected-sqlite-writes) across batches. A failed save leaves changes available for retry. Call `writer.reset()` before moving or deleting the database.
 
 The [v3 store](secure_store.blood) encrypts records before they reach SQLite or its write-ahead log. Row counts, positions and ciphertext lengths remain visible. Restoring an older valid database can roll back state undetected.
 
-The v2 store writes plaintext. [Migrate to a new file](../../docs/matrix-store.md#saving-and-reopening) and reopen it before deleting the original.
+The v2 store writes plaintext. [Migrate to a new file](../docs/matrix-store.md#saving-and-reopening) and reopen it before deleting the original.
 
 ## Development
 
@@ -47,12 +47,12 @@ From the workspace root with [Blood 0.0.28](https://github.com/anomalyco/blood/r
 
 ```sh
 blood pkg fetch
-blood --frozen check sdk/matrix
-blood --frozen lint sdk/matrix
-blood --frozen test sdk/matrix
+blood --frozen check sdk
+blood --frozen lint sdk
+blood --frozen test sdk
 ```
 
-[Timeline order](../../docs/matrix-store.md#timeline-order) · [Synapse tests](../../docs/development.md#test-against-synapse) · [Benchmarks](../../docs/benchmarks.md) · [Matrix v1.20 coverage](../../docs/matrix-coverage.md)
+[Timeline order](../docs/matrix-store.md#timeline-order) · [Synapse tests](../docs/development.md#test-against-synapse) · [Benchmarks](../docs/benchmarks.md) · [Matrix v1.20 coverage](../docs/matrix-coverage.md)
 
 <a name="matrix-feature-coverage"></a>
 
@@ -60,7 +60,7 @@ blood --frozen test sdk/matrix
 
 [Blood: `matrix`](package.blood) · [Rust: `matrix-rust-sdk`](https://github.com/matrix-org/matrix-rust-sdk/tree/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc) · [JS: `matrix-js-sdk`](https://github.com/matrix-org/matrix-js-sdk/tree/2675f8248baa189c245cf624463ac98398856a5d)
 
-✅ Supported · 🧪 Experimental · ❌ No dedicated API · [Sources and options](../../docs/comparisons.md)
+✅ Supported · 🧪 Experimental · ❌ No dedicated API · [Sources and options](../docs/comparisons.md)
 
 | [Sign-in and devices][auth]            | Blood | Rust  |  JS   |
 | :------------------------------------- | :---: | :---: | :---: |
@@ -189,14 +189,14 @@ blood --frozen test sdk/matrix
 | Restore room keys from a backup        |  ❌   |  ✅   |  ✅   |
 | Import an encrypted key file           |  ❌   |  ✅   |  ❌   |
 
-Atrium handles [drafts and retries](../../docs/messaging.md#offline-delivery) and [key recovery](../../docs/messaging.md#history) outside the SDK.
+Atrium handles [drafts and retries](../docs/messaging.md#offline-delivery) and [key recovery](../docs/messaging.md#history) outside the SDK.
 
-[auth]: ../../docs/comparisons.md#sign-in-and-devices
-[sync]: ../../docs/comparisons.md#sync-and-search
-[rooms]: ../../docs/comparisons.md#rooms-and-spaces
-[members]: ../../docs/comparisons.md#membership-and-moderation
-[messages]: ../../docs/comparisons.md#messages-and-calls
-[receipts]: ../../docs/comparisons.md#receipts-and-presence
-[media]: ../../docs/comparisons.md#media-and-emoji
-[delivery]: ../../docs/comparisons.md#delivery-and-storage
-[crypto]: ../../docs/comparisons.md#encryption-and-recovery
+[auth]: ../docs/comparisons.md#sign-in-and-devices
+[sync]: ../docs/comparisons.md#sync-and-search
+[rooms]: ../docs/comparisons.md#rooms-and-spaces
+[members]: ../docs/comparisons.md#membership-and-moderation
+[messages]: ../docs/comparisons.md#messages-and-calls
+[receipts]: ../docs/comparisons.md#receipts-and-presence
+[media]: ../docs/comparisons.md#media-and-emoji
+[delivery]: ../docs/comparisons.md#delivery-and-storage
+[crypto]: ../docs/comparisons.md#encryption-and-recovery

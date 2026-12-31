@@ -1,8 +1,8 @@
 # Matrix SDK comparison sources
 
-[SDK comparison](../sdk/matrix/README.md#sdk-comparison) · [Matrix v1.20 coverage](matrix-coverage.md)
+[SDK comparison](../sdk/README.md#sdk-comparison) · [Matrix v1.20 coverage](matrix-coverage.md)
 
-The tables compare public APIs in the [Blood package](../sdk/matrix/), [matrix-rust-sdk at `760b1864`](https://github.com/matrix-org/matrix-rust-sdk/tree/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc) (`matrix-sdk` and `matrix-sdk-ui`) and [matrix-js-sdk at `2675f824`](https://github.com/matrix-org/matrix-js-sdk/tree/2675f8248baa189c245cf624463ac98398856a5d). Ratings come from source inspection. The comparison excludes features implemented by client apps or available only through a separate library.
+The tables compare public APIs in the [Blood package](../sdk/), [matrix-rust-sdk at `760b1864`](https://github.com/matrix-org/matrix-rust-sdk/tree/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc) (`matrix-sdk` and `matrix-sdk-ui`) and [matrix-js-sdk at `2675f824`](https://github.com/matrix-org/matrix-js-sdk/tree/2675f8248baa189c245cf624463ac98398856a5d). Ratings come from source inspection. The comparison excludes features implemented by client apps or available only through a separate library.
 
 - ✅ A public SDK method or typed event supports the operation. This includes [Ruma event types][r-reexport] that the [Rust SDK re-exports][r-common]. It may require a compatible server, build option or persistent store.
 - 🧪 The SDK labels the feature experimental or uses an unstable API or protocol.
@@ -66,60 +66,60 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 - **Rust:** [Room encryption][r-room], [custom to-device messages][r-device], [cross-signing][r-cross], [SAS and QR verification][r-verify], [secret storage][r-secret], [backup uploads][r-backup], [backup restoration for one room][r-restore] or [all rooms][r-restore-all], and [encrypted key file import][r-keyfile]. Enable `qrcode` for QR verification and `experimental-send-custom-to-device` for custom encrypted sends. The lower-level `matrix-sdk-crypto` crate also exposes [per-device encryption][r-raw-device]. File import is unavailable on WebAssembly.
 - **JS:** [Initialize Rust crypto][j-crypto] for [room encryption][j-room], [to-device messages][j-device], [cross-signing][j-cross], [SAS and QR verification][j-verify], [secret storage][j-secret], [backup uploads][j-backup] and [restoration][j-recover]. The [room-key API][j-keyfile] accepts session objects or plaintext JSON. The caller decrypts exported key files.
 
-[b-apply]: ../sdk/matrix/store.blood#L289-L303
-[b-at-rest]: ../sdk/matrix/secure_store_tests.blood#L47-L80
-[b-ban]: ../sdk/matrix/api.blood#L1664-L1692
-[b-context]: ../sdk/matrix/client.blood#L75-L94
-[b-data]: ../sdk/matrix/api.blood#L1713-L1738
-[b-db]: ../sdk/matrix/secure_store.blood#L429-L446
-[b-device]: ../sdk/matrix/crypto_megolm.blood#L755-L771
-[b-discover]: ../sdk/matrix/api.blood#L646-L665
-[b-dm]: ../sdk/matrix/api.blood#L1600-L1629
-[b-download]: ../sdk/matrix/api.blood#L1846-L1870
-[b-echo]: ../sdk/matrix/store.blood#L480-L510
-[b-edit]: ../sdk/matrix/api.blood#L1386-L1421
-[b-file]: ../sdk/matrix/crypto_media.blood#L7-L58
-[b-filter]: ../sdk/matrix/client.blood#L42-L54
-[b-ignore]: ../sdk/matrix/store.blood#L118-L141
-[b-invite]: ../sdk/matrix/api.blood#L1652-L1662
-[b-join]: ../sdk/matrix/api.blood#L1574-L1581
-[b-leave]: ../sdk/matrix/api.blood#L1583-L1597
-[b-local]: ../sdk/matrix/store.blood#L1180-L1206
-[b-logout]: ../sdk/matrix/api.blood#L788-L794
-[b-markdown]: ../sdk/matrix/format.blood#L2580-L2594
-[b-marker]: ../sdk/matrix/api.blood#L1543-L1569
-[b-match]: ../sdk/matrix/store.blood#L554-L574
-[b-members]: ../sdk/matrix/client.blood#L64-L73
-[b-packs]: ../sdk/matrix/emote_registry.blood#L3-L16
-[b-pages]: ../sdk/matrix/client.blood#L15-L25
-[b-password]: ../sdk/matrix/api.blood#L706-L729
-[b-public]: ../sdk/matrix/api.blood#L1907-L1927
-[b-reaction]: ../sdk/matrix/api.blood#L1423-L1441
-[b-receipts]: ../sdk/matrix/api.blood#L1522-L1540
-[b-recent]: ../sdk/matrix/emote_registry.blood#L223-L238
-[b-redact]: ../sdk/matrix/api.blood#L1475-L1498
-[b-refresh]: ../sdk/matrix/api.blood#L758-L774
-[b-relations]: ../sdk/matrix/client.blood#L95-L106
-[b-reply]: ../sdk/matrix/api.blood#L1317-L1343
-[b-room]: ../sdk/matrix/crypto_megolm.blood#L1186-L1210
-[b-roots]: ../sdk/matrix/client.blood#L108-L117
-[b-sas]: ../sdk/matrix/crypto_olm.blood#L1102-L1123
-[b-search]: ../sdk/matrix/client.blood#L224-L233
-[b-send-device]: ../sdk/matrix/api.blood#L2095-L2106
-[b-shortcode]: ../sdk/matrix/format_tests.blood#L271-L281
-[b-space]: ../sdk/matrix/client.blood#L119-L129
-[b-state]: ../sdk/matrix/api.blood#L1694-L1711
-[b-sticker]: ../sdk/matrix/api.blood#L1443-L1473
-[b-sync]: ../sdk/matrix/client.blood#L3-L13
-[b-tag]: ../sdk/matrix/api.blood#L1740-L1757
-[b-thread]: ../sdk/matrix/api.blood#L1345-L1384
-[b-time]: ../sdk/matrix/client.blood#L214-L222
-[b-token]: ../sdk/matrix/api.blood#L732-L755
-[b-typing]: ../sdk/matrix/api.blood#L1500-L1520
-[b-unread]: ../sdk/matrix/store.blood#L2503-L2519
-[b-upgrade]: ../sdk/matrix/store.blood#L2648-L2655
-[b-upload]: ../sdk/matrix/api.blood#L1777-L1801
-[b-users]: ../sdk/matrix/api.blood#L1961-L1977
+[b-apply]: ../sdk/store.blood#L289-L303
+[b-at-rest]: ../sdk/secure_store_tests.blood#L47-L80
+[b-ban]: ../sdk/api.blood#L1664-L1692
+[b-context]: ../sdk/client.blood#L75-L94
+[b-data]: ../sdk/api.blood#L1713-L1738
+[b-db]: ../sdk/secure_store.blood#L429-L446
+[b-device]: ../sdk/crypto_megolm.blood#L755-L771
+[b-discover]: ../sdk/api.blood#L646-L665
+[b-dm]: ../sdk/api.blood#L1600-L1629
+[b-download]: ../sdk/api.blood#L1846-L1870
+[b-echo]: ../sdk/store.blood#L480-L510
+[b-edit]: ../sdk/api.blood#L1386-L1421
+[b-file]: ../sdk/crypto_media.blood#L7-L58
+[b-filter]: ../sdk/client.blood#L42-L54
+[b-ignore]: ../sdk/store.blood#L118-L141
+[b-invite]: ../sdk/api.blood#L1652-L1662
+[b-join]: ../sdk/api.blood#L1574-L1581
+[b-leave]: ../sdk/api.blood#L1583-L1597
+[b-local]: ../sdk/store.blood#L1180-L1206
+[b-logout]: ../sdk/api.blood#L788-L794
+[b-markdown]: ../sdk/format.blood#L2580-L2594
+[b-marker]: ../sdk/api.blood#L1543-L1569
+[b-match]: ../sdk/store.blood#L554-L574
+[b-members]: ../sdk/client.blood#L64-L73
+[b-packs]: ../sdk/emote_registry.blood#L3-L16
+[b-pages]: ../sdk/client.blood#L15-L25
+[b-password]: ../sdk/api.blood#L706-L729
+[b-public]: ../sdk/api.blood#L1907-L1927
+[b-reaction]: ../sdk/api.blood#L1423-L1441
+[b-receipts]: ../sdk/api.blood#L1522-L1540
+[b-recent]: ../sdk/emote_registry.blood#L223-L238
+[b-redact]: ../sdk/api.blood#L1475-L1498
+[b-refresh]: ../sdk/api.blood#L758-L774
+[b-relations]: ../sdk/client.blood#L95-L106
+[b-reply]: ../sdk/api.blood#L1317-L1343
+[b-room]: ../sdk/crypto_megolm.blood#L1186-L1210
+[b-roots]: ../sdk/client.blood#L108-L117
+[b-sas]: ../sdk/crypto_olm.blood#L1102-L1123
+[b-search]: ../sdk/client.blood#L224-L233
+[b-send-device]: ../sdk/api.blood#L2095-L2106
+[b-shortcode]: ../sdk/format_tests.blood#L271-L281
+[b-space]: ../sdk/client.blood#L119-L129
+[b-state]: ../sdk/api.blood#L1694-L1711
+[b-sticker]: ../sdk/api.blood#L1443-L1473
+[b-sync]: ../sdk/client.blood#L3-L13
+[b-tag]: ../sdk/api.blood#L1740-L1757
+[b-thread]: ../sdk/api.blood#L1345-L1384
+[b-time]: ../sdk/client.blood#L214-L222
+[b-token]: ../sdk/api.blood#L732-L755
+[b-typing]: ../sdk/api.blood#L1500-L1520
+[b-unread]: ../sdk/store.blood#L2503-L2519
+[b-upgrade]: ../sdk/store.blood#L2648-L2655
+[b-upload]: ../sdk/api.blood#L1777-L1801
+[b-users]: ../sdk/api.blood#L1961-L1977
 
 [r-account]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1078-L1090
 [r-alias]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1824-L1829

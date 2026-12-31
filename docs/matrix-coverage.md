@@ -2,7 +2,7 @@
 
 **Atrium does not yet meet the Desktop profile.** Voice calls and structured mentions are missing, and room upgrades stop at storing the tombstone. The [Client-Server API feature table](https://spec.matrix.org/v1.20/client-server-api/#summary) marks the modules a desktop client must implement as **Required**. **Optional** modules may be omitted; when implemented, their own requirements still apply. In particular, MatrixRTC is optional and distinct from required Voice over IP.
 
-The profile applies to the [desktop client](../README.md). The [SDK](../sdk/matrix/README.md#sdk-comparison) column shows what other Blood clients can reuse. Each row describes the paths found in source. **Gap** means no dedicated implementation was found. Generic JSON access alone does not count. The last column pairs representative tests with work still to do. The [Synapse scenario](development.md#test-against-synapse) verifies a subset against a real homeserver. It uses Atrium on both ends. Cross-client interoperability and full conformance remain unverified.
+The profile applies to the [desktop client](../README.md). The [SDK](../sdk/README.md#sdk-comparison) column shows what other Blood clients can reuse. Each row describes the paths found in source. **Gap** means no dedicated implementation was found. Generic JSON access alone does not count. The last column pairs representative tests with work still to do. The [Synapse scenario](development.md#test-against-synapse) verifies a subset against a real homeserver. It uses Atrium on both ends. Cross-client interoperability and full conformance remain unverified.
 
 ## Required for Desktop
 
@@ -72,10 +72,10 @@ Each row below needs a dedicated test. The last column suggests a first case.
 
 ## Checking a row
 
-Trace requests through [the API](../sdk/matrix/api.blood), [event decoding](../sdk/matrix/event_codec.blood) and [the store](../sdk/matrix/store.blood). Check which operations [the worker](../app/worker.blood) sends and [the reducer](../app/reducer.blood) exposes. For example, to check receipt handling from the workspace root:
+Trace requests through [the API](../sdk/api.blood), [event decoding](../sdk/event_codec.blood) and [the store](../sdk/store.blood). Check which operations [the worker](../app/worker.blood) sends and [the reducer](../app/reducer.blood) exposes. For example, to check receipt handling from the workspace root:
 
 ```sh
-./scripts/test.sh sdk/matrix/store_tests.blood -k 'm.read.private'
+./scripts/test.sh sdk/store_tests.blood -k 'm.read.private'
 ./scripts/test.sh app/dispatch_tests.blood -k 'failed main read marker'
 ```
 
@@ -83,14 +83,14 @@ When changing a row, link the test that exercises the new behavior and keep any 
 
 [journal]: ../app/journal_tests.blood
 [synapse]: ../app/synapse.blood
-[integration]: ../sdk/matrix/integration_tests.blood
+[integration]: ../sdk/integration_tests.blood
 [dispatch]: ../app/dispatch_tests.blood
-[store]: ../sdk/matrix/store_tests.blood
+[store]: ../sdk/store_tests.blood
 [app]: ../app/atrium_tests.blood
-[format]: ../sdk/matrix/format_tests.blood
+[format]: ../sdk/format_tests.blood
 [outbox]: ../app/outbox_tests.blood
 [reliability]: ../app/reliability_tests.blood
-[api]: ../sdk/matrix/api_tests.blood
+[api]: ../sdk/api_tests.blood
 [recovery]: ../app/recovery_tests.blood
 [sidebar]: ../app/sidebar_tests.blood
 [composer]: ../app/composer_editor_tests.blood

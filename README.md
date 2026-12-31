@@ -14,7 +14,7 @@
   <a href="#screenshots">Screenshots</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
   <a href="docs/messaging.md">Delivery and recovery</a> ·
-  <a href="sdk/matrix/README.md">Matrix SDK</a>
+  <a href="sdk/README.md">Matrix SDK</a>
 </p>
 
 ![Atrium in dark mode](docs/screenshots/workspace-dark.png)

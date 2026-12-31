@@ -1,6 +1,6 @@
 # Development
 
-The [Blood workspace](../workspace.blood) contains three packages. The [desktop app](../app/) and [benchmarks](../bench/) depend on the [Matrix SDK](../sdk/matrix/README.md). The SDK has no dependency on either. The app’s [native code](../app/native/) handles macOS notifications.
+The [Blood workspace](../workspace.blood) contains three packages. The [desktop app](../app/) and [benchmarks](../bench/) depend on the [Matrix SDK](../sdk/README.md). The SDK has no dependency on either. The app’s [native code](../app/native/) handles macOS notifications.
 
 ## Local tests
 
@@ -10,8 +10,8 @@ Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Cla
 blood --frozen check                       # Type-check all packages
 ./scripts/test.sh                          # Select tests for local edits
 ./scripts/test.sh app/dispatch_tests.blood -k 'late Megolm'
-./scripts/test.sh sdk/matrix/store.blood -k 'bounded message search'
-./scripts/test.sh sdk/matrix/store.blood --list
+./scripts/test.sh sdk/store.blood -k 'bounded message search'
+./scripts/test.sh sdk/store.blood --list
 ./scripts/test.sh --last                   # Show the previous result
 ./scripts/test.sh --failed                 # Rerun failures
 ./scripts/test.sh --all                    # Run all tests
@@ -35,7 +35,7 @@ These medians used four workers on the [Linux benchmark machine](benchmarks.md#r
 | `late Megolm` after a test message edit | 1.30 s | 3 |
 | `bounded message search` after a search threshold edit | 1.48 s | 3 |
 | `./scripts/test.sh app/journal_tests.blood` | 1.16 s | 3 |
-| `./scripts/test.sh sdk/matrix/secure_store_tests.blood` | 1.01 s | 3 |
+| `./scripts/test.sh sdk/secure_store_tests.blood` | 1.01 s | 3 |
 | `./scripts/check.sh` (294 executed, 102 cached) | 3.69 s | 5 |
 
 ## Test against Synapse

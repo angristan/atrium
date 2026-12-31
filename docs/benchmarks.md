@@ -77,7 +77,7 @@ Blood reports cumulative heap bytes allocated during one operation. These counte
 
 ## Protected SQLite writes
 
-For a sync loop, keep one [`ProtectedWriter`](../sdk/matrix/secure_store.blood) open on the task that owns the store. On a timeline with 10,000 events, saving a new message took a median of **2.418 ms** with the retained writer and **17.537 ms** when reopening the database for each change. The retained writer pays a separate cost when the task closes the connection.
+For a sync loop, keep one [`ProtectedWriter`](../sdk/secure_store.blood) open on the task that owns the store. On a timeline with 10,000 events, saving a new message took a median of **2.418 ms** with the retained writer and **17.537 ms** when reopening the database for each change. The retained writer pays a separate cost when the task closes the connection.
 
 Run the [storage benchmark](../bench/cache.blood) from the workspace root on the filesystem you want to measure:
 

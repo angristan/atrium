@@ -1,7 +1,7 @@
 This is a three-package Blood workspace (`workspace.blood`):
 
-- `sdk/matrix/` (`matrix` package): Pure Matrix SDK (CS API, store, SQLite persistence, Olm/Megolm E2EE, formatting, custom emotes). Must not depend on `app/`, UI packages, or macOS FFI.
-- `app/` (`atrium` package, entry `atrium.main`): Atrium native macOS desktop client depending on `matrix` via workspace path `../sdk/matrix`.
+- `sdk/` (`matrix` package): Pure Matrix SDK (CS API, store, SQLite persistence, Olm/Megolm E2EE, formatting, custom emotes). Must not depend on `app/`, UI packages, or macOS FFI.
+- `app/` (`atrium` package, entry `atrium.main`): Atrium native macOS desktop client depending on `matrix` via workspace path `../sdk`.
 - `bench/` (`atrium_bench` package): Deterministic Matrix SDK workloads. Keep it independent of the app, UI, live accounts and homeservers.
 
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide packages` for workspace conventions.
