@@ -40,7 +40,7 @@ These medians used four workers on the [Linux benchmark machine](benchmarks.md#r
 
 ## Test against Synapse
 
-The [Synapse scenario](../app/synapse.blood) runs separately from the regular suite. It uses two disposable accounts and three devices on one homeserver. It checks encrypted messages in both directions, transaction replay, key rotation, offline recovery, key delivery after a member leaves and single-device sign-out.
+The [Synapse scenario](../app/synapse.blood) runs separately from the regular suite. It uses two disposable accounts and three devices. It checks encrypted messages and threads, transaction replay, key rotation, offline recovery, key delivery after a member leaves and single-device sign-out.
 
 The attachment test reloads the sender’s state from disk twice: after the upload, then after sending the event and discarding the response. Sync must clear the outbox, and the recipient must decrypt exactly one copy. Both reloads happen in one client process.
 
@@ -53,7 +53,15 @@ unshare --user --map-root-user --net -- sh -ec '
 '
 ```
 
-The [launcher](../scripts/test-synapse.py) refuses other interfaces, runs Synapse on `127.0.0.1` and removes the temporary homeserver and client files on exit. Tested with Synapse 1.165.0 and Blood 0.0.28. This uses in-memory credentials, local HTTP and Atrium on both ends. It does not exercise Keychain, federation or another client.
+The [launcher](../scripts/test-synapse.py) refuses other interfaces, runs Synapse on `127.0.0.1` and removes the temporary homeserver and client files on exit. The default scenario uses Atrium on both ends and keeps credentials in memory. To check a different boundary, replace the `exec` line above with one of these commands.
+
+| Command inside the namespace | What it checks |
+| --- | --- |
+| `exec python3 -IB scripts/test-synapse.py --interop` | A [separate Python peer](../scripts/synapse_peer.py) exchanges messages, edits, mentions, reactions and thread replies with [Atrium’s worker and reducer](../app/interop.blood). Checks ordering after offline restore and resumed sync. |
+| `exec python3 -PB scripts/test-synapse.py --vodozemac` | The same exchange with encrypted rooms and [python-vodozemac 0.10.0](../scripts/synapse_vodozemac.py) in the peer. Use a private environment containing that module. |
+| `exec python3 -IB scripts/test-federation.py` | Two [local Synapse servers](../scripts/test-federation.py) federate over TLS with temporary certificates. Requires OpenSSL 3. |
+
+Tested with Synapse 1.165.0 and Blood 0.0.28. All client connections use local HTTP. The peer exercises a specific set of Matrix operations; testing other desktop clients is a separate step.
 
 ## macOS builds
 

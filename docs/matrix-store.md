@@ -10,12 +10,17 @@ Choose the update method by where the events came from:
 | --- | --- | --- |
 | `/sync` | `apply_sync` | Advances `next_batch` and applies current room state and timeline events. |
 | `/messages?dir=b` | `prepend_history` | Reverses the page and fills in missing profiles without overwriting current room state. |
-| `/context` or thread replies | `merge_room_page` | Places events by timestamp until sync or pagination establishes their order. |
+| `/context` | `merge_room_page` | Places detached events by timestamp until sync or pagination establishes their order. |
+| `/threads` and thread `/relations` | `merge_thread_page` | Updates existing summaries and places replies in server order within a thread. Pass `older: true` for a continuation. |
 | Events decrypted with a newly received key | `apply_decrypted_events` | Replaces matching encrypted placeholders in place. |
 
 `merge_room_events` returns only the number of inserted events. If a redaction changes a cached message, a page can change the timeline without inserting anything. Use `merge_room_page` and check `result.changed()` to decide whether to save or redraw.
 
 If the worker and UI have separate stores, forward only the events returned by `apply_decrypted_events`. The worker may have already seen a redaction that the UI missed.
+
+Both SQLite formats retain the IDs of [redacted events](../sdk/redaction_history_tests.blood) when a limited sync replaces the timeline. This keeps older pages from restoring removed messages or edits. Reopening an older cache discards replacement text that has no event ID. The original remains visible until an identifiable edit arrives.
+
+Track [receipts](../sdk/thread_store_tests.blood) by scope. An unthreaded receipt can cover the whole timeline, `main` covers the main timeline, and a thread root ID covers that thread. Older cache rows that cannot distinguish the first two count as `main`, so reopening a cache cannot silently mark thread replies read.
 
 ## Local echoes
 
@@ -23,7 +28,7 @@ If the worker and UI have separate stores, forward only the events returned by `
 2. On a successful PUT, pass the server’s event ID to `confirm_local_echo`. If the response is lost, `apply_sync` can match the transaction ID.
 3. On failure, call `mark_local_echo_failed`. To retry, pass the original transaction ID and the new local timestamp to `retry_local_echo`. Reuse that transaction ID for the PUT.
 
-[`TimelineEvent.position`](../sdk/types.blood) distinguishes pending sends (`AwaitingSync`) from search results and thread replies outside the current timeline (`Detached`). Once the server supplies the event in `/sync` or `/messages`, its position in that response takes precedence over its timestamp.
+[`TimelineEvent.position`](../sdk/types.blood) distinguishes pending sends (`AwaitingSync`), search results (`Detached`) and replies with a known order only within their thread (`ThreadOrdered`). Once the server supplies the event in `/sync` or `/messages`, its position in that response takes precedence over its timestamp.
 
 See the [timeline tests](../sdk/store_tests.blood) for ordering across retries, redactions and late room keys. [Atrium’s journal](../app/journal.blood) stores the payloads needed to resume sends after a restart.
 
@@ -36,7 +41,7 @@ The [v3 loader](../sdk/secure_store.blood) checks the authenticated index, room 
 To migrate a known v2 database:
 
 1. Stop all writers, then back up the original and its write-ahead log.
-2. Call `matrix.store.load_from_sqlite(path, "")`. Stop if `store.me_user_id` is empty or differs from `session.user_id`. Passing the session ID into the loader can [mask a missing owner](../sdk/secure_store_tests.blood#L276-L290).
+2. Call `matrix.store.load_from_sqlite(path, "")`. Stop if `store.me_user_id` is empty or differs from `session.user_id`. Passing the session ID into the loader can [mask a missing owner](../sdk/secure_store_tests.blood#L277-L291).
 3. Save to a **new file** with `save_protected_sqlite`. The two formats cannot share a file.
 4. Reopen the protected copy with the same user ID and key. Check that the rooms, history and sync token survived before retiring the plaintext copy.
 
