@@ -13,6 +13,7 @@ test "worker sends the deployed poll type, discards stale sessions and refuses p
         http.ClientStubCtrl.on(.Put, .Target { target: "/_matrix/client/v3/rooms/room/send/org.matrix.msc3381.poll.start/txn" },
             200u16, r#"{"event_id":"$poll"}"#)
         assert dispatch_stubbed(mut st, start_poll_cmd(false, 6)).is_empty()
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/room/state" }, 200u16, moderation_state())
         let sent = dispatch_stubbed(mut st, start_poll_cmd(false))
         assert sent[0] is .SendConfirmed { event_id: "$$poll", session_gen: 7, .. }
         let rooms = st.store.rooms.values_view_mut()
@@ -22,7 +23,7 @@ test "worker sends the deployed poll type, discards stale sessions and refuses p
         let no_keys = dispatch_stubbed(mut st, start_poll_cmd(true))
         assert no_keys[0] is .SendFailed { .. }
         let requests = http.ClientStubCtrl.requests()
-        for i in 1u64..requests.len() { assert !requests[i].url.contains("/send/") }
+        for i in 2u64..requests.len() { assert !requests[i].url.contains("/send/") }
     }
 }
 
@@ -44,5 +45,108 @@ test "worker refuses poll closure after moderation power is revoked" {
             event_type: matrix.poll.END, content_json: matrix.poll.end("$$q")
         })
         assert result[0] is .SendFailed { .. } && http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "held plaintext poll checks current encryption before refresh replay and retry" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.pending_refresh = st.session.clone()
+        let state = moderation_state().replace("]", r#",{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/room/state" }, 200u16, state)
+        http.ClientStubCtrl.on(.Put, .Target { target: "/_matrix/client/v3/rooms/room/send/org.matrix.msc3381.poll.start/txn" },
+            200u16, r#"{"event_id":"$poll"}"#)
+        assert dispatch_stubbed(mut st, start_poll_cmd(false)).is_empty()
+        assert st.after_refresh.len() == 1 && http.ClientStubCtrl.requests().is_empty()
+        let held = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        assert !(held[0] is .SendConfirmed { .. })
+        assert held[0] is .SendFailed { txn_id: "txn", transient: false, remove_echo: false, .. }
+        assert dispatch_stubbed(mut st, start_poll_cmd(false))[0] is .SendFailed { .. }
+        assert http.ClientStubCtrl.requests().len() == 2
+        for req in http.ClientStubCtrl.requests() { assert req.url.ends_with("/state") }
+    }
+}
+
+test "plaintext polls require complete unambiguous current state on every attempt" {
+    let ok = moderation_state()
+    for state in [
+        "[]", "${ok}[]", ok.replace("join", "leave"), ok.replace("m.room.member", "m.other"),
+        ok.replace("m.room.create", "m.other"), ok.replace("m.room.power_levels", "m.other"),
+        ok.replace("75", "false"), ok.replace("11", "99"),
+        ok.replace(r#""users":"#, r#""events_default":80,"users":"#),
+        ok.replace(r#""membership":"join""#, r#""membership":"join","membership":"leave""#),
+        ok.replace("]", r#",{"type":"m.room.encryption","type":"m.other","state_key":"","content":{}}]"#),
+        ok.replace("]", r#",{"type":"m.room.encryption","state_key":"bad","content":{}}]"#),
+        ok.replace("]", r#",{"type":"m.room.power_levels","state_key":"","content":{}}]"#),
+        ok.replace("]", r#",{"type":"m.room.tombstone","state_key":"","content":{}}]"#),
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/room/state" }, 200, state)
+            assert dispatch_stubbed(mut st, start_poll_cmd(false))[0] is .SendFailed { transient: false, .. }
+            assert st.force_sync_now && http.ClientStubCtrl.request_count() == 1
+            assert http.ClientStubCtrl.requests()[0].url.ends_with("/state")
+        }
+    }
+    for status in [206u16, 403u16, 503u16] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/room/state" }, status, ok)
+            assert dispatch_stubbed(mut st, start_poll_cmd(false))[0] is .SendFailed { transient: false, .. }
+            assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.requests()[0].url.ends_with("/state")
+        }
+    }
+}
+
+test "queued votes and closes recheck the event threshold and moderator rights" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let root = matrix.types.TimelineEvent {
+            room_id: "room", event_id: "$$q", sender: "@bob:srv", event_type: matrix.poll.START
+            raw_content: matrix.poll.start("Test", ["A", "B"], true) ?? ""
+        }
+        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "sync", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [root] }
+        ] })
+        let levels = matrix.store.RoomPowerLevels { redact: 50 }
+        levels.users.insert("@alice:srv", 75)
+        st.store.power_levels.insert("room", move levels)
+        let state = moderation_state().replace(r#""users":"#, r#""redact":90,"events":{"org.matrix.msc3381.poll.response":80},"users":"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/room/state" }, 200, state)
+        for kind in [matrix.poll.END, matrix.poll.RESPONSE] {
+            let result = dispatch_stubbed(mut st, .SendPoll {
+                room_id: "room", txn_id: kind.clone(), target: "$$q", session_gen: 7, encrypted: false
+                event_type: kind.clone()
+                content_json: if kind == matrix.poll.END { matrix.poll.end("$$q") } else { matrix.poll.response("$$q", ["1"]) }
+            })
+            assert result[0] is .SendFailed { transient: false, .. }
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+        for req in http.ClientStubCtrl.requests() { assert req.url.ends_with("/state") }
+    }
+}
+
+test "a timed out poll rechecks encryption and a sync receipt cancels the queued retry" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let path = "/_matrix/client/v3/rooms/room/state"
+        http.ClientStubCtrl.on(.Get, .Target { target: path.clone() }, 200, moderation_state())
+        http.ClientStubCtrl.on_error(.Put, .Exact { path: "/_matrix/client/v3/rooms/room/send/org.matrix.msc3381.poll.start/txn" },
+            .Timeout { phase: .Total })
+        assert dispatch_stubbed(mut st, start_poll_cmd(false))[0] is .SendFailed { transient: true, .. }
+        http.ClientStubCtrl.clear_routes()
+        let state = moderation_state().replace("]", r#",{"type":"m.room.encryption","state_key":"","content":{}}]"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: path.clone() }, 200, state)
+        assert dispatch_stubbed(mut st, start_poll_cmd(false))[0] is .SendFailed { transient: false, .. }
+        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "ack", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [matrix.types.TimelineEvent {
+                room_id: "room", event_id: "$$sent", sender: "@alice:srv", txn_id: "txn", event_type: matrix.poll.START
+                raw_content: matrix.poll.start("Question", ["Yes", "No"], true) ?? ""
+            }] }
+        ] })
+        assert dispatch_stubbed(mut st, start_poll_cmd(false))[0] is .SendConfirmed { event_id: "$$sent", .. }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[0].url.ends_with(path) && requests[2].url.ends_with(path)
+        assert requests[1].url.ends_with("/send/org.matrix.msc3381.poll.start/txn")
     }
 }

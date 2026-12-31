@@ -1,15 +1,21 @@
 namespace atrium.worker
 
-priv fn poll_target_allowed(st: WorkerState, room: str, event_type: str, target: str) -> bool {
-    if !st.store.may_send_poll(room, event_type) { return false }
-    if event_type == matrix.poll.START { return target.is_empty() }
-    if target.is_empty() || (event_type != matrix.poll.END && event_type != matrix.poll.RESPONSE) { return false }
-    let .Some(p) = st.store.poll(room, target) else { return false }
-    if p.closed || st.store.has_history_gap_after(room, target) { return false }
-    if event_type == matrix.poll.RESPONSE { return true }
-    let .Some(index) = st.store.find_event_index(room, target) else { return false }
-    let .Some(rows) = st.store.timelines.get_view_str(room) else { return false }
-    st.store.may_end_poll(room, rows[index].sender)
+// Return the verified local author for the live moderation check. A new
+// poll has no target; its author is the signed-in user.
+priv fn poll_author(st: WorkerState, room: str, event_type: str, target: str, encrypted: bool) -> Option<str> {
+    if !st.store.may_send_poll(room, event_type) { return .None }
+    if event_type == matrix.poll.START {
+        return if target.is_empty() { .Some(st.store.me_user_id.clone()) } else { .None }
+    }
+    if target.is_empty() || (event_type != matrix.poll.END && event_type != matrix.poll.RESPONSE) { return .None }
+    let .Some(p) = st.store.poll(room, target) else { return .None }
+    if p.closed || st.store.has_history_gap_after(room, target) { return .None }
+    let .Some(index) = st.store.find_event_index(room, target) else { return .None }
+    let .Some(rows) = st.store.timelines.get_view_str(room) else { return .None }
+    let root = rows[index]
+    if root.is_local_echo || root.send_failed || (root.is_encrypted && !encrypted) { return .None }
+    if event_type == matrix.poll.END && !st.store.may_end_poll(room, root.sender) { return .None }
+    .Some(root.sender.clone())
 }
 
 priv fn send_poll(
@@ -17,19 +23,52 @@ priv fn send_poll(
     move payload: EncryptedRoomPayload, target: str, encrypted: bool,
 ) needs { http.Client, std.sys.Random, std.sys.Fs } {
     let session_gen = st.active_session_gen
-    if st.session.is_none() || !poll_target_allowed(st, payload.room_id, payload.event_type, target) {
+    // /sync can acknowledge an ambiguous PUT while its retry is queued.
+    if !payload.txn_id.is_empty() && st.store.timelines.get_view_str(payload.room_id) is .Some(rows) {
+        for ev in rows {
+            if !ev.is_local_echo && ev.txn_id == payload.txn_id && ev.sender == st.store.me_user_id
+                && !ev.event_id.is_empty() && ev.event_type == payload.event_type {
+                emit_event(sink, wake, .SendConfirmed {
+                    room_id: payload.room_id.clone(), txn_id: payload.txn_id.clone(), session_gen
+                    event_id: ev.event_id.clone()
+                })
+                return
+            }
+        }
+    }
+    let .Some(author) = poll_author(st, payload.room_id, payload.event_type, target, encrypted) else {
         emit_event(sink, wake, .SendFailed {
             room_id: payload.room_id.clone(), txn_id: payload.txn_id.clone(), session_gen
             error: "Poll unavailable or permission changed. Sync and try again."
         })
         return
     }
-    let .Some(sess) = st.session.clone() else { return }
+    let .Some(sess) = st.session.clone() else {
+        emit_event(sink, wake, .SendFailed {
+            room_id: payload.room_id.clone(), txn_id: payload.txn_id.clone(), session_gen, error: "Not signed in"
+        })
+        return
+    }
+    // Refresh replay, journal recovery and manual retries can all precede
+    // /sync. Never change the event type of an ambiguous transaction.
+    let cfg = make_client_cfg(sess, 15_000u64)
+    let room_id = payload.room_id
+    let allowed = !payload.txn_id.is_empty() && sess.user_id == st.store.me_user_id
+        && st.store.rooms.get_view_str(room_id) is .Some(room)
+        && (try matrix.api.poll_room_state(cfg, room_id)) is .Ok(state)
+        && matrix.poll_send_allowed(state.view_of(), room, sess.user_id, payload.event_type, encrypted, author)
+    if !allowed {
+        st.force_sync_now = true
+        emit_event(sink, wake, .SendFailed {
+            room_id: room_id.clone(), txn_id: payload.txn_id.clone(), session_gen
+            error: "Could not verify poll permissions or encryption. Sync before retrying."
+        })
+        return
+    }
     if encrypted {
         send_encrypted_room_event(mut st, sink, wake, sess, move payload)
         return
     }
-    let cfg = make_client_cfg(sess, 15_000u64)
     let EncryptedRoomPayload { room_id, txn_id, event_type, content_json, .. } = move payload
     match try matrix.api.send_event(cfg, room_id, event_type, txn_id, content_json) {
         .Ok(event_id) => {
