@@ -1,6 +1,7 @@
 """Shared synthetic Matrix history for desktop-bench.py. Loopback only."""
 
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 import http.client
 import json
 from pathlib import Path
@@ -16,17 +17,44 @@ ROOMS = ("Amber", "Birch", "Cobalt", "Dune", "Elm", "Frost", "Grove", "Hazel")
 MESSAGES = 80
 
 
-def initial_syncs(port):
-    """Count successful classic initial syncs without recording any request traffic."""
+@dataclass(frozen=True)
+class SyncStats:
+    initial: int = 0
+    completed: int = 0
+    errors: int = 0
+    active: int = 0
+    body_bytes: int = 0
+
+
+def parse_sync_stats(lines):
+    """Synapse's counters cover all clients. Run exactly one at a time."""
+    initial = completed = errors = active = body_bytes = 0
+    for line in lines:
+        if b'servlet="SyncRestServlet"' not in line:
+            continue
+        if line.startswith(b"synapse_http_server_response_time_seconds_count{"):
+            count = int(float(line.split()[-1]))
+            if b'code="200"' in line:
+                completed += count
+                if b'tag="sync_v2:initial_sync"' in line:
+                    initial += count
+            else:
+                errors += count
+        elif line.startswith(b"synapse_http_server_in_flight_requests_count{"):
+            active += int(float(line.split()[-1]))
+        elif line.startswith(b"synapse_http_server_response_size_total{"):
+            body_bytes += int(float(line.split()[-1]))
+    return SyncStats(initial, completed, errors, active, body_bytes)
+
+
+def sync_stats(port):
+    """Read aggregate counters without recording URLs, tokens or response bodies."""
     with closing(http.client.HTTPConnection(HOST, port, timeout=5)) as conn:
         conn.request("GET", "/_synapse/metrics")
         response = conn.getresponse()
         if response.status != 200:
             raise RuntimeError("Synapse metrics unavailable")
-        labels = (b'code="200"', b'servlet="SyncRestServlet"', b'tag="sync_v2:initial_sync"')
-        return sum(float(line.split()[-1]) for line in response
-                   if line.startswith(b"synapse_http_server_response_time_seconds_count{")
-                   and all(label in line for label in labels))
+        return parse_sync_stats(response)
 
 
 def seed(port, clients):
@@ -52,9 +80,10 @@ def seed(port, clients):
 
         def progress(token=signup["access_token"]):
             devices = request("GET", "devices", None, token)["devices"]
-            return {d["device_id"] for d in devices}, initial_syncs(port)
+            return {d["device_id"] for d in devices}, sync_stats(port).initial
 
         accounts[name] = dict(username=name, password=password, progress=progress,
+                              sync_stats=lambda: sync_stats(port),
                               homeserver=f"http://{HOST}:{port}")
     writer, *readers = members
     for name in reversed(ROOMS):

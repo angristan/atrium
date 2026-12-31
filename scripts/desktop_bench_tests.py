@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from desktop_fixture import parse_sync_stats, SyncStats
+
 bench = runpy.run_path(str(Path(__file__).with_name("desktop-bench.py")))
 
 
@@ -108,6 +110,74 @@ if sys.argv[2] == 'True':
             with self.assertRaisesRegex(RuntimeError, reason):
                 bench["preflight"]({"login": []}, screen, {"progress": progress}, client, 0)
             screen.crop.assert_not_called()
+
+    def test_sync_stats_distinguish_initial_incremental_and_failed_responses(self):
+        labels = b'servlet="SyncRestServlet",method="GET"'
+        count = b'synapse_http_server_response_time_seconds_count{'
+        stats = parse_sync_stats([
+            count + labels + b',tag="sync_v2:initial_sync",code="200"} 1.0',
+            count + b'code="200",' + labels + b',tag="sync_v2:incremental_sync"} 2.0',
+            count + labels + b',tag="sync_v2:initial_sync",code="401"} 3.0',
+            count + b'servlet="OtherServlet",code="200"} 42.0',
+            b'synapse_http_server_response_time_seconds_sum{' + labels + b'} 9.0',
+            b'synapse_http_server_in_flight_requests_count{' + labels + b'} 1.0',
+            b'synapse_http_server_response_size_total{' + labels + b'} 3.5e+03',
+            b'synapse_http_server_response_size_total{servlet="Metrics"} 5.0',
+        ])
+        self.assertEqual(stats, SyncStats(initial=1, completed=3, errors=3,
+                                          active=1, body_bytes=3500))
+
+    def test_old_long_poll_cannot_count_for_next_launch(self):
+        active = SyncStats(completed=5, active=1)
+        done = SyncStats(completed=6)
+        read = Mock(side_effect=[SyncStats(completed=5), active, done, done])
+        with patch.object(time, "sleep"):
+            self.assertEqual(bench["sync_baseline"](read, 10), done)
+        with self.assertRaisesRegex(RuntimeError, "still in flight"):
+            bench["sync_baseline"](lambda: active, 0)
+
+    def test_relaunch_waits_for_new_success_before_idle(self):
+        observe = bench["observe_sync"]
+        client = Mock()
+        client.poll.return_value = None
+        before = SyncStats(completed=5)
+        read = Mock(side_effect=[before, SyncStats(completed=5, errors=1),
+                                 SyncStats(completed=6, errors=1)])
+        with patch.dict(observe.__globals__, clock=Mock(side_effect=[2, 2.25, 2.5])), \
+                patch.object(time, "sleep"):
+            self.assertEqual(observe(read, before, client, 1, 3), 1500)
+        with self.assertRaisesRegex(RuntimeError, "No timely successful sync"):
+            observe(lambda: SyncStats(completed=6), before, client, 0, 0)
+        client.poll.return_value = 0
+        with self.assertRaisesRegex(RuntimeError, "exited"):
+            observe(lambda: SyncStats(completed=6), before, client, time.monotonic(), 1)
+
+    def test_sync_totals_require_populated_non_decreasing_counters(self):
+        baseline = SyncStats(initial=1, completed=5, errors=1, body_bytes=100)
+        final = SyncStats(initial=1, completed=8, errors=2, body_bytes=550)
+        totals = bench["sync_totals"]
+        self.assertEqual(totals(baseline, final), dict(sync_200=3, sync_errors=1, sync_body_bytes=450))
+        for before, after in [
+                (SyncStats(), final), (baseline, baseline),
+                (SyncStats(initial=1, completed=5), final),
+                (baseline, SyncStats(initial=1, completed=6, body_bytes=150)),
+                (baseline, SyncStats(initial=1, completed=6, errors=1, body_bytes=100)),
+                (baseline, SyncStats(completed=6, errors=1, body_bytes=150))]:
+            with self.assertRaisesRegex(RuntimeError, "counters"):
+                totals(before, after)
+
+    def test_reset_waits_for_exact_pixels_and_rejects_late_frames(self):
+        wait = bench["wait_for_pixels"]
+        client, screen = Mock(), Mock()
+        client.poll.return_value = screen.server.poll.return_value = None
+        read = Mock(side_effect=[[b"birch"], [b"amber"]])
+        with patch.dict(wait.__globals__, clock=Mock(side_effect=[.35, .59, 2, 2])), \
+                patch.object(time, "sleep"):
+            self.assertEqual(wait(read, [b"amber"], "reset", client, screen, 0, 1), 590)
+            with self.assertRaisesRegex(RuntimeError, "Late reset"):
+                wait(lambda: [b"amber"], [b"amber"], "reset", client, screen, 0, 1)
+            with self.assertRaisesRegex(RuntimeError, "Timeout"):
+                wait(lambda: [b"birch"], [b"amber"], "reset", client, screen, 0, 1)
 
     def test_credentials_pass_only_through_stdin(self):
         with patch.object(subprocess, "run") as run:

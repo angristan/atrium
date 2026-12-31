@@ -58,6 +58,14 @@ After sync, Atrium dismisses the new-device verification prompt with Later. The 
 
 The built-in `ATRIUM` plan pins the reviewed `expected` fingerprint for 1320 × 840, dark theme, DejaVu Sans 2.37, Noto Color Emoji 2.051 and lavapipe. Timed live runs require a matching digest of all calibration crops before any pair. A different font, scale, theme or renderer may need fresh review. Check the visual content before updating the fingerprint; never approve the digest automatically. Each subsequent profile must reproduce the verified workspace before timing. A failed sign-in, missing initial sync, unexpected modal covering a probe, failed session restore or changed calibration invalidates the run.
 
+### Read the live results
+
+`startup_ms` ends when the cached Amber workspace becomes visible. A client can reach that point while it is still offline. `sync_observed_ms` measures from launch until the harness sees a successful classic `/sync` response from Synapse. The harness starts checking after the visual probe, at 250 ms intervals, so this is an **upper bound**. It does not measure when the client applied the response.
+
+Before each launch, the harness waits for the previous process’s long poll to finish and checks the in-flight gauge twice. `--sync-timeout` (45 seconds by default) bounds that wait and the separate wait for a successful response after launch. A timeout, missing counters or abnormal exit invalidates the run.
+
+`sync_200` and `sync_errors` count completed classic sync responses by HTTP status (200 and all other statuses). `sync_body_bytes` counts their response bodies, including errors. These counters cover launch through the last interaction, before quit. They exclude requests, headers, other endpoints and unfinished polls. Only one client may use the server at a time.
+
 ### Compare multiple clients
 
 Use `--live plans.json` with one array of approved plans for Atrium, Element Desktop, Cinny Desktop and Nheko. Only Atrium has been exercised here. Start with this reusable Atrium plan and add entries named `element`, `cinny` and `nheko` after inspecting each approved version in the isolated environment:

@@ -219,8 +219,8 @@ DEMO = {
 ATRIUM = {
     "name": "atrium", "args": ["--dark"],
     "expected": "d361f5d5b0733c1345ec59b0061803306d21d771a410f4066e07c550c1b2ea1f",
-    "login": [3, [600, 365, 1], .2, "Control_L+a", .2, "homeserver", .25,
-              [600, 435, 1], .3, "username", .25, [600, 505, 1], .3, "password",
+    "login": [3, [600, 326, 1], .2, "Control_L+a", .2, "homeserver", .25,
+              [600, 396, 1], .3, "username", .25, [600, 466, 1], .3, "password",
               .35, "Return", 2],
     "select": [[700, 585, 1]],  # Later, on the new device verification prompt
     "ready": [[402, 14, 58, 22], [402, 730, 190, 18], [410, 785, 120, 17],
@@ -228,8 +228,8 @@ ATRIUM = {
     "scroll": [700, 400, 4], "scrolled": [[402, 346, 175, 19]],
     "composer": [600, 790, 1], "typed": [[402, 786, 7, 16]],
     "search": "Control_L+k", "query": "b", "results": [[451, 180, 90, 30]],
-    "room": [145, 237, 1], "switched": [[402, 14, 50, 22], [402, 730, 190, 18]],
-    "reset": [[145, 209, 1]],
+    "room": [145, 276, 1], "switched": [[402, 14, 50, 22], [402, 730, 190, 18]],
+    "reset": [[145, 247, 1]],
 }
 
 
@@ -246,7 +246,60 @@ def review_crops(directory, client, name, regions, crops):
         path.write_bytes(f"P6\n{w} {h}\n255\n".encode() + rgb)
 
 
-def replay(screen, client, refs, plan, args, started, workspace):
+def sync_baseline(read, timeout):
+    # A previous process may have quit while Synapse still had its long poll.
+    # Confirm the idle gauge twice, so a response racing a scrape is counted.
+    deadline = clock() + timeout
+    while True:
+        if not read().active:
+            baseline = read()
+            if not baseline.active:
+                return baseline
+        if clock() >= deadline:
+            raise RuntimeError("Previous sync still in flight")
+        time.sleep(.25)
+
+
+def observe_sync(read, baseline, client, started, timeout):
+    # Sample after the visual probe so the metrics request cannot delay it.
+    while True:
+        stats = read()
+        elapsed = clock() - started
+        if client.poll() is not None:
+            raise RuntimeError("Client exited before sync")
+        if elapsed > timeout:
+            raise RuntimeError("No timely successful sync after relaunch")
+        if stats.completed > baseline.completed:
+            return elapsed * 1000
+        time.sleep(.25)
+
+
+def sync_totals(baseline, final):
+    # A signed-in profile has already completed at least its initial sync.
+    # Missing series must never turn into a plausible zero-traffic result.
+    if not 0 < baseline.initial <= baseline.completed or baseline.body_bytes <= 0 \
+            or final.initial < baseline.initial or final.completed <= baseline.completed \
+            or final.errors < baseline.errors or final.body_bytes <= baseline.body_bytes:
+        raise RuntimeError("Missing or reset Synapse sync counters")
+    return dict(sync_200=final.completed - baseline.completed,
+                sync_errors=final.errors - baseline.errors,
+                sync_body_bytes=final.body_bytes - baseline.body_bytes)
+
+
+def wait_for_pixels(read, expected, name, client, screen, start, timeout):
+    while read() != expected:
+        if client.poll() is not None or screen.server.poll() is not None:
+            raise RuntimeError(f"Process exited during {name}")
+        if clock() - start > timeout:
+            raise RuntimeError(f"Timeout waiting for {name} pixels")
+        time.sleep(.001)
+    elapsed = clock() - start
+    if elapsed > timeout:
+        raise RuntimeError(f"Late {name} match")
+    return elapsed * 1000
+
+
+def replay(screen, client, refs, plan, args, started, workspace, sync=None):
     recording = not refs
     samples = {}
 
@@ -280,22 +333,17 @@ def replay(screen, client, refs, plan, args, started, workspace):
 
         if action is not None and any(a == b for a, b in zip(before, refs[name])):
             raise RuntimeError(f"Already at {name} target")
-        while read() != refs[name]:
-            if client.poll() is not None or screen.server.poll() is not None:
-                raise RuntimeError(f"Process exited during {name}")
-            if clock() - start > args.timeout:
-                raise RuntimeError(f"Timeout waiting for {name} pixels")
-            time.sleep(.001)
-        elapsed = clock() - start
-        if elapsed > args.timeout:
-            raise RuntimeError(f"Late {name} match")
-        samples[name + "_ms"] = elapsed * 1000
+        samples[name + "_ms"] = wait_for_pixels(
+            read, refs[name], name, client, screen, start, args.timeout)
 
     def prepare(action):
         screen.event(action)
         time.sleep(.35)
 
     capture("startup", plan["ready"])
+    if sync:
+        read, baseline = sync
+        samples["sync_observed_ms"] = observe_sync(read, baseline, client, started, args.sync_timeout)
     if not recording:
         time.sleep(args.settle)
         if children() - client.previous_children != {client.pid}:
@@ -315,10 +363,12 @@ def replay(screen, client, refs, plan, args, started, workspace):
     if "reset" in plan:
         for action in plan["reset"]:
             prepare(action)
-        if [screen.crop(r) for r in plan["ready"]] != refs["startup"]:
-            raise RuntimeError("Failed to restore initial timeline")
+        wait_for_pixels(lambda: [screen.crop(r) for r in plan["ready"]], refs["startup"],
+                        "timeline reset", client, screen, clock(), args.timeout)
     if client.poll() is not None:
         raise RuntimeError("Client exited unexpectedly")
+    if sync:
+        samples.update(sync_totals(baseline, read()))
     return samples
 
 
@@ -372,12 +422,16 @@ def run(plan, home, refs, args, bus, account=None, setup=False, workspace=None):
     with tempfile.TemporaryDirectory() as fb, display(Path(fb)) as screen:
         env = environment(home) | bus
         command = [plan["binary"], *plan.get("args", [])]
+        sync = None
+        if account:
+            read = account["sync_stats"]
+            sync = read, sync_baseline(read, args.sync_timeout)
         started = clock()
         with process(command, env=env, cwd=home) as client:
             if setup:
                 samples = {"workspace": preflight(plan, screen, account, client, args.timeout)}
             else:
-                samples = replay(screen, client, refs, plan, args, started, workspace)
+                samples = replay(screen, client, refs, plan, args, started, workspace, sync)
             screen.event(plan.get("quit", "Control_L+q"))
             try:
                 status = client.wait(timeout=.5 if not account else 10)
@@ -467,6 +521,8 @@ def main():
     parser.add_argument("--settle", type=float, default=2)
     parser.add_argument("--calibrate", type=float, default=3)
     parser.add_argument("--timeout", type=float, default=15)
+    parser.add_argument("--sync-timeout", type=float, default=45,
+                        help="seconds to observe a successful classic sync after relaunch")
     parser.add_argument("--frames", type=Path, help="new directory for demo calibration PNGs")
     parser.add_argument("--review", type=Path, help="save synced live crops without timing")
     args = parser.parse_args()
@@ -477,8 +533,9 @@ def main():
             parser.error("--review requires a new output directory")
     if [name for _, name in socket.if_nameindex()] != ["lo"]:
         parser.error("Requires isolated loopback-only networking")
-    if min(args.runs, args.idle, args.settle, args.calibrate, args.timeout) <= 0:
-        parser.error("Durations and pair count must be positive")
+    if args.runs <= 0 or not all(math.isfinite(n) and n > 0 for n in
+                                (args.idle, args.settle, args.calibrate, args.timeout, args.sync_timeout)):
+        parser.error("Durations and pair count must be positive and finite")
     if args.frames:
         if not args.demo:
             parser.error("Calibration screenshots are demo-only")
@@ -505,7 +562,8 @@ def main():
                               kernel=platform.release(), ticks_per_s=os.sysconf("SC_CLK_TCK"),
                               machine=platform.machine(), cpus=len(os.sched_getaffinity(0)),
                               python=platform.python_version(), idle_s=args.idle,
-                              settle_s=args.settle, pairs=args.runs, size=[WIDTH, HEIGHT],
+                              settle_s=args.settle, sync_timeout_s=args.sync_timeout,
+                              pairs=args.runs, size=[WIDTH, HEIGHT],
                               icd=Path(os.getenv("VK_DRIVER_FILES", "")).name,
                               lp_threads=os.getenv("LP_NUM_THREADS"))), flush=True)
     with tempfile.TemporaryDirectory() as tmp, descendants():
