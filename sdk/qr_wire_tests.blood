@@ -1,0 +1,46 @@
+namespace matrix.api
+
+// Exercise the public SDK from a consumer namespace against a separately
+// assembled eight-byte-secret payload and the cross-signing setup's keys.
+test "QR scanner interoperates with the Matrix wire format and independently pinned cross-signing setup" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Live } {
+        let local = signing_fixture()
+        let record = fixture_record(local)?
+        signing_routes(fixture_query(record)?)
+        let setup = CrossSigningSetup.begin(device_test_session(), local, .None)?
+        defer setup.wipe()
+        let pins = setup.identity()
+        let old = std.json.Cursor.new(std.bytes.of_str(record)).field("signatures")?.field(local.user_id)?.field("ed25519:HERE")?.as_str()?
+        let sig = matrix.crypto.sign_json_with_secret(record, setup.self_signing)?
+        let signed = record.replace("\"$old\"", "\"$old\",\"ed25519:${pins.self_signing}\":\"$sig\"")
+        let peer = matrix.crypto.OlmAccount.from_seeds(local.user_id, "THERE", [42u8; 32], [43u8; 32])
+        let target = matrix.crypto.SasTarget { user_id: peer.user_id.clone(), device_id: "THERE", record: fixture_record(peer)? }
+        let query = fixture_query(signed, signing_upload(setup, .None)?)?.replace("\"HERE\":{", "\"THERE\":${target.record},\"HERE\":{")
+        let expected = target.checked_device()?
+        let ctx = matrix.crypto.QrContext.checked(local, expected, pins, .LocalTrusted, query)?
+        let history = matrix.crypto.QrHistory.new()
+        let request = matrix.types.ToDeviceEvent {
+            sender: local.user_id.clone(), event_type: "m.key.verification.request"
+            content_json: r#"{"transaction_id":"T","from_device":"THERE","methods":["m.qr_code.show.v1","m.reciprocate.v1"],"timestamp":1000}"#
+        }
+        let .Some(s) = matrix.crypto.QrVerification.incoming(ctx, .Scan, mut history, request, 1000)? else { assert false; return }
+        let ready = s.step(ctx, .Approve, 1001)
+        assert ready[0].payload().contains("m.qr_code.scan.v1") && s.phase() is .Scanning
+        let segment = std.bytes.of_str("MATRIX")
+        for byte in [2u8, 2, 0, 1, 84] { segment.push(byte) }
+        for byte in peer.ed25519_pub { segment.push(byte) }
+        for byte in signing_key(pins.master)? { segment.push(byte) }
+        for byte in 32..40 { segment.push(byte.to_u8()) }
+        let start = s.step(ctx, .Scan(move segment), 1002)
+        assert start[0].device_id == "THERE" && start[0].event_type == "m.key.verification.start"
+        let content = std.json.Cursor.new(std.bytes.of_str(start[0].content))
+        assert content.field("from_device")?.as_str()? == "HERE"
+        assert content.field("method")?.as_str()? == "m.reciprocate.v1"
+        assert content.field("secret")?.as_str()? == "ICEiIyQlJic"
+        assert s.verified_device(ctx).is_none()
+        let done = s.step(ctx, .Receive(matrix.types.ToDeviceEvent {
+            sender: peer.user_id.clone(), event_type: "m.key.verification.done", content_json: r#"{"transaction_id":"T"}"#
+        }), 1003)
+        assert done[0].event_type == "m.key.verification.done" && s.verified_device(ctx) == .Some(expected)
+    }
+}

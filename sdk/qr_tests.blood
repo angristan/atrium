@@ -1,0 +1,138 @@
+namespace matrix.crypto
+
+test "Matrix v2 segment uses the specified header, big endian UTF-8 length, raw keys and variable tail" {
+    let a = [0u8; 32]
+    let b = [0u8; 32]
+    for i in 0..32 { a[i] = i.to_u8(); b[i] = (16 + i).to_u8() }
+    let p = QrPayload {
+        mode: .OtherUser, transaction_id: "é!", first_key: a, second_key: b
+        secret: std.Redacted.new([32u8, 33, 34, 35, 36, 37, 38, 39])
+    }
+    let bytes = p.encode()?
+    let expected = "4d415452495802000003c3a921"
+    expected.push("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    expected.push("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f")
+    expected.push("2021222324252627")
+    assert std.enc.hex_str(bytes.view_of()) == expected
+    for i in 0..bytes.len() { assert (try QrPayload.decode(bytes[0..i])).is_err() }
+    for i in [0u64, 6, 7, 8, 9, 10] {
+        let bad = bytes.clone()
+        bad[i] = 255
+        assert (try QrPayload.decode(bad.view_of())).is_err()
+    }
+    let decoded = QrPayload.decode(bytes.view_of())?
+    assert decoded.mode == .OtherUser && decoded.transaction_id == "é!"
+    assert decoded.first_key == a && decoded.second_key == b
+    assert b64_encode_standard(decoded.secret.expose().view_of()) == "ICEiIyQlJic"
+    p.transaction_id = ""
+    for _ in 0..128 { p.transaction_id.push("é") }
+    let wide = p.encode()?
+    assert wide[8] == 1 && wide[9] == 0 && QrPayload.decode(wide.view_of())?.transaction_id == p.transaction_id
+    p.transaction_id = ""
+    assert (try p.encode()).is_err()
+    p.transaction_id = "txn"
+    p.secret = std.Redacted.new(Vec.filled<u8>(7, 1))
+    assert (try p.encode()).is_err()
+    p.secret = std.Redacted.new(Vec.filled<u8>(2953, 1))
+    assert (try p.encode()).is_err()
+}
+
+priv fn qr_signing_record(pins: matrix.api.CrossSigningIdentity, usage: str, key: str)
+    -> str fails { matrix.types.MatrixError } {
+    let body = "{\"user_id\":\"${pins.user_id}\",\"usage\":[\"$usage\"],\"keys\":{\"ed25519:$key\":\"$key\"}}"
+    if usage == "master" { return body }
+    let sig = sign_json_object(body, [31u8; 32])?
+    body.replace("{\"user_id\"", "{\"signatures\":{\"${pins.user_id}\":{\"ed25519:${pins.master}\":\"$sig\"}},\"user_id\"")
+}
+
+priv fn qr_fixture() -> (matrix.api.CrossSigningIdentity, str)
+    fails { matrix.types.MatrixError, std.json.Bad, std.Malformed } {
+    let pins = matrix.api.CrossSigningIdentity {
+        user_id: "@alice:example.org"
+        master: b64_encode_standard(std.crypto.ed25519_public([31u8; 32]))
+        self_signing: b64_encode_standard(std.crypto.ed25519_public([32u8; 32]))
+        user_signing: b64_encode_standard(std.crypto.ed25519_public([33u8; 32]))
+    }
+    let a = sas_target(sas_fixture("A", 10))?
+    let b = sas_target(sas_fixture("B", 20))?
+    let signature = sign_json_object(a.record, [32u8; 32])?
+    let old = std.json.Cursor.new(std.bytes.of_str(a.record)).field("signatures")?.field(a.user_id)?.field("ed25519:A")?.as_str()?
+    let record = a.record.replace("\"$old\"", "\"$old\",\"ed25519:${pins.self_signing}\":\"$signature\"")
+    let query = "{\"device_keys\":{\"${a.user_id}\":{\"A\":$record,\"B\":${b.record}}}"
+    query.push(",\"master_keys\":{\"${a.user_id}\":${qr_signing_record(pins, "master", pins.master)?}}")
+    query.push(",\"self_signing_keys\":{\"${a.user_id}\":${qr_signing_record(pins, "self_signing", pins.self_signing)?}}")
+    query.push(",\"user_signing_keys\":{\"${a.user_id}\":${qr_signing_record(pins, "user_signing", pins.user_signing)?}}}")
+    (move pins, move query)
+}
+
+priv fn qr_pair() -> (QrContext, QrContext)
+    fails { QrError, matrix.types.MatrixError, std.json.Bad, std.Malformed } {
+    let (pins, query) = qr_fixture()?
+    let a = sas_fixture("A", 10)
+    let b = sas_fixture("B", 20)
+    let trusted = QrContext.checked(a, sas_target(b)?.checked_device()?, pins, .LocalTrusted, query)?
+    let new_device = QrContext.checked(b, sas_target(a)?.checked_device()?, pins, .PeerTrusted, query)?
+    (move trusted, move new_device)
+}
+
+priv fn qr_delivery(m: SasMessage) -> matrix.types.ToDeviceEvent {
+    matrix.types.ToDeviceEvent {
+        sender: "@alice:example.org", event_type: m.event_type.clone(), content_json: m.content.clone()
+    }
+}
+
+priv fn qr_begin(a: QrContext, b: QrContext, role: QrRole) -> (QrVerification, QrVerification)
+    needs { std.sys.Random } fails { QrError } {
+    let local = QrHistory {}
+    let remote = QrHistory {}
+    let (sender, request) = QrVerification.request(a, role, mut local, SAS_NOW)?
+    assert request.device_id == "B" && request.event_type == "m.key.verification.request"
+    assert request.content.contains(QR_RECIPROCATE) && request.content.contains(if role == .Show { "m.qr_code.show.v1" } else { "m.qr_code.scan.v1" })
+    let other = if role == .Show { QrRole.Scan } else { QrRole.Show }
+    let event = qr_delivery(request)
+    let .Some(recipient) = QrVerification.incoming(b, other, mut remote, event, SAS_NOW)? else { fail .InvalidBinding }
+    assert (try QrVerification.incoming(b, other, mut remote, event, SAS_NOW)) is .Err(.RepeatedTransaction)
+    assert recipient.phase() is .Invited && recipient.transaction_id() == sender.transaction_id()
+    assert recipient.display(b, SAS_NOW).is_none() && sender.display(a, SAS_NOW).is_none()
+    let ready = recipient.step(b, .Approve, SAS_NOW)
+    assert ready.len() == 1 && ready[0].device_id == "A" && ready[0].content.contains(if other == .Show { QR_SHOW } else { QR_SCAN })
+    assert sender.step(a, .Receive(qr_delivery(ready[0])), SAS_NOW).is_empty()
+    (move sender, move recipient)
+}
+
+test "same-account verification in both directions needs the exact QR and explicit in-person confirmation" {
+    provide { std.sys.Random.Live } {
+        let (a, b) = qr_pair()?
+        for role in [QrRole.Show, QrRole.Scan] {
+            let (sender, recipient) = qr_begin(a, b, role)?
+            let (display, scanner, show, scan) = if role == .Show {
+                (move sender, move recipient, a.clone(), b.clone())
+            } else { (move recipient, move sender, b.clone(), a.clone()) }
+            assert display.phase() is .Showing && scanner.phase() is .Scanning
+            let .Some(bytes) = display.display(show, SAS_NOW) else { assert false; return }
+            let p = QrPayload.decode(bytes.view_of())?
+            if role == .Show {
+                assert bytes[7] == 1 && p.first_key == a.master && p.second_key == sas_fixture("B", 20).ed25519_pub
+            } else {
+                assert bytes[7] == 2 && p.first_key == sas_fixture("B", 20).ed25519_pub && p.second_key == a.master
+            }
+            assert display.step(show, .ConfirmInPerson, SAS_NOW).is_empty()
+            let start = scanner.step(scan, .Scan(move bytes), SAS_NOW)
+            assert start.len() == 1 && start[0].event_type == "m.key.verification.start"
+            assert display.step(show, .Receive(qr_delivery(start[0])), SAS_NOW).is_empty()
+            assert display.phase() is .ConfirmScan && display.display(show, SAS_NOW).is_none()
+            assert display.verified_device(show).is_none() && scanner.verified_device(scan).is_none()
+            let done = display.step(show, .ConfirmInPerson, SAS_NOW)
+            assert done.len() == 1 && done[0].event_type == "m.key.verification.done"
+            assert display.verified_device(show).is_none()
+            let ack = scanner.step(scan, .Receive(qr_delivery(done[0])), SAS_NOW)
+            assert ack.len() == 1 && ack[0].event_type == "m.key.verification.done"
+            assert display.step(show, .Receive(qr_delivery(ack[0])), SAS_NOW).is_empty()
+            assert display.verified_device(show) == .Some(scan.local.clone())
+            assert scanner.verified_device(scan) == .Some(show.local.clone())
+            assert display.verified_device(scan).is_none()
+            assert display.step(show, .ConfirmInPerson, SAS_NOW).is_empty()
+            assert scanner.step(scan, .Receive(qr_delivery(done[0])), SAS_NOW).is_empty()
+        }
+    }
+}

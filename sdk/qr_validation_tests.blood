@@ -1,0 +1,131 @@
+namespace matrix.crypto
+
+test "QR binding requires the exact local keys, peer record, identity and trusted signature chain" {
+    let (pins, query) = qr_fixture()?
+    let a = sas_fixture("A", 10)
+    let b = sas_fixture("B", 20)
+    let peer = sas_target(b)?.checked_device()?
+    assert (try QrContext.checked(a, peer, pins, .PeerTrusted, query)).is_err()
+    assert (try QrContext.checked(a, sas_target(a)?.checked_device()?, pins, .LocalTrusted, query)).is_err()
+    let other = peer.clone()
+    other.user_id = "@bob:example.org"
+    assert (try QrContext.checked(a, other, pins, .LocalTrusted, query)).is_err()
+    other = peer.clone()
+    other.curve25519 = a.curve25519_key_b64()
+    assert (try QrContext.checked(a, other, pins, .LocalTrusted, query)).is_err()
+    other = peer.clone()
+    other.ed25519 = sas_fixture("B", 40).ed25519_key_b64()
+    assert (try QrContext.checked(a, other, pins, .LocalTrusted, query)).is_err()
+    let changed = pins.clone()
+    changed.master = peer.ed25519.clone()
+    assert (try QrContext.checked(a, peer, changed, .LocalTrusted, query)).is_err()
+    for bad in [
+        query.replace("ed25519:B", "ed25519:C")
+        query.replace("ed25519:${pins.master}", "ed25519:A")
+        query.replace("\"device_keys\":", "\"device_keys\":{},\"device_keys\":")
+        query.replace("\"device_keys\":", "\"failures\":{\"example.org\":{}},\"device_keys\":")
+    ] {
+        assert (try QrContext.checked(a, peer, pins, .LocalTrusted, bad)).is_err()
+    }
+    a.ed25519_seed = [99u8; 32]
+    assert (try QrContext.checked(a, peer, pins, .LocalTrusted, query)).is_err()
+}
+
+test "QR refuses stale or misdirected invitations, incomplete negotiation, duplicate fields and expired prompts" {
+    provide { std.sys.Random.Live } {
+        let (a, b) = qr_pair()?
+        let history = QrHistory {}
+        let incoming = QrHistory {}
+        let (s, request) = QrVerification.request(a, .Show, mut history, SAS_NOW)?
+        let event = qr_delivery(request)
+        assert QrVerification.incoming(b, .Scan, mut incoming, event, SAS_NOW + 600000)?.is_none()
+        assert QrVerification.incoming(b, .Scan, mut incoming, event, SAS_NOW - 300001)?.is_none()
+        assert QrVerification.incoming(b, .Show, mut incoming, event, SAS_NOW)?.is_none()
+        event.sender = "@bob:example.org"
+        assert QrVerification.incoming(b, .Scan, mut incoming, event, SAS_NOW)?.is_none()
+        event.sender = a.local.user_id.clone()
+        for bad in [
+            request.content.replace(QR_RECIPROCATE, "m.sas.v1")
+            request.content.replace("\"A\"", "\"C\"")
+            request.content.replace("\"from_device\":", "\"from_device\":\"C\",\"from_device\":")
+        ] {
+            event.content_json = bad.clone()
+            assert QrVerification.incoming(b, .Scan, mut incoming, event, SAS_NOW)?.is_none()
+        }
+        let .Some(invite) = QrVerification.incoming(b, .Scan, mut incoming, qr_delivery(request), SAS_NOW)? else {
+            assert false; return
+        }
+        assert invite.deadline_ms() == SAS_NOW + 120000
+        let expired = invite.step(b, .Approve, SAS_NOW + 120000)
+        assert expired[0].event_type == "m.key.verification.cancel" && invite.phase() is .Cancelled { code: "m.timeout" }
+        assert s.step(a, .Receive(qr_delivery(expired[0])), SAS_NOW + 120000).is_empty()
+        assert s.phase() is .Cancelled { .. } && s.verified_device(a).is_none()
+    }
+}
+
+test "QR scan rejects substituted mode, transaction and either key before sending the secret" {
+    provide { std.sys.Random.Live } {
+        let (a, b) = qr_pair()?
+        for offset in [7u64, 10, 53, 85] {
+            let (show, scan) = qr_begin(a, b, .Show)?
+            let .Some(bytes) = show.display(a, SAS_NOW) else { assert false; return }
+            bytes[offset] = if offset == 7 { 2u8 } else { bytes[offset] ^ 1u8 }
+            let out = scan.step(b, .Scan(move bytes), SAS_NOW)
+            assert out.len() == 1 && out[0].event_type == "m.key.verification.cancel"
+            assert !out[0].content.contains("secret") && scan.verified_device(b).is_none()
+            assert show.step(a, .Receive(qr_delivery(out[0])), SAS_NOW).is_empty()
+            assert show.display(a, SAS_NOW).is_none() && show.verified_device(a).is_none()
+        }
+    }
+}
+
+test "QR ignores unrelated starts and rejects wrong device, method, secret, duplicate start and premature done" {
+    provide { std.sys.Random.Live } {
+        let (a, b) = qr_pair()?
+        for bad in ["device", "method", "secret", "repeat", "done", "binding", "timeout"] {
+            let (show, scan) = qr_begin(a, b, .Show)?
+            let .Some(bytes) = show.display(a, SAS_NOW) else { assert false; return }
+            let out = scan.step(b, .Scan(move bytes), SAS_NOW)
+            let event = qr_delivery(out[0])
+            event.sender = "@bob:example.org"
+            assert show.step(a, .Receive(event.clone()), SAS_NOW).is_empty()
+            event.sender = a.local.user_id.clone()
+            event.content_json = out[0].content.replace(show.transaction_id(), "wrong")
+            assert show.step(a, .Receive(event.clone()), SAS_NOW).is_empty()
+            assert show.phase() is .Showing
+            event.content_json = out[0].content.clone()
+            if bad == "device" { event.content_json = out[0].content.replace("\"B\"", "\"C\"") }
+            if bad == "method" { event.content_json = out[0].content.replace(QR_RECIPROCATE, "m.sas.v1") }
+            if bad == "secret" { event.content_json = out[0].content.replace("\"secret\":\"", "\"secret\":\"X") }
+            if bad == "repeat" { assert show.step(a, .Receive(event.clone()), SAS_NOW).is_empty() }
+            if bad == "done" { event.event_type = "m.key.verification.done" }
+            let now = if bad == "timeout" { SAS_NOW + 600000 } else { SAS_NOW }
+            let cancelled = if bad == "binding" { show.step(b, .Receive(move event), now) }
+                else { show.step(a, .Receive(move event), now) }
+            assert cancelled.len() == 1 && cancelled[0].event_type == "m.key.verification.cancel"
+            assert show.phase() is .Cancelled { .. } && show.verified_device(a).is_none()
+            assert show.step(a, .ConfirmInPerson, now).is_empty()
+        }
+    }
+}
+
+test "a valid reciprocation and even early done cannot replace display-side confirmation" {
+    provide { std.sys.Random.Live } {
+        let (a, b) = qr_pair()?
+        let (show, scan) = qr_begin(a, b, .Show)?
+        let .Some(bytes) = show.display(a, SAS_NOW) else { assert false; return }
+        let start = scan.step(b, .Scan(move bytes), SAS_NOW)
+        assert show.step(a, .Receive(qr_delivery(start[0])), SAS_NOW).is_empty()
+        let early = matrix.types.ToDeviceEvent {
+            sender: b.local.user_id.clone(), event_type: "m.key.verification.done"
+            content_json: "{\"transaction_id\":${std.json.encode(scan.transaction_id())}}"
+        }
+        assert show.step(a, .Receive(move early), SAS_NOW).is_empty()
+        assert show.phase() is .ConfirmScan && show.verified_device(a).is_none()
+        let cancel = show.step(a, .Cancel, SAS_NOW)
+        assert cancel[0].event_type == "m.key.verification.cancel"
+        assert show.step(a, .ConfirmInPerson, SAS_NOW).is_empty() && show.verified_device(a).is_none()
+        assert scan.step(b, .Receive(qr_delivery(cancel[0])), SAS_NOW).is_empty()
+        assert scan.verified_device(b).is_none()
+    }
+}

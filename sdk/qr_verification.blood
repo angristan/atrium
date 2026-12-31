@@ -1,0 +1,280 @@
+namespace matrix.crypto
+
+// https://spec.matrix.org/v1.20/client-server-api/#qr-codes
+// One role per attempt. Route exactly one live transaction per peer. The
+// caller handles concurrent attempts, unknown transactions and transport.
+// As for SAS, never fork, log or persist the flow or outgoing messages.
+priv const QR_SHOW: str = "m.qr_code.show.v1"
+priv const QR_SCAN: str = "m.qr_code.scan.v1"
+priv const QR_RECIPROCATE: str = "m.reciprocate.v1"
+
+@derive(Copy, Eq)
+pub enum QrRole { Show, Scan }
+
+@derive(Eq)
+pub enum QrPhase {
+    Requested
+    Invited
+    Showing
+    Scanning
+    ConfirmScan
+    WaitingDone
+    Verified
+    Cancelled { code: str }
+}
+
+pub enum QrAction {
+    Receive(matrix.types.ToDeviceEvent)
+    Approve
+    Scan(Vec<u8>)
+    ConfirmInPerson
+    Cancel
+    Tick
+}
+
+/// Keep one in memory for the local account across attempts. No secrets.
+/// Retain IDs through the entire request lifetime plus a replay window.
+pub struct QrHistory {
+    priv seen: Map<str, u64> = Map.new()
+}
+
+pub fn QrHistory.new() -> QrHistory { QrHistory {} }
+
+priv fn QrHistory.reserve(mut history: QrHistory, txn: str, now: u64) -> bool {
+    let expired: Vec<str> = []
+    for id in history.seen.keys_view() {
+        if sas_elapsed(now, history.seen.lookup(id) ?? now, 1200000) { expired.push(id.clone()) }
+    }
+    for id in expired { let _ = history.seen.remove(id) }
+    if history.seen.len() >= 1024 || history.seen.contains(txn) { return false }
+    history.seen.insert(txn.clone(), now)
+    true
+}
+
+pub struct QrVerification {
+    priv context: QrContext
+    priv role: QrRole
+    priv txn: str
+    priv timestamp: u64
+    priv created: u64
+    priv phase: QrPhase
+    priv secret: [u8; 32]
+    priv peer_done: bool = false
+}
+
+pub fn QrVerification.phase(s: QrVerification) -> QrPhase { s.phase.clone() }
+pub fn QrVerification.transaction_id(s: QrVerification) -> str { s.txn.clone() }
+pub fn QrVerification.deadline_ms(s: QrVerification) -> u64 {
+    let duration = if s.phase is .Invited { 120000u64 } else { 600000u64 }
+    std.num.min(std.num.min(s.created, std.u64.MAX - duration) + duration,
+        std.num.min(s.timestamp, std.u64.MAX - 600000) + 600000)
+}
+
+/// Device evidence only. Recheck a fresh binding. This does not sign any
+/// keys, verify the whole account, persist trust or authorize key sharing.
+pub fn QrVerification.verified_device(s: QrVerification, current: QrContext) -> Option<SasDevice> {
+    if s.phase is .Verified && current == s.context { return .Some(current.peer.clone()) }
+    .None
+}
+
+priv fn QrRole.methods(role: QrRole) -> Vec<str> {
+    [if role == .Show { QR_SHOW } else { QR_SCAN }, QR_RECIPROCATE]
+}
+
+priv fn QrRole.compatible(role: QrRole, methods: Vec<str>) -> bool {
+    methods.contains(QR_RECIPROCATE) && methods.contains(if role == .Show { QR_SCAN } else { QR_SHOW })
+}
+
+priv fn QrVerification.message(s: QrVerification, kind: str, move content: str) -> SasMessage {
+    SasMessage {
+        user_id: s.context.peer.user_id.clone(), device_id: s.context.peer.device_id.clone()
+        event_type: "m.key.verification.$kind", content
+    }
+}
+
+priv fn qr_session(
+    ctx: QrContext, role: QrRole, mut history: QrHistory, txn: str, timestamp: u64, now: u64, move phase: QrPhase,
+) -> QrVerification needs { std.sys.Random } fails { QrError } {
+    if !history.reserve(txn, now) { fail .RepeatedTransaction }
+    let secret = if role == .Show { random_bytes_32() catch { _ => fail .RandomFailed } } else { [0u8; 32] }
+    QrVerification { context: ctx.clone(), role, txn: txn.clone(), timestamp, created: now, phase, secret }
+}
+
+/// Times are Unix milliseconds. Send SasMessage.payload() via send_to_device
+/// with a distinct HTTP transaction ID per message, stable on retransmission.
+pub fn QrVerification.request(
+    ctx: QrContext, role: QrRole, mut history: QrHistory, now: u64,
+) -> (QrVerification, SasMessage) needs { std.sys.Random } fails { QrError } {
+    let txn = b64_encode_url(random_bytes_32() catch { _ => fail .RandomFailed })
+    let s = qr_session(ctx, role, mut history, txn, now, now, .Requested)?
+    let m = s.message("request", std.json.encode(SasRequest {
+        from_device: ctx.local.device_id.clone(), transaction_id: txn, methods: role.methods(), timestamp: now
+    }))
+    (move s, move m)
+}
+
+// Do not canonicalize duplicate wire fields into a different transaction.
+priv fn qr_event(raw: str) -> bool fails { std.json.Bad } {
+    if raw.len() > 65536 { return false }
+    let bytes = std.bytes.of_str(raw)
+    let _ = std.json.Doc.parse_bytes_with(bytes.view_of(), std.json.ParseOptions { max_depth: 16, surrogates: .Reject })?
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let fields: Set<str> = Set.new()
+    while cur.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        if name == "m.relates_to" || !fields.insert(move name) { return false }
+    }
+    true
+}
+
+/// Ignore unmatched, unsupported and stale invitations so other methods
+/// can handle them. A previously admitted transaction cannot be reopened.
+pub fn QrVerification.incoming(
+    ctx: QrContext, role: QrRole, mut history: QrHistory, event: matrix.types.ToDeviceEvent, now: u64,
+) -> Option<QrVerification> needs { std.sys.Random } fails { QrError } {
+    if event.sender != ctx.peer.user_id || event.event_type != "m.key.verification.request"
+        || !(qr_event(event.content_json) ?? false) { return .None }
+    let .Ok(r) = try std.json.decode<SasRequest>(event.content_json) else { return .None }
+    if r.from_device != ctx.peer.device_id || !role.compatible(r.methods)
+        || !qr_id(r.transaction_id) || (role == .Show && r.transaction_id.len() > QR_MAX - QR_FIXED - 32)
+        || sas_elapsed(now, r.timestamp, 600000) || sas_elapsed(r.timestamp, now, 300001) { return .None }
+    .Some(qr_session(ctx, role, mut history, r.transaction_id, r.timestamp, now, .Invited)?)
+}
+
+priv fn QrVerification.keys(s: QrVerification) -> (QrMode, [u8; 32], [u8; 32]) {
+    if (s.role == .Show) == (s.context.trust == .LocalTrusted) {
+        (.TrustedDisplay, s.context.master, s.context.device)
+    } else {
+        (.UntrustedDisplay, s.context.device, s.context.master)
+    }
+}
+
+/// Render these bytes only while Showing. Erase the image when the phase changes.
+pub fn QrVerification.display(s: QrVerification, current: QrContext, now: u64) -> Option<Vec<u8>> {
+    if !(s.phase is .Showing) || s.context != current || now < s.created || now >= s.deadline_ms() { return .None }
+    let (mode, first_key, second_key) = s.keys()
+    let p = QrPayload {
+        mode, transaction_id: s.txn.clone(), first_key, second_key, secret: std.Redacted.new(s.secret.to_vec())
+    }
+    let result = (try p.encode()).ok()
+    let copy = p.secret.into_inner()
+    copy.zeroize()
+    move result
+}
+
+@derive(std.Json)
+priv struct QrStart {
+    transaction_id: str
+    from_device: str
+    method: str
+    secret: str
+}
+
+priv fn QrVerification.finish(mut s: QrVerification, move phase: QrPhase) {
+    std.mem.volatile_zero(mut s.secret)
+    s.phase = move phase
+}
+
+priv fn QrVerification.cancel(mut s: QrVerification, code: str) -> Vec<SasMessage> {
+    s.finish(.Cancelled { code: code.clone() })
+    [s.message("cancel", std.json.encode(SasCancel {
+        transaction_id: s.txn.clone(), code: code.clone(), reason: "QR verification cancelled"
+    }))]
+}
+
+priv fn QrVerification.done(s: QrVerification) -> SasMessage {
+    s.message("done", "{\"transaction_id\":${std.json.encode(s.txn)}}")
+}
+
+priv fn QrVerification.begin(mut s: QrVerification) {
+    s.phase = if s.role == .Show { QrPhase.Showing } else { QrPhase.Scanning }
+}
+
+priv fn QrVerification.scan(mut s: QrVerification, bytes: [u8]) -> Vec<SasMessage> {
+    let .Ok(p) = try QrPayload.decode(bytes) else { return s.cancel("m.invalid_message") }
+    let secret = p.secret.into_inner()
+    defer secret.zeroize()
+    let (mode, first, second) = s.keys()
+    if p.transaction_id != s.txn || p.mode != mode || p.first_key != first || p.second_key != second {
+        return s.cancel("m.key_mismatch")
+    }
+    s.phase = .WaitingDone
+    [s.message("start", std.json.encode(QrStart {
+        transaction_id: s.txn.clone(), from_device: s.context.local.device_id.clone()
+        method: QR_RECIPROCATE, secret: b64_encode_standard(secret.view_of())
+    }))]
+}
+
+priv fn QrVerification.receive(mut s: QrVerification, e: matrix.types.ToDeviceEvent) -> Vec<SasMessage> {
+    if e.sender != s.context.peer.user_id || !e.event_type.starts_with("m.key.verification.")
+        || !(qr_event(e.content_json) ?? false) { return [] }
+    let c = std.json.Cursor.new(std.bytes.of_str(e.content_json))
+    if (c.str_or("transaction_id", "") ?? "") != s.txn { return [] }
+    if (try c.get_field("from_device")) is .Ok(.Some(id))
+        && (id.as_str() ?? "") != s.context.peer.device_id { return s.cancel("m.user_mismatch") }
+    match e.event_type {
+        "m.key.verification.cancel" => {
+            if (try std.json.decode<SasCancel>(e.content_json)).is_ok() {
+                // Don't reflect an untrusted reason/code into UI or logs.
+                s.finish(.Cancelled { code: "m.user" })
+            }
+            []
+        }
+        "m.key.verification.ready" if s.phase is .Requested => {
+            let .Ok(r) = try std.json.decode<SasReady>(e.content_json) else { return s.cancel("m.invalid_message") }
+            if !s.role.compatible(r.methods) { return s.cancel("m.unknown_method") }
+            s.begin()
+            []
+        }
+        "m.key.verification.start" if s.phase is .Showing => {
+            let .Ok(start) = try std.json.decode<QrStart>(e.content_json) else { return s.cancel("m.invalid_message") }
+            if start.method != QR_RECIPROCATE { return s.cancel("m.unknown_method") }
+            if !sas_equal(start.secret, b64_encode_standard(s.secret)) { return s.cancel("m.key_mismatch") }
+            std.mem.volatile_zero(mut s.secret)
+            s.phase = .ConfirmScan
+            []
+        }
+        "m.key.verification.done" if s.phase is .ConfirmScan && !s.peer_done => {
+            s.peer_done = true
+            []
+        }
+        "m.key.verification.done" if s.phase is .WaitingDone => {
+            s.finish(.Verified)
+            if s.role == .Scan { return [s.done()] }
+            []
+        }
+        _ => s.cancel("m.unexpected_message")
+    }
+}
+
+/// Drive Tick even when idle. Scan only from an in-person QR read. Show a
+/// successful key match on the scanner when Scan returns a start and enters
+/// WaitingDone. On the display, ConfirmInPerson requires seeing this result
+/// on the expected scanner. Never auto-confirm on receipt of start.
+pub fn QrVerification.step(
+    mut s: QrVerification, current: QrContext, move action: QrAction, now: u64,
+) -> Vec<SasMessage> {
+    if s.phase is .Verified || s.phase is .Cancelled { .. } { return [] }
+    if current != s.context { return s.cancel("m.key_mismatch") }
+    if now < s.created || now >= s.deadline_ms() { return s.cancel("m.timeout") }
+    match move action {
+        .Tick => []
+        .Receive(e) => s.receive(e)
+        .Cancel => s.cancel("m.user")
+        .Approve if s.phase is .Invited => {
+            s.begin()
+            [s.message("ready", std.json.encode(SasReady {
+                transaction_id: s.txn.clone(), from_device: s.context.local.device_id.clone(), methods: s.role.methods()
+            }))]
+        }
+        .Scan(bytes) if s.phase is .Scanning => {
+            defer bytes.zeroize()
+            s.scan(bytes.view_of())
+        }
+        .ConfirmInPerson if s.phase is .ConfirmScan => {
+            if s.peer_done { s.finish(.Verified) } else { s.phase = .WaitingDone }
+            [s.done()]
+        }
+        _ => []
+    }
+}
