@@ -1,0 +1,93 @@
+namespace atrium.worker
+
+priv fn recovered_encrypted_send() -> atrium.WorkerCmd {
+    .SendComposed {
+        room_id: "room", txn_id: "retry", mode: .Normal, encrypted: true, recheck: true
+        composed: matrix.format.ComposedMessage { body: "hello", formatted_body: "" }
+        content_json: matrix.api.message_content("hello")
+    }
+}
+
+priv fn historical_join() -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: "$$historic", room_id: "room", event_type: "m.room.member", sender: "@former:srv", state_key: .Some("@former:srv")
+        raw_content: r#"{"membership":"join","displayname":"Former member"}"#
+    }
+}
+
+test "backfilled profiles cannot prevent encrypted delivery or receive the current room key" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let st = signed_in_worker()
+        let rooms = st.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        st.store.prepend_history("room", matrix.types.MessagesPage { state: [historical_join()] })
+        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "incremental" })
+        st.crypto = .Some(fixture_identity(storage_session()))
+        st.peer_keys.insert("@alice:srv", [])
+        stub_send_state(true)
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/m.room.encrypted/retry", 200, r#"{"event_id":"$sent"}"#)
+        let result = dispatch_stubbed(mut st, recovered_encrypted_send())
+        assert result.len() == 1 && result[0] is .SendConfirmed { txn_id: "retry", .. }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2 && requests[0].url.ends_with("/state")
+        assert requests[1].url.ends_with("/send/m.room.encrypted/retry")
+        assert requests[1].body is .Json { data } && data.contains("ciphertext") && !data.contains("hello")
+        let former = st.store.members.get("room")?.get("@former:srv")?
+        assert former.display_name == "Former member" && former.membership != "join"
+    }
+}
+
+test "a stale cached join retires the old key and recovers without waiting for another leave" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let st = signed_in_worker()
+        let rooms = st.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        st.store.apply_member_events("room", [historical_join()])
+        let crypto = fixture_identity(storage_session())
+        crypto.outbound_sessions.insert("room", matrix.crypto.OutboundGroupSession.from_seed("room", [[7u8; 32]; 4], [8u8; 32]))
+        let old = crypto.outbound_sessions.get("room")?.session_id
+        let content_json = crypto.encrypt_room_event("room", "m.room.message", matrix.api.message_content("hello"))?
+        st.crypto = .Some(move crypto)
+        st.peer_keys.insert("@alice:srv", [])
+        st.rejected_put = .Some(RoomPut { room_id: "room", txn_id: "retry", event_type: "m.room.encrypted", content_json })
+        st.pending_refresh = .Some(renewable())
+        stub_send_state(true)
+        let result = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        assert result[0] is .SendFailed { txn_id: "retry", transient: false, .. }
+        assert st.crypto is .Some(c) && !c.outbound_sessions.contains_str("room")
+        st.store.apply_sync(matrix.types.SyncResponse { next_batch: "empty" })
+        st.store.prepend_history("room", matrix.types.MessagesPage { state: [historical_join()] })
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/m.room.encrypted/retry", 200, r#"{"event_id":"$sent"}"#)
+        let recovered = dispatch_stubbed(mut st, recovered_encrypted_send())
+        assert recovered.len() == 1 && recovered[0] is .SendConfirmed { txn_id: "retry", .. }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[0].url.ends_with("/state") && requests[1].url.ends_with("/state")
+        assert requests[2].body is .Json { data } && !data.contains(old) && data.contains("ciphertext")
+    }
+}
+
+test "local and synced leaves retire outbound keys before losing the recipient list" {
+    for local in [true, false] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let crypto = fixture_identity(storage_session())
+            let _ = crypto.ensure_outbound_session("room")?
+            st.crypto = .Some(move crypto)
+            st.shared_sessions.insert("room|old", Set.new())
+            let _ = st.loaded_member_rooms.insert("room")
+            st.sync_in_flight_gen = .Some(7)
+            if local {
+                http.ClientStubCtrl.on_post("/_matrix/client/v3/rooms/room/leave", 200, "{}")
+                let result = dispatch_stubbed(mut st, .LeaveRoom { room_id: "room" })
+                assert result[0] is .RoomLeft { .. }
+            } else {
+                let _ = finish_poll(mut st, .Ok {
+                    resp: matrix.types.SyncResponse { next_batch: "left", left_room_ids: ["room"] }, filter_id: ""
+                })
+            }
+            assert !st.store.rooms.contains_str("room") && !st.loaded_member_rooms.contains_str("room")
+            assert st.crypto is .Some(c) && !c.outbound_sessions.contains_str("room")
+            assert st.shared_sessions.is_empty()
+        }
+    }
+}

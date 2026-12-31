@@ -1580,7 +1580,7 @@ priv fn process_sync_e2ee(
         }
     }
     for rid in rooms_to_rotate.items_view() {
-        let _ = crypto.discard_outbound_session(rid)
+        if crypto.discard_outbound_session(rid) { st.keys_dirty = true }
         clear_shared_sessions_for_room(mut st, rid)
     }
     let prev_in = crypto.inbound_sessions.len()
@@ -1742,15 +1742,17 @@ priv fn ensure_room_keys_shared(
     room_id: str,
 ) needs { http.Client, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
     let cfg = make_client_cfg(sess, 12_000u64)
-    // Lazy-loaded sync only delivers speakers; fetch joined members before first Megolm share
-    // so every room member receives the session key (never sharing with knocked/left users).
+    // Direct key rotation can bypass the command preflight. Never use a
+    // partial profile cache as the initial set of Megolm recipients.
     if !st.loaded_member_rooms.contains(room_id) {
-        if (try matrix.api.get_room_members(cfg, room_id, "", "join", "")) is .Ok(m_evs) {
-            if !m_evs.is_empty() {
-                st.store.apply_member_events(room_id, m_evs.view_of())
-            }
-            let _ = st.loaded_member_rooms.insert(room_id.clone())
+        let .Some(room) = st.store.rooms.get_view_str(room_id) else {
+            fail .Crypto { message: "Missing room membership" }
         }
+        let joined = matrix.api.checked_send_members(cfg, room, true)?
+        if !joined.contains_str(sess.user_id) || sess.user_id != st.store.me_user_id {
+            fail .Crypto { message: "Could not verify room membership" }
+        }
+        let _ = reconcile_recipients(mut st, room_id, joined)
     }
     let members = st.store.room_members(room_id)
     let member_ids: Vec<str> = []
@@ -2689,6 +2691,7 @@ priv fn handle_cmd_http(
             match try matrix.api.leave_room(cfg, room_id) {
                 .Ok(_) => {
                     invalidate_thread_window(mut st, room_id)
+                    retire_room_key(mut st, room_id)
                     st.store.remove_room(room_id)
                     let _ = st.pending_upgrades.remove(room_id)
                     let _ = st.loaded_member_rooms.remove(room_id)
@@ -3161,7 +3164,8 @@ priv fn handle_cmd_http(
             let cfg = make_client_cfg(sess, 12_000u64)
             match try matrix.api.get_room_members(cfg, room_id, "", "join", "") {
                 .Ok(members) => {
-                    let _ = st.loaded_member_rooms.insert(room_id.clone())
+                    // A UI profile fetch only merges rows; it cannot certify a complete recipient list.
+                    let _ = st.loaded_member_rooms.remove(room_id)
                     if !members.is_empty() {
                         st.store.apply_member_events(room_id, members.view_of())
                         save_store_wal(mut st, mut cache, ev_sink, wake_tx)
@@ -4005,6 +4009,7 @@ priv fn apply_sync_done_http(
             let (dec_resp, megolm_in, megolm_out, got_new_keys) = process_sync_e2ee(mut st, sess, move resp, is_initial, ev_sink, wake_tx)
             for left in dec_resp.left_room_ids {
                 invalidate_thread_window(mut st, left)
+                retire_room_key(mut st, left)
                 let _ = st.loaded_member_rooms.remove(left)
             }
             for jr in dec_resp.joined_rooms {
