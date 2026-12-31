@@ -728,6 +728,16 @@ priv fn emit_latest_read_receipt(mut s: AppState, room_id: str) {
     }
 }
 
+priv fn mark_thread_event_read(mut s: AppState, room_id: str, root: str, event_id: str, ts: i64) {
+    let rtype = if s.private_read_receipts || !s.send_read_receipts { "m.read.private" } else { "m.read" }
+    let rc_ts = if s.wall_time_ms > ts { s.wall_time_ms } else { ts }
+    queue_receipt(mut s, room_id, event_id, root, rtype)
+    if s.store.receipt_for_type(room_id, s.store.me_user_id, root, rtype) is .Some(prev)
+        && prev.event_id == event_id { return }
+    s.store.record_receipt(room_id, event_id, s.store.me_user_id, rtype, root, rc_ts)
+    bump_store_rev(mut s)
+}
+
 priv fn emit_latest_thread_read_receipt(mut s: AppState, room_id: str, root_event_id: str) {
     if room_id.is_empty() || root_event_id.is_empty() { return }
     let items = s.store.thread_timeline(room_id, root_event_id)
@@ -736,18 +746,8 @@ priv fn emit_latest_thread_read_receipt(mut s: AppState, room_id: str, root_even
     while k > 0u64 {
         k -= 1u64
         let ev = items[k].event
-        if !ev.event_id.is_empty() && !ev.is_local_echo {
-            let rtype = if s.private_read_receipts || !s.send_read_receipts {
-                "m.read.private"
-            } else {
-                "m.read"
-            }
-            let rc_ts = if s.wall_time_ms > ev.origin_server_ts { s.wall_time_ms } else { ev.origin_server_ts }
-            queue_receipt(mut s, room_id, ev.event_id, root_event_id, rtype)
-            if s.store.receipt_for_type(room_id, s.store.me_user_id, root_event_id, rtype) is .Some(prev)
-                && prev.event_id == ev.event_id { return }
-            s.store.record_receipt(room_id, ev.event_id, s.store.me_user_id, rtype, root_event_id, rc_ts)
-            bump_store_rev(mut s)
+        if !ev.event_id.is_empty() && !ev.is_local_echo && !items[k].redacted && !ev.send_failed {
+            mark_thread_event_read(mut s, room_id, root_event_id, ev.event_id, ev.origin_server_ts)
             return
         }
     }
@@ -802,7 +802,7 @@ priv fn mark_all_followed_threads_read(mut s: AppState) {
     let threads = s.cached_all_threads()
     for th in threads {
         if thread_is_unread_for_user(th) {
-            emit_latest_thread_read_receipt(mut s, th.room_id, th.root_event_id)
+            mark_thread_event_read(mut s, th.room_id, th.root_event_id, th.latest_other_event_id, th.latest_ts)
         }
     }
 }
@@ -865,6 +865,7 @@ priv fn open_all_threads_impl(mut s: AppState, now: u64, record_history: bool) {
     cancel_context_jump(mut s)
     s.main_pane = .AllThreads
     s.drawer_tab = .None
+    begin_thread_list(mut s)
     atrium.theme.trigger_drawer(mut s, false, now)
     queue_unseen_media_downloads(mut s)
     if record_history {
@@ -902,6 +903,8 @@ priv fn detach_room(mut s: AppState, room_id: str) {
 }
 
 priv fn forget_thread_pages(mut s: AppState, room_id: str) {
+    if s.discovery.loading == room_id { s.discovery.obsolete = true }
+    s.discovery.started = false
     let prefix = thread_draft_key(room_id, "")
     let keys: Vec<str> = []
     for key in s.thread_pages.keys_view() {
@@ -940,9 +943,6 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
         seed_nav_history_if_empty(mut s)
     }
     if !(mode is .Replace) {
-        if s.window_focused && (s.modal is .None) && (s.main_pane is .AllThreads) {
-            mark_all_followed_threads_read(mut s)
-        }
         s.main_pane = .Room
     }
     let old_room = s.active_room_id.clone()
@@ -1036,6 +1036,7 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
                 break
             }
         }
+        if s.active_thread_root_id.is_empty() { begin_thread_list(mut s) }
     }
 }
 
@@ -1612,10 +1613,11 @@ fn queue_unseen_media_downloads(mut s: AppState) {
         }
     }
     if s.main_pane is .AllThreads {
+        s.refresh_derived_cache()
         let all_th = s.cached_all_threads()
         let queued_th: u64 = 0u64
         for th in all_th {
-            if queued_th >= 30u64 { break }
+            if queued_th >= s.thread_limit { break }
             let keep = match s.all_threads_filter {
                 .All => true
                 .Unread => thread_is_unread_for_user(th)
@@ -1626,7 +1628,7 @@ fn queue_unseen_media_downloads(mut s: AppState) {
             if !th.root_sender_avatar.is_empty() {
                 request_avatar_if_unseen(mut s, th.root_sender_avatar, 64u32)
             }
-            let th_msgs = s.store.thread_timeline(th.room_id, th.root_event_id)
+            let th_msgs = s.thread_preview(th.room_id, th.root_event_id)
             let only_reps: Vec<matrix.types.AggregatedMessage> = []
             for tm in th_msgs {
                 if tm.event.event_id == th.root_event_id {
@@ -2442,6 +2444,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             } else {
                 s.drawer_tab = tab
                 s.last_drawer_tab = tab
+                if tab is .Thread || tab is .AllThreads { begin_thread_list(mut s) }
                 atrium.theme.trigger_drawer(mut s, true, now)
                 if tab is .Search {
                     s.pending_focus = .RoomSearch
@@ -2461,6 +2464,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             } else {
                 s.drawer_tab = tab
                 s.last_drawer_tab = tab
+                if tab is .Thread || tab is .AllThreads { begin_thread_list(mut s) }
                 atrium.theme.trigger_drawer(mut s, true, now)
                 if tab is .Search {
                     s.pending_focus = .RoomSearch
@@ -3583,7 +3587,6 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .CloseAllThreads => {
             if s.main_pane is .AllThreads {
-                if s.window_focused && (s.modal is .None) { mark_all_followed_threads_read(mut s) }
                 s.main_pane = .Room
                 read_visible_timeline(mut s)
                 if !s.active_room_id.is_empty() {
@@ -3599,8 +3602,15 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 open_all_threads_impl(mut s, now, true)
             }
         }
+        .ContinueThreadList => continue_thread_list(mut s)
+        .ShowMoreThreads => {
+            s.thread_limit += 24u64
+            queue_unseen_media_downloads(mut s)
+        }
         .SetAllThreadsFilter(f) => {
             s.all_threads_filter = f
+            s.thread_limit = 24u64
+            begin_thread_list(mut s)
             queue_unseen_media_downloads(mut s)
         }
         .MarkThreadRead { room_id, root_event_id } => {
@@ -3730,7 +3740,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             let cleared_threads: u64 = 0u64
             for th in s.cached_all_threads() {
                 if thread_is_unread_for_user(th) {
-                    emit_latest_thread_read_receipt(mut s, th.room_id, th.root_event_id)
+                    mark_thread_event_read(mut s, th.room_id, th.root_event_id, th.latest_other_event_id, th.latest_ts)
                     cleared_threads += 1u64
                 }
             }
@@ -3781,10 +3791,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .JumpToThread { room_id, root_event_id } => {
+            if !eligible_thread_room(s, room_id) { return move cmds }
             s.context_menu = .None
-            s.main_pane = .Room
-            if !room_id.is_empty() && room_id != s.active_room_id {
-                activate_room(mut s, room_id.clone(), now)
+            if room_id != s.active_room_id || !(s.main_pane is .Room) {
+                activate_room_impl(mut s, room_id, now, .Search)
             }
             if !root_event_id.is_empty() {
                 return handle_msg(mut s, .OpenThread(move root_event_id), move cmds)
@@ -3903,6 +3913,7 @@ fn apply_worker_event(
             s.leaving_rooms = Set.new()
             s.sent_receipts = Map.new()
             s.thread_pages = Map.new()
+            s.discovery = ThreadDiscovery {}
             cancel_context_jump(mut s)
             s.thread_reply_to = .None
             s.device_verification = .Unknown
@@ -4042,6 +4053,7 @@ fn apply_worker_event(
                 s.picker_open = false
                 s.studio_sticker = .None
             }
+            if thread_list_visible(s) && !s.discovery.started { begin_thread_list(mut s) }
             // Check for a missing root against the replacement window.
             if refresh_thread { request_thread_replies(mut s, false) }
             // Clear typing indicator immediately for any user who just sent a message in that room.
@@ -4100,6 +4112,10 @@ fn apply_worker_event(
             bump_store_rev(mut s)
             eff.queue_media = true
         }
+        .ThreadRootsLoaded { room_id, request_id, session_gen, batch } => {
+            if session_gen != s.session_gen { return move eff }
+            if finish_thread_list(mut s, room_id, request_id, move batch) { eff.queue_media = true }
+        }
         .ThreadRepliesLoaded { room_id, root_event_id, events, session_gen, request_id, next_token, error } => {
             if session_gen != s.session_gen || !s.store.rooms.contains(room_id) { return move eff }
             let key = thread_draft_key(room_id, root_event_id)
@@ -4115,7 +4131,7 @@ fn apply_worker_event(
             }
             let done = page is .Complete
             s.thread_pages.insert(move key, move page)
-            if s.store.merge_room_page(room_id, events.view_of()).changed() {
+            if ingest_thread_events(mut s, room_id, events.view_of()) {
                 bump_store_rev(mut s)
                 eff.queue_media = true
             }

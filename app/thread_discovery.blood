@@ -1,0 +1,197 @@
+namespace atrium
+
+/// One room request at a time, with an explicit budget per visit. A cursor
+/// goes behind unvisited rooms so one busy room cannot starve the inbox.
+pub struct ThreadDiscovery {
+    pub room: str = ""
+    pub participated: bool = false
+    pub pending: Vec<str> = []
+    pub head: u64 = 0u64
+    pub cursors: Map<str, str> = Map.new()
+    pub seen: Set<str> = Set.new()
+    pub failed: Vec<str> = []
+    pub remaining: u64 = 0u64
+    pub unsupported: bool = false
+    pub started: bool = false
+    pub request: u64 = 0u64
+    pub loading: str = ""
+    pub obsolete: bool = false
+}
+
+priv fn thread_list_visible(s: AppState) -> bool {
+    (s.main_pane is .AllThreads) || (s.drawer_tab is .AllThreads)
+        || ((s.drawer_tab is .Thread) && s.active_thread_root_id.is_empty())
+}
+
+priv fn eligible_thread_room(s: AppState, id: str) -> bool {
+    if s.leaving_rooms.contains(id) { return false }
+    let .Some(room) = s.store.rooms.get_view_str(id) else { return false }
+    room.membership == "join" && room.kind != .Space
+}
+
+priv fn begin_thread_list(mut s: AppState, refresh: bool = false) {
+    if s.demo_mode || !thread_list_visible(s) { return }
+    let single = (s.drawer_tab is .Thread) && !(s.main_pane is .AllThreads)
+    let room = if single { s.active_room_id.clone() } else { "" }
+    let participated = (s.main_pane is .AllThreads) && !(s.all_threads_filter is .All)
+    if single && room.is_empty() { return }
+    if !refresh && s.discovery.started && s.discovery.room == room && s.discovery.participated == participated {
+        pump_thread_list(mut s)
+        return
+    }
+    let d = ThreadDiscovery {
+        room: room.clone(), participated, started: true, remaining: 8u64,
+        loading: s.discovery.loading.clone(), request: s.discovery.request,
+        obsolete: !s.discovery.loading.is_empty(),
+    }
+    if eligible_thread_room(s, s.active_room_id) { d.pending.push(s.active_room_id.clone()) }
+    if !single {
+        let other: Vec<str> = []
+        for r in s.store.rooms.values_view() {
+            if r.room_id == s.active_room_id || !eligible_thread_room(s, r.room_id) { continue }
+            if r.unread_count > 0u64 || r.highlight_count > 0u64 { d.pending.push(r.room_id.clone()) }
+            else { other.push(r.room_id.clone()) }
+        }
+        d.pending.append_move(move other)
+    }
+    s.discovery = move d
+    pump_thread_list(mut s)
+}
+
+priv fn pump_thread_list(mut s: AppState) {
+    if !thread_list_visible(s) || s.discovery.unsupported || !s.discovery.loading.is_empty()
+        || s.discovery.remaining == 0u64 { return }
+    while s.discovery.head < s.discovery.pending.len() {
+        let id = s.discovery.pending[s.discovery.head].clone()
+        s.discovery.head += 1u64
+        if !eligible_thread_room(s, id) { continue }
+        s.discovery.remaining -= 1u64
+        s.thread_request_id += 1u64
+        s.discovery.request = s.thread_request_id
+        s.discovery.loading = id.clone()
+        s.pending_worker_cmds.push(.LoadThreadRoots {
+            session_gen: s.session_gen, request_id: s.thread_request_id,
+            participated: s.discovery.participated,
+            from_token: s.discovery.cursors.lookup(id) ?? "", room_id: move id,
+        })
+        return
+    }
+}
+
+priv fn continue_thread_list(mut s: AppState) {
+    if !s.discovery.loading.is_empty() { return }
+    if !s.discovery.failed.is_empty() {
+        let retry = std.mem.replace(mut s.discovery.failed, [])
+        s.discovery.pending.append_move(move retry)
+    } else if s.discovery.unsupported || s.discovery.head >= s.discovery.pending.len() {
+        begin_thread_list(mut s, true)
+        return
+    }
+    s.discovery.remaining = 8u64
+    pump_thread_list(mut s)
+}
+
+priv fn ingest_thread_events(mut s: AppState, room_id: str, events: [matrix.types.TimelineEvent]) -> bool {
+    for ev in events {
+        if ev.room_id == room_id && ev.sender == s.store.me_user_id && !ev.txn_id.is_empty() && !ev.event_id.is_empty() {
+            settle_send(mut s, room_id, ev.txn_id)
+        }
+    }
+    s.store.merge_thread_page(room_id, events)
+}
+
+priv fn finish_thread_list(
+    mut s: AppState, room_id: str, request_id: u64, move batch: ThreadRoots,
+) -> bool {
+    if s.discovery.loading != room_id || s.discovery.request != request_id || room_id.is_empty() { return false }
+    s.discovery.loading = ""
+    let changed = false
+    if !std.mem.replace(mut s.discovery.obsolete, false) && eligible_thread_room(s, room_id) {
+        if batch.unsupported {
+            s.discovery.unsupported = true
+        } else if batch.failed {
+            if batch.reset_cursor {
+                let _ = s.discovery.cursors.remove(room_id)
+                s.discovery.seen = Set.new()
+            }
+            s.discovery.failed.push(room_id.clone())
+            // Avoid hammering a degraded or rate-limiting server.
+            s.discovery.remaining = 0u64
+        } else {
+            changed = ingest_thread_events(mut s, room_id, batch.events.view_of())
+            if changed { bump_store_rev(mut s) }
+            if !batch.next.is_empty() && s.discovery.seen.insert("${room_id.len()}:${room_id}${batch.next}") {
+                s.discovery.cursors.insert(room_id.clone(), move batch.next)
+                s.discovery.pending.push(room_id.clone())
+            }
+        }
+    }
+    pump_thread_list(mut s)
+    changed
+}
+
+pub struct ThreadRoots {
+    pub events: Vec<matrix.types.TimelineEvent> = []
+    pub next: str = ""
+    pub failed: bool = false
+    pub reset_cursor: bool = false
+    pub unsupported: bool = false
+}
+
+pub fn AppState.thread_preview(s: AppState, room_id: str, root: str) -> Vec<matrix.types.AggregatedMessage> {
+    if s.cache.preview_rev == s.store_revision && s.cache.previews.get_view_str(room_id) is .Some(room)
+        && room.get_view_str(root) is .Some(items) { return items.to_owned() }
+    s.store.thread_timeline(room_id, root)
+}
+
+priv fn refresh_thread_previews(mut s: AppState) {
+    if !(s.main_pane is .AllThreads) || (s.cache.preview_rev == s.store_revision
+        && s.cache.preview_filter == s.all_threads_filter && s.cache.preview_limit == s.thread_limit) { return }
+    let groups: Map<str, Set<str>> = Map.new()
+    let n = 0u64
+    for th in s.cache.all_threads {
+        if n >= s.thread_limit { break }
+        if (s.all_threads_filter is .Unread) && !thread_is_unread_for_user(th) { continue }
+        if (s.all_threads_filter is .Participating) && !th.participated { continue }
+        let ids = groups.take_or(th.room_id, Set.new())
+        let _ = ids.insert(th.root_event_id.clone())
+        groups.insert(th.room_id.clone(), move ids)
+        n += 1u64
+    }
+    s.cache.previews = Map.new()
+    for id in groups.keys_view() {
+        if groups.get_view_str(id) is .Some(roots) {
+            s.cache.previews.insert(id.clone(), s.store.thread_previews(id, roots))
+        }
+    }
+    s.cache.preview_rev = s.store_revision
+    s.cache.preview_filter = s.all_threads_filter
+    s.cache.preview_limit = s.thread_limit
+}
+
+pub fn thread_list_status(d: ThreadDiscovery) -> (str, str) {
+    if !d.loading.is_empty() { return ("Checking for threads…", "") }
+    if d.unsupported { return ("Thread lists unavailable", "Retry") }
+    if !d.failed.is_empty() { return ("Couldn’t load threads", "Retry") }
+    if d.head < d.pending.len() { return ("More threads may be available", "Load more") }
+    ("", "Refresh")
+}
+
+pub fn draw_thread_status(s: AppState, pal: atrium.theme.Palette, mut v: ui.View<Msg>) {
+    if s.demo_mode || !s.discovery.started { return }
+    let (label, action) = thread_list_status(s.discovery)
+    let text = atrium.theme.text_style(mut v, pal.ink_muted, 12.0, ui.FACE_REGULAR)
+    let link = atrium.theme.text_style(mut v, atrium.theme.accent_ink(pal.is_dark), 12.0, ui.FACE_MEDIUM)
+    v.row("thread-status", ui.Box {
+        w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, gap: 10.0,
+    }) { mut v =>
+        if !label.is_empty() { v.text("state", label, text) }
+        if !action.is_empty() {
+            v.row("action", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                v.text("label", action, link)
+            }
+            v.on_click(.ContinueThreadList)
+            v.describe_click_label(action)
+        }
+    }
+}

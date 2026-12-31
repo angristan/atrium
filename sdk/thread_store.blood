@@ -1,0 +1,126 @@
+namespace matrix.store
+
+/// Keep authoritative timeline order, decrypted content and permanent
+/// redactions while refreshing mutable unsigned data on repeated pages.
+pub fn MatrixStore.merge_thread_page(
+    mut s: MatrixStore, room_id: str, events: [matrix.types.TimelineEvent],
+) -> bool {
+    for ev in events {
+        if ev.event_id.is_empty() || ev.room_id != room_id { return false }
+    }
+    let changed = false
+    for ev in events {
+        if ev.sender == s.me_user_id && !ev.txn_id.is_empty()
+            && s.confirm_local_echo(room_id, ev.txn_id, ev.event_id) {
+            changed = true
+        }
+        let .Some(idx) = s.find_event_index(room_id, ev.event_id) else { continue }
+        let .Some(slot) = s.timelines.index_of_str_opt(room_id) else { continue }
+        let rows = s.timelines.values_view_mut()
+        if idx >= rows[slot].len() { continue }
+        if refresh_thread_event(mut rows[slot][idx], ev) {
+            mark_event_dirty(mut s, room_id, ev.event_id)
+            mark_room_dirty(mut s, room_id)
+            changed = true
+        }
+    }
+    s.merge_room_page(room_id, events).changed() || changed
+}
+
+priv fn refresh_thread_event(mut cached: matrix.types.TimelineEvent, ev: matrix.types.TimelineEvent) -> bool {
+    if cached.sender != ev.sender || cached.is_local_echo { return false }
+    let changed = false
+    if !was_redacted(cached) && !was_redacted(ev) {
+        if cached.is_encrypted && !cached.decrypted_ok && ev.is_encrypted && ev.decrypted_ok {
+            changed = apply_decrypted_content(mut cached, ev)
+        }
+        if cached.bundled_edit_id != ev.bundled_edit_id || cached.bundled_edit_body != ev.bundled_edit_body
+            || cached.bundled_edit_formatted != ev.bundled_edit_formatted {
+            cached.bundled_edit_id = ev.bundled_edit_id.clone()
+            cached.bundled_edit_body = ev.bundled_edit_body.clone()
+            cached.bundled_edit_formatted = ev.bundled_edit_formatted.clone()
+            changed = true
+        }
+    }
+    if ev.relation.kind != .Thread && (!was_redacted(ev) || ev.bundled_thread_count > 0u64)
+        && (cached.thread_listed != ev.thread_listed || cached.bundled_thread_count != ev.bundled_thread_count
+        || cached.bundled_participated != ev.bundled_participated || cached.bundled_latest_id != ev.bundled_latest_id) {
+        cached.thread_listed = ev.thread_listed
+        cached.bundled_thread_count = ev.bundled_thread_count
+        cached.bundled_participated = ev.bundled_participated
+        cached.bundled_latest_id = ev.bundled_latest_id.clone()
+        changed = true
+    }
+    changed
+}
+
+/// The bundle already includes older replies, even those not downloaded.
+/// Add pending sends and replies after its frontier only once.
+priv fn fold_thread_bundles(
+    s: MatrixStore, events: [matrix.types.TimelineEvent], by_id: Map<str, u64>,
+    redacted: Set<str>, mut threads: Map<str, matrix.types.ThreadSummary>,
+) {
+    let extra: Map<str, u64> = Map.new()
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if ev.relation.kind != .Thread || ev.send_failed || redacted.contains(ev.event_id)
+            || s.ignored_users.contains(ev.sender) { continue }
+        let .Some(root) = by_id.lookup_str(ev.relation.event_id) else { continue }
+        if events[root].bundled_thread_count == 0u64 { continue }
+        if ev.is_local_echo || (by_id.lookup_str(events[root].bundled_latest_id) is .Some(last) && i > last) {
+            let n = extra.lookup_str(ev.relation.event_id) ?? 0u64
+            extra.insert(ev.relation.event_id.clone(), n + 1u64)
+        }
+    }
+    for root in events {
+        if (root.bundled_thread_count == 0u64 && !root.thread_listed && !root.bundled_participated)
+            || root.event_id.is_empty() || root.relation.kind == .Thread
+            || s.ignored_users.contains(root.sender) { continue }
+        let count = root.bundled_thread_count
+        if count > 0u64 && !root.bundled_latest_id.is_empty() && redacted.contains(root.bundled_latest_id) { count -= 1u64 }
+        let added = extra.lookup_str(root.event_id) ?? 0u64
+        if count <= std.u64.MAX - added { count += added }
+        if threads.index_of_str_opt(root.event_id) is .Some(slot) {
+            let vals = threads.values_view_mut()
+            if count > vals[slot].reply_count { vals[slot].reply_count = count }
+            if root.bundled_participated { vals[slot].participated = true }
+        } else if count > 0u64 || root.thread_listed {
+            threads.insert(root.event_id.clone(), matrix.types.ThreadSummary {
+                root_event_id: root.event_id.clone(), reply_count: count,
+                participated: root.bundled_participated, latest_ts: root.origin_server_ts,
+            })
+        }
+    }
+}
+
+/// Build previews for a visible page in a single aggregation pass per room.
+/// Keep only the root and three newest visible replies per thread.
+pub fn MatrixStore.thread_previews(
+    s: MatrixStore, room_id: str, roots: Set<str>,
+) -> Map<str, Vec<matrix.types.AggregatedMessage>> {
+    let previews: Map<str, Vec<matrix.types.AggregatedMessage>> = Map.new()
+    let .Some(rows) = s.timelines.get_view_str(room_id) else { return previews }
+    let events = rows.view_of()
+    let agg = build_aggregation_state(s, room_id, events)
+    let profiles: Map<str, (str, str)> = Map.new()
+    let i = events.len()
+    while i > 0u64 {
+        i -= 1u64
+        let ev = events[i]
+        if ev.relation.kind != .Thread || !roots.contains(ev.relation.event_id)
+            || ev.send_failed || agg.redacted_ids.contains(ev.event_id) || s.ignored_users.contains(ev.sender) { continue }
+        if previews.get_view_str(ev.relation.event_id) is .Some(list) && list.len() >= 3u64 { continue }
+        let items = previews.take_or(ev.relation.event_id, [])
+        items.push(build_aggregated_message(s, room_id, events, agg, ev, mut profiles))
+        previews.insert(ev.relation.event_id.clone(), move items)
+    }
+    for id in roots.items_view() {
+        let items = previews.take_or(id, [])
+        if agg.by_id.lookup_str(id) is .Some(idx) && !s.ignored_users.contains(events[idx].sender) {
+            items.push(build_aggregated_message(s, room_id, events, agg, events[idx], mut profiles))
+        }
+        items.reverse()
+        previews.insert(id.clone(), move items)
+    }
+    previews
+}

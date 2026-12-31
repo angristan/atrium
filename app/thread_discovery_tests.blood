@@ -1,0 +1,93 @@
+namespace atrium
+
+priv fn deliver_roots(mut s: AppState, move batch: ThreadRoots) {
+    receive(mut s, .ThreadRootsLoaded {
+        room_id: s.discovery.loading.clone(), request_id: s.discovery.request, session_gen: s.session_gen, batch,
+    })
+}
+
+test "thread discovery serializes rooms, bounds pages and resumes opaque tokens after errors" {
+    let s = live_room()
+    s.store.rooms.insert("space", matrix.types.RoomSummary { room_id: "space", kind: .Space })
+    s.store.rooms.insert("invite", matrix.types.RoomSummary { room_id: "invite", membership: "invite" })
+    s.store.rooms.insert("other", matrix.types.RoomSummary { room_id: "other" })
+    let _ = handle_msg(mut s, .OpenAllThreads, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SetAllThreadsFilter(.Unread), ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 1u64
+    assert s.pending_worker_cmds[0] is .LoadThreadRoots { room_id: "!a:srv", participated: true, .. }
+    deliver_roots(mut s, ThreadRoots { next: "p/" })
+    assert s.discovery.loading == "other"
+    deliver_roots(mut s, ThreadRoots {})
+    assert s.pending_worker_cmds[2] is .LoadThreadRoots { room_id: "!a:srv", from_token: "p/", .. }
+    deliver_roots(mut s, ThreadRoots { failed: true })
+    assert thread_list_status(s.discovery) == ("Couldn’t load threads", "Retry")
+    let _ = handle_msg(mut s, .ContinueThreadList, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds[3] is .LoadThreadRoots { from_token: "p/", .. }
+    for i in 0u64..8u64 { deliver_roots(mut s, ThreadRoots { next: "next${i}" }) }
+    assert s.discovery.loading.is_empty() && thread_list_status(s.discovery) == ("More threads may be available", "Load more")
+    let _ = handle_msg(mut s, .ContinueThreadList, ui.Cmds.new<Msg>())
+    deliver_roots(mut s, ThreadRoots { next: "next1" })
+    assert s.discovery.loading.is_empty() && thread_list_status(s.discovery) == ("", "Refresh")
+}
+
+test "thread discovery rejects stale filters, sessions and rooms, keeping cached threads on unsupported servers" {
+    let s = live_room()
+    receive_messages(mut s)
+    s.pending_worker_cmds.clear()
+    let _ = handle_msg(mut s, .OpenAllThreads, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SetAllThreadsFilter(.All), ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 1u64
+    let stale = ThreadRoots { events: [matrix.types.TimelineEvent {
+        event_id: "old", room_id: "!a:srv", sender: "@a:s", event_type: "m.room.message",
+    }] }
+    deliver_roots(mut s, stale.clone())
+    assert s.pending_worker_cmds[1] is .LoadThreadRoots { participated: false, .. }
+    receive(mut s, .ThreadRootsLoaded {
+        room_id: "!a:srv", request_id: s.discovery.request, session_gen: 6u64, batch: stale.clone(),
+    })
+    receive(mut s, .ThreadRootsLoaded {
+        room_id: "!a:srv", request_id: 0u64, session_gen: 7u64, batch: stale.clone(),
+    })
+    assert s.store.find_event_index("!a:srv", "old").is_none()
+    deliver_roots(mut s, ThreadRoots { unsupported: true, failed: true })
+    assert s.discovery.unsupported && s.cached_all_threads().len() == 1u64
+    let _ = handle_msg(mut s, .ContinueThreadList, ui.Cmds.new<Msg>())
+    s.store.remove_room("!a:srv")
+    deliver_roots(mut s, move stale)
+    assert !s.store.timelines.contains("!a:srv")
+}
+
+test "thread discovery renders remote unread previews, jumps to a reply and preserves the catch-up history" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .OpenAllThreads, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SetAllThreadsFilter(.Unread), ui.Cmds.new<Msg>())
+    deliver_roots(mut s, ThreadRoots { events: [
+        matrix.types.TimelineEvent {
+            event_id: "root", room_id: "!a:srv", sender: "@a:s", event_type: "m.room.message", body: "Question",
+            bundled_thread_count: 7u64, bundled_latest_id: "last", bundled_participated: true,
+        },
+        matrix.types.TimelineEvent {
+            event_id: "last", room_id: "!a:srv", sender: "@b:s", event_type: "m.room.message", body: "Yes",
+            relation: matrix.types.EventRelation { kind: .Thread, event_id: "root" }, origin_server_ts: 50i64,
+        },
+    ] })
+    s.refresh_derived_cache()
+    assert s.cache.unread_threads == 1u64 && s.cache.previews.len() == 1u64
+    let scene = ui.Scene.open<Msg>(2048u64, 900.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}) { state, mut v =>
+        atrium.timeline.draw_all_threads_main_pane(state, atrium.theme.palette(.Dark), 0u64, mut v)
+    }
+    let text = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+    assert text.contains("Question") && text.contains("Yes") && text.contains("View 6 earlier replies")
+    let _ = handle_msg(mut s, .JumpToSearchHit {
+        room_id: "!a:srv", thread_root_id: "root", event_id: "last",
+    }, ui.Cmds.new<Msg>())
+    assert s.drawer_tab is .Thread && s.active_thread_root_id == "root" && s.pending_thread_jump == "last"
+    assert receipt_count(s, "root") == 0u64
+    let _ = handle_msg(mut s, .NavBack, ui.Cmds.new<Msg>())
+    assert s.main_pane is .AllThreads && s.all_threads_filter is .Unread
+    let _ = handle_msg(mut s, .MarkThreadRead { room_id: "!a:srv", root_event_id: "root" }, ui.Cmds.new<Msg>())
+    s.refresh_derived_cache()
+    assert s.cache.unread_threads == 0u64 && s.cache.previews.is_empty()
+}
