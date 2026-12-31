@@ -1,0 +1,220 @@
+namespace matrix
+
+@derive(Eq, Show)
+pub struct ServerAcl {
+    pub allow: Vec<str> = []
+    pub deny: Vec<str> = []
+    pub allow_ip_literals: bool = true
+    priv extensions: Map<str, str> = Map.new()
+}
+
+// Keep extension values as JSON, including nested objects and large integers.
+priv fn guard_fields(raw: str) -> Map<str, str> fails { std.json.Bad, std.Malformed, NotFound } {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let fields: Map<str, str> = Map.new()
+    loop {
+        let .Some(f) = c.next_field()? else { break }
+        let name = f.key_str()?
+        if fields.contains_str(name) { fail NotFound {} }
+        fields.insert(move name, std.text.from_utf8_slice(f.value.raw()?)?)
+    }
+    if !c.at_end() { fail NotFound {} }
+    fields
+}
+
+pub fn parse_server_acl(raw: str) -> ServerAcl fails { matrix.types.MatrixError } {
+    let fields = guard_fields(raw) catch { _ => fail .Parse { message: "Invalid server ACL" } }
+    let acl = ServerAcl {}
+    if fields.remove("allow") is .Some(value) {
+        acl.allow = std.json.decode<Vec<str>>(value) catch { _ => fail .Parse { message: "Invalid ACL allow list" } }
+    }
+    if fields.remove("deny") is .Some(value) {
+        acl.deny = std.json.decode<Vec<str>>(value) catch { _ => fail .Parse { message: "Invalid ACL deny list" } }
+    }
+    if fields.remove("allow_ip_literals") is .Some(value) {
+        acl.allow_ip_literals = std.json.decode<bool>(value) ?? true
+    }
+    acl.extensions = move fields
+    acl
+}
+
+priv fn guard_content(fields: Map<str, str>) -> str fails { matrix.types.MatrixError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for key in fields.keys_view() {
+        w.field_raw(key, fields.lookup_str(key) ?? "") catch { _ => fail .Parse { message: "Invalid state content" } }
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn ServerAcl.content(acl: ServerAcl) -> str fails { matrix.types.MatrixError } {
+    let fields = acl.extensions.clone()
+    fields.insert("allow", std.json.encode(acl.allow))
+    fields.insert("deny", std.json.encode(acl.deny))
+    fields.insert("allow_ip_literals", std.json.encode(acl.allow_ip_literals))
+    guard_content(fields)?
+}
+
+/// Preview only. Absence of the state event differs from an empty object.
+pub fn server_allowed(acl: Option<ServerAcl>, server: str) -> bool {
+    if !matrix.types.valid_server_name(server) { return false }
+    let .Some(rules) = acl else { return true }
+    let ipv6 = server.starts_with("[")
+    let end = if ipv6 { (server.find("]") ?? 0u64) + 1 } else { server.find(":") ?? server.len() }
+    let host = std.text.ascii_lower_str(server[0..end].clone())
+    if !rules.allow_ip_literals && (ipv6 || (try std.sys.Ipv4Addr.parse(host)).is_ok()) { return false }
+    for pat in rules.deny {
+        if identifier_matches(std.text.ascii_lower_str(pat), host) { return false }
+    }
+    for pat in rules.allow {
+        if identifier_matches(std.text.ascii_lower_str(pat), host) { return true }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct PolicyServer {
+    pub via: str
+    pub public_keys: Map<str, str>
+}
+
+priv fn valid_policy_keys(keys: Map<str, str>) -> bool {
+    if !keys.contains_str("ed25519") { return false }
+    for alg in keys.keys_view() {
+        let key = keys.lookup_str(alg) ?? ""
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(key), .StandardNoPad) ?? []
+        if bytes.is_empty() || (alg == "ed25519" && bytes.len() != 32)
+            || std.enc.base64_str(bytes, .StandardNoPad) != key { return false }
+    }
+    true
+}
+
+/// Parse a supplied /.well-known/matrix/policy_server document. Only the
+/// caller chooses the server name; discovery cannot redirect the room.
+pub fn parse_policy_discovery(via: str, raw: str) -> Option<PolicyServer> {
+    decode_policy_discovery(via, raw) ?? .None
+}
+
+priv fn decode_policy_discovery(via: str, raw: str) -> Option<PolicyServer> fails { std.json.Bad, std.Malformed, NotFound } {
+    if !matrix.types.valid_server_name(via) { return .None }
+    let fields = guard_fields(raw)?
+    let .Some(value) = fields.lookup_str("public_keys") else { return .None }
+    let entries = guard_fields(value)?
+    let keys: Map<str, str> = Map.new()
+    for alg in entries.keys_view() {
+        let key = std.json.decode<str>(entries.get(alg)?)?
+        keys.insert(alg.clone(), move key)
+    }
+    if !valid_policy_keys(keys) { return .None }
+    .Some(PolicyServer { via: via.clone(), public_keys: move keys })
+}
+
+/// Invalid or cleared content designates no server. Membership is checked separately.
+pub fn parse_room_policy(raw: str) -> Option<PolicyServer> {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    parse_policy_discovery(c.str_or("via", "") ?? "", raw)
+}
+
+pub fn PolicyServer.joined(p: PolicyServer, room_id: str, state: [matrix.types.TimelineEvent]) -> bool {
+    for ev in state {
+        if ev.room_id != room_id || ev.event_type != "m.room.member" { continue }
+        let .Some(id) = ev.state_key else { continue }
+        let .Ok((_, server)) = (try matrix.types.split_user_id(id)) else { continue }
+        if server != p.via { continue }
+        let c = std.json.Cursor.new(std.bytes.of_str(ev.raw_content))
+        if (c.str_or("membership", "") ?? "") == "join" { return true }
+    }
+    false
+}
+
+pub enum ServerStateChange {
+    Acl(ServerAcl)
+    Policy(PolicyServer)
+    DisablePolicy
+}
+
+pub struct RoomServerState {
+    pub acl_id: Option<str> = .None
+    pub acl: Option<ServerAcl> = .None
+    pub policy_id: Option<str> = .None
+    pub policy: Option<PolicyServer> = .None
+    pub policy_active: bool = false
+}
+
+/// Read both empty-key state slots and membership from the same snapshot.
+/// Keep the ID of an invalid or cleared policy so it can still be replaced.
+pub fn get_server_state(cfg: matrix.api.ClientConfig, room_id: str) -> RoomServerState
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    matrix.types.validate_room_id(room_id)?
+    let state = matrix.api.get_room_state(cfg, room_id)?
+    if server_state_event(state, room_id, "m.room.create")?.is_none() {
+        fail .Parse { message: "Incomplete room state" }
+    }
+    let result = RoomServerState {}
+    if server_state_event(state, room_id, "m.room.server_acl")? is .Some(ev) {
+        result.acl_id = .Some(ev.event_id.clone())
+        result.acl = .Some(parse_server_acl(ev.raw_content)?)
+    }
+    if server_state_event(state, room_id, "m.room.policy")? is .Some(ev) {
+        result.policy_id = .Some(ev.event_id.clone())
+        result.policy = parse_room_policy(ev.raw_content)
+        if result.policy is .Some(p) { result.policy_active = p.joined(room_id, state) }
+    }
+    result
+}
+
+priv fn server_state_event(state: [matrix.types.TimelineEvent], room_id: str, kind: str) -> Option<matrix.types.TimelineEvent> fails { matrix.types.MatrixError } {
+    matrix.types.validate_room_id(room_id)?
+    let found: Option<matrix.types.TimelineEvent> = .None
+    for ev in state {
+        if ev.room_id != room_id || ev.event_type != kind { continue }
+        let .Some(key) = ev.state_key else { fail .Parse { message: "Missing state key" } }
+        if !key.is_empty() { continue }
+        if found.is_some() { fail .Parse { message: "Duplicate room state" } }
+        matrix.types.validate_event_id(ev.event_id)?
+        found = .Some(ev.clone())
+    }
+    found
+}
+
+/// Recheck authority and the reviewed state slot before PUT. Matrix has no
+/// atomic conditional state write. None expects the event to be absent.
+pub fn set_server_state(
+    cfg: matrix.api.ClientConfig, room_id: str, actor: str, expected: Option<str>, change: ServerStateChange,
+) -> str needs { http.Client } fails { matrix.types.MatrixError } {
+    matrix.types.validate_room_id(room_id)?
+    let (_, own) = matrix.types.split_user_id(actor)?
+    let (me, _) = matrix.api.whoami(cfg)?
+    if me != actor { fail .Unsupported { what: "Account changed" } }
+    let state = matrix.api.get_room_state(cfg, room_id)?
+    let kind = if change is .Acl(_) { "m.room.server_acl" } else { "m.room.policy" }
+    if !can_edit_server_state(state, actor, kind) { fail .Unsupported { what: "Insufficient state power" } }
+    let current = server_state_event(state, room_id, kind)?
+    let raw = "{}"
+    if current is .Some(ev) {
+        if expected != .Some(ev.event_id.clone()) { fail .Unsupported { what: "Room state changed" } }
+        raw = ev.raw_content.clone()
+    } else if expected.is_some() { fail .Unsupported { what: "Room state missing" } }
+    let body = match change {
+        .Acl(acl) => {
+            if !server_allowed(.Some(acl.clone()), own) { fail .Unsupported { what: "ACL would exclude your server" } }
+            let updated = acl.clone()
+            updated.extensions = parse_server_acl(raw)?.extensions
+            updated.content()?
+        }
+        .Policy(p) => {
+            if !matrix.types.valid_server_name(p.via) || !valid_policy_keys(p.public_keys) || !p.joined(room_id, state) {
+                fail .Unsupported { what: "Invalid or unrepresented policy server" }
+            }
+            let fields = guard_fields(raw) catch { _ => fail .Parse { message: "Invalid policy content" } }
+            fields.insert("via", std.json.encode(p.via))
+            fields.insert("public_keys", std.json.encode(p.public_keys))
+            guard_content(fields)?
+        }
+        .DisablePolicy => "{}"
+    }
+    let id = matrix.api.put_room_state(cfg, room_id, kind, "", body)?
+    matrix.types.validate_event_id(id)?
+    id
+}

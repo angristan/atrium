@@ -1,0 +1,126 @@
+namespace matrix.api
+
+priv const POLICY_KEYS: str = r#"{"public_keys":{"ed25519":"6yhHGKhCiXTSEN2ksjV7kX/N6rBQZ3Xb+M7LlC6NS+s","future":"AQI"},"via":"ignore.me"}"#
+
+test "server ACL defaults, IP literals, full case insensitive globs and port exclusion" {
+    assert matrix.server_allowed(.None, "s:443")
+    assert !matrix.server_allowed(.Some(matrix.parse_server_acl("{}")?), "s")
+    let acl = matrix.parse_server_acl(r#"{"allow":["*"],"deny":["*.evil.com","Evil.com","b?d"],"allow_ip_literals":false,"x":{"keep":[1,null]}}"#)?
+    for id in ["EVIL.com:8448", "a.evil.com", "bad", "192.0.2.1:99", "[::1]", "[2001:db8::1]:443", "bad/path"] {
+        assert !matrix.server_allowed(.Some(acl.clone()), id)
+    }
+    for id in ["goodevil.com", "baad", "a.evil.com.org:80"] {
+        assert matrix.server_allowed(.Some(acl.clone()), id)
+    }
+    acl.allow = ["[::1]", "192.0.2.1", "a*?Z"]
+    acl.allow_ip_literals = true
+    let raw = acl.content()?
+    assert raw.contains(r#""x":{"keep":[1,null]}"#)
+    assert matrix.parse_server_acl(raw)? == acl
+    for id in ["[::1]:9", "192.0.2.1", "abz", "axxyz"] {
+        assert matrix.server_allowed(.Some(acl.clone()), id)
+    }
+    assert !matrix.server_allowed(.Some(acl.clone()), "az")
+    assert matrix.parse_server_acl(r#"{"allow_ip_literals":"false"}"#)?.allow_ip_literals
+    for bad in ["null", "[]", "{}{}", r#"{"allow":["*",false]}"#, r#"{"deny":null}"#, r#"{"deny":[],"deny":[]}"#] {
+        assert (try matrix.parse_server_acl(bad)).is_err()
+    }
+}
+
+test "policy discovery accepts unpadded keys and never adopts an advertised via" {
+    let policy = matrix.parse_policy_discovery("ps:443", POLICY_KEYS)
+    assert policy.is_some()
+    if policy is .Some(p) {
+        assert p.via == "ps:443"
+        assert p.public_keys.lookup_str("future") == .Some("AQI")
+    }
+    assert matrix.parse_policy_discovery("https://ps", POLICY_KEYS).is_none()
+    assert matrix.parse_room_policy(POLICY_KEYS.replace("ignore.me", "ps:443")) == policy
+    for bad in ["{}", "null", POLICY_KEYS.replace("AQI", "AQI="), POLICY_KEYS.replace("AQI", "___"),
+        POLICY_KEYS.replace("ed25519", "other"), POLICY_KEYS.replace("6yhH", ""), POLICY_KEYS.replace("6yhH", "6yh!"),
+        POLICY_KEYS.replace("\"AQI\"", "false"), POLICY_KEYS.replace("\"future\"", "\"ed25519\"")] {
+        assert matrix.parse_policy_discovery("ps", bad).is_none()
+        assert matrix.parse_room_policy(bad).is_none()
+    }
+    assert matrix.parse_room_policy(POLICY_KEYS.replace("ignore.me", "ps/path")).is_none()
+    assert matrix.parse_room_policy(POLICY_KEYS.replace("via", "missing")).is_none()
+}
+
+priv const GUARD_STATE: str = r#"[{"type":"m.room.create","sender":"@a:s","state_key":"","event_id":"$c","content":{"room_version":"11"}},{"type":"m.room.member","state_key":"@a:s","content":{"membership":"join"}},{"type":"m.room.member","state_key":"@bot:ps","content":{"membership":"join"}},{"type":"m.room.power_levels","state_key":"","event_id":"$pl","content":{"users":{"@a:s":55},"state_default":60,"events":{"m.room.server_acl":55,"m.room.policy":50}}},{"type":"m.room.server_acl","state_key":"","event_id":"$acl","content":{"allow":["*"],"custom":[42]}},{"type":"m.room.policy","state_key":"other","event_id":"$ignore","content":{}}]"#
+
+test "state edits recheck the account, reviewed ID, authority and local server access" {
+    provide { http.Client.Stub(.empty()) } {
+        let cfg = test_config()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@a:s"}"#)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/state", 200, GUARD_STATE)
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/rooms/%21r/state/m.room.server_acl" }, 200, r#"{"event_id":"$ok"}"#)
+        let acl = matrix.parse_server_acl(r#"{"allow":["*"],"deny":["evil"]}"#)?
+        assert (try matrix.set_server_state(cfg, "!r", "@b:s", .None, .DisablePolicy)).is_err()
+        assert (try matrix.set_server_state(cfg, "!r", "@a:s", .None, .Acl(acl.clone()))).is_err()
+        assert (try matrix.set_server_state(cfg, "!r", "@a:s", .Some("$$acl"), .Acl(matrix.parse_server_acl("{}")?))).is_err()
+        assert http.ClientStubCtrl.request_count() == 5
+        assert matrix.set_server_state(cfg, "!r", "@a:s", .Some("$$acl"), .Acl(acl.clone()))? == "$$ok"
+        let raw = body_str(http.ClientStubCtrl.requests()[7])
+        assert raw.contains(r#""custom":[42]"#)
+        assert matrix.parse_server_acl(raw)?.deny == ["evil"]
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@a:s"}"#)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/state", 200, GUARD_STATE.replace("\"m.room.server_acl\":55", "\"m.room.server_acl\":56"))
+        assert (try matrix.set_server_state(cfg, "!r", "@a:s", .Some("$$acl"), .Acl(acl.clone()))).is_err()
+        assert http.ClientStubCtrl.request_count() == 10
+    }
+}
+
+test "policy writes require a joined user on the exact server and clearing bypasses that check" {
+    provide { http.Client.Stub(.empty()) } {
+        let cfg = test_config()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@a:s"}"#)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/state", 200, GUARD_STATE)
+        let path = "/_matrix/client/v3/rooms/%21r/state/m.room.policy"
+        http.ClientStubCtrl.on(.Put, .Exact { path: path.clone() }, 200, r#"{"event_id":"$ok"}"#)
+        let .Some(p) = matrix.parse_policy_discovery("ps", POLICY_KEYS) else {
+            assert false
+            return
+        }
+        let other = p.clone()
+        other.via = "ps:443"
+        assert (try matrix.set_server_state(cfg, "!r", "@a:s", .None, .Policy(move other))).is_err()
+        assert matrix.set_server_state(cfg, "!r", "@a:s", .None, .Policy(p.clone()))? == "$$ok"
+        assert matrix.parse_room_policy(body_str(http.ClientStubCtrl.requests()[4])) == .Some(p.clone())
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@a:s"}"#)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/state", 200, GUARD_STATE.replace("\"other\"", "\"\"").replace("@bot:ps", "@bot:elsewhere"))
+        http.ClientStubCtrl.on(.Put, .Exact { path: path.clone() }, 200, r#"{"event_id":"$ok"}"#)
+        assert matrix.set_server_state(cfg, "!r", "@a:s", .Some("$$ignore"), .DisablePolicy)? == "$$ok"
+        assert body_str(http.ClientStubCtrl.requests()[7]) == "{}"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@a:s"}"#)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/state", 200, GUARD_STATE)
+        http.ClientStubCtrl.on(.Put, .Exact { path: path.clone() }, 403, r#"{"errcode":"M_FORBIDDEN","error":"denied"}"#)
+        assert (try matrix.set_server_state(cfg, "!r", "@a:s", .None, .DisablePolicy)).is_err()
+        assert http.ClientStubCtrl.request_count() == 11
+    }
+}
+
+test "server state read requires a complete snapshot and distinguishes inactive policy" {
+    provide { http.Client.Stub(.empty()) } {
+        let cfg = test_config()
+        let path = "/_matrix/client/v3/rooms/%21r/state"
+        http.ClientStubCtrl.on_get(path, 200, GUARD_STATE)
+        let first = matrix.get_server_state(cfg, "!r")?
+        assert first.acl_id == .Some("$$acl")
+        assert first.policy_id.is_none()
+        assert matrix.server_allowed(first.acl, "s")
+        let current = GUARD_STATE.replace("\"other\"", "\"\"").replace("\"content\":{}", "\"content\":${POLICY_KEYS.replace("ignore.me", "ps")}")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200, current)
+        assert matrix.get_server_state(cfg, "!r")?.policy_active
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200, current.replace("@bot:ps", "@bot:elsewhere"))
+        let inactive = matrix.get_server_state(cfg, "!r")?
+        assert inactive.policy.is_some() && !inactive.policy_active
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200, "[]")
+        assert (try matrix.get_server_state(cfg, "!r")).is_err()
+    }
+}
