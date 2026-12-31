@@ -470,7 +470,7 @@ pub fn MatrixStore.apply_member_events(
 pub fn MatrixStore.add_local_echo(mut s: MatrixStore, move ev: matrix.types.TimelineEvent) {
     let item = move ev
     item.is_local_echo = true
-    item.awaiting_sync = false
+    item.position = .AwaitingSync
     item.send_failed = false
     let room_id = item.room_id.clone()
     let ev_id = item.event_id.clone()
@@ -569,6 +569,7 @@ pub fn MatrixStore.confirm_local_echo(
                 }
             }
             rebuild_room_event_index(mut s, room_id)
+            recompute_last_message(mut s, room_id)
             mark_room_dirty(mut s, room_id)
             let _ = s.dirty_timeline_replaced.insert(room_id.clone())
             return true
@@ -582,7 +583,7 @@ pub fn MatrixStore.confirm_local_echo(
             old_eid = vals[slot][idx].event_id.clone()
             vals[slot][idx].event_id = real_event_id.clone()
             vals[slot][idx].is_local_echo = false
-            vals[slot][idx].awaiting_sync = true
+            vals[slot][idx].position = .AwaitingSync
             vals[slot][idx].send_failed = false
         }
         // Rewrite any pending local echoes that referenced the temporary local event_id.
@@ -645,7 +646,9 @@ priv fn insert_before(
     for ev in move existing {
         let detached = i < boundary
         i += 1u64
-        if detached && !ev.event_id.is_empty() && replaced.contains(ev.event_id) { continue }
+        if (detached || ev.position != .Ordered) && !ev.event_id.is_empty() && replaced.contains(ev.event_id) {
+            continue
+        }
         while !incoming.is_empty() && (!detached || incoming[incoming.len() - 1u64].origin_server_ts < ev.origin_server_ts) {
             joined.push(incoming.pop() catch { std.NotFound {} => break })
         }
@@ -674,7 +677,14 @@ pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: 
     let boundary = s.find_event_index(room_id, head) ?? 0u64
     let existing = s.timelines.take_or(room_id, [])
     let seen: Set<str> = Set.new()
+    let has_provisional = false
     for i in boundary..existing.len() {
+        // A historical hit with a skewed clock can sit inside the live
+        // window. Its /messages position takes precedence when we reach it.
+        if existing[i].position != .Ordered {
+            has_provisional = true
+            continue
+        }
         let id = existing[i].event_id
         if !id.is_empty() { seen.insert(id.clone()) }
     }
@@ -682,10 +692,11 @@ pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: 
     for ev in move page.chunk {
         if !ev.event_id.is_empty() && !seen.insert(ev.event_id.clone()) { continue }
         ev.room_id = room_id.clone()
+        ev.position = .Ordered
         incoming.push(move ev)
     }
     let next_head = if !incoming.is_empty() { incoming[incoming.len() - 1u64].event_id.clone() } else { move head }
-    if boundary > 0u64 {
+    if boundary > 0u64 || has_provisional {
         // Discard detached copies when /messages reaches those same IDs.
         incoming = insert_before(move existing, move incoming, boundary, seen)
     } else {
@@ -750,6 +761,7 @@ pub fn MatrixStore.merge_room_events(
         if !ev.event_id.is_empty() { existing_ids.insert(ev.event_id.clone()) }
         let cloned = ev.clone()
         cloned.room_id = room_id.clone()
+        cloned.position = .Detached
         to_add.push(move cloned)
     }
     if to_add.is_empty() { return 0u64 }
@@ -761,7 +773,7 @@ pub fn MatrixStore.merge_room_events(
     let previous = ""
     if !s.history_heads.contains_str(room_id) {
         for ev in existing {
-            if !ev.is_local_echo && !ev.awaiting_sync && !ev.event_id.is_empty() {
+            if !has_provisional_position(ev) && !ev.event_id.is_empty() {
                 previous = ev.event_id.clone()
                 break
             }
@@ -1376,6 +1388,16 @@ priv fn load_from_sqlite_in_tx(
     }?
 }
 
+/// Older v2 caches predate the optional position hint. Keep them readable
+/// before their next write, and preserve compatibility with older readers.
+priv fn has_provisional_order_column(mut d: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let columns = d.query("PRAGMA table_info(timeline_events)")?
+    for i in 0u64..columns.len() {
+        if col_str(columns, i, 1u64) == "provisional_order" { return true }
+    }
+    false
+}
+
 priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     if needs_migration {
         let _ = d.exec("DROP TABLE IF EXISTS events")?
@@ -1397,8 +1419,11 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
         "CREATE TABLE IF NOT EXISTS rooms (room_id TEXT PRIMARY KEY, name TEXT NOT NULL, canonical_alias TEXT NOT NULL, topic TEXT NOT NULL, avatar_url TEXT NOT NULL, kind TEXT NOT NULL, membership TEXT NOT NULL, is_encrypted INTEGER NOT NULL, is_favourite INTEGER NOT NULL, is_low_priority INTEGER NOT NULL, unread_count INTEGER NOT NULL, highlight_count INTEGER NOT NULL, last_message_sender TEXT NOT NULL, last_message_body TEXT NOT NULL, last_message_ts INTEGER NOT NULL, parent_spaces_json TEXT NOT NULL, child_rooms_json TEXT NOT NULL, typing_users_json TEXT NOT NULL, member_count INTEGER NOT NULL, joined_member_count INTEGER NOT NULL, invited_member_count INTEGER NOT NULL, heroes_json TEXT NOT NULL, tombstone_body TEXT NOT NULL, tombstone_replacement TEXT NOT NULL, fully_read_event_id TEXT NOT NULL, marked_unread INTEGER NOT NULL, tag_order REAL NOT NULL, pinned_event_ids_json TEXT NOT NULL, prev_batch TEXT NOT NULL)"
     )?
     let _ = d.exec(
-        "CREATE TABLE IF NOT EXISTS timeline_events (room_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, sender TEXT NOT NULL, event_type TEXT NOT NULL, state_key TEXT, origin_server_ts INTEGER NOT NULL, txn_id TEXT NOT NULL, msgtype TEXT NOT NULL, body TEXT NOT NULL, formatted_body TEXT NOT NULL, media_url TEXT NOT NULL, media_info_json TEXT NOT NULL, encrypted_file_json TEXT NOT NULL, relation_kind TEXT NOT NULL, relation_event_id TEXT NOT NULL, relation_key TEXT NOT NULL, relation_falling_back INTEGER NOT NULL, relation_reply_to TEXT NOT NULL, redacts TEXT NOT NULL, is_encrypted INTEGER NOT NULL, decrypted_ok INTEGER NOT NULL, is_local_echo INTEGER NOT NULL, send_failed INTEGER NOT NULL, bundled_edit_body TEXT NOT NULL, bundled_edit_formatted TEXT NOT NULL, bundled_thread_count INTEGER NOT NULL, raw_content TEXT NOT NULL, PRIMARY KEY (room_id, event_id))"
+        "CREATE TABLE IF NOT EXISTS timeline_events (room_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, sender TEXT NOT NULL, event_type TEXT NOT NULL, state_key TEXT, origin_server_ts INTEGER NOT NULL, txn_id TEXT NOT NULL, msgtype TEXT NOT NULL, body TEXT NOT NULL, formatted_body TEXT NOT NULL, media_url TEXT NOT NULL, media_info_json TEXT NOT NULL, encrypted_file_json TEXT NOT NULL, relation_kind TEXT NOT NULL, relation_event_id TEXT NOT NULL, relation_key TEXT NOT NULL, relation_falling_back INTEGER NOT NULL, relation_reply_to TEXT NOT NULL, redacts TEXT NOT NULL, is_encrypted INTEGER NOT NULL, decrypted_ok INTEGER NOT NULL, is_local_echo INTEGER NOT NULL, send_failed INTEGER NOT NULL, bundled_edit_body TEXT NOT NULL, bundled_edit_formatted TEXT NOT NULL, bundled_thread_count INTEGER NOT NULL, raw_content TEXT NOT NULL, provisional_order INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (room_id, event_id))"
     )?
+    if !has_provisional_order_column(mut d)? {
+        let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN provisional_order INTEGER NOT NULL DEFAULT 0")?
+    }
     let _ = d.exec(
         "CREATE INDEX IF NOT EXISTS idx_timeline_room_seq ON timeline_events(room_id, seq)"
     )?
@@ -1721,9 +1746,14 @@ priv fn upsert_timeline_event_row(
         bsqlite.OwnedVal.text(ev.bundled_edit_formatted),
         bsqlite.OwnedVal.Int(clamp_u64_to_i64(ev.bundled_thread_count)),
         bsqlite.OwnedVal.text(ev.raw_content),
+        bsqlite.OwnedVal.Int(match ev.position {
+            .Ordered => 0i64
+            .AwaitingSync => 1i64
+            .Detached => 2i64
+        }),
     ]
     let _ = d.exec_params(
-        "INSERT OR REPLACE INTO timeline_events (room_id, event_id, seq, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO timeline_events (room_id, event_id, seq, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, provisional_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
@@ -2009,11 +2039,14 @@ priv fn load_inside_db(
         s.rooms.insert(rid, move summary)
     }
 
+    let position_column = if has_provisional_order_column(mut db)? { "provisional_order" } else { "0" }
     let ev_rows = db.query(
-        "SELECT room_id, event_id, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content FROM timeline_events ORDER BY room_id, seq ASC"
+        "SELECT room_id, event_id, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, ${position_column} FROM timeline_events ORDER BY room_id, seq ASC"
     )?
     for r in 0u64..ev_rows.len() {
         let rid = col_str(ev_rows, r, 0u64)
+        let local = col_bool(ev_rows, r, 21u64)
+        let hint = col_i64(ev_rows, r, 27u64)
         let mi = (try std.json.decode<matrix.types.MediaInfo>(col_str(ev_rows, r, 11u64))).ok() ?? matrix.types.MediaInfo {}
         let ef_json = col_str(ev_rows, r, 12u64)
         let ef: Option<matrix.types.EncryptedFile> = if ef_json.is_empty() {
@@ -2045,12 +2078,13 @@ priv fn load_inside_db(
             redacts: col_str(ev_rows, r, 18u64)
             is_encrypted: col_bool(ev_rows, r, 19u64)
             decrypted_ok: col_bool(ev_rows, r, 20u64)
-            is_local_echo: col_bool(ev_rows, r, 21u64)
+            is_local_echo: local
             send_failed: col_bool(ev_rows, r, 22u64)
             bundled_edit_body: col_str(ev_rows, r, 23u64)
             bundled_edit_formatted: col_str(ev_rows, r, 24u64)
             bundled_thread_count: col_u64(ev_rows, r, 25u64)
             raw_content: col_str(ev_rows, r, 26u64)
+            position: if local || hint == 1i64 { .AwaitingSync } else if hint == 2i64 { .Detached } else { .Ordered }
         }
         s.timelines.push_entry(rid, move ev)
     }
@@ -2720,11 +2754,41 @@ priv fn clear_redacted_event_fields(mut ev: matrix.types.TimelineEvent) {
     ev.bundled_edit_formatted = ""
 }
 
+priv fn has_provisional_position(ev: matrix.types.TimelineEvent) -> bool {
+    ev.is_local_echo || ev.position != .Ordered
+}
+
+/// Move the echoed event after cached server rows, ahead of later sends.
+/// A detached event delivered later in the batch will take its own turn.
+/// The common case (only later sends) requires no swaps or allocations.
+priv fn sync_position(mut rows: Vec<matrix.types.TimelineEvent>, idx: u64) -> u64 {
+    let n = rows.len()
+    let target = idx
+    let interleaved = false
+    for j in (idx + 1u64)..n {
+        if rows[j].position == .AwaitingSync { continue }
+        target += 1u64
+        if target != j { interleaved = true }
+    }
+    if interleaved {
+        // Stable partition: a historical hit can appear after two or more
+        // pending sends. Preserve both groups' order across split syncs.
+        let tail = rows.items.slice_mut(idx + 1u64, n)
+        tail.sort_by { a, b =>
+            let left = a.position == .AwaitingSync
+            let right = b.position == .AwaitingSync
+            if left == right { .Equal } else if left { .Greater } else { .Less }
+        }
+    }
+    for j in idx..target { rows.swap(j, j + 1u64) }
+    target
+}
+
 priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.TimelineEvent) {
     let item = ev.clone()
     item.room_id = room_id.clone()
     item.is_local_echo = false
-    item.awaiting_sync = false
+    item.position = .Ordered
     item.send_failed = false
 
     let is_redaction = item.event_type == "m.room.redaction"
@@ -2753,6 +2817,7 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
 
     let replace_idx: Option<u64> = .None
     let replaced_local_echo_eid = ""
+    let refresh_preview = false
 
     if !txn_id.is_empty() {
         if s.txn_indices.get_view_str(room_id) is .Some(tmap) {
@@ -2786,6 +2851,7 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
             s.dirty_timeline_replaced.insert(room_id.clone())
             replace_idx = s.find_event_index(room_id, ev_id)
             replaced_local_echo_eid = ""
+            refresh_preview = true
         }
     }
 
@@ -2797,11 +2863,13 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
             final_idx = idx
             // Only a provisional position may move. Ordinary duplicate events
             // retain their server order even when their timestamps disagree.
-            if vals[slot][idx].is_local_echo || vals[slot][idx].awaiting_sync {
-                for j in (idx + 1u64)..vals[slot].len() {
-                    if !vals[slot][j].is_local_echo && !vals[slot][j].awaiting_sync { final_idx = j }
+            if has_provisional_position(vals[slot][idx]) {
+                // A fast local clock can otherwise pin the preview to a timestamp
+                // that the server has yet to reach, even after the echo is gone.
+                if vals[slot][idx].origin_server_ts > ts && is_last_message_candidate(vals[slot][idx]) {
+                    refresh_preview = true
                 }
-                for j in idx..final_idx { vals[slot].swap(j, j + 1u64) }
+                final_idx = sync_position(mut vals[slot], idx)
                 shifted = final_idx != idx
             }
             let _ = std.mem.replace(mut vals[slot][final_idx], move item)
@@ -2844,10 +2912,8 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
             }
         }
         recompute_last_message(mut s, room_id)
-    } else if is_replace {
-        if s.find_event_index(room_id, replace_target).is_some() {
-            recompute_last_message(mut s, room_id)
-        }
+    } else if refresh_preview || (is_replace && s.find_event_index(room_id, replace_target).is_some()) {
+        recompute_last_message(mut s, room_id)
     } else if is_last_msg {
         update_last_message(mut s, room_id, sender, body, ts)
     }
