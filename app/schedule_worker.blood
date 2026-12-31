@@ -3,7 +3,7 @@ namespace atrium.worker
 priv fn run_schedule(st: WorkerState, room: str, job: atrium.ScheduleJob) -> atrium.ScheduleReply needs { http.Client } {
     let .Some(session) = st.session else { return .Err("Sign in again.") }
     let cfg = make_client_cfg(session, 10_000u64)
-    if job is .Create { .. } | .Change(_, .Send) {
+    if job is .Create { .. } | .Release(_) {
         if !st.has_initial_sync || st.storage_blocked || !(st.store.rooms.get_view_str(room) is .Some(r)
             && r.membership == "join" && !r.upgraded() && !r.is_encrypted) {
             return .Err("Room changed or sync unavailable.")
@@ -24,7 +24,7 @@ priv fn run_schedule(st: WorkerState, room: str, job: atrium.ScheduleJob) -> atr
                 .Ok(id) => .Created(id.clone())
                 .Err(.Http { status: 429, .. }) => .Err("Server busy or schedule full. Try later.")
                 .Err(.Http { status, .. }) if status >= 400u16 && status < 500u16 && status != 408u16 => .Err("Server rejected this schedule. Check limits.")
-                .Err(_) => .Err("Unconfirmed: may still send. Avoid resending.")
+                .Err(_) => .Unknown
             }
         }
         .Review(item) => {
@@ -41,13 +41,24 @@ priv fn run_schedule(st: WorkerState, room: str, job: atrium.ScheduleJob) -> atr
                 .Err(_) => .Err("Could not check scheduled message.")
             }
         }
-        .Change(item, op) => {
-            if op == .Send {
-                if item.room_id != room { return .Err("Open the original room to send now.") }
-                matrix.api.check_delay_room(cfg, room, session.user_id) catch { _ => return .Err("Cannot verify a joined, unencrypted room.") }
-            }
-            matrix.api.update_delay(cfg, item.id, op) catch { _ => return .Err("Change unconfirmed. Refresh before retrying.") }
-            .Done(item.clone(), if op == .Send { "Sent." } else { "Cancelled." })
+        .Release(reviewed) => {
+            if reviewed.room_id != room || reviewed.finalised.is_some() { return .Err("Review this message again.") }
+            matrix.api.check_delay_room(cfg, room, session.user_id) catch { _ => return .Err("Cannot verify a joined, unencrypted room.") }
+            // Matrix v1.20 has no conditional /send. Keep this GET adjacent
+            // to the POST; another client could still win the remaining race.
+            let latest = matrix.api.delayed_text(cfg, room, reviewed.delay_id) catch { _ => return .Err("Could not verify message. Refresh first.") }
+            if latest != reviewed { return .Err("Schedule changed. Review again before sending.") }
+            change_delay(cfg, atrium.ScheduledRef { room_id: room.clone(), id: reviewed.delay_id.clone() }, .Send)
         }
+        .Cancel(item) => change_delay(cfg, item, .Cancel)
+    }
+}
+
+priv fn change_delay(cfg: matrix.api.ClientConfig, item: atrium.ScheduledRef, op: matrix.api.DelayAction)
+    -> atrium.ScheduleReply needs { http.Client } {
+    match try matrix.api.update_delay(cfg, item.id, op) {
+        .Ok(_) => .Done(item.clone(), if op == .Send { "Sent." } else { "Cancelled." })
+        .Err(.Http { status: 409, .. }) => .Done(item.clone(), if op == .Send { "Already cancelled." } else { "Already sent." })
+        .Err(_) => .Err("Change unconfirmed. Refresh before retrying.")
     }
 }

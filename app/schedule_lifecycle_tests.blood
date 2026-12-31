@@ -1,0 +1,119 @@
+namespace atrium
+
+test "quit continues to drain a schedule acknowledgement before the final journal save" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("schedule-quit-")?
+        defer tmp.close_quiet()
+        let a = atrium.local.unlock(journal_session(), std.path.join(tmp.path(), "account.sqlite"))?
+        let s = live_room()
+        restore_journal(mut s, a.clone(), load_journal(a, "@me:srv")?)
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { let _ = worker.shutdown() }
+        open_schedule(mut s)
+        s.pending_worker_cmds.clear()
+        s.draft = "scheduled"
+        schedule_action(mut s, .Later(60000u64))
+        assert s.pending_worker_cmds.is_empty()
+        save_test_journal(mut s)?
+        assert s.pending_worker_cmds.len() == 1u64 && s.pending_worker_cmds[0] is .ScheduleJob { job: .Create { .. }, .. }
+        let deadline = 0u64
+        assert defer_schedule_quit(mut deadline, s, 100u64, true)
+        assert defer_schedule_quit(mut deadline, s, 200u64, false)
+        schedule_reply(mut s, .Created("accepted"))
+        assert !defer_schedule_quit(mut deadline, s, 300u64, false)
+        assert save_for_quit(mut s, worker)
+        let saved = load_journal(a, "@me:srv")?
+        assert saved.drafts.scheduled == [ScheduledRef { room_id: "!a:srv", id: "accepted" }]
+        assert saved.drafts.unconfirmed.is_none() && saved.drafts.active.text.is_empty()
+        let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+        assert s.signout is .Idle && !s.toasts.is_empty()
+        let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+        assert s.signout is .Queued { .. }
+    }
+}
+
+test "bounded quit and unknown PUT persist an explicit warning with no replay or accidental draft send" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        open_schedule(mut s)
+        s.draft = "maybe accepted"
+        schedule_action(mut s, .Later(10000u64))
+        save_test_journal(mut s)?
+        let deadline = 0u64
+        assert defer_schedule_quit(mut deadline, s, 1u64, true)
+        assert !defer_schedule_quit(mut deadline, s, 3_000_000_001u64, false)
+        assert quit_warning(s, true).contains("may still send")
+        let crashed = open_test_journal()?
+        assert crashed.schedule.unconfirmed.is_some() && crashed.pending_worker_cmds.is_empty()
+        schedule_reply(mut s, .Unknown)
+        save_test_journal(mut s)?
+        let reboot = open_test_journal()?
+        assert reboot.draft == "maybe accepted" && reboot.schedule.unconfirmed.is_some()
+        let _ = handle_msg(mut reboot, .SendDraft, ui.Cmds.new<Msg>())
+        assert reboot.outgoing.is_empty() && reboot.pending_worker_cmds.is_empty()
+        let _ = handle_msg(mut reboot, .SignOut, ui.Cmds.new<Msg>())
+        assert reboot.signout is .Idle
+        open_schedule(mut reboot)
+        schedule_action(mut reboot, .Later(10000u64))
+        assert !reboot.schedule.busy
+        schedule_action(mut reboot, .Acknowledge)
+        assert reboot.schedule.unconfirmed.is_none() && reboot.draft == "maybe accepted"
+        save_test_journal(mut reboot)?
+        assert open_test_journal()?.schedule.unconfirmed.is_none()
+    }
+}
+
+test "sync settles only the sender's delayed id in the original room and persists removal" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.schedule.items = [ScheduledRef { room_id: "!a:srv", id: "d" }, ScheduledRef { room_id: "!a:srv", id: "other" }]
+        s.journal.dirty = true
+        save_test_journal(mut s)?
+        let raw = r#"{"next_batch":"next","rooms":{"join":{"!a:srv":{"timeline":{"events":[{"event_id":"$scheduled","sender":"@me:srv","type":"m.room.message","content":{"msgtype":"m.text","body":"later"},"unsigned":{"delay_id":"d"}}]}}}}}"#
+        for wrong in [raw.replace("@me:srv", "@other:srv"), raw.replace("!a:srv", "!b:srv")] {
+            receive(mut s, .SyncOk { session_gen: 7u64, is_initial: false, sync: matrix.types.parse_sync_response_json(wrong)? })
+            assert s.schedule.items.len() == 2u64
+        }
+        let sync = matrix.types.parse_sync_response_json(raw)?
+        assert sync.joined_rooms[0].timeline_events[0].delay_id == "d"
+        receive(mut s, .SyncOk { session_gen: 7u64, is_initial: false, sync })
+        assert s.schedule.items.len() == 1u64 && s.schedule.items[0].id == "other"
+        save_test_journal(mut s)?
+        assert open_test_journal()?.schedule.items == s.schedule.items
+    }
+}
+
+test "short schedule times show seconds in the user's clock format" {
+    assert atrium.theme.format_timestamp_hms(46805000i64, 0i64, false) == "1:00:05 PM"
+    assert atrium.theme.format_timestamp_hms(46805000i64, 0i64, true) == "13:00:05"
+}
+
+test "a saved schedule is never submitted after departure or a failed journal save" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        open_schedule(mut s)
+        s.pending_worker_cmds.clear()
+        s.draft = "later"
+        schedule_action(mut s, .Later(10000u64))
+        let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+        receive(mut s, .JournalSaved { session_gen: 7u64, serial: work.serial, ok: false })
+        assert !s.schedule.busy && s.schedule.unconfirmed.is_none() && s.pending_worker_cmds.is_empty()
+        save_test_journal(mut s)?
+        schedule_action(mut s, .Later(10000u64))
+        let _ = s.leaving_rooms.insert("!a:srv")
+        save_test_journal(mut s)?
+        assert !s.schedule.busy && s.schedule.unconfirmed.is_none() && s.pending_worker_cmds.is_empty()
+        assert s.draft == "later"
+    }
+}
+
+test "sync before create acknowledgement does not revive a delivered schedule" {
+    let s = live_room()
+    open_schedule(mut s)
+    s.draft = "later"
+    schedule_action(mut s, .Later(10000u64))
+    let sync = matrix.types.parse_sync_response_json(r#"{"next_batch":"next","rooms":{"join":{"!a:srv":{"timeline":{"events":[{"event_id":"$scheduled","sender":"@me:srv","type":"m.room.message","content":{"msgtype":"m.text","body":"later"},"unsigned":{"delay_id":"d"}}]}}}}}"#)?
+    receive(mut s, .SyncOk { session_gen: 7u64, is_initial: false, sync })
+    schedule_reply(mut s, .Created("d"))
+    assert s.schedule.items.is_empty() && s.schedule.unconfirmed.is_none() && s.draft.is_empty()
+}
