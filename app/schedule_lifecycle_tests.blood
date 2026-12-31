@@ -145,6 +145,82 @@ test "only the latest durable snapshot containing the staged schedule releases i
     }
 }
 
+test "restore settles cached delayed deliveries even when redacted before the journal caught up" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("schedule-cache-")?
+        defer tmp.close_quiet()
+        let a = atrium.local.unlock(journal_session(), std.path.join(tmp.path(), "account.sqlite"))?
+        let s = live_room()
+        restore_journal(mut s, a.clone(), load_journal(a, "@me:srv")?)
+        let other = ScheduledRef { room_id: "!b:srv", id: "d" }
+        s.schedule.items = [ScheduledRef { room_id: "!a:srv", id: "d" }, other.clone()]
+        s.schedule.unconfirmed = .Some(UnconfirmedSchedule { room: "!a:srv", txn: "t", draft: "later", marks: [] })
+        s.draft = "later"
+        save_test_journal(mut s)?
+        let sync = matrix.types.parse_sync_response_json(r#"{"next_batch":"next","rooms":{"join":{"!a:srv":{"timeline":{"events":[
+            {"event_id":"$known","sender":"@me:srv","type":"m.room.message","content":{},"unsigned":{"delay_id":"d","redacted_because":{}}},
+            {"event_id":"$pending","sender":"@me:srv","type":"m.room.message","content":{"msgtype":"m.text","body":"later"},"unsigned":{"delay_id":"other","transaction_id":"t"}}
+        ]}}}}}"#)?
+        s.store.apply_sync(sync)
+        std.sys.Fs.make_dir_all(a.path("store"))?
+        matrix.store.save_protected_sqlite(mut s.store, a.database(), a.key)?
+        let reboot = live_room()
+        reboot.store = matrix.store.load_protected_sqlite(a.database(), "@me:srv", a.key)?
+        assert reboot.store.next_batch == "next"
+        restore_journal(mut reboot, a.clone(), load_journal(a, "@me:srv")?)
+        assert reboot.schedule.items == [other.clone()]
+        assert reboot.schedule.unconfirmed.is_none() && reboot.draft.is_empty()
+        assert reboot.pending_worker_cmds.is_empty() && reboot.journal.dirty
+        save_test_journal(mut reboot)?
+        let saved = load_journal(a, "@me:srv")?
+        assert saved.drafts.scheduled == [other] && saved.drafts.unconfirmed.is_none()
+    }
+}
+
+test "cached delivery requires an own delayed message and a unique transaction to clear a warning" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.schedule.items = [ScheduledRef { room_id: "!a:srv", id: "d" }]
+        s.schedule.unconfirmed = .Some(UnconfirmedSchedule { room: "!a:srv", txn: "t", draft: "later", marks: [] })
+        s.draft = "later"
+        save_test_journal(mut s)?
+        let .Some(a) = s.journal.account else { assert false; return }
+        let ev = matrix.types.TimelineEvent {
+            room_id: "!a:srv", event_id: "$$delayed", sender: "@me:srv", event_type: "m.room.message"
+            delay_id: "d", txn_id: "t", body: "later"
+        }
+        for kind in ["local", "sender", "room", "state", "type", "missing", "ordinary", "unknown", "ambiguous", "edited"] {
+            let reboot = live_room()
+            let row = ev.clone()
+            match kind {
+                "local" => row.is_local_echo = true
+                "sender" => row.sender = "@other:srv"
+                "room" => row.room_id = "!b:srv"
+                "state" => row.state_key = .Some("")
+                "type" => row.event_type = "m.sticker"
+                "missing" => row.event_id = ""
+                "ordinary" => row.delay_id = ""
+                "unknown" => row.txn_id = ""
+                _ => {}
+            }
+            let rows: Vec<matrix.types.TimelineEvent> = [move row]
+            if kind == "ambiguous" {
+                let duplicate = ev.clone()
+                duplicate.event_id = "$$another"
+                duplicate.delay_id = "another"
+                rows.push(move duplicate)
+            }
+            reboot.store.timelines.insert("!a:srv", move rows)
+            let saved = load_journal(a, "@me:srv")?
+            if kind == "edited" { saved.drafts.active.text = "new thought" }
+            restore_journal(mut reboot, a.clone(), move saved)
+            assert reboot.schedule.items.is_empty() == (kind == "unknown" || kind == "ambiguous" || kind == "edited")
+            assert reboot.schedule.unconfirmed.is_none() == (kind == "edited")
+            assert reboot.draft == (if kind == "edited" { "new thought" } else { "later" })
+        }
+    }
+}
+
 test "a cancelled or failed superseding save cannot release a staged schedule" {
     for cancel in [true, false] {
         provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
