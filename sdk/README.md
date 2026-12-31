@@ -6,9 +6,11 @@ A [Matrix Client-Server SDK](https://spec.matrix.org/v1.20/client-server-api/) w
 
 > **Security:** Blood’s cryptography and TLS libraries are pre-alpha and unaudited. Don’t use this SDK for sensitive conversations.
 
+For OAuth sessions, save the replacement from [`matrix.api.rotate_oauth`](oauth_tokens.blood) in protected storage before calling `matrix.api.verify_oauth`. Wait for verification before using the bearer for sync or other requests. After a temporary network failure, retry verification with the saved grant.
+
 ## Sync
 
-Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1587-L1631) before [calling `apply_sync`](../app/worker.blood#L4044-L4059). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
+Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1589-L1633) before [calling `apply_sync`](../app/worker.blood#L4099-L4114). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
 
 Create a store with `matrix.store.MatrixStore.new(session.user_id)`. Set `homeserver` and `access_token` on [`ClientConfig`](api.blood). The first request uses an empty `next_batch`; `apply_sync` sets it for the next one.
 

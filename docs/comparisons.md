@@ -10,7 +10,7 @@ The tables compare public APIs in the [Blood package](../sdk/), [matrix-rust-sdk
 
 ## Sign-in and devices
 
-- **Blood:** [Discovery][b-discover], [registration][b-register], [password login][b-password], [login tokens][b-token], [token refresh][b-refresh] and [logout][b-logout]. Build a [loopback SSO redirect][b-sso] or use [native OAuth with PKCE][b-oauth] and [exchange the code][b-exchange]. OAuth requires HTTPS, dynamic registration and endpoints on the issuer’s origin. [List and rename devices][b-devices] or [remove another device][b-delete-device] with password authentication when required.
+- **Blood:** [Discovery][b-discover], [registration][b-register], [password login][b-password], [login tokens][b-token], [token refresh][b-refresh] and [logout][b-logout]. Build a [loopback SSO redirect][b-sso] or use [native OAuth with PKCE][b-oauth] and [exchange the code][b-exchange]. OAuth requires HTTPS, dynamic registration and endpoints on the issuer’s origin. [Save each rotated grant before verifying the device][b-rotate]. [List and rename devices][b-devices] or [remove another device][b-delete-device] with password authentication when required.
 - **Rust:** [Discovery][r-discover], [registration][r-register], [password login][r-password], [login tokens][r-token], [SSO redirects][r-sso], [OAuth][r-oauth], [refresh][r-refresh], [logout][r-logout], [OpenID][r-openid], [device list][r-devices], [rename and delete][r-manage].
 - **JS:** [Discovery][j-discover], [registration][j-register], [password login][j-password], [login tokens][j-token], [SSO redirects][j-sso], [OAuth][j-oauth], [refresh][j-refresh], [logout][j-logout], [OpenID][j-openid], [device list][j-devices], [rename and delete][j-manage].
 
@@ -85,7 +85,8 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-filter]: ../sdk/client.blood#L46-L58
 [b-history]: ../sdk/room_policy.blood#L34-L42
 [b-emoji]: ../sdk/emoji_api.blood#L63-L111
-[b-exchange]: ../sdk/oauth_tokens.blood#L69-L92
+[b-exchange]: ../sdk/oauth_tokens.blood#L74-L89
+[b-rotate]: ../sdk/oauth_tokens.blood#L91-L108
 [b-ignore]: ../sdk/store.blood#L132-L155
 [b-images]: ../sdk/image_registry.blood#L16-L40
 [b-loop]: ../sdk/sync_loop.blood#L56-L100

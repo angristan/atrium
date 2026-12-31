@@ -54,6 +54,12 @@ The [Inbox](../app/inbox.blood) skips muted rooms and shows up to 100 items per 
 
 To ignore someone, open the room’s member list and confirm **Ignore**. To undo this, use Settings. Ignoring someone also hides their messages in reply previews and search results.
 
+## Invitations and shared rooms
+
+Open **Settings → Notifications & Privacy → Room invitations** and choose **Refresh**. On a compatible server you can request **Block all invites** or **Restore normal delivery**. A saved preference confirms the server stored it. Enforcement is optional, and ignored users stay ignored.
+
+Choose **Shared rooms…** from a member’s actions to see rooms you both belong to. Select a room to open it. Atrium stops after 200 rooms or 20 pages. The server may hide the list or omit this feature.
+
 ## History
 
 Messages stay unread while the window is in the background. Returning to the latest messages marks them read. Opening an uncached search result fetches the surrounding messages. The thread drawer can fetch earlier replies and retry a failed page.
