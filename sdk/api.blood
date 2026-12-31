@@ -18,6 +18,7 @@ pub struct LoginRequest {
     pub password: str
     pub initial_device_display_name: str = "matrix-blood"
     pub refresh_token: bool = false
+    pub device_id: str = ""
 }
 
 /// Supported login flow advertised by `GET /_matrix/client/v3/login`.
@@ -536,6 +537,12 @@ priv fn write_emote_info_fields(mut w: std.json.Writer, info: matrix.types.Emote
     }
 }
 
+priv fn token_lifetime(c: std.json.Cursor) -> Option<u64> fails { matrix.types.MatrixError } {
+    let field = c.opt_field("expires_in_ms") catch { e => fail map_json_err(e) }
+    let .Some(value) = field else { return .None }
+    .Some(value.as_u64() catch { e => fail map_json_err(e) })
+}
+
 /// Parses a Matrix `/login` response JSON body into a `Session`.
 priv fn parse_login_session(homeserver_base: str, body: [u8]) -> matrix.types.Session fails { matrix.types.MatrixError } {
     let c = std.json.Cursor.new(body)
@@ -551,6 +558,7 @@ priv fn parse_login_session(homeserver_base: str, body: [u8]) -> matrix.types.Se
         device_id: device_id
         access_token: access_token
         refresh_token: refresh_token
+        expires_in_ms: token_lifetime(c)?
     }
 }
 
@@ -719,6 +727,7 @@ pub fn login_password(homeserver: str, req: LoginRequest) -> matrix.types.Sessio
     w.field_str("user", req.user)
     w.end_object()
     w.field_str("password", req.password)
+    if !req.device_id.is_empty() { w.field_str("device_id", req.device_id) }
     if !req.initial_device_display_name.is_empty() {
         w.field_str("initial_device_display_name", req.initial_device_display_name)
     }
@@ -760,31 +769,53 @@ pub fn login_token(
 
 /// Exchanges a refresh token for a fresh access token (`POST /_matrix/client/v3/refresh`).
 pub fn refresh_token(homeserver: str, token: str) -> RefreshTokenResult needs { http.Client } fails { matrix.types.MatrixError } {
+    exchange_refresh(homeserver, token, .None)?
+}
+
+/// Refresh is bound to the existing device. A server may omit the next
+/// refresh token, in which case the previous one remains usable.
+pub fn refresh_session(session: matrix.types.Session) -> matrix.types.Session
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let .Some(token) = session.refresh_token else { fail .Unsupported { what: "No refresh token" } }
+    let fresh = exchange_refresh(session.homeserver, token, .Some(session.clone()))?
+    let next = session.clone()
+    next.access_token = move fresh.access_token
+    if fresh.refresh_token.is_some() { next.refresh_token = move fresh.refresh_token }
+    next.expires_in_ms = fresh.expires_in_ms
+    next.expires_at_ms = .None
+    move next
+}
+
+priv fn exchange_refresh(homeserver: str, token: str, expected: Option<matrix.types.Session>) -> RefreshTokenResult
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    if token.is_empty() { fail .Parse { message: "Empty refresh token" } }
     let base = validated_base_url(homeserver)?
     let url = "${base}/_matrix/client/v3/refresh"
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("refresh_token", token)
     w.end_object()
-    let req = build_request(.Post, url, "", 30_000u64, 0u64)?.with_json_body(w.finish())
+    let req = build_request(.Post, url, "", 10_000u64, 65_536u64)?.with_json_body(w.finish())
     let resp = execute_checked(req)?
     let c = std.json.Cursor.new(resp.bytes())
     let at_cur = c.field("access_token") catch { e => fail map_json_err(e) }
     let access_token = at_cur.as_str() catch { e => fail map_json_err(e) }
     let next_refresh = c.opt_str("refresh_token") catch { e => fail map_json_err(e) }
-    let expires_in_ms: Option<u64> = .None
-    let exp_opt = c.opt_field("expires_in_ms") catch { e => fail map_json_err(e) }
-    if exp_opt is .Some(exp_cur) {
-        let ek = exp_cur.kind() catch { e => fail map_json_err(e) }
-        if ek == .Number {
-            let v = exp_cur.as_u64() catch { e => fail map_json_err(e) }
-            expires_in_ms = .Some(v)
+    // Not required by v1.20, but never accept contradictory identity fields.
+    if expected is .Some(sess) {
+        let user = c.str_or("user_id", sess.user_id) catch { e => fail map_json_err(e) }
+        let device = c.str_or("device_id", sess.device_id) catch { e => fail map_json_err(e) }
+        if user != sess.user_id || device != sess.device_id {
+            fail .Parse { message: "Unexpected refresh identity" }
         }
+    }
+    if !valid_access_token(access_token) || next_refresh == .Some("") {
+        fail .Parse { message: "Invalid refresh credentials" }
     }
     RefreshTokenResult {
         access_token: access_token
         refresh_token: next_refresh
-        expires_in_ms: expires_in_ms
+        expires_in_ms: token_lifetime(c)?
     }
 }
 
