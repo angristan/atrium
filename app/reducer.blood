@@ -883,6 +883,7 @@ priv fn select_replacement_room(mut s: AppState, now: u64) {
 /// A room can be left by the current device or another client. Late results
 /// must not repopulate member or thread caches after either kind of leave.
 priv fn detach_room(mut s: AppState, room_id: str) {
+    forget_pending_notifications(mut s, room_id)
     let _ = s.awaiting_room_state.remove(room_id)
     let _ = s.leaving_rooms.remove(room_id)
     let _ = s.sent_receipts.remove(room_id)
@@ -1168,6 +1169,7 @@ priv fn find_next_unread_room(s: AppState) -> Option<str> {
 }
 
 priv fn clear_room_unread(mut s: AppState, room_id: str) {
+    forget_pending_notifications(mut s, room_id)
     if s.store.rooms.lookup(room_id) is .Some(r) {
         if r.unread_count > 0u64 || r.highlight_count > 0u64 {
             let updated = r.clone()
@@ -1756,6 +1758,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .ToggleDesktopNotifications => {
             s.desktop_notifications = !s.desktop_notifications
+            if !s.desktop_notifications { s.pending_notifications.clear() }
             s.prefs_dirty = true
         }
         .ToggleDockUnreadBadge => {
@@ -3773,12 +3776,48 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     move cmds
 }
 
+priv fn append_notifications(s: AppState, rid: str, evs: [matrix.types.TimelineEvent], mut eff: WorkerEventEffects) {
+    let room_label = matrix.store.room_display_name(s.store, rid)
+    let room_avatar = match s.store.rooms.get_view_str(rid) {
+        .Some(rm) => rm.avatar_url.clone()
+        .None => ""
+    }
+    for tev in evs {
+        let is_visible_msg = (tev.event_type == "m.room.message" || tev.event_type == "m.sticker")
+            && tev.msgtype != .Redacted
+            && (tev.relation.kind != .Replace || notifying_edit(s, tev))
+            && tev.relation.kind != .Annotation
+            && !(tev.is_encrypted && !tev.decrypted_ok)
+        if is_visible_msg
+            && tev.sender != s.store.me_user_id
+            && !s.store.is_user_ignored(tev.sender)
+            && !tev.body.is_empty()
+        {
+            let (dn, av) = find_member_profile(s, tev.sender)
+            let sender_lbl = if !dn.is_empty() { move dn } else { tev.sender.clone() }
+            let avatar_mxc = if !av.is_empty() { move av } else { room_avatar.clone() }
+            eff.notifications.push(DesktopNotification {
+                room_name: room_label.clone()
+                sender_name: move sender_lbl
+                sender_id: tev.sender.clone()
+                avatar_mxc: move avatar_mxc
+                body: tev.body.clone()
+                room_id: rid.clone()
+            })
+        }
+    }
+}
+
 /// Recovery and incremental sync can both unlock cached events. The UI
 /// owns its drafts, pending sends, read markers and current history window.
-priv fn apply_decrypted_rooms(mut s: AppState, move rooms: Vec<(str, Vec<matrix.types.TimelineEvent>)>) -> bool {
+priv fn apply_decrypted_rooms(
+    mut s: AppState, move rooms: Vec<(str, Vec<matrix.types.TimelineEvent>)>, now: u64, mut eff: WorkerEventEffects,
+) -> bool {
     let changed = false
     for (rid, events) in move rooms {
-        if s.store.apply_decrypted_events(rid, move events).is_empty() { continue }
+        let accepted = s.store.apply_decrypted_events(rid, move events)
+        if accepted.is_empty() { continue }
+        notify_unlocked(mut s, rid, accepted.view_of(), now, mut eff)
         changed = true
         if rid == s.active_room_id { follow_open_thread(mut s) }
     }
@@ -3874,6 +3913,7 @@ fn apply_worker_event(
             s.active_room_id = ""
             reset_draft(mut s, "")
             s.room_drafts = Map.new()
+            s.pending_notifications.clear()
             s.saved_marks = Map.new()
             s.thread_marks = []
             s.draft_marks = []
@@ -3985,6 +4025,7 @@ fn apply_worker_event(
                 }
             }
 
+            for (rid, evs) in notif_candidates { remember_locked_events(mut s, rid, evs.view_of(), now_ns) }
             s.store.apply_sync(sync)
             // Check for a missing root against the replacement window.
             if refresh_thread { request_thread_replies(mut s, false) }
@@ -4005,38 +4046,8 @@ fn apply_worker_event(
             let _ = atrium.worker.reconcile_unread_counts(mut s.store)
             bump_store_rev(mut s)
 
-            // Emit desktop notifications using updated room names & member profiles, skipping
-            // edits without fresh mentions, undecrypted placeholders, redactions, reactions, and state events.
             for (rid, evs) in notif_candidates {
-                let room_label = matrix.store.room_display_name(s.store, rid)
-                let room_avatar = match s.store.rooms.get_view_str(rid) {
-                    .Some(rm) => rm.avatar_url.clone()
-                    .None => ""
-                }
-                for tev in evs {
-                    let is_visible_msg = (tev.event_type == "m.room.message" || tev.event_type == "m.sticker")
-                        && tev.msgtype != .Redacted
-                        && (tev.relation.kind != .Replace || notifying_edit(s, tev))
-                        && tev.relation.kind != .Annotation
-                        && !(tev.is_encrypted && !tev.decrypted_ok)
-                    if is_visible_msg
-                        && tev.sender != s.store.me_user_id
-                        && !s.store.is_user_ignored(tev.sender)
-                        && !tev.body.is_empty()
-                    {
-                        let (dn, av) = find_member_profile(s, tev.sender)
-                        let sender_lbl = if !dn.is_empty() { move dn } else { tev.sender.clone() }
-                        let avatar_mxc = if !av.is_empty() { move av } else { room_avatar.clone() }
-                        eff.notifications.push(DesktopNotification {
-                            room_name: room_label.clone()
-                            sender_name: move sender_lbl
-                            sender_id: tev.sender.clone()
-                            avatar_mxc: move avatar_mxc
-                            body: tev.body.clone()
-                            room_id: rid.clone()
-                        })
-                    }
-                }
+                append_notifications(s, rid, evs.view_of(), mut eff)
             }
 
             if s.active_room_id.is_empty() || (s.store.rooms.lookup(s.active_room_id) is .None) {
@@ -4421,7 +4432,8 @@ fn apply_worker_event(
         }
         .EventsDecrypted { room_events, megolm_session_count, megolm_outbound_count, session_gen, .. } => {
             if session_gen != s.session_gen { return move eff }
-            eff.queue_media = apply_decrypted_rooms(mut s, move room_events)
+            let changed = apply_decrypted_rooms(mut s, move room_events, now_ns, mut eff)
+            eff.queue_media = changed
             s.megolm_inbound_count = megolm_session_count
             s.megolm_outbound_count = megolm_outbound_count
         }
@@ -4464,7 +4476,8 @@ fn apply_worker_event(
         }
         .KeysRecovered { room_events, imported_keys, decrypted_events, megolm_session_count, megolm_outbound_count, device_verified, session_gen } => {
             if session_gen != s.session_gen { return move eff }
-            eff.queue_media = apply_decrypted_rooms(mut s, move room_events)
+            let changed = apply_decrypted_rooms(mut s, move room_events, now_ns, mut eff)
+            eff.queue_media = changed
             s.megolm_inbound_count = megolm_session_count
             s.megolm_outbound_count = megolm_outbound_count
             s.recovery_op = .Idle
