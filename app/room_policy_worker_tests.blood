@@ -1,0 +1,61 @@
+namespace atrium.worker
+
+test "upgrade worker rejects stale actions and outgoing messages and reports inaccessible targets" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        let r = matrix.types.RoomSummary {
+            room_id: "!old:s", tombstone_replacement: "!new"
+            policy: matrix.types.RoomPolicy { tombstone_id: "$$move", replacement_via: "via" }
+        }
+        st.store.rooms.insert("!old:s", r.clone())
+        let .Some(link) = atrium.upgrade_link(r, .Replacement) else { assert false; return }
+        let req = atrium.PolicyRequest { room_id: "!old:s", history_id: "", session_gen: 6u64, action: .Join(link) }
+        assert dispatch_stubbed(mut st, .ApplyPolicy(req.clone())).is_empty()
+        req.session_gen = 7u64
+        r.policy.tombstone_id = "$$other"
+        st.store.rooms.insert("!old:s", r.clone())
+        let stale = dispatch_stubbed(mut st, .ApplyPolicy(req.clone()))
+        assert stale[0] is .PolicyResult { error, .. } && !error.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0u64
+        r.policy.tombstone_id = "$$move"
+        st.store.rooms.insert("!old:s", move r)
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/join/%21new?via=via" }, 403u16, "{}")
+        let denied = dispatch_stubbed(mut st, .ApplyPolicy(req.clone()))
+        assert denied[0] is .PolicyResult { error, .. } && error.contains("private")
+        assert check_outgoing(st, .SendUploadedAttachment {
+            room_id: "!old:s", txn_id: "t", content_json: "{}", encrypted: true
+        }).is_some()
+        assert http.ClientStubCtrl.request_count() == 1u64
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/join/%21new?via=via" }, 200u16, r#"{"room_id":"!new"}"#)
+        let accepted = dispatch_stubbed(mut st, .ApplyPolicy(req.clone()))
+        assert accepted[0] is .PolicyResult { error: "", .. }
+        assert st.force_sync_now && !st.store.rooms.contains("!new")
+    }
+}
+
+test "history worker checks the snapshot before PUT and only refreshes on success" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        st.store.rooms.insert("!old:s", matrix.types.RoomSummary {
+            room_id: "!old:s", policy: matrix.types.RoomPolicy { history_id: "$$current" }
+        })
+        let req = atrium.PolicyRequest { room_id: "!old:s", history_id: "$$stale", session_gen: 7u64, action: .Save(.Joined) }
+        let stale = dispatch_stubbed(mut st, .ApplyPolicy(req.clone()))
+        assert stale[0] is .PolicyResult { error, .. } && !error.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0u64
+        req.history_id = "$$current"
+        let path = "/_matrix/client/v3/rooms/%21old%3As/state/m.room.history_visibility"
+        http.ClientStubCtrl.on(.Put, .Exact { path: path.clone() }, 403u16, r#"{"errcode":"M_FORBIDDEN","error":"not allowed"}"#)
+        let denied = dispatch_stubbed(mut st, .ApplyPolicy(req.clone()))
+        assert denied[0] is .PolicyResult { error, .. } && error.contains("permission")
+        assert !st.force_sync_now
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Put, .Exact { path }, 200u16, "{\"event_id\":\"$$change\"}")
+        let accepted = dispatch_stubbed(mut st, .ApplyPolicy(req.clone()))
+        assert accepted[0] is .PolicyResult { error: "", .. }
+        assert st.force_sync_now && st.store.rooms.get("!old:s")?.policy.visibility() == .Shared
+    }
+}

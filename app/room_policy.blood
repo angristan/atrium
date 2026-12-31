@@ -1,0 +1,153 @@
+namespace atrium
+
+@derive(Copy, Eq, Show)
+pub enum UpgradeDirection { Previous, Replacement }
+
+@derive(Eq, Show)
+pub struct UpgradeLink {
+    pub direction: UpgradeDirection
+    pub target: str
+    pub event: str
+    pub via: str
+}
+
+@derive(Eq, Show)
+pub enum PolicyAction {
+    Open(UpgradeLink)
+    ReviewJoin(UpgradeLink)
+    Join(UpgradeLink)
+    History
+    Choose(matrix.types.HistoryVisibility)
+    Save(matrix.types.HistoryVisibility)
+    Cancel
+}
+
+@derive(Eq, Show)
+pub struct PolicyRequest {
+    pub room_id: str
+    pub session_gen: u64
+    pub request_id: u64 = 0u64
+    pub history_id: str
+    pub action: PolicyAction
+}
+
+pub struct PolicyPanel {
+    pub review: Option<PolicyRequest> = .None
+    pub pending: Option<PolicyRequest> = .None
+    pub syncing: bool = false
+}
+
+pub fn upgrade_link(r: matrix.types.RoomSummary, dir: UpgradeDirection) -> Option<UpgradeLink> {
+    let next = dir == .Replacement
+    let target = if next { r.tombstone_replacement.clone() } else { r.policy.predecessor.clone() }
+    let event = if next { r.policy.tombstone_id.clone() } else { r.policy.create_id.clone() }
+    if r.membership != "join" || target == r.room_id || !(try matrix.types.validate_room_id(target)).is_ok()
+        || !(try matrix.types.validate_event_id(event)).is_ok() { return .None }
+    .Some(UpgradeLink {
+        direction: dir, target, event
+        via: if next { r.policy.replacement_via.clone() } else { r.policy.predecessor_via.clone() }
+    })
+}
+
+pub fn AppState.room_upgraded(s: AppState) -> bool {
+    s.store.rooms.get_view_str(s.active_room_id) is .Some(r) && r.upgraded()
+}
+
+pub fn AppState.policy_ready(s: AppState, id: str) -> bool {
+    (s.demo_mode || (s.sync_phase is .Live { .. })) && !s.leaving_rooms.contains_str(id)
+        && !s.awaiting_room_state.contains_str(id)
+}
+
+pub fn AppState.can_open_upgrade(s: AppState, r: matrix.types.RoomSummary, link: UpgradeLink) -> bool {
+    if !s.policy_ready(r.room_id) || !s.policy_ready(link.target) { return false }
+    let .Some(other) = s.store.rooms.get_view_str(link.target) else { return false }
+    if link.direction == .Replacement { matrix.store.verified_upgrade(r, other) }
+    else { matrix.store.verified_upgrade(other, r) }
+}
+
+pub fn can_join_upgrade(store: matrix.store.MatrixStore, link: UpgradeLink) -> bool {
+    let .Some(other) = store.rooms.get_view_str(link.target) else { return true }
+    other.membership == "invite" || other.membership == "leave"
+}
+
+pub fn PolicyRequest.current(req: PolicyRequest, store: matrix.store.MatrixStore) -> bool {
+    let .Some(r) = store.rooms.get_view_str(req.room_id) else { return false }
+    if r.membership != "join" { return false }
+    match req.action {
+        .Open(link) | .ReviewJoin(link) | .Join(link) => upgrade_link(r, link.direction) == .Some(link.clone())
+        .History | .Choose(_) | .Save(_) => !r.upgraded() && req.history_id == r.policy.history_id
+        .Cancel => true
+    }
+}
+
+priv fn policy_action(mut s: AppState, move req: PolicyRequest, now: u64) {
+    if req.room_id != s.active_room_id || req.session_gen != s.session_gen { return }
+    if req.action is .Cancel {
+        if s.policy_panel.syncing { s.policy_panel = PolicyPanel {} }
+        s.policy_panel.review = .None
+        return
+    }
+    if !req.current(s.store) || !s.policy_ready(req.room_id) { return }
+    if req.action is .Open(link) {
+        if s.store.rooms.get_view_str(req.room_id) is .Some(r) && s.can_open_upgrade(r, link) {
+            if link.direction == .Previous && s.store.rooms.get_view_str(link.target) is .Some(old) {
+                // Use the verified current tombstone even when predecessor.event_id was omitted.
+                let event_id = old.policy.tombstone_id.clone()
+                let _ = handle_msg(mut s, .JumpToSearchHit {
+                    room_id: link.target.clone(), event_id, thread_root_id: ""
+                }, ui.Cmds.new<Msg>())
+            } else {
+                activate_room(mut s, link.target, now)
+            }
+        }
+        return
+    }
+    if s.demo_mode || s.policy_panel.pending.is_some() { return }
+    match req.action {
+        .Join(link) | .ReviewJoin(link) => {
+            if !s.policy_ready(link.target) || !can_join_upgrade(s.store, link) { return }
+            if req.action is .ReviewJoin(_) { s.policy_panel.review = .Some(move req); return }
+            if !(s.policy_panel.review is .Some(prev) && prev.action == .ReviewJoin(link.clone())) { return }
+        }
+        .History | .Choose(_) => {
+            s.policy_panel.review = .Some(move req)
+            return
+        }
+        .Save(value) => {
+            if !(s.policy_panel.review is .Some(prev) && prev.action == .Choose(value)
+                && prev.history_id == req.history_id) { return }
+        }
+        _ => return
+    }
+    s.policy_panel.review = .None
+    s.policy_request_id += 1u64
+    req.request_id = s.policy_request_id
+    s.policy_panel.pending = .Some(req.clone())
+    s.pending_worker_cmds.push(.ApplyPolicy(move req))
+}
+
+priv fn reconcile_policy(mut s: AppState) {
+    if s.policy_panel.review is .Some(req) && (!req.current(s.store)
+        || (req.action is .ReviewJoin(link) && !can_join_upgrade(s.store, link))) {
+        s.policy_panel.review = .None
+    }
+    if s.policy_panel.pending is .Some(req) {
+        if !req.current(s.store) || (req.action is .Join(link) && !can_join_upgrade(s.store, link)) {
+            s.policy_panel = PolicyPanel {}
+        }
+    }
+}
+
+priv fn policy_result(mut s: AppState, req: PolicyRequest, error: str, now: u64) {
+    if req.session_gen != s.session_gen || req.room_id != s.active_room_id
+        || !(s.policy_panel.pending is .Some(pending) && pending == req) { return }
+    reconcile_policy(mut s)
+    if s.policy_panel.pending.is_none() { return }
+    if !error.is_empty() {
+        s.policy_panel = PolicyPanel {}
+        s.push_toast(error, true, now)
+    } else {
+        // Never synthesize membership, encryption, or visibility from a write acknowledgement.
+        s.policy_panel.syncing = true
+    }
+}
