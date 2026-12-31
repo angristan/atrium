@@ -16,6 +16,7 @@
   makeWrapper,
   runCommand,
   runtimeShell,
+  unifont,
   wayland,
   wl-clipboard,
   xclip,
@@ -124,13 +125,15 @@ blood.buildBloodPackage {
     # Blood uses the executable basename for X11 WM_CLASS.
     mkdir -p "$out/libexec"
     mv "$out/bin/atrium" "$out/libexec/atrium"
-    makeWrapper "$out/libexec/atrium" "$out/bin/atrium" --suffix PATH : ${
-      lib.makeBinPath [
-        xdg-utils
-        xclip
-        wl-clipboard
-      ]
-    }
+    makeWrapper "$out/libexec/atrium" "$out/bin/atrium" \
+      --set-default ATRIUM_EMOJI_FONT ${unifont}/share/fonts/opentype/unifont/unifont_upper.otf \
+      --suffix PATH : ${
+        lib.makeBinPath [
+          xdg-utils
+          xclip
+          wl-clipboard
+        ]
+      }
   '';
 
   meta = {
