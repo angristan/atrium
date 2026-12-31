@@ -1,0 +1,145 @@
+namespace atrium
+
+priv fn room_list_id() -> ui.Id {
+    ui.Id.root().child("atrium-root").child("workspace")
+        .child("room-sidebar-frame").child("room-sidebar-col").child("room-list")
+}
+
+// Keep the native Scroll and a keyed child per row. Jump, history anchoring and
+// hit testing can still resolve offscreen geometry with the ordinary scene API.
+// Only descendants outside the window are replaced, after a full layout.
+pub struct RowWindow {
+    priv heights: Map<u64, f32> = Map.new()
+    priv start: f32 = 0.0
+    priv end: f32 = 0.0
+    priv measured: bool = false
+}
+
+pub fn RowWindow.placeholder(rows: RowWindow, key: str, mut v: ui.View<Msg>) -> bool {
+    if rows.heights.is_empty() { return false }
+    let .Some(pt) = rows.heights.lookup(v.scope_id().child(key).bits) else { return false }
+    v.spacer(key, .Fill, .Fixed { pt })
+    true
+}
+
+@derive(Eq)
+priv enum RowLayout {
+    Rooms { space: Option<str>, filter: SidebarFilter, sections: [bool; 5], width: f32 }
+    Messages {
+        room: str, width: f32, media: u64, images: u64, failed: u64, spoilers: u64, receipts: bool, auto_load: bool,
+        divider: str, history: HistoryLoadState, offset: i64, clock24: bool
+    }
+}
+
+@derive(Eq)
+priv struct LayoutKey {
+    revision: u64
+    width: f32
+    height: f32
+    zoom: u64
+    contrast: bool
+    compact: bool
+    font: FontScale
+    rows: RowLayout
+}
+
+pub struct ListCache {
+    priv key: Option<LayoutKey> = .None
+    pub window: RowWindow = RowWindow {}
+}
+
+// Laid targets are unscrolled. Walk direct siblings just like VList.measured;
+// Scene.rect_of performs a linear search, so looking up every row would be quadratic.
+priv fn measure_window(w: ui.Scene<Msg>, id: ui.Id, lo: f32, hi: f32, over: f32) -> RowWindow {
+    let rows = RowWindow { measured: true, start: lo - over, end: hi + over }
+    let d = w.slab.v.decl
+    let .Some(node) = d.find(id) else { return move rows }
+    let parent = node.to_u64()
+    let target = w.slab.laid.target.view_of()
+    let end = d.end[parent].to_u64()
+    if end > target.len() { return move rows }
+    let focus = w.focused()
+    let pressed = w.pressed()
+    let i = parent + 1
+    while i < end {
+        let next = d.end[i].to_u64()
+        let r = target[i]
+        let top = r.y - target[parent].y
+        if top + r.h < rows.start || top > rows.end {
+            let pinned = for j in i..next {
+                if d.id[j] == focus || d.id[j] == pressed { break true }
+            } else { false }
+            if !pinned { rows.heights.insert(d.id[i].bits, r.h) }
+        }
+        i = next
+    }
+    move rows
+}
+
+priv fn prepare_window(mut cache: ListCache, mut w: ui.Scene<Msg>, id: ui.Id, move key: LayoutKey) {
+    let next = Option<LayoutKey>.Some(move key)
+    if cache.key != next {
+        cache.key = move next
+        cache.window = RowWindow {}
+        w.invalidate()
+        return
+    }
+    let pose = w.eph.scroll_at(id, w.now_ns).x
+    let dest = w.scroll_of(id)
+    let lo = std.f32.min(pose, dest)
+    let hi = std.f32.max(pose, dest) + w.vp().h
+    // Keep an extra screen on either side. Native wheel animation and small
+    // trackpad deltas can paint without rebuilding until the guard is crossed.
+    let over = w.vp().h
+    if cache.window.measured && lo >= cache.window.start + over * 0.25
+        && hi <= cache.window.end - over * 0.25 { return }
+    let had_rows = !cache.window.heights.is_empty()
+    cache.window = measure_window(w, id, lo, hi, over)
+    if had_rows || !cache.window.heights.is_empty() { w.invalidate() }
+}
+
+priv fn layout_key(s: AppState, w: ui.Scene<Msg>, move rows: RowLayout) -> LayoutKey {
+    LayoutKey {
+        revision: s.store_revision, width: w.vp().w, height: w.vp().h, zoom: s.zoom_percent
+        contrast: s.high_contrast, compact: s.compact_mode, font: s.font_scale, rows: move rows
+    }
+}
+
+// Below this threshold a list is often already covered by overscan.
+// Always take a fresh full measurement on any geometry-affecting change.
+priv const WINDOW_THRESHOLD: u64 = 64
+
+priv fn prepare_lists(mut s: AppState, mut w: ui.Scene<Msg>) {
+    if s.screen is .Workspace && visible_sidebar_width(s, w.vp().w) > 0.0 && s.store.rooms.len() > WINDOW_THRESHOLD {
+        let key = layout_key(s, w, .Rooms {
+            space: s.active_space_id.clone(), filter: s.sidebar_filter, width: s.sidebar_w
+            sections: [s.sec_invites_open, s.sec_favs_open, s.sec_dms_open, s.sec_rooms_open, s.sec_low_open]
+        })
+        prepare_window(mut s.cache.rooms_list, mut w, room_list_id(), move key)
+    } else if s.cache.rooms_list.key.is_some() {
+        s.cache.rooms_list = ListCache {}
+        w.invalidate()
+    }
+    if s.screen is .Workspace && s.main_pane is .Room && s.cache.active_timeline.len() > WINDOW_THRESHOLD {
+        let key = layout_key(s, w, .Messages {
+            room: s.active_room_id.clone(), width: s.chat_pane_width, media: s.media_revision
+            images: s.gpu_image_dims.len(), failed: s.failed_mxc.len()
+            spoilers: s.revealed_spoilers.len(), receipts: s.show_read_receipts, auto_load: s.auto_load_media
+            divider: s.unread_divider_event_id.clone(), history: s.history_state.clone()
+            offset: s.local_tz_offset_secs, clock24: s.use_24h_clock
+        })
+        prepare_window(mut s.cache.messages_list, mut w, timeline_scroll_id(), move key)
+    } else if s.cache.messages_list.key.is_some() {
+        s.cache.messages_list = ListCache {}
+        w.invalidate()
+    }
+}
+
+// Programmatic jumps, tail follow and anchor corrections can move far beyond
+// overscan in one step. Materialize the destination before presenting that step.
+priv fn redraw_scrolled(mut app: AppState, mut w: ui.Scene<Msg>, mut sh: ui.Window) -> ui.engine.FrameKind
+    needs { ui.WindowHost } {
+    prepare_lists(mut app, mut w)
+    w.invalidate()
+    w.step_host_with(app, mut sh, draw)
+}
