@@ -112,3 +112,99 @@ test "OAuth expiry retains drafts while disconnected and retires superseded cred
         assert saved.drafts.active.text == "keep this edit" && saved.outgoing.contains(txn)
     }
 }
+
+priv layer FailAfterOAuthWrite: ui.desktop.CredentialHost needs { ui.desktop.CredentialHost } {
+    fn get(service: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+        ui.desktop.CredentialHost.get(service, account)?
+    }
+
+    fn set(service: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } {
+        ui.desktop.CredentialHost.set(service, account, secret)?
+        if account == atrium.overlays.KEYCHAIN_ACCOUNT { fail .Failed }
+    }
+
+    fn delete(service: str, account: str) fails { ui.desktop.CredentialError } {
+        ui.desktop.CredentialHost.delete(service, account)?
+    }
+}
+
+test "OAuth expiry survives rollback and only a committed replacement retires its marker before sign-out" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-marker-")?
+        defer tmp.close_quiet()
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let old = key_oauth_session()
+        let next = old.clone()
+        next.access_token = "new"
+        let other = old.clone()
+        other.device_id = "concurrent"
+        let path = tmp.join("alias.sqlite")?
+        for linux in [false, true] {
+            for concurrent in [false, true] {
+                next.device_id = "fresh-${linux}-${concurrent}"
+                ui.desktop.CredentialHost.set("dev.crimson.matrix", atrium.overlays.KEYCHAIN_ACCOUNT, std.json.encode(journal_session()))?
+                assert atrium.overlays.save_session_keychain(old) && retire_bearer(old)
+                for rollback in [true, false] {
+                    let s = init_login_state()
+                    let lane = KeyLane {}
+                    if linux {
+                        resume_keys(mut s, mut lane, worker, key_operation(.Restore))
+                    } else { assert resume_after_demo(mut s, lane).is_none() }
+                    assert s.expired_oauth == .Some(reauth_device(old)) && s.reauth.is_none() && reauth_id(s).is_empty()
+                    let unrelated = next.clone()
+                    unrelated.user_id = "@another:srv"
+                    assert replaced_marker(s, unrelated).is_none()
+                    s.session_gen = 7
+                    s.login_op = .Submitting
+                    lane.checked = .Some((7, ""))
+                    lane.opening = .Some((7, session_fingerprint(next)))
+                    let a = atrium.local.unlock(next, path)?
+                    let saved = load_journal(a, next.user_id)?
+                    let event = WorkerEvent.LoginOk {
+                        session_gen: 7, session: next.clone(), local_state: .Some((a, saved)), cached_store: .None, device_fingerprint: ""
+                    }
+                    if linux {
+                        queue_login_save(mut lane, s, event.clone())
+                        let job = lane.pending.pop()?
+                        lane.active = .Some((7, job.step))
+                        let result = key_operation(move job.request)
+                        assert result is .Written(_) && saved_reauth() == .Some(reauth_device(old))
+                        if rollback { s.session_gen += 1 }
+                        let published = finish_key_job(mut lane, mut s, worker, move result)
+                        assert published.is_some() != rollback
+                        let .Some(action) = move lane.followup.take() else { assert false; return }
+                        if concurrent && !rollback { assert remember_reauth(other) }
+                        assert key_operation(move action) is .Done
+                    } else if rollback {
+                        provide { FailAfterOAuthWrite } { assert !commit_login(mut s, event, worker, mut lane) }
+                        assert !lane.restore_blocked
+                    } else {
+                        if concurrent { assert remember_reauth(other) }
+                        assert commit_login(mut s, event, worker, mut lane)
+                    }
+                    if rollback {
+                        assert atrium.overlays.load_session_keychain()?.is_none() && saved_reauth() == .Some(reauth_device(old))
+                        continue
+                    }
+                    assert atrium.overlays.load_session_keychain()? == .Some(next.clone())
+                    receive(mut s, move event)
+                    assert s.session == .Some(next.clone()) && s.expired_oauth.is_none()
+                    let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+                    if linux {
+                        assert begin_sign_out(mut lane, mut s, worker)
+                        let cleanup = lane.pending.pop()?
+                        assert key_operation(move cleanup.request) is .Done
+                    } else { assert dispatch_sign_out(mut s, worker) }
+                    let restart = init_login_state()
+                    assert resume_after_demo(mut restart, KeyLane {}).is_none()
+                    if concurrent {
+                        assert restart.expired_oauth == .Some(reauth_device(other))
+                        assert clear_reauth(atrium.local.account_id(other))
+                    } else { assert restart.login_op is .Idle && saved_reauth().is_none() }
+                    assert atrium.overlays.load_session_keychain()?.is_none()
+                }
+            }
+        }
+    }
+}
