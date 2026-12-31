@@ -1,0 +1,236 @@
+namespace atrium.qr
+
+// Matrix v2 device verification uses exactly one binary segment. Keep
+// its bytes out of text encoders, image caches, URL handlers and logs.
+// https://spec.matrix.org/v1.20/client-server-api/#qr-code-format
+priv const UNSET: u8 = 2
+
+// Format and version check bits (ISO/IEC 18004:2015, Annexes C and D).
+priv fn protected_bits(value: u64, size: u64, degree: u64, polynomial: u64) -> u64 {
+    let source = value << degree
+    let residue = source
+    for i in 0u64..size {
+        let shift = size - 1 - i
+        if ((residue >> (degree + shift)) & 1) != 0 { residue ^= polynomial << shift }
+    }
+    source | residue
+}
+
+priv fn format_positions(side: u64, bit: u64) -> (u64, u64) {
+    let near = if bit < 6 { bit * side + 8 }
+        else if bit < 8 { (bit + 1) * side + 8 }
+        else if bit == 8 { 8 * side + 7 }
+        else { 8 * side + 14 - bit }
+    let far = if bit < 8 { 9 * side - 1 - bit } else { (side - 15 + bit) * side + 8 }
+    (near, far)
+}
+
+priv fn write_format(mut grid: Grid, format: u64) {
+    let bits = protected_bits(format, 5, 10, 0x537) ^ 0x5412
+    for i in 0u64..15 {
+        let (near, far) = format_positions(grid.side, i)
+        let bit = ((bits >> i) & 1).to_u8()
+        grid.cells[near] = bit
+        grid.cells[far] = bit
+    }
+}
+
+priv fn function_patterns(version: u64) -> Grid {
+    let n = 17 + 4 * version
+    let cells = Vec.filled<u8>(n * n, UNSET)
+    for y in 0u64..8 {
+        for x in 0u64..8 {
+            let outer = x == 0 || y == 0 || x == 6 || y == 6
+            let inside = x >= 2 && x <= 4 && y >= 2 && y <= 4
+            let ink: u8 = if x < 7 && y < 7 && (outer || inside) { 1 } else { 0 }
+            cells[y * n + x] = ink
+            cells[y * n + n - 1 - x] = ink
+            cells[(n - 1 - y) * n + x] = ink
+        }
+    }
+    for i in 8u64..(n - 8) {
+        let ink = (1 - i % 2).to_u8()
+        cells[6 * n + i] = ink
+        cells[i * n + 6] = ink
+    }
+    cells[(n - 8) * n + 8] = 1
+    if version >= 2 {
+        // Alignment centers run from the bottom right toward position 6.
+        // Version 32 uses a shorter interval than the usual even rounding.
+        let count = version / 7 + 2
+        let span = n - 13
+        let step = if version == 32 { 26u64 } else { 2 * ((span + 2 * count - 3) / (2 * count - 2)) }
+        let centers: Vec<u64> = [6]
+        for i in 0u64..(count - 1) { centers.push(n - 7 - i * step) }
+        for y in centers {
+            for x in centers {
+                if (y == 6 && (x == 6 || x == n - 7)) || (x == 6 && y == n - 7) { continue }
+                for row in 0u64..5 {
+                    for col in 0u64..5 {
+                        let ring = row == 0 || row == 4 || col == 0 || col == 4
+                        cells[(y + row - 2) * n + x + col - 2] = if ring || (row == 2 && col == 2) { 1 } else { 0 }
+                    }
+                }
+            }
+        }
+    }
+    if version >= 7 {
+        let bits = protected_bits(version, 6, 12, 0x1f25)
+        for i in 0u64..18 {
+            let x = n - 11 + i % 3
+            let y = i / 3
+            let bit = ((bits >> i) & 1).to_u8()
+            cells[y * n + x] = bit
+            cells[x * n + y] = bit
+        }
+    }
+    let grid = Grid { side: n, cells: move cells }
+    write_format(mut grid, 0)
+    move grid
+}
+
+priv fn data_positions(grid: Grid) -> Vec<u64> {
+    let n = grid.side
+    let slots = Vec.with_capacity<u64>(n * n)
+    let right = n - 1
+    let up = true
+    while right > 0 {
+        if right == 6 { right -= 1 }
+        for i in 0u64..n {
+            let y = if up { n - i - 1 } else { i }
+            let at = y * n + right
+            if grid.cells[at] == UNSET { slots.push(at) }
+            if grid.cells[at - 1] == UNSET { slots.push(at - 1) }
+        }
+        if right < 2 { break }
+        right -= 2
+        up = !up
+    }
+    move slots
+}
+
+priv fn mask_bit(mask: u64, x: u64, y: u64) -> u8 {
+    let invert = match mask {
+        0 => (x + y) % 2 == 0
+        1 => y % 2 == 0
+        2 => x % 3 == 0
+        3 => (x + y) % 3 == 0
+        4 => (y / 2 + x / 3) % 2 == 0
+        5 => x * y % 2 + x * y % 3 == 0
+        6 => (x * y % 2 + x * y % 3) % 2 == 0
+        _ => ((x + y) % 2 + x * y % 3) % 2 == 0
+    }
+    if invert { 1 } else { 0 }
+}
+
+// Score monochrome runs and finder-like stripes on a line, including
+// the four light modules around the outside of a displayed symbol.
+priv fn line_cost(cells: [u8], start: u64, stride: u64, n: u64) -> u64 {
+    let last = UNSET
+    let length: u64 = 0
+    let window: u64 = 0
+    let cost: u64 = 0
+    for i in 0u64..(n + 4) {
+        let ink: u8 = if i < n { cells[start + i * stride] } else { 0 }
+        if i < n {
+            length = if last == ink { length + 1 } else { 1 }
+            last = ink
+            if length == 5 { cost += 3 } else if length > 5 { cost += 1 }
+        }
+        window = (window * 2 + ink.to_u64()) & 0x7ff
+        if window == 0x05d || window == 0x5d0 { cost += 40 }
+    }
+    cost
+}
+
+priv fn mask_cost(grid: Grid) -> u64 {
+    let n = grid.side
+    let cost: u64 = 0
+    let dark: u64 = 0
+    for y in 0u64..n {
+        cost += line_cost(grid.cells, y * n, 1, n)
+        cost += line_cost(grid.cells, y, n, n)
+        for x in 0u64..n {
+            let at = y * n + x
+            let ink = grid.cells[at]
+            dark += ink.to_u64()
+            if x > 0 && y > 0 && ink == grid.cells[at - 1] && ink == grid.cells[at - n]
+                && ink == grid.cells[at - n - 1] { cost += 3 }
+        }
+    }
+    let total = n * n
+    let excess = std.num.max(dark, total - dark) * 2 - total
+    cost + 10 * (10 * excess / total)
+}
+
+priv fn place(mut grid: Grid, slots: [u64], format: u64, stream: [u8]) {
+    write_format(mut grid, format)
+    for i in 0u64..slots.len() {
+        let at = slots[i]
+        let bit: u8 = if i < 8 * stream.len() { (stream[i / 8] >> (7 - i % 8).to_u8()) & 1 } else { 0 }
+        grid.cells[at] = bit ^ mask_bit(format % 8, at % grid.side, at / grid.side)
+    }
+}
+
+/// Render one byte-mode segment. Prefer level M; use L for a payload
+/// exceeding 40-M. The view must add at least four white modules per edge.
+pub fn encode(payload: [u8]) -> Option<Grid> {
+    if payload.is_empty() || payload.len() > 2953 { return .None }
+    let level: u64 = if payload.len() > 2331 { 1 } else { 0 }
+    for version in 1u64..=40 {
+        let c = codewords(version, level)
+        if payload.len() + header_size(c) > c.data { continue }
+        let stream = interleave(c, byte_segment(c, payload))
+        let grid = function_patterns(version)
+        let slots = data_positions(grid)
+        let cost = std.u64.MAX
+        let best: u64 = 0
+        for format in (level * 8)..(level * 8 + 8) {
+            place(mut grid, slots, format, stream)
+            let score = mask_cost(grid)
+            if score < cost { cost = score; best = format }
+        }
+        place(mut grid, slots, best, stream)
+        return .Some(move grid)
+    }
+    .None
+}
+
+priv fn read_symbol(grid: Grid) -> Option<Vec<u8>> {
+    let n = grid.side
+    if n < 21 || n > 177 || n % 4 != 1 || grid.cells.len() != n * n { return .None }
+    for bit in grid.cells { if bit > 1 { return .None } }
+    let bits: u64 = 0
+    for i in 0u64..15 {
+        let (at, _) = format_positions(n, i)
+        bits |= grid.cells[at].to_u64() << i
+    }
+    let format = (bits ^ 0x5412) >> 10
+    let version = (n - 17) / 4
+    let expected = function_patterns(version)
+    write_format(mut expected, format)
+    for i in 0u64..grid.cells.len() {
+        if expected.cells[i] != UNSET && grid.cells[i] != expected.cells[i] { return .None }
+    }
+    let c = codewords(version, format / 8)
+    let slots = data_positions(expected)
+    if slots.len() / 8 != c.total { return .None }
+    let stream = Vec.filled<u8>(c.total, 0)
+    for i in 0u64..slots.len() {
+        let at = slots[i]
+        let bit = grid.cells[at] ^ mask_bit(format % 8, at % n, at / n)
+        if i / 8 == c.total {
+            if bit != 0 { return .None }
+        } else {
+            stream[i / 8] |= bit << (7 - i % 8).to_u8()
+        }
+    }
+    unpack(c, stream)
+}
+
+/// Accept a clean screenshot of one symbol only. The caller must pass the
+/// result through Matrix's verification state machine before acting on it.
+pub fn decode_png(bytes: [u8]) -> Option<Vec<u8>> {
+    let .Some(grid) = move read_png(bytes) else { return .None }
+    read_symbol(grid)
+}
