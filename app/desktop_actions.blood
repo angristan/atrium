@@ -15,8 +15,8 @@ pub struct DesktopTarget {
     unlock: UnlockKeysTab
 }
 
-priv fn desktop_target(s: AppState) -> DesktopTarget {
-    let in_thread = (s.drawer_tab is .Thread) && !s.composer_focused
+priv fn desktop_target(s: AppState, thread: bool = false) -> DesktopTarget {
+    let in_thread = thread && thread_editor_visible(s)
     DesktopTarget {
         generation: s.session_gen, demo: s.demo_mode, screen: s.screen, pane: s.main_pane
         room: s.active_room_id.clone()
@@ -25,9 +25,29 @@ priv fn desktop_target(s: AppState) -> DesktopTarget {
     }
 }
 
+priv fn thread_editor_visible(s: AppState) -> bool {
+    s.main_pane is .Room && focus_target_expected(s, .ThreadComposer)
+}
+
+priv fn thread_paste_focused(s: AppState) -> bool {
+    thread_editor_visible(s) && s.thread_composer_focused && !s.composer_focused
+}
+
+// Preserve the control's captured destination across the worker boundary.
+// A room attachment button can blur either composer before the click arrives.
+priv fn action_target(s: AppState, action: HostAction) -> DesktopTarget {
+    match action {
+        .PasteClipboard { target, .. } | .PickFile { target, .. } => target.clone()
+        _ => desktop_target(s)
+    }
+}
+
+priv fn target_matches(s: AppState, target: DesktopTarget) -> bool {
+    target == desktop_target(s, !target.thread.is_empty())
+}
+
 priv fn can_attach(s: AppState) -> bool {
-    if !(s.screen is .Workspace) || !(s.main_pane is .Room) || !(s.modal is .None)
-        || !(s.signout is .Idle) || s.active_room_id.is_empty() { return false }
+    if !(s.main_pane is .Room) || !focus_target_expected(s, .Composer) || !(s.signout is .Idle) { return false }
     let .Some(room) = s.store.rooms.get_view_str(s.active_room_id) else { return false }
     room.membership == "join"
 }
@@ -37,20 +57,29 @@ priv fn can_attach(s: AppState) -> bool {
 @derive(Eq, Show)
 pub struct PasteEditor {
     thread: bool
+    room_focused: bool
+    drawer: DrawerTab
     selection: DraftSel
     draft: str
 }
 
 priv fn paste_editor(s: AppState) -> PasteEditor {
-    if s.thread_composer_focused {
-        PasteEditor { thread: true, selection: thread_draft_sel_clamped(s), draft: s.thread_draft.clone() }
+    if thread_paste_focused(s) {
+        PasteEditor {
+            thread: true, room_focused: false, drawer: s.drawer_tab
+            selection: thread_draft_sel_clamped(s), draft: s.thread_draft.clone()
+        }
     } else {
-        PasteEditor { thread: false, selection: draft_sel_clamped(s), draft: s.draft.clone() }
+        PasteEditor {
+            thread: false, room_focused: s.composer_focused, drawer: s.drawer_tab
+            selection: draft_sel_clamped(s), draft: s.draft.clone()
+        }
     }
 }
 
-priv fn editor_matches(s: AppState, editor: PasteEditor) -> bool {
-    if editor.thread != s.thread_composer_focused { return false }
+priv fn editor_matches(s: AppState, target: DesktopTarget, editor: PasteEditor) -> bool {
+    if !can_attach(s) || editor.drawer != s.drawer_tab || editor.room_focused != s.composer_focused { return false }
+    if editor.thread != thread_paste_focused(s) || editor.thread != !target.thread.is_empty() { return false }
     if editor.thread { editor.selection == thread_draft_sel_clamped(s) && editor.draft == s.thread_draft }
     else { editor.selection == draft_sel_clamped(s) && editor.draft == s.draft }
 }
@@ -64,7 +93,7 @@ pub enum ClipboardEffect {
 
 priv fn queue_selection(mut s: AppState, move text: str, selection: DraftSel, thread: bool, cut: bool) {
     let effect = if cut {
-        ClipboardEffect.Cut { target: desktop_target(s), thread, selection }
+        ClipboardEffect.Cut { target: desktop_target(s, thread), thread, selection }
     } else { ClipboardEffect.Copy("") }
     s.push_host_action(.WriteClipboard { text: move text, effect: move effect })
 }
@@ -79,7 +108,7 @@ priv fn finish_clipboard_write(mut s: AppState, text: str, effect: ClipboardEffe
             if !label.is_empty() { s.push_toast("Copied ${label}", false, now) }
         }
         .Cut { target, thread, selection } => {
-            if !(s.signout is .Idle) || target != desktop_target(s) { return }
+            if !(s.signout is .Idle) || !target_matches(s, target) { return }
             let lo = selection.lo()
             let hi = selection.hi()
             if thread {
@@ -103,9 +132,9 @@ priv fn action_is_current(s: AppState, action: HostAction) -> bool {
     match action {
         .OpenBrowserLogin { session_gen, .. } => session_gen == s.session_gen && s.login_op is .Browser(_)
         .PasteClipboard { target, editor } =>
-            can_attach(s) && target == desktop_target(s) && editor_matches(s, editor)
-        .PickFile { target, .. } =>
-            s.signout is .Idle && target == desktop_target(s)
+            target_matches(s, target) && editor_matches(s, target, editor)
+        .PickFile { kind, target } =>
+            s.signout is .Idle && target_matches(s, target) && (!(kind is .Attachment) || can_attach(s))
         _ => true
     }
 }
@@ -116,7 +145,7 @@ priv enum DesktopResult {
     File { name: str, data: Vec<u8> }
     Avatar { name: str, data: Vec<u8> }
     Keys(str)
-    Png(Vec<u8>)
+    Png { data: Vec<u8>, editor: PasteEditor }
     Text { text: str, editor: PasteEditor }
     TooLarge
     Failed(str)
@@ -149,8 +178,8 @@ priv fn desktop_operation(move action: HostAction, limit: u64) -> DesktopResult
         .OpenVideoPlayer(path) => {
             if atrium.platform.open_file(path, .Video) { .Done } else { .Failed("Could not open or reveal the video.") }
         }
-        .PasteClipboard { .. } => {
-            if move atrium.overlays.read_clipboard_png() is .Some(bytes) { .Png(move bytes) } else { .Done }
+        .PasteClipboard { editor, .. } => {
+            if move atrium.overlays.read_clipboard_png() is .Some(bytes) { .Png { data: move bytes, editor } } else { .Done }
         }
         .ResumeSession | .WriteClipboard { .. } => .Done
         .PickFile { kind, .. } => {
@@ -202,7 +231,7 @@ priv fn linux_operation(move action: HostAction, limit: u64, wayland: bool) -> D
             match move (try atrium.platform.read_linux_clipboard(wayland)) {
                 .Ok(.Empty) => .Done
                 .Ok(.Text(text)) => .Text { text: move text, editor }
-                .Ok(.Png(bytes)) => .Png(move bytes)
+                .Ok(.Png(bytes)) => .Png { data: move bytes, editor }
                 .Err(_) => .Failed("Could not read the clipboard.")
             }
         }
@@ -232,25 +261,28 @@ priv fn apply_desktop_reply(mut s: AppState, move reply: DesktopReply, now: u64)
     if !(s.signout is .Idle) { return }
     if result is .Done { return }
     if result is .Failed(message) { s.push_toast(message, true, now); return }
-    if target != desktop_target(s) {
+    if !target_matches(s, target) {
         s.push_toast("The destination changed. Choose the file or paste again.", false, now)
         return
+    }
+    match result {
+        .Text { editor, .. } | .Png { editor, .. } => {
+            if !editor_matches(s, target, editor) {
+                s.push_toast("The draft changed. Paste again.", false, now)
+                return
+            }
+        }
+        _ => {}
     }
     match move result {
         .Done | .BrowserLaunchFailed | .Failed(_) => {}
         .TooLarge => upload_too_large(mut s, now)
         .File { name, data } => {
             let (mime, is_image) = atrium.overlays.guess_mime_and_is_image(name, data.view_of())
-            dispatch_attachment(mut s, name, mime, move data, is_image, now)
+            dispatch_attachment_to(mut s, target, name, mime, move data, is_image, now)
         }
-        .Text { text, editor } => {
-            if editor_matches(s, editor) {
-                paste_text(mut s, move text)
-            } else {
-                s.push_toast("The draft changed. Paste again.", false, now)
-            }
-        }
-        .Png(data) => dispatch_attachment(mut s, "clipboard-${s.wall_time_ms}.png", "image/png", move data, true, now)
+        .Text { text, .. } => paste_text(mut s, target, move text)
+        .Png { data, .. } => dispatch_attachment_to(mut s, target, "clipboard-${s.wall_time_ms}.png", "image/png", move data, true, now)
         .Avatar { name, data } => {
             if !s.profile_busy { dispatch_profile_avatar(mut s, move name, move data, now) }
         }
@@ -275,9 +307,9 @@ priv fn launch_linux_request(move req: DesktopRequest) -> Option<std.sys.Thread<
     }
 }
 
-priv fn paste_text(mut s: AppState, move text: str) {
+priv fn paste_text(mut s: AppState, target: DesktopTarget, move text: str) {
     if text.is_empty() { return }
-    if s.thread_composer_focused {
+    if !target.thread.is_empty() {
         let sel = thread_draft_sel_clamped(s)
         let first_line = s.thread_composer_scroll_line
         let _ = handle_msg(mut s, .ThreadComposer {
