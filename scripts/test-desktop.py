@@ -5,7 +5,7 @@ Run python3 -IB scripts/test-desktop.py /path/to/atrium with the dependencies
 of test-synapse.py, test-keyring.py and the X11 part of test-graphics.py.
 """
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import http.client
 import json
 import os
@@ -40,7 +40,7 @@ def display(env):
     with subprocess.Popen([
         "xvfb-run", "-a", "-f", auth, "-s", "-screen 0 1280x900x24 -nolisten tcp -auth Xauthority",
         "sh", "-c", 'echo "$DISPLAY"; cat >/dev/null',
-    ], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as xvfb:
+    ], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True) as xvfb:
         try:
             with selectors.DefaultSelector() as sel:
                 sel.register(xvfb.stdout, selectors.EVENT_READ)
@@ -58,7 +58,18 @@ def display(env):
             yield private
         finally:
             xvfb.stdin.close()
-            xvfb.wait(timeout=10)
+            try:
+                xvfb.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                # The wrapper and its Xvfb child must both exit, even if a
+                # client still owns the display or the wrapper is stuck.
+                with suppress(ProcessLookupError):
+                    os.killpg(xvfb.pid, signal.SIGTERM)
+                try:
+                    xvfb.wait(timeout=2)
+                finally:
+                    with suppress(ProcessLookupError):
+                        os.killpg(xvfb.pid, signal.SIGKILL)
 
 
 def configure(directory, env):
