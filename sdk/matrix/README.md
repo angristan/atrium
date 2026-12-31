@@ -1,8 +1,8 @@
-# matrix-blood
+# matrix (Blood Matrix SDK)
 
-A pure-Blood Matrix Client-Server v1.11+ library (`Package { name: "matrix" }`).
+A pure-Blood Matrix Client-Server v1.11+ library (`Package { name: "matrix" }`) located in `sdk/matrix/` inside the Atrium workspace. It has no dependency on `app/`, UI packages, or macOS FFI.
 
-> **Note:** Blood's `std.crypto` and `pkg/tls` are pre-alpha and unaudited. Do not rely on this E2EE implementation for high-risk production security until audited.
+> **Security note:** Blood's `std.crypto` and `pkg/tls` are pre-alpha and unaudited. Do not rely on this E2EE implementation for high-risk security workloads until audited.
 
 ## Namespaces
 
@@ -15,8 +15,10 @@ A pure-Blood Matrix Client-Server v1.11+ library (`Package { name: "matrix" }`).
 
 ## Development
 
+From the workspace root:
+
 ```sh
-blood check
-blood lint
-blood test --all-reaching
+blood check sdk/matrix
+blood lint sdk/matrix
+blood test sdk/matrix
 ```

@@ -1,31 +1,125 @@
-# Atrium
+<p align="center">
+  <img src="docs/logo.png" width="128" height="128" alt="Atrium logo" />
+</p>
 
-A native macOS Matrix desktop client written in Blood using Blood's GPU-accelerated `pkg/ui`, `pkg/motion`, `pkg/ui/desktop`, and the workspace `matrix` SDK.
+<h1 align="center">Atrium</h1>
+
+<p align="center">
+  A native macOS Matrix client and pure-Blood Matrix SDK, rendered directly on Metal.
+</p>
+
+<p align="center">
+  <a href="#features">Features</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#keyboard-shortcuts">Shortcuts</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#build--run">Build & Run</a> ·
+  <a href="sdk/matrix/README.md">Matrix SDK</a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/workspace-dark.png" alt="Atrium workspace in Dark theme" width="100%" />
+</p>
+
+Atrium is a native Apple Silicon desktop client for the [Matrix](https://matrix.org) protocol written in [Blood](https://github.com/anomalyco/blood). It renders directly on Metal with `pkg/ui` and `pkg/motion` (no Electron or WebView), backed by an in-repo Matrix Client-Server v1.11+ SDK with SQLite persistence and pure-Blood Olm/Megolm end-to-end encryption.
+
+> **Security note:** Blood's `std.crypto` and `pkg/tls` are pre-alpha and unaudited. Do not rely on Atrium's E2EE implementation for high-risk security workloads until audited.
+
+## Screenshots
+
+| Light Theme | Threads & Right Drawer |
+| :---: | :---: |
+| ![Light theme workspace](docs/screenshots/workspace-light.png) | ![Thread drawer](docs/screenshots/thread-drawer.png) |
+
+| Emoji & Sticker Picker | Quick Switcher (`⌘K`) |
+| :---: | :---: |
+| ![Emoji and sticker picker](docs/screenshots/emoji-picker.png) | ![Quick switcher](docs/screenshots/quick-switcher.png) |
+
+| Keyboard Shortcuts (`⌘/`) |
+| :---: |
+| ![Keyboard shortcuts modal](docs/screenshots/shortcuts.png) |
+
+## Features
+
+- **Native Metal GPU UI**: Native macOS binary with Obsidian Dark and Warm Alabaster Light themes (`⌘⇧L`), 120 FPS spring animations, resizable sidebar and contextual right drawer, and VoiceOver labels.
+- **Matrix CS API v1.11+ & E2EE**: Spaces, DMs, Favorites, Low Priority, Invites, Replies, Edits, Redactions, MSC3440 Threads, Typing Indicators, MSC3771 threaded Read Receipts, Authenticated Media with legacy v3 fallback, `bsqlite` local WAL cache, and pure-Blood Olm v1 / Megolm v1 encryption with SSSS recovery key unlock and cross-signing device verification.
+- **Custom Emojis & Stickers (MSC2545)**: Inline custom `<img data-mx-emoticon>` rendering, animated GIF playback, jumbo emoji-only messages, `:shortcode:` composer autocomplete, custom `mxc://` reactions, a multi-pack Emoji & Sticker Picker (`⌘E`), and a built-in Emoji Studio drawer (`⌘⇧E`).
+- **Slack-Style Threads**: Dedicated full-width Threads catch-up view (`⌘⇧T`) with `Following`, `Unread`, and `All` filters, per-thread `Mark read`, `Mark all read`, and automatic read clearing when leaving Threads.
+- **Keyboard-First Desktop UX**: `⌘[` / `⌘]` navigation history, `⌘K` Quick Switcher, `⌘1–9` Space switching, hybrid local + homeserver Search (`⌘F` / `⌘⇧F`), Jump to Date (`⌘G`), Markdown formatting shortcuts in both composers, macOS Keychain session storage, Dock unread badges, and native Communication Notifications with sender avatars.
+
+## Keyboard Shortcuts
+
+Press `⌘/` (or `⌘?`) anywhere in the workspace to open the in-app cheat sheet.
+
+| Category | Shortcut | Action |
+| --- | --- | --- |
+| Navigation | `⌘[` / `⌘]` | Back / Forward across rooms and Threads |
+| Navigation | `⌘K` | Quick Switcher (`⌃N` / `⌃P` or arrows to navigate) |
+| Navigation | `⌘1`–`⌘9` | Switch Space (`⌘1` Home, `⌘2`–`⌘9` Spaces) |
+| Navigation | `⌥↑` / `⌥↓` | Previous / Next Room |
+| Navigation | `⌥⇧↑` / `⌥⇧↓` | Previous / Next Unread Room |
+| Navigation | `⌘⇧U` | Jump to Next Unread |
+| Navigation | `⌘⇧T` | Toggle All Threads |
+| Navigation | `⌘G` / `⌘⇧J` | Jump to Date / Jump to Latest |
+| Panels & Search | `⌘F` / `⌘⇧F` | Search in Room / Search All Rooms |
+| Panels & Search | `⌘⇧D` / `⌘.` | Toggle Sidebar / Toggle Right Drawer |
+| Panels & Search | `⌘⇧M` / `⌘⇧P` | Room Members / Pinned Messages |
+| Panels & Search | `⌘E` / `⌘⇧E` | Emoji & Sticker Picker / Emoji Studio |
+| Formatting | `⌘B` / `⌘I` / `⌘⇧X` | Bold / Italic / Strikethrough |
+| Formatting | `⌘⇧C` / `⌘⇧K` | Inline or Block Code / Markdown Link |
+| Read State & App | `⌘⇧R` / `⇧Esc` | Mark Room or Threads Read / Mark All Read |
+| Read State & App | `⌘N` / `⌘,` / `⌘/` | Create or Join Room / Preferences / Shortcuts |
+| Read State & App | `⌘⇧L` / `⌘+` `⌘-` `⌘0` | Toggle Theme / Text Size |
 
 ## Architecture
 
-This repository is a two-package Blood workspace (`workspace.blood`) with a compiler-enforced boundary between protocol logic and desktop UI:
+Atrium is a two-package Blood workspace (`workspace.blood`) with a compiler-enforced boundary between Matrix protocol logic and the desktop interface:
 
-- **`sdk/matrix/` (`matrix`)** — Pure Matrix SDK: CS API v1.11+ with Authenticated Media & legacy v3 fallback, Spaces, DMs, Favorites/Low Priority, Invites, Replies, Edits, Redactions, MSC3440 Threads, MSC2545 Custom Emojis/Stickers, Typing Indicators, Read Receipts, `bsqlite` persistence, and pure-Blood Olm v1 / Megolm v1 E2EE. Has zero UI or macOS dependencies.
-- **`app/` (`atrium`, entry `atrium.main`)** — Atrium native Metal desktop client: Obsidian Dark & Light themes, 120 FPS spring motion, animated GIF emotes/stickers, `:shortcode:` autocomplete, Emoji Studio, Quick Switcher (`⌘K`), All Threads catch-up, Jump to Date, hybrid Local + Server search, full keyboard navigation (`⌘[` / `⌘]`, `⌘/`), macOS Keychain storage, Dock badges, and native notifications.
+```text
+atrium/
+├── workspace.blood        Workspace manifest and shared capability grants
+├── sdk/
+│   └── matrix/            `matrix` package: pure Matrix SDK (CS API, store,
+│                          SQLite persistence, Olm/Megolm E2EE, MSC2545 emotes,
+│                          HTML/Markdown codecs). Zero UI or macOS dependencies.
+├── app/                   `atrium` package (`atrium.main`): Metal UI, reducer,
+│   └── native/            worker actors, media cache, and macOS notification FFI.
+├── assets/                App icon sources (`Atrium.icns`, `Atrium-1024.png`)
+├── docs/                  README logo and demo-mode screenshots
+└── scripts/
+    └── build-app.sh       Release build, `.app` bundle assembly, and codesigning
+```
 
 ## Build & Run
 
+### Requirements
+
+- macOS 15+ on Apple Silicon (arm64)
+- Clang 16+ (Xcode Command Line Tools)
+- [Blood](https://github.com/anomalyco/blood) `0.0.25`
+
+### Commands
+
 ```sh
+# Typecheck, lint, and run all 256 SDK + app tests
 blood check
 blood lint
 blood test
-./scripts/build-app.sh
 
-# Launch signed macOS app bundle
+# Build and sign Atrium.app
+./scripts/build-app.sh
 open ./Atrium.app
 
-# Launch interactive demo workspace
+# Run the offline demo workspace
 ./atrium --demo
 
-# Launch sign-in screen for a live Matrix homeserver
+# Launch directly on the sign-in screen
 ./atrium --login
 
 # Capture an offscreen Metal GPU screenshot
-./atrium --demo --screenshot /tmp/atrium.png --frames 4
+./atrium --demo --dark --width 1360 --height 860 --frames 6 --screenshot /tmp/atrium.png
 ```
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
