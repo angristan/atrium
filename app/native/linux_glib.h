@@ -12,6 +12,7 @@ static inline gboolean atrium_is_flatpak(void) {
 typedef struct {
     GMainContext *context;
     GSource *timeout;
+    GSource *stop;
     GCancellable *cancel;
     GAsyncResult *result;
 } AtriumRequest;
@@ -45,6 +46,10 @@ static GAsyncResult *atrium_wait(AtriumRequest *r) {
 }
 
 static void atrium_request_end(AtriumRequest *r) {
+    if (r->stop) {
+        g_source_destroy(r->stop);
+        g_source_unref(r->stop);
+    }
     g_source_destroy(r->timeout);
     g_source_unref(r->timeout);
     g_object_unref(r->cancel);

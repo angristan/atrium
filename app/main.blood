@@ -1171,7 +1171,7 @@ priv fn resume_after_demo(mut app: AppState) -> Option<WorkerCmd>
     .Some(.StartSession { session: move session, db_path, allow_local_http, session_gen: app.session_gen })
 }
 
-/// CredentialHost is confined to the desktop thread. Only let the reducer
+/// Synchronous Keychain path. Only let the reducer
 /// expose a live device after both its storage key and session are available.
 priv fn commit_login(mut app: AppState, event: WorkerEvent, worker: atrium.worker.MatrixWorker) -> bool
     needs { ui.desktop.CredentialHost } {
@@ -1203,7 +1203,7 @@ priv fn commit_login(mut app: AppState, event: WorkerEvent, worker: atrium.worke
 priv fn dispatch_sign_out(mut app: AppState, worker: atrium.worker.MatrixWorker) -> bool
     needs { ui.desktop.CredentialHost } {
     if !(app.signout is .Queued { .. }) { return true }
-    let .Queued { session_gen, device, account_id } = move std.mem.replace(mut app.signout, .Idle) else { return false }
+    let .Queued { session_gen, device, account_id, .. } = move std.mem.replace(mut app.signout, .Idle) else { return false }
     let sent = worker.send(.SignOut { session_gen })
     app.signout = if sent { .Waiting(session_gen) } else { .Unconfirmed }
     let ok = true
@@ -1260,6 +1260,12 @@ priv fn quit_warning(app: AppState, saved: bool) -> str {
 }
 
 priv fn flush_worker_cmds(mut app: AppState, worker: atrium.worker.MatrixWorker) needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let keys = KeyLane {}
+    dispatch_commands(mut app, worker, mut keys, false)
+}
+
+priv fn dispatch_commands(mut app: AppState, worker: atrium.worker.MatrixWorker, mut keys: KeyLane, linux: bool)
+    needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random } {
     if app.pending_final_save.is_some() { return }
     save_journal_if_needed(mut app, worker)
     dispatch_saved(mut app)
@@ -1280,15 +1286,19 @@ priv fn flush_worker_cmds(mut app: AppState, worker: atrium.worker.MatrixWorker)
         }
         match move cmd {
             .BrowserLogin { origin, session_gen, .. } => {
-                if !(app.login_op is .Browser(_)) || !login_credentials_available(mut app, session_gen) { continue }
+                if !(app.login_op is .Browser(_)) || session_gen != app.session_gen { continue }
+                if !linux && !login_credentials_available(mut app, session_gen) { continue }
                 let db_path = atrium.overlays.default_db_path_for_user(origin)
-                if db_path.is_empty() || !worker.send(.BrowserLogin { origin, db_path, session_gen }) {
+                let login = WorkerCmd.BrowserLogin { origin, db_path: db_path.clone(), session_gen }
+                if linux && !db_path.is_empty() {
+                    keys.pending.push(KeyJob { generation: session_gen, request: .Check(.None), step: .Submit(move login) })
+                } else if db_path.is_empty() || !worker.send(move login) {
                     app.login_op = .Failed("Cannot start browser sign-in. Check your data folder and try again.")
                 }
             }
             .Login { homeserver, device_id, tab, user, password, token, db_path, allow_local_http, session_gen } => {
-                if !login_credentials_available(mut app, session_gen) { continue }
-                if !device_id.is_empty() && (!reauth_available(app) || reauth_id(app) != device_id) {
+                if session_gen != app.session_gen || (!linux && !login_credentials_available(mut app, session_gen)) { continue }
+                if !device_id.is_empty() && ((!linux && !reauth_available(app)) || reauth_id(app) != device_id) {
                     app.login_op = .Failed("Saved credentials changed. Reopen Atrium before signing in.")
                     continue
                 }
@@ -1300,7 +1310,8 @@ priv fn flush_worker_cmds(mut app: AppState, worker: atrium.worker.MatrixWorker)
                     app.login_op = .Failed("Cannot open Atrium’s data folder. Check your home directory and permissions.")
                     continue
                 }
-                let _ = worker.send(.Login {
+                let device: Option<ReauthDevice> = if device_id.is_empty() { .None } else { app.reauth.clone() }
+                let login = WorkerCmd.Login {
                     homeserver: move homeserver
                     device_id: move device_id
                     tab: tab
@@ -1310,7 +1321,10 @@ priv fn flush_worker_cmds(mut app: AppState, worker: atrium.worker.MatrixWorker)
                     db_path: move resolved_db
                     allow_local_http: allow_local_http
                     session_gen: session_gen
-                })
+                }
+                if linux {
+                    keys.pending.push(KeyJob { generation: session_gen, request: .Check(move device), step: .Submit(move login) })
+                } else { let _ = worker.send(move login) }
             }
             .StartSession { session, db_path, allow_local_http, session_gen, fresh_login, .. } => {
                 if session_gen != app.session_gen || !matrix.api.valid_device_session(session) {
@@ -1321,6 +1335,14 @@ priv fn flush_worker_cmds(mut app: AppState, worker: atrium.worker.MatrixWorker)
                     continue
                 }
                 let reopening = app.reauth == .Some(reauth_device(session))
+                if linux {
+                    keys.pending.push(KeyJob {
+                        generation: session_gen
+                        request: .Unlock { session: session.clone(), path: db_path.clone(), reopening }
+                        step: .Open(.StartSession { session, db_path, allow_local_http, session_gen, fresh_login })
+                    })
+                    continue
+                }
                 let account = atrium.local.unlock(session, db_path, reopening) catch { err => {
                     if fresh_login { let _ = worker.send(.AbandonLogin { session_gen }) }
                     let message = match err {
@@ -1629,7 +1651,7 @@ priv fn opening_title() -> str needs { std.sys.Env } {
 /// Runs the native Atrium desktop application.
 fn run_app(opts: LaunchOptions) -> u8 needs {
     ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, atrium.platform.MacosNotify, std.tasks.Tasks,
-    atrium.platform.LinuxShell, std.os.Libc,
+    atrium.platform.LinuxShell, atrium.platform.SecretService, std.os.Libc,
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock,
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process,
 } {
@@ -1638,8 +1660,11 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     // Keep visual fixtures independent of the current time, time zone and account.
     let capture = !opts.screenshot_path.is_empty()
     let now_ms = if capture { 1_767_268_800_000i64 } else { atrium.overlays.wall_time_ms() }
+    let linux = std.os.target() is .Linux
+    let restoring = !opts.start_login && !opts.force_demo && !capture
+    let keys = KeyLane {}
     let keychain_error = false
-    let restored_session: Option<matrix.types.Session> = if !opts.start_login && !opts.force_demo && !capture {
+    let restored_session: Option<matrix.types.Session> = if restoring && !linux {
         match move (try atrium.overlays.load_session_keychain()) {
             .Ok(saved) => move saved
             .Err(_) => { keychain_error = true; .None }
@@ -1653,7 +1678,8 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     let storage_unavailable = restored_session.is_some() && saved_db.is_empty()
     if storage_unavailable { restored_session = .None }
     let app = init_startup_state(opts, restored_session, now_ms)
-    if !capture && !opts.force_demo && !opts.start_login && !keychain_error && !storage_unavailable
+    if restoring && linux { app.session_gen = 1; queue_restore(mut keys, mut app) }
+    if restoring && !linux && !keychain_error && !storage_unavailable
         && restored_session.is_none() && saved_reauth() is .Some(d) {
         offer_reauth(mut app, d)
     }
@@ -1732,6 +1758,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         return 3u8
     }
 
+    let key_threads: Vec<std.sys.Thread<KeyReply>> = []
     let desktop_jobs: Vec<std.sys.Thread<DesktopReply>> = []
     let opening_login: Option<u64> = .None
     let fd_wake = sh.watch_fd(worker.wake_fd(), 0u32)
@@ -1790,23 +1817,59 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
 
         let history_anchor: Option<(str, f32)> = .None
         let worker_evs = worker.drain_events()
+        let completed = false
+        if keys_busy(keys) {
+            let looking_up = app.login_op is .Restoring("")
+            if move poll_keys(mut keys, mut key_threads, mut app, worker) is .Some(event) {
+                if app.pending_final_save.is_some() {
+                    // A failed refresh write and a failed journal save have
+                    // already disconnected this workspace. Keep its drafts.
+                    atrium.media.release_all_images(mut app, mut sh)
+                    last_scrolled_room = ""
+                } else {
+                    worker_evs.push(move event)
+                    completed = true
+                }
+            }
+            // Bind a cold link to the resolved account, or to the first
+            // manual login if no saved session was found.
+            if looking_up && !(app.login_op is .Restoring("")) && pending_link is .Some(link)
+                && link.generation == app.session_gen && link.account.is_empty() && !(app.login_op is .Failed(_)) {
+                pending_link = bind_link(app, link.target)
+            }
+            if key_threads.is_empty() { w.invalidate() }
+            if keys.failed { exit_code = 5u8 }
+        }
+        let remaining = worker_evs.len()
         if !worker_evs.is_empty() {
             for wev in move worker_evs {
                 if app.pending_final_save.is_some() { continue }
                 if history_anchor.is_none() && wev is .HistoryPage { room_id, .. } && room_id == app.active_room_id {
                     history_anchor = capture_timeline_anchor(app, w, false)
                 }
-                if !commit_login(mut app, wev, worker) {
+                remaining -= 1
+                let routed = completed && remaining == 0
+                let expiring = false
+                if linux && !routed && wev is .LoginOk { session_gen, local_state: .Some(_), .. } {
+                    if session_gen == app.session_gen { queue_login_save(mut keys, app, move wev) }
+                    else { let _ = worker.send(.AbandonLogin { session_gen }) }
+                    continue
+                }
+                if !routed && !commit_login(mut app, wev, worker) {
                     w.invalidate()
                     continue
                 }
                 if wev is .RefreshReady { session_gen, .. } {
+                    if linux { queue_refresh(mut keys, app, wev); continue }
                     if commit_refresh(mut app, worker, wev) { continue }
                     exit_code = 5u8
                     wev = .SessionExpired { session_gen, soft_logout: true, cleanup_ok: false }
-                } else if wev is .SessionExpired { session_gen, soft_logout, .. } && session_gen == app.session_gen
+                } else if !routed && wev is .SessionExpired { session_gen, soft_logout, .. } && session_gen == app.session_gen
                     && !app.demo_mode && app.session.is_some() {
-                    let ok = retire_session(mut app, worker, soft_logout)
+                    let ok = if linux {
+                        expiring = begin_expiry(mut keys, mut app, worker, soft_logout)
+                        expiring
+                    } else { retire_session(mut app, worker, soft_logout) }
                     wev = .SessionExpired { session_gen, soft_logout, cleanup_ok: ok }
                     if !ok { exit_code = 5u8 }
                 }
@@ -1817,6 +1880,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 }
                 remember_thread_position(mut app, w, wev)
                 let eff = apply_worker_event(mut app, move wev, now_ns, mut media_retries)
+                if expiring { app.reauth = .None; app.login_op = .Retiring }
                 if eff.release_gpu {
                     atrium.media.release_all_images(mut app, mut sh)
                     media_retries = Map.new()
@@ -1863,11 +1927,11 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         if (app.motion_pref is .Full) && !(app.screen is .Login) {
             if atrium.media.tick_animated_images(mut app, mut sh, now_ns) { w.invalidate() }
         }
-        flush_worker_cmds(mut app, worker)
+        dispatch_commands(mut app, worker, mut keys, linux)
 
         let idle_ms = if !presented_first { 0u64 } else { compute_idle_wait_ms(app, w, now_ns) }
         if !link_watching && listener is .Some(_) { idle_ms = std.num.min(idle_ms, 250u64) }
-        if !desktop_jobs.is_empty() { idle_ms = std.num.min(idle_ms, 16u64) }
+        if keys_busy(keys) || !desktop_jobs.is_empty() { idle_ms = std.num.min(idle_ms, 16u64) }
         let wait_ms = atrium.platform.worker_wait_ms(idle_ms, worker.wake_fd(), watching)
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
@@ -1876,13 +1940,15 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
 
         if app.signout is .Queued { .. } {
             quit_warning_until = 0u64
-            if !dispatch_sign_out(mut app, worker) { exit_code = 5u8 }
+            if linux {
+                if !begin_sign_out(mut keys, mut app, worker) { exit_code = 5u8 }
+            } else if !dispatch_sign_out(mut app, worker) { exit_code = 5u8 }
             atrium.media.release_all_images(mut app, mut sh)
             last_scrolled_room = ""
             w.invalidate()
         }
         if app.pending_final_save is .Some(pending) && (!open || pending.choice.is_some()) {
-            if !resolve_final_save(mut app, worker) { exit_code = 5u8 }
+            if !resolve_final_save(mut app, worker, mut keys, linux) { exit_code = 5u8 }
             if app.pending_final_save.is_some() {
                 sh.set_visible(true)
                 w.quit = false
@@ -1892,7 +1958,9 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         }
         if !open {
             let saved = save_for_quit(mut app, worker)
-            let warning = quit_warning(app, saved)
+            let warning = if saved && keys_writing(keys) {
+                "Credential changes pending. Quit again within 8 seconds to close without confirmation."
+            } else { quit_warning(app, saved) }
             if !warning.is_empty() {
                 let at = app.clock.advance(ui.WindowHost.now_ns())
                 if warning == last_quit_warning && at < quit_warning_until {
@@ -1960,7 +2028,8 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                     .ResumeSession => {
                         atrium.media.release_all_images(mut app, mut sh)
                         last_scrolled_room = ""
-                        if move resume_after_demo(mut app) is .Some(start) && !worker.send(move start) {
+                        if linux { queue_restore(mut keys, mut app) }
+                        else if move resume_after_demo(mut app) is .Some(start) && !worker.send(move start) {
                             app.login_op = .Failed("Cannot resume the saved session. Restart Atrium.")
                         }
                         w.invalidate()
@@ -1970,7 +2039,6 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                         w.invalidate()
                     }
                     _ => {
-                        let linux = std.os.target() is .Linux
                         let target = action_target(app, action)
                         let paste = action is .PasteClipboard { .. }
                         let browser_login = action is .OpenBrowserLogin { .. }
@@ -2014,7 +2082,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 w.invalidate()
             }
 
-            flush_worker_cmds(mut app, worker)
+            dispatch_commands(mut app, worker, mut keys, linux)
             let resize_anchor = update_chat_pane_width(mut app, mut w)
             if app.scroll_intent is .AnchorHistoryPrepend && history_anchor.is_some() {
                 resize_anchor = move history_anchor
@@ -2051,7 +2119,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             let kind = w.step_host_with(app, mut sh, draw)
             kind = sync_timeline_scroll(mut app, mut w, mut sh, mut last_scrolled_room, !presented_first, kind, resize_anchor)
             kind = sync_thread_scroll(mut app, mut w, mut sh, kind)
-            flush_worker_cmds(mut app, worker)
+            dispatch_commands(mut app, worker, mut keys, linux)
             kind = apply_pending_focus(mut app, mut w, mut sh, kind)
 
             sync_pointer_cursor(app, mut sh, w)
@@ -2083,7 +2151,10 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     }
     atrium.media.release_all_images(mut app, mut sh)
     sh.close()
-    worker.shutdown(.Some(120u64), exit_code)
+    if !key_threads.is_empty() { atrium.platform.cancel_secret(true) }
+    let status = worker.shutdown(.Some(120u64), exit_code)
+    stop_key_threads(move key_threads, status)
+    status
 }
 
 /// Native executable entry point (`blood build atrium.main -o atrium`).
@@ -2091,7 +2162,7 @@ pub fn main() -> u8 {
     provide {
         ui.WindowHost,
         atrium.platform.MacosNotify,
-        atrium.platform.LinuxShell, std.os.Libc,
+        atrium.platform.LinuxShell, atrium.platform.SecretService, std.os.Libc,
         std.sys.Host,
         std.sys.Threads.Live,
         std.tasks.PoolTasks,
@@ -2105,7 +2176,7 @@ pub fn main() -> u8 {
 
 priv fn desktop_main() -> u8 needs {
     ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, atrium.platform.MacosNotify, std.tasks.Tasks,
-    atrium.platform.LinuxShell, std.os.Libc,
+    atrium.platform.LinuxShell, atrium.platform.SecretService, std.os.Libc,
     std.sys.Threads, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio,
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process,
 } {

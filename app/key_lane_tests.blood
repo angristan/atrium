@@ -1,0 +1,150 @@
+namespace atrium
+
+test "a pending keyring prompt keeps browser cancellation and a replacement login independent" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let s = init_login_state()
+        s.login_homeserver = "https://srv"
+        let lane = KeyLane {}
+        let _ = handle_msg(mut s, .BeginBrowserLogin, ui.Cmds.new<Msg>())
+        dispatch_commands(mut s, worker, mut lane, true)
+        let job = lane.pending.pop()?
+        lane.active = .Some((job.generation, job.step))
+        assert keys_busy(lane) && !keys_writing(lane)
+        let _ = handle_msg(mut s, .CancelBrowserLogin, ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .BeginBrowserLogin, ui.Cmds.new<Msg>())
+        assert s.session_gen != job.generation
+        assert finish_key_job(mut lane, mut s, worker, .Checked("")).is_none()
+        assert s.login_op is .Browser(_) && lane.checked.is_none() && !keys_busy(lane)
+        lane.active = .Some((job.generation, .Restore))
+        assert finish_key_job(mut lane, mut s, worker, .Restored { session: .Some(journal_session()), marker: .None }).is_none()
+        assert s.session.is_none() && s.login_op is .Browser(_)
+    }
+}
+
+test "a superseded keyring commit rolls back before restore and never replaces a newer bearer" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-key-")?
+        defer tmp.close_quiet()
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let previous = journal_session()
+        let next = previous.clone()
+        next.access_token = "replacement"
+        let later = next.clone()
+        later.access_token = "newer"
+        let path = tmp.join("alias.sqlite")?
+        let account = atrium.local.unlock(next, path)?
+        for replaced in [false, true] {
+            assert atrium.overlays.save_session_keychain(previous)
+            let .Checked(expected) = move key_operation(.Check(.None)) else { assert false; return }
+            let s = init_login_state()
+            s.session_gen = 10
+            s.login_op = .Submitting
+            let lane = KeyLane { checked: .Some((10, expected)), opening: .Some((10, session_fingerprint(next))) }
+            let a = atrium.local.unlock(next, path)?
+            let saved = load_journal(a, next.user_id)?
+            queue_login_save(mut lane, s, .LoginOk {
+                session_gen: 10, session: next.clone(), local_state: .Some((a, saved)), cached_store: .None, device_fingerprint: ""
+            })
+            let job = lane.pending.pop()?
+            lane.active = .Some((job.generation, job.step))
+            assert keys_writing(lane)
+            let result = key_operation(move job.request)
+            assert result is .Written(_) && atrium.overlays.load_session_keychain()? == .Some(next.clone())
+            s.session_gen += 1
+            queue_restore(mut lane, mut s)
+            if replaced { assert atrium.overlays.save_session_keychain(later) }
+            assert finish_key_job(mut lane, mut s, worker, move result).is_none()
+            assert s.login_op is .Restoring("") && s.session.is_none()
+            let .Some(undo) = move lane.followup.take() else { assert false; return }
+            assert key_operation(move undo) is .Done
+            if replaced { assert atrium.overlays.load_session_keychain()? == .Some(later.clone()) }
+            else { assert atrium.overlays.load_session_keychain()? == .Some(previous.clone()) }
+        }
+        let established = atrium.local.unlock(next, path)?
+        assert established.id == account.id
+        assert key_operation(.Commit { session: next, account: established, expected: .Some(""), reopening: false }) is .Failed
+        assert atrium.overlays.load_session_keychain()? == .Some(later.clone())
+    }
+}
+
+test "keyring cleanup accepts only the overtaken rotation and ignores late UI replies" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let old = journal_session()
+        let next = old.clone()
+        next.access_token = "rotated"
+        let newer = next.clone()
+        newer.access_token = "same-device-login"
+        let s = live_room()
+        s.session_gen = 7
+        s.session = .Some(old.clone())
+        let lane = KeyLane {}
+        assert atrium.overlays.save_session_keychain(old)
+        queue_refresh(mut lane, s, .RefreshReady { session_gen: 7, serial: 3, previous: old.clone(), replacement: next.clone() })
+        let job = lane.pending.pop()?
+        lane.active = .Some((job.generation, job.step))
+        let result = key_operation(move job.request)
+        assert result is .Done
+        let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+        assert begin_sign_out(mut lane, mut s, worker)
+        assert finish_key_job(mut lane, mut s, worker, move result).is_none()
+        assert s.session.is_none() && keys_writing(lane)
+        let cleanup = lane.pending.pop()?
+        assert key_operation(cleanup.request.clone()) is .Done
+        assert atrium.overlays.load_session_keychain()?.is_none()
+        assert atrium.overlays.save_session_keychain(newer)
+        assert key_operation(move cleanup.request) is .Failed
+        assert atrium.overlays.load_session_keychain()? == .Some(newer.clone())
+        lane.active = .Some((cleanup.generation, cleanup.step))
+        s.session_gen += 1
+        s.login_op = .Submitting
+        assert finish_key_job(mut lane, mut s, worker, .Failed).is_none()
+        assert s.login_op is .Submitting && lane.failed
+    }
+}
+
+test "credential shutdown has a fixed grace period even if the private service ignores cancellation" {
+    provide { std.sys.Clock.Test } {
+        assert (key_thread_ready() { true })
+        assert std.sys.Clock.now() == 0
+        assert !(key_thread_ready() { false })
+        assert std.sys.Clock.now() == 300_000_000
+    }
+}
+
+test "an outstanding keyring thread never advances the queue or blocks UI work" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, atrium.platform.SecretService } {
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let s = init_login_state()
+        s.login_op = .Restoring("")
+        let lane = KeyLane { active: .Some((s.session_gen, .Restore)) }
+        let gate = std.sync.Channel.unbounded<bool>()
+        let release = gate.sink()
+        defer release.release()
+        let threads: Vec<std.sys.Thread<KeyReply>> = []
+        let launch = std.sys.Thread.spawn(move gate, std.sys.Thread.Options {}, { move ch =>
+            defer ch.release()
+            let _ = try ch.recv()
+            KeyReply.Restored { session: .None, marker: .None }
+        })
+        match move launch {
+            .Ok(thread) => threads.push(move thread)
+            .Err(err) => { err.arg.release(); assert false }
+        }
+        let busy = poll_keys(mut lane, mut threads, mut s, worker).is_none() && keys_busy(lane)
+        let initial = s.theme
+        let _ = handle_msg(mut s, .ToggleTheme, ui.Cmds.new<Msg>())
+        let blocked = s.theme != initial && s.login_op is .Restoring("") && threads.len() == 1
+        release.close()
+        if move (try threads.pop()) is .Ok(t) {
+            let _ = finish_key_job(mut lane, mut s, worker, std.sys.Thread.join(move t))
+        }
+        stop_key_threads(move threads, 0)
+        assert busy && blocked && !keys_busy(lane) && s.login_op is .Idle
+    }
+}

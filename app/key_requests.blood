@@ -1,0 +1,102 @@
+namespace atrium
+
+// Only these values cross the credential thread boundary. The UI retains
+// pending Matrix commands, login events (including the store) and AppState.
+priv enum KeyRequest {
+    Restore
+    Check(Option<ReauthDevice>)
+    Unlock { session: matrix.types.Session, path: str, reopening: bool }
+    Commit { session: matrix.types.Session, account: atrium.local.Account, expected: Option<str>, reopening: bool }
+    Undo { session: matrix.types.Session, previous: Vec<u8> }
+    ClearMarker(str)
+    Refresh { previous: matrix.types.Session, replacement: matrix.types.Session }
+    Retire { session: matrix.types.Session, rotated: Option<matrix.types.Session>, soft: bool, erase: bool }
+}
+
+priv enum KeyReply {
+    Failed
+    Restored { session: Option<matrix.types.Session>, marker: Option<ReauthDevice> }
+    Checked(str)
+    Unlocked(atrium.local.Account)
+    UnlockError(str)
+    Written(Vec<u8>)
+    Done
+}
+
+// Keep a fingerprint instead of retaining the previous bearer throughout
+// browser sign-in. A failed read is distinct from an absent credential.
+priv fn session_fingerprint(session: matrix.types.Session) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(session)))
+}
+
+priv fn credential_snapshot() -> Option<str> needs { ui.desktop.CredentialHost } {
+    let .Ok(saved) = move (try atrium.overlays.load_session_keychain()) else { return .None }
+    let .Some(session) = move saved else { return .Some("") }
+    .Some(session_fingerprint(session))
+}
+
+priv fn key_operation(move request: KeyRequest) -> KeyReply
+    needs { ui.desktop.CredentialHost, std.sys.Fs, std.sys.Random } {
+    match move request {
+        .Restore => {
+            let .Ok(session) = move (try atrium.overlays.load_session_keychain()) else { return .Failed }
+            let marker: Option<ReauthDevice> = if session.is_none() { saved_reauth() } else { .None }
+            .Restored { session, marker }
+        }
+        .Check(device) => {
+            let .Some(expected) = move credential_snapshot() else { return .Failed }
+            if device.is_some() && (!expected.is_empty() || saved_reauth() != device) { return .Failed }
+            .Checked(move expected)
+        }
+        .Unlock { session, path, reopening } => {
+            match move (try atrium.local.unlock(session, path, reopening)) {
+                .Ok(a) => .Unlocked(move a)
+                .Err(.Store { message }) => .UnlockError(move message)
+                .Err(_) => .Failed
+            }
+        }
+        .Commit { session, account, expected, reopening } => {
+            let .Some(snapshot) = move expected else { return .Failed }
+            if account.id != atrium.local.account_id(session) || credential_snapshot() != .Some(snapshot.clone()) { return .Failed }
+            if reopening && (!snapshot.is_empty() || saved_reauth() != .Some(reauth_device(session))) { return .Failed }
+            let .Some(previous) = move prepare_login_save(session, account, .Some(move snapshot)) else { return .Failed }
+            .Written(move previous)
+        }
+        .Undo { session, previous } => {
+            defer std.Vec.zeroize(mut previous)
+            undo_login_save(session, previous.view_of())
+            .Done
+        }
+        .ClearMarker(id) => if clear_reauth(id) { .Done } else { .Failed }
+        .Refresh { previous, replacement } => if save_refresh(previous, replacement) { .Done } else { .Failed }
+        .Retire { session, rotated, soft, erase } => {
+            if soft {
+                let .Ok(.Some(current)) = move (try atrium.overlays.load_session_keychain()) else { return .Failed }
+                if current != session || !remember_reauth(session) { return .Failed }
+                return if atrium.overlays.forget_expired_session(session, true) { .Done } else { .Failed }
+            }
+            if !atrium.overlays.forget_expired_session(session, false, rotated) { return .Failed }
+            let id = atrium.local.account_id(session)
+            let cleared = clear_reauth(id)
+            if erase && (try atrium.local.forget_key(id)).is_err() { return .Failed }
+            if cleared { .Done } else { .Failed }
+        }
+    }
+}
+
+priv fn start_key_request(move request: KeyRequest) -> Option<std.sys.Thread<KeyReply>>
+    needs { atrium.platform.SecretService, std.sys.Threads, std.sys.Fs, std.sys.Random } {
+    atrium.platform.cancel_secret(false)
+    let opts = std.sys.Thread.Options { name: .Some("atrium-keyring") }
+    match std.sys.Thread.spawn(move request, opts, { move job =>
+        linux_key_operation(move job)
+    }) {
+        .Ok(thread) => .Some(move thread)
+        .Err(_) => .None
+    }
+}
+
+priv fn linux_key_operation(move request: KeyRequest) -> KeyReply
+    needs { atrium.platform.SecretService, std.sys.Fs, std.sys.Random } {
+    provide { atrium.platform.LinuxCredentials } { key_operation(move request) }
+}

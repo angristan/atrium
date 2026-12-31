@@ -4,7 +4,7 @@
 #include <string.h>
 
 enum { OK, MISSING, DENIED, UNSUPPORTED, FAILED };
-enum { READ, WRITE, DELETE };
+enum { READ, WRITE, DELETE, CANCEL, RESET };
 
 #if defined(ATRIUM_LINUX_DESKTOP) || (__has_include(<libsecret/secret.h>) && \
     __has_include(<gio/gio.h>) && __has_include(<glibconfig.h>))
@@ -16,6 +16,14 @@ ATRIUM_LIBRARY(secret, "secret-1");
 ATRIUM_LIBRARY(gio, "gio-2.0");
 ATRIUM_LIBRARY(gobject, "gobject-2.0");
 ATRIUM_LIBRARY(glib, "glib-2.0");
+
+// Cancellation runs on the request context. No GLib callbacks, joins or
+// potentially blocking work run on the thread requesting cancellation.
+static gint cancelled;
+
+static gboolean check_cancel(gpointer data) {
+    return g_atomic_int_get(&cancelled) ? atrium_cancel(data) : G_SOURCE_CONTINUE;
+}
 
 static const SecretSchema schema = {
     .name = "dev.atrium.matrix.Credential",
@@ -51,7 +59,11 @@ static int32_t operate(int32_t op, const char *service, const char *account,
                        const uint8_t *input, uint64_t len, uint8_t *out, uint64_t cap, uint64_t *size) {
     g_autoptr(GHashTable) attrs = secret_attributes_build(&schema, "service", service, "account", account, NULL);
     if (!attrs) return FAILED;
+    if (g_atomic_int_get(&cancelled)) return FAILED;
     g_auto(AtriumRequest) r = atrium_request(30);
+    r.stop = g_timeout_source_new(25);
+    g_source_set_callback(r.stop, check_cancel, r.cancel, NULL);
+    g_source_attach(r.stop, r.context);
     g_autoptr(GError) error = NULL;
     SecretSearchFlags flags = SECRET_SEARCH_ALL | SECRET_SEARCH_UNLOCK;
     if (op == READ) flags |= SECRET_SEARCH_LOAD_SECRETS;
@@ -102,6 +114,10 @@ int32_t atrium_linux_credential(int32_t op, const uint8_t *service, uint64_t ser
                                uint64_t *size) {
     *size = 0;
 #ifdef HAVE_SECRET_SERVICE
+    if (op == CANCEL || op == RESET) {
+        g_atomic_int_set(&cancelled, op == CANCEL);
+        return OK;
+    }
     if (service_len == 0 || service_len > 256 || account_len == 0 || account_len > 256 ||
         memchr(service, 0, service_len) || memchr(account, 0, account_len)) return FAILED;
     char svc[257] = {0}, acct[257] = {0};

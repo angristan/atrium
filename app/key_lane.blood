@@ -1,0 +1,278 @@
+namespace atrium
+
+// A continuation belongs to exactly one thread. Never launch another
+// operation until its predecessor has been joined and its reply handled.
+priv enum KeyStep {
+    Restore
+    Submit(WorkerCmd)
+    Open(WorkerCmd)
+    Publish(WorkerEvent)
+    Rotate { serial: u64, previous: matrix.types.Session, replacement: matrix.types.Session }
+    Cleanup { files: Option<atrium.local.DeviceFiles>, expired: Option<ReauthDevice>, soft: bool }
+    Finish
+}
+
+priv struct KeyJob {
+    generation: u64
+    request: KeyRequest
+    step: KeyStep
+}
+
+priv struct KeyLane {
+    pending: Vec<KeyJob> = []
+    active: Option<(u64, KeyStep)> = .None
+    // A rollback must precede even a previously queued restore or login.
+    followup: Option<KeyRequest> = .None
+    checked: Option<(u64, str)> = .None
+    opening: Option<(u64, str)> = .None
+    failed: bool = false
+}
+
+priv fn keys_busy(lane: KeyLane) -> bool {
+    lane.active.is_some() || !lane.pending.is_empty() || lane.followup.is_some()
+}
+
+priv fn key_write(step: KeyStep) -> bool {
+    !(step is .Restore) && !(step is .Submit(_)) && !(step is .Open(_))
+}
+
+priv fn keys_writing(lane: KeyLane) -> bool {
+    if lane.followup.is_some() { return true }
+    if lane.active is .Some((_, step)) && key_write(step) { return true }
+    for job in lane.pending { if key_write(job.step) { return true } }
+    false
+}
+
+priv fn queue_restore(mut lane: KeyLane, mut app: AppState) {
+    app.login_op = .Restoring("")
+    lane.pending.push(KeyJob { generation: app.session_gen, request: .Restore, step: .Restore })
+}
+
+priv fn key_current(s: AppState, generation: u64, step: KeyStep) -> bool {
+    if generation != s.session_gen || s.demo_mode { return false }
+    match step {
+        .Restore => s.session.is_none() && s.login_op is .Restoring("")
+        .Submit(.BrowserLogin { .. }) => s.session.is_none() && s.login_op is .Browser(_)
+        .Submit(.Login { device_id, .. }) => s.session.is_none() && s.login_op is .Submitting
+            && (device_id.is_empty() || reauth_id(s) == device_id)
+        .Submit(_) => false
+        .Open(_) | .Publish(_) => s.session.is_none() && s.login_op.is_busy()
+        .Rotate { previous, .. } => s.session == .Some(previous.clone())
+        .Cleanup { .. } | .Finish => true
+    }
+}
+
+priv fn queue_login_save(mut lane: KeyLane, s: AppState, move event: WorkerEvent) {
+    let .LoginOk { session_gen, session, local_state: .Some((a, _)), .. } = event else { return }
+    let expected: Option<str> = .None
+    if lane.opening.take() == .Some((session_gen, session_fingerprint(session)))
+        && move lane.checked.take() is .Some((gen, snapshot)) && gen == session_gen {
+        expected = .Some(move snapshot)
+    }
+    let request = KeyRequest.Commit {
+        session: session.clone(), account: a.clone(), expected, reopening: s.reauth == .Some(reauth_device(session))
+    }
+    lane.pending.push(KeyJob { generation: session_gen, request, step: .Publish(move event) })
+}
+
+priv fn queue_refresh(mut lane: KeyLane, s: AppState, event: WorkerEvent) {
+    let .RefreshReady { session_gen, serial, previous, replacement } = event else { return }
+    if s.demo_mode || session_gen != s.session_gen || s.session != .Some(previous.clone()) { return }
+    lane.pending.push(KeyJob {
+        generation: session_gen
+        request: .Refresh { previous: previous.clone(), replacement: replacement.clone() }
+        step: .Rotate { serial, previous: previous.clone(), replacement: replacement.clone() }
+    })
+}
+
+// Sign-out can overtake a refresh already writing its new bearer. Only that
+// exact pair is eligible for cleanup, never any newer login on the device.
+priv fn queue_cleanup(
+    mut lane: KeyLane, generation: u64, session: matrix.types.Session, move files: Option<atrium.local.DeviceFiles>,
+    expired: bool, soft: bool,
+) {
+    let rotated: Option<matrix.types.Session> = .None
+    if lane.active is .Some((gen, .Rotate { previous, replacement, .. }))
+        && gen + 1 == generation && previous == session { rotated = .Some(replacement.clone()) }
+    let device: Option<ReauthDevice> = if expired { .Some(reauth_device(session)) } else { .None }
+    lane.pending.push(KeyJob {
+        generation
+        request: .Retire { session: session.clone(), rotated, soft, erase: files.is_some() }
+        step: .Cleanup { files, expired: device, soft }
+    })
+}
+
+priv fn resume_keys(mut s: AppState, mut lane: KeyLane, worker: atrium.worker.MatrixWorker, move result: KeyReply)
+    needs { std.sys.Env, std.sys.Fs } {
+    let .Restored { session, marker } = move result else { s.login_op = .Failed(restore_error()); return }
+    s.login_op = .Idle
+    let .Some(saved) = move session else {
+        if move marker is .Some(d) { offer_reauth(mut s, d) }
+        return
+    }
+    let db_path = atrium.overlays.default_db_path_for_user(saved.user_id)
+    if db_path.is_empty() {
+        s.login_op = .Failed("Cannot restore this account. Check your home directory and permissions.")
+        return
+    }
+    s.reauth = .None
+    s.login_op = .Restoring(saved.user_id.clone())
+    lane.checked = .Some((s.session_gen, session_fingerprint(saved)))
+    let allow_local_http = atrium.overlays.is_local_homeserver(saved.homeserver)
+    if !worker.send(.StartSession { session: move saved, db_path, allow_local_http, session_gen: s.session_gen }) {
+        s.login_op = .Failed("Cannot resume the saved session. Restart Atrium.")
+    }
+}
+
+priv fn finish_key_job(
+    mut lane: KeyLane, mut s: AppState, worker: atrium.worker.MatrixWorker, move result: KeyReply,
+) -> Option<WorkerEvent> needs { std.sys.Env, std.sys.Fs } {
+    let .Some((generation, step)) = move lane.active.take() else { return .None }
+    let current = key_current(s, generation, step)
+    match move step {
+        .Restore => if current { resume_keys(mut s, mut lane, worker, move result) }
+        .Submit(cmd) => {
+            if !current { return .None }
+            let .Checked(expected) = move result else {
+                s.login_op = .Failed("Cannot access protected credentials. Unlock your credential store and try again.")
+                s.fresh_login_pending_verify = false
+                return .None
+            }
+            lane.checked = .Some((generation, move expected))
+            if !worker.send(move cmd) { s.login_op = .Failed("Cannot start sign-in. Restart Atrium.") }
+        }
+        .Open(cmd) => {
+            let .StartSession { session, db_path, allow_local_http, session_gen, fresh_login, .. } = move cmd else { return .None }
+            let identity = session_fingerprint(session)
+            if current && result is .Unlocked(a) && a.id == atrium.local.account_id(session)
+                && worker.send(.StartSession { session, db_path, allow_local_http, session_gen, fresh_login, account: .Some(a.clone()) }) {
+                lane.opening = .Some((session_gen, move identity))
+                return .None
+            }
+            if fresh_login { let _ = worker.send(.AbandonLogin { session_gen }) }
+            if current {
+                s.login_op = if result is .UnlockError(message) { .Failed(message.clone()) }
+                    else { .Failed("Cannot open protected storage.") }
+            }
+        }
+        .Publish(event) => {
+            let .LoginOk { session, session_gen, .. } = event else { return .None }
+            if move result is .Written(previous) {
+                if current && worker.send(.SessionCommitted { session_gen }) {
+                    std.Vec.zeroize(mut previous)
+                    if s.reauth == .Some(reauth_device(session)) {
+                        lane.followup = .Some(.ClearMarker(atrium.local.account_id(session)))
+                    }
+                    return .Some(move event)
+                }
+                lane.followup = .Some(.Undo { session: session.clone(), previous })
+            }
+            let _ = worker.send(.StopSession { session_gen })
+            if current {
+                s.session_gen += 1
+                s.login_op = .Failed("Cannot save this device. Check access to the system credential store and try again.")
+            }
+        }
+        .Rotate { serial, replacement, .. } => {
+            if !current { return .None }
+            if result is .Done && worker.send(.RefreshSaved { session_gen: generation, serial }) {
+                s.session = .Some(move replacement)
+            } else {
+                let _ = worker.send(.StopSession { session_gen: generation })
+                if !save_for_quit(mut s, worker) { hold_final_save(mut s, false) }
+                lane.failed = true
+                return .Some(.SessionExpired { session_gen: generation, soft_logout: true, cleanup_ok: false })
+            }
+        }
+        .Cleanup { files, expired, soft } => {
+            let ok = result is .Done
+            if ok && move files is .Some(f) { ok = worker.erase_device(move f) && worker.flush_storage() }
+            if !ok { lane.failed = true }
+            if !current { return .None }
+            if !ok {
+                s.login_op = .Failed("Could not remove all local data. Check credential store and account permissions before reopening Atrium.")
+            } else if move expired is .Some(device) {
+                if soft { offer_reauth(mut s, device) }
+                else { s.login_op = .Failed("This device was signed out. Sign in again to continue.") }
+            } else if s.login_op is .Retiring { s.login_op = .Idle }
+        }
+        .Finish => if !(result is .Done) { lane.failed = true }
+    }
+    .None
+}
+
+priv fn poll_keys(
+    mut lane: KeyLane, mut threads: Vec<std.sys.Thread<KeyReply>>, mut s: AppState, worker: atrium.worker.MatrixWorker,
+) -> Option<WorkerEvent> needs { atrium.platform.SecretService, std.sys.Threads, std.sys.Fs, std.sys.Random, std.sys.Env } {
+    if !threads.is_empty() {
+        if !threads[0].is_finished() {
+            if lane.active is .Some((gen, step)) && !key_write(step) && !key_current(s, gen, step) {
+                atrium.platform.cancel_secret(true)
+            }
+            return .None
+        }
+        let .Ok(thread) = move (try threads.pop()) else { return .None }
+        return finish_key_job(mut lane, mut s, worker, std.sys.Thread.join(move thread))
+    }
+    let job = if move lane.followup.take() is .Some(request) {
+        KeyJob { generation: s.session_gen, request, step: .Finish }
+    } else { lane.pending.remove(0u64) catch { std.NotFound {} => return .None } }
+    let KeyJob { generation, step, request } = move job
+    let start = step is .Cleanup { .. } || step is .Finish || key_current(s, generation, step)
+    lane.active = .Some((generation, move step))
+    if start && move start_key_request(move request) is .Some(thread) {
+        threads.push(move thread)
+        return .None
+    }
+    finish_key_job(mut lane, mut s, worker, .Failed)
+}
+
+priv fn begin_sign_out(mut lane: KeyLane, mut s: AppState, worker: atrium.worker.MatrixWorker) -> bool {
+    let .Queued { session_gen, device, expected, .. } = move std.mem.replace(mut s.signout, .Idle) else { return false }
+    let sent = worker.send(.SignOut { session_gen })
+    s.signout = if sent { .Waiting(session_gen) } else { .Unconfirmed }
+    let .Some(session) = move expected else { return false }
+    if device is .Some(f) && f.id != atrium.local.account_id(session) {
+        s.login_op = .Failed("Cannot verify the device to remove. Check your account before signing in again.")
+        return false
+    }
+    queue_cleanup(mut lane, session_gen, session, move device, false, false)
+    if sent { s.login_op = .Retiring }
+    else { s.login_op = .Failed("The homeserver could not be reached. Revoke this session from another device.") }
+    sent
+}
+
+priv fn begin_expiry(mut lane: KeyLane, mut s: AppState, worker: atrium.worker.MatrixWorker, soft: bool) -> bool {
+    if soft && !save_for_quit(mut s, worker) {
+        let _ = worker.send(.StopSession { session_gen: s.session_gen })
+        hold_final_save(mut s, true)
+        return false
+    }
+    let .Some(session) = s.session else { return false }
+    let files: Option<atrium.local.DeviceFiles> = .None
+    if !soft && s.journal.account is .Some(a) {
+        if a.id != atrium.local.account_id(session) { return false }
+        files = .Some(a.files())
+    }
+    queue_cleanup(mut lane, s.session_gen + 1, session, move files, true, soft)
+    true
+}
+
+priv fn key_thread_ready(finished: () -> bool) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while !finished() {
+        if std.sys.Clock.now() - start >= 300_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    true
+}
+
+// Like the Matrix worker, don't join a hung desktop service. The UI and
+// storage writer have already shut down before the final bounded wait.
+priv fn stop_key_threads(move threads: Vec<std.sys.Thread<KeyReply>>, status: u8)
+    needs { std.sys.Clock, std.sys.Process } {
+    std.Vec.drain_with(move threads, { move thread =>
+        if !(key_thread_ready() { thread.is_finished() }) { std.sys.Process.exit(status) }
+        let _ = std.sys.Thread.join(move thread)
+    })
+}

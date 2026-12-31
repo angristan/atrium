@@ -21,7 +21,7 @@ SESSION = ROOT + "/session/1"
 
 
 def serve(conn, proc, action):
-    locked = action == "locked"
+    locked = action in ("locked", "hold")
     prompts = 0
     deadline = time.monotonic() + 10
     while proc.poll() is None and time.monotonic() < deadline:
@@ -58,6 +58,8 @@ def serve(conn, proc, action):
             conn.send(new_method_return(call, "o", (PROMPT,)))
         elif method == "Prompt" and path == PROMPT:
             conn.send(new_method_return(call))
+            if action == "hold":
+                return
             address = DBusAddress(PROMPT, interface="org.freedesktop.Secret.Prompt")
             result = ("ao", []) if locked else ("s", "")
             if action == "dismiss-create":
@@ -78,6 +80,24 @@ def serve(conn, proc, action):
         raise RuntimeError("Probe missed the requested failure")
 
 
+def outstanding_prompt(tmp):
+    # Hold a real Unlock prompt indefinitely. The live window must still
+    # consume keyboard input and quit without a service response.
+    desktop = runpy.run_path(str(Path(__file__).with_name("test-desktop.py")))
+    binary = Path(tmp) / "atrium"
+    subprocess.run(["blood", "--frozen", "build", "--dev", "atrium.main", "-o", binary],
+                   cwd=Path(__file__).resolve().parents[1], check=True)
+    with BUS["private_bus"](tmp) as env, desktop["display"](env) as private:
+        with open_dbus_connection(private["DBUS_SESSION_BUS_ADDRESS"]) as conn:
+            if conn.send_and_get_reply(message_bus.RequestName(SERVICE), timeout=3).body != (1,):
+                raise RuntimeError("Could not claim private Secret Service")
+            with desktop["launch"](binary, private) as app:
+                serve(conn, app.process, "hold")
+                app.x("key", "ctrl+q")
+                if app.process.wait(timeout=3):
+                    raise RuntimeError("Quit failed with outstanding unlock prompt")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="atrium-secret-bus-") as tmp:
         client = Path(tmp) / "probe"
@@ -95,7 +115,9 @@ def main():
                         serve(conn, proc, action)
                     if proc.wait(timeout=5):
                         raise RuntimeError(f"{action} probe failed ({proc.returncode})")
-    print("Secret Service: dismissed prompts and interrupted writes")
+    with tempfile.TemporaryDirectory(prefix="atrium-prompt-") as tmp:
+        outstanding_prompt(tmp)
+    print("Secret Service: dismissed prompts, interrupted writes and responsive quit during unlock")
 
 
 if __name__ == "__main__":
