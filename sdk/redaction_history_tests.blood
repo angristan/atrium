@@ -1,0 +1,94 @@
+namespace matrix.store
+
+test "limited sync retains confirmed redactions across gaps, thread pages and cache reopens" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("prior-redactions-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([8u8; 32])?
+        let rid = "!private:example.org"
+        for secure in [true, false] {
+            let path = std.path.join(dir.path(), "store-$secure.sqlite")
+            let s = MatrixStore.new("@me:s")
+            cache_sync(mut s, cache_event("initial"))
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_incremental_to_sqlite(mut s, path)? }
+            for target in ["gone", "edit-root", "edit-thread"] {
+                cache_sync(mut s, matrix.types.TimelineEvent {
+                    event_id: "redact-$target", event_type: "m.room.redaction",
+                    sender: "@mod:s", room_id: rid.clone(), redacts: target.clone(),
+                })
+            }
+            let root = cache_event("root")
+            root.bundled_mentions = matrix.types.Mentions { room: true }
+            cache_sync(mut s, root.clone(), true)
+            assert s.rooms.get(rid)?.last_message_body == root.body
+            assert !s.resolved_mentions(rid, "root").room
+            cache_sync(mut s, cache_event("next"), true)
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_incremental_to_sqlite(mut s, path)? }
+            s = if secure { load_protected_sqlite(path, "@me:s", key)? } else { load_from_sqlite(path, "@me:s")? }
+            let reply = cache_event("thread")
+            reply.relation = matrix.types.EventRelation { kind: .Thread, event_id: "root" }
+            assert s.merge_thread_page(rid, [root.clone(), move reply])
+            cache_sync(mut s, cache_event("gone"))
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_incremental_to_sqlite(mut s, path)? }
+            s = if secure { load_protected_sqlite(path, "@me:s", key)? } else { load_from_sqlite(path, "@me:s")? }
+            let events = s.timelines.get(rid)?
+            for id in ["root", "thread", "gone"] {
+                let .Some(idx) = s.find_event_index(rid, id) else { assert false; return }
+                assert events[idx].bundled_edit_body.is_empty() && events[idx].bundled_edit_formatted.is_empty()
+                if id == "gone" { assert events[idx].msgtype == .Redacted && events[idx].raw_content.is_empty() }
+                else { assert events[idx].body == root.body }
+            }
+            s.remove_room(rid)
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_incremental_to_sqlite(mut s, path)? }
+            s = if secure { load_protected_sqlite(path, "@me:s", key)? } else { load_from_sqlite(path, "@me:s")? }
+            assert !s.prior_redactions.contains_str(rid)
+        }
+    }
+}
+
+test "unidentified legacy replacements are removed from search, mentions and stored previews" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("legacy-edits-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let rid = "!private:example.org"
+        for secure in [true, false] {
+            let path = std.path.join(dir.path(), "store-$secure.sqlite")
+            let s = MatrixStore.new("@me:s")
+            let root = cache_event("original")
+            root.bundled_edit_id = ""
+            root.bundled_edit_body = "retracted"
+            root.bundled_mentions = matrix.types.Mentions { room: true }
+            cache_sync(mut s, move root)
+            assert s.rooms.get(rid)?.last_message_body == "retracted"
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_to_sqlite(s, path)? }
+            for pass in 0u64..2u64 {
+                s = if secure { load_protected_sqlite(path, "@me:s", key)? } else { load_from_sqlite(path, "@me:s")? }
+                assert s.rooms.get(rid)?.last_message_body == "secret-preview"
+                assert s.search_local_events("retracted", .None, 1u64).is_empty()
+                assert !s.resolved_mentions(rid, "original").room
+                assert s.dirty_rooms.contains_str(rid) == (pass == 0u64)
+                if secure { save_protected_sqlite(mut s, path, key)? } else { save_incremental_to_sqlite(mut s, path)? }
+            }
+        }
+        let ev = matrix.types.parse_timeline_event_str(rid, r#"{
+            "event_id":"$original","type":"m.room.message","sender":"@a:s","content":{"body":"initial"},
+            "unsigned":{"m.relations":{"m.replace":{"content":{"m.new_content":{"body":"anonymous"}}}}}
+        }"#)?
+        assert ev.bundled_edit_body.is_empty()
+    }
+}
+
+test "a synced original refreshes the sidebar when an edit already exists" {
+    let rid = "!private:example.org"
+    let s = MatrixStore.new("@me:s")
+    let edit = matrix.types.parse_timeline_event_str(rid, r#"{
+        "event_id":"$edit","type":"m.room.message","sender":"@a:s","origin_server_ts":3,
+        "content":{"body":"* new","msgtype":"m.text","m.new_content":{"body":"new","msgtype":"m.text"},
+                   "m.relates_to":{"rel_type":"m.replace","event_id":"$orig"}}
+    }"#)?
+    cache_sync(mut s, move edit)
+    cache_sync(mut s, make_msg_ev("$$orig", rid, "@a:s", 2i64, "old"))
+    assert s.rooms.get(rid)?.last_message_body == "new"
+    assert s.aggregated_timeline(rid)[0].event.body == "new"
+}

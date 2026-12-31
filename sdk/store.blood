@@ -96,6 +96,9 @@ pub struct MatrixStore {
     // A redaction can precede its target in /sync, /context or a history
     // page. Rebuild this index from the same window as event_indices.
     priv redaction_targets: Map<str, Set<str>> = Map.new()
+    // Targets whose redaction rows fell out of a limited /sync window.
+    // Keep only IDs, separate from the index rebuilt from live rows.
+    priv prior_redactions: Map<str, Set<str>> = Map.new()
     priv txn_indices: Map<str, Map<str, u64>> = Map.new()
     priv dirty_rooms: Set<str> = Set.new()
     priv dirty_timeline_replaced: Set<str> = Set.new()
@@ -331,7 +334,7 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
             let _ = s.reached_room_start.remove(jr.room_id)
             if !jr.timeline_events.is_empty() {
                 let _ = s.history_heads.remove(jr.room_id)
-                replace_timeline_window(mut s, jr)
+                clear_room_timeline_keep_local_echoes(mut s, jr.room_id)
             }
         }
 
@@ -456,6 +459,7 @@ pub fn MatrixStore.remove_room(mut s: MatrixStore, rid: str) {
     let _ = s.event_indices.remove(rid)
     let _ = s.edit_targets.remove(rid)
     let _ = s.redaction_targets.remove(rid)
+    let _ = s.prior_redactions.remove(rid)
     let _ = s.txn_indices.remove(rid)
     let _ = s.dirty_rooms.remove(rid)
     let _ = s.dirty_timeline_replaced.remove(rid)
@@ -1530,6 +1534,7 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
         let _ = d.exec("DROP TABLE IF EXISTS power_levels")?
         let _ = d.exec("DROP TABLE IF EXISTS account_data")?
         let _ = d.exec("DROP TABLE IF EXISTS receipts")?
+        let _ = d.exec("DROP TABLE IF EXISTS prior_redactions")?
         let _ = d.exec("DROP TABLE IF EXISTS presence")?
         let _ = d.exec("DROP TABLE IF EXISTS emote_packs")?
         let _ = d.exec("DROP TABLE IF EXISTS ignored_users")?
@@ -1537,6 +1542,7 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
     let _ = d.exec(
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     )?
+    let _ = d.exec("CREATE TABLE IF NOT EXISTS prior_redactions (room_id TEXT PRIMARY KEY, ids TEXT NOT NULL)")?
     let _ = d.exec(
         "CREATE TABLE IF NOT EXISTS rooms (room_id TEXT PRIMARY KEY, name TEXT NOT NULL, canonical_alias TEXT NOT NULL, topic TEXT NOT NULL, avatar_url TEXT NOT NULL, kind TEXT NOT NULL, membership TEXT NOT NULL, is_encrypted INTEGER NOT NULL, is_favourite INTEGER NOT NULL, is_low_priority INTEGER NOT NULL, unread_count INTEGER NOT NULL, highlight_count INTEGER NOT NULL, last_message_sender TEXT NOT NULL, last_message_body TEXT NOT NULL, last_message_ts INTEGER NOT NULL, parent_spaces_json TEXT NOT NULL, child_rooms_json TEXT NOT NULL, typing_users_json TEXT NOT NULL, member_count INTEGER NOT NULL, joined_member_count INTEGER NOT NULL, invited_member_count INTEGER NOT NULL, heroes_json TEXT NOT NULL, tombstone_body TEXT NOT NULL, tombstone_replacement TEXT NOT NULL, fully_read_event_id TEXT NOT NULL, marked_unread INTEGER NOT NULL, tag_order REAL NOT NULL, pinned_event_ids_json TEXT NOT NULL, prev_batch TEXT NOT NULL)"
     )?
@@ -1804,6 +1810,17 @@ priv fn save_inside_db(
             sync_room_receipts_rows(mut d, s, rid)?
 
             let replace_tl = full || s.dirty_timeline_replaced.contains(rid)
+            if replace_tl {
+                if s.prior_redactions.get_view_str(rid) is .Some(ids) {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(rid), bsqlite.OwnedVal.text(std.json.encode(ids.items_view().to_vec()))
+                    ]
+                    let _ = d.exec_params("INSERT OR REPLACE INTO prior_redactions VALUES (?, ?)", p.view_of())?
+                } else {
+                    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rid)]
+                    let _ = d.exec_params("DELETE FROM prior_redactions WHERE room_id=?", p.view_of())?
+                }
+            }
             sync_room_timeline_rows(mut d, s, rid, replace_tl)?
         }
     }?
@@ -1816,6 +1833,7 @@ priv fn delete_room_rows(mut d: bsqlite.Database, room_id: str) needs { std.sys.
     let _ = d.exec_params("DELETE FROM members WHERE room_id = ?", p.view_of())?
     let _ = d.exec_params("DELETE FROM power_levels WHERE room_id = ?", p.view_of())?
     let _ = d.exec_params("DELETE FROM receipts WHERE room_id = ?", p.view_of())?
+    let _ = d.exec_params("DELETE FROM prior_redactions WHERE room_id = ?", p.view_of())?
 }
 
 priv fn upsert_room_row(mut d: bsqlite.Database, r: matrix.types.RoomSummary) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -2334,8 +2352,15 @@ priv fn load_inside_db(
         }
     }
 
-    rebuild_all_event_indices(mut s)
+    if has_cache_column(mut db, "prior_redactions", "ids")? {
+        let prior = db.query("SELECT room_id, ids FROM prior_redactions")?
+        for i in 0u64..prior.len() {
+            let ids = std.json.decode<Vec<str>>(col_str(prior, i, 1u64)) catch { _ => fail .Corrupt }
+            restore_prior_redactions(mut s, col_str(prior, i, 0u64), move ids)
+        }
+    }
     mark_persisted(mut s)
+    rebuild_all_event_indices(mut s)
     s
 }
 
@@ -2528,10 +2553,26 @@ priv fn rebuild_all_event_indices(mut s: MatrixStore) {
     for rid in rids {
         rebuild_room_event_index(mut s, rid)
         reconcile_cached_tombstone(mut s, rid)
+        discard_unidentified_bundles(mut s, rid)
     }
 }
 
+priv fn restore_prior_redactions(mut s: MatrixStore, rid: str, move ids: Vec<str>) {
+    if ids.is_empty() || !s.rooms.contains_str(rid) { return }
+    let targets: Set<str> = Set.new()
+    for id in move ids { let _ = targets.insert(move id) }
+    s.prior_redactions.insert(rid.clone(), move targets)
+}
+
 priv fn clear_room_timeline_keep_local_echoes(mut s: MatrixStore, room_id: str) {
+    // A replacement window can overlap the old one. A redaction may also
+    // precede the target by several pages, including after a restart.
+    if s.redaction_targets.remove(room_id) is .Some(targets) && !targets.is_empty() {
+        let prior = s.prior_redactions.take_or(room_id, Set.new())
+        for id in targets.items_view() { let _ = prior.insert(id.clone()) }
+        s.prior_redactions.insert(room_id.clone(), move prior)
+        let _ = s.dirty_members.insert(room_id.clone())
+    }
     let kept: Vec<matrix.types.TimelineEvent> = []
     if s.timelines.get_view_str(room_id) is .Some(evs) {
         for i in 0u64..evs.len() {
@@ -2963,7 +3004,8 @@ priv fn redaction_target(ev: matrix.types.TimelineEvent) -> str {
 }
 
 priv fn redaction_known(s: MatrixStore, room_id: str, event_id: str) -> bool {
-    s.redaction_targets.get_view_str(room_id) is .Some(targets) && targets.contains_str(event_id)
+    (s.redaction_targets.get_view_str(room_id) is .Some(targets) && targets.contains_str(event_id))
+        || (s.prior_redactions.get_view_str(room_id) is .Some(prior) && prior.contains_str(event_id))
 }
 
 /// The codec also labels a redaction itself `.Redacted`. It can still
@@ -2977,6 +3019,27 @@ priv fn clear_bundled_edit(mut ev: matrix.types.TimelineEvent) {
     ev.bundled_edit_id = ""
     ev.bundled_edit_body = ""
     ev.bundled_edit_formatted = ""
+}
+
+// Older caches stored the replacement body without its event ID. A later
+// redaction cannot be matched to that text, so show the original instead.
+priv fn discard_unidentified_bundles(mut s: MatrixStore, rid: str) {
+    let .Some(slot) = s.timelines.index_of_str_opt(rid) else { return }
+    let dirty: Vec<str> = []
+    let rows = s.timelines.values_view_mut()
+    let events = rows[slot].items.slice_mut(0u64, rows[slot].len())
+    for i in 0u64..events.len() {
+        if events[i].bundled_edit_id.is_empty() && (!events[i].bundled_edit_body.is_empty()
+            || !events[i].bundled_edit_formatted.is_empty() || events[i].bundled_mentions.room
+            || !events[i].bundled_mentions.user_ids.is_empty()) {
+            clear_bundled_edit(mut events[i])
+            dirty.push(events[i].event_id.clone())
+        }
+    }
+    if dirty.is_empty() { return }
+    for id in dirty { mark_event_dirty(mut s, rid, id) }
+    recompute_last_message(mut s, rid)
+    mark_room_dirty(mut s, rid)
 }
 
 priv fn check_bundled_edit(s: MatrixStore, rid: str, mut ev: matrix.types.TimelineEvent) {
@@ -3205,6 +3268,7 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
     if is_replace { index_edit_target(mut s, room_id, replace_target) }
     if refresh_preview || (is_replace && s.find_event_index(room_id, replace_target).is_some()) { return true }
     if is_last_msg {
+        if s.edit_targets.get_view_str(room_id) is .Some(ids) && ids.contains_str(ev_id) { return true }
         if s.rooms.get_view_str(room_id) is .Some(room) && room.last_message_ts > ts { return true }
         update_last_message(mut s, room_id, sender, body, ts)
     }
