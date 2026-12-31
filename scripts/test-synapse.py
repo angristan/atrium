@@ -79,16 +79,16 @@ def run(directory, interop):
             "federation_domain_whitelist": [],
             "enable_registration": True,
             "enable_registration_without_verification": True,
-            # Give Synapse time to finish writing the session before login
-            # returns. Only the refresh scenario requests expiring tokens.
-            "refreshable_access_token_lifetime": "1s",
-            "refresh_token_lifetime": "2s",
             "macaroon_secret_key": secrets.token_hex(32),
             "signing_key_path": "server.signing.key",
             "database": {"name": "sqlite3", "args": {"database": "server.db"}},
             "listeners": [{"port": port, "bind_addresses": [HOST], "tls": False,
                            "type": "http", "resources": [{"names": ["client"]}]}],
         }
+        if not interop:
+            # Only the expiry scenario needs short lifetimes. Independent peers
+            # restart the server while the desktop's refresh token is on disk.
+            config.update(refreshable_access_token_lifetime="1s", refresh_token_lifetime="2s")
         if interop == "--interop":
             # Seed a full page of history without waiting on the default send limit.
             config["rc_message"] = {"per_second": 10, "burst_count": 50}
