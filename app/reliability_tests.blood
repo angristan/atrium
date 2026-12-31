@@ -183,11 +183,13 @@ test "thread requests coalesce, retry failures and resume at the next page" {
     let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
     assert s.pending_worker_cmds.len() == 1u64
     receive(mut s, .ThreadRepliesLoaded {
+        request_id: s.thread_request_id
         room_id: "!a:srv", root_event_id: "$$root", events: [], error: "timeout", session_gen: 7u64
     })
     let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
     assert s.pending_worker_cmds.len() == 2u64
     receive(mut s, .ThreadRepliesLoaded {
+        request_id: s.thread_request_id
         room_id: "!a:srv", root_event_id: "$$root", events: [], next_token: "more", session_gen: 7u64
     })
     let _ = handle_msg(mut s, .LoadEarlierReplies, ui.Cmds.new<Msg>())
@@ -195,6 +197,7 @@ test "thread requests coalesce, retry failures and resume at the next page" {
     assert s.pending_worker_cmds[2] is .LoadThreadReplies { from_token, session_gen, .. }
         && from_token == "more" && session_gen == 7u64
     receive(mut s, .ThreadRepliesLoaded {
+        request_id: s.thread_request_id
         room_id: "!a:srv", root_event_id: "$$root", events: [], session_gen: 7u64
     })
     let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
@@ -262,6 +265,27 @@ test "thread search preserves each draft and targets the actual reply row" {
     let w = ui.Scene.open<Msg>(2048u64, WIN_W, WIN_H)
     let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
     assert w.rect_of(thread_row_id(s, "$$reply")).is_some()
+    // The short cached thread fits on screen. Do not mark the newest
+    // reply read or follow the bottom until the search jump is settled.
+    assert s.thread_search_anchor == "$$reply"
+    s.pending_thread_jump = ""
+    receive(mut s, .ThreadRepliesLoaded {
+        room_id: "!a:srv", root_event_id: "$$root", request_id: s.thread_request_id, session_gen: 7u64
+        events: [], error: "offline"
+    })
+    assert s.thread_search_anchor == "$$reply" && !thread_at_bottom(s, 0.0, 0.0)
+    let _ = handle_msg(mut s, .LoadEarlierReplies, ui.Cmds.new<Msg>())
+    receive(mut s, .ThreadRepliesLoaded {
+        room_id: "!a:srv", root_event_id: "$$root", request_id: s.thread_request_id, session_gen: 7u64
+        events: [matrix.types.TimelineEvent {
+            room_id: "!a:srv", event_id: "$$newer", sender: "@other:srv", event_type: "m.room.message"
+            body: "Newer", origin_server_ts: 9000i64
+            relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+        }]
+    })
+    assert s.pending_thread_jump == "$$reply" && s.thread_search_anchor.is_empty()
+    assert !s.thread_stick_bottom && !s.pending_thread_scroll_bottom
+    assert receipt_count(s, "$$root") == 0u64
 }
 
 test "date jumps carry the current session and ignore old responses after cancellation" {
@@ -371,4 +395,104 @@ test "a limited sync supersedes a queued backfill without replacing its new curs
     receive(mut s, .HistoryErr { room_id: "!a:srv", session_gen: 7u64, from_token: "older", message: "retry" })
     assert s.history_state is .Failed { message: "retry", .. }
     assert request_history(mut s)
+}
+
+test "limited sync restarts open thread pagination and rejects replies from the previous window" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+    receive(mut s, .ThreadRepliesLoaded {
+        request_id: s.thread_request_id, room_id: "!a:srv", root_event_id: "$$root", session_gen: 7u64
+        events: [], next_token: "older"
+    })
+    let _ = handle_msg(mut s, .LoadEarlierReplies, ui.Cmds.new<Msg>())
+    let old = s.thread_request_id
+    s.pending_worker_cmds.clear()
+    receive(mut s, .SyncOk {
+        session_gen: 7u64, is_initial: false
+        sync: matrix.types.SyncResponse { next_batch: "b2", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!a:srv", timeline_limited: true, prev_batch: "new"
+            timeline_events: [matrix.types.TimelineEvent {
+                room_id: "!a:srv", event_id: "$$root", event_type: "m.room.message", sender: "@a:srv", body: "Root"
+            }]
+        }] }
+    })
+    assert s.thread_request_id != old
+    assert s.pending_worker_cmds[0] is .LoadThreadReplies { from_token: "", request_id, .. } && request_id == s.thread_request_id
+    receive(mut s, .ThreadRepliesLoaded {
+        request_id: old, room_id: "!a:srv", root_event_id: "$$root", session_gen: 7u64, events: []
+    })
+    let key = thread_draft_key("!a:srv", "$$root")
+    assert s.thread_pages.lookup(key) is .Some(.Loading { token: "", .. })
+    receive(mut s, .ThreadRepliesLoaded {
+        request_id: s.thread_request_id, room_id: "!a:srv", root_event_id: "$$root", session_gen: 7u64, events: []
+    })
+    assert s.thread_pages.lookup(key) is .Some(.Complete)
+}
+
+test "a newer reply preview wins over an outstanding search context request" {
+    let s = live_room()
+    receive_messages(mut s)
+    let _ = handle_msg(mut s, .JumpToSearchHit {
+        room_id: "!a:srv", event_id: "$$uncached", thread_root_id: ""
+    }, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .JumpToEvent("$$root"), ui.Cmds.new<Msg>())
+    receive(mut s, .EventContextLoaded {
+        room_id: "!a:srv", event_id: "$$uncached", request_id: s.context_request_id, session_gen: 7u64
+    })
+    assert s.scroll_intent == .JumpToEvent { event_id: "$$root" }
+    assert s.pending_context_event.is_empty()
+}
+
+test "limited sync preserves a scrolled thread and does not read the shortened window" {
+    let s = live_room()
+    receive_messages(mut s)
+    let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+    s.drawer_w = ui.motion.Track.rest(356.0)
+    s.thread_stick_bottom = false
+    s.pending_thread_scroll_bottom = false
+    s.pending_worker_cmds.clear()
+    s.refresh_derived_cache()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(2048u64, WIN_W, WIN_H)
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let reset: WorkerEvent = .SyncOk {
+        session_gen: 7u64, is_initial: false
+        sync: matrix.types.SyncResponse { next_batch: "b3", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!a:srv", timeline_limited: true, prev_batch: "new"
+            timeline_events: [matrix.types.TimelineEvent {
+                room_id: "!a:srv", event_id: "$$new", event_type: "m.room.message", sender: "@a:srv", body: "New"
+                relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+            }]
+        }] }
+    }
+    remember_thread_position(mut s, w, reset)
+    assert s.thread_reader_anchor is .Some(("$$root", _))
+    receive(mut s, move reset)
+    assert !thread_at_bottom(s, 0.0, 0.0)
+    receive(mut s, .ThreadRepliesLoaded {
+        request_id: s.thread_request_id, session_gen: 7u64, room_id: "!a:srv", root_event_id: "$$root", events: []
+    })
+    assert !thread_at_bottom(s, 0.0, 0.0)
+    assert receipt_count(s, "$$root") == 0u64 && !s.pending_thread_scroll_bottom
+}
+
+test "backfill holds the highlighted search result ahead of a previously opened thread" {
+    let s = live_room()
+    receive_messages(mut s)
+    let hits: Vec<matrix.types.TimelineEvent> = [matrix.types.TimelineEvent {
+        event_id: "$$hit", room_id: "!a:srv", event_type: "m.room.message"
+        sender: "@a:srv", body: "Hit", origin_server_ts: 50i64
+    }]
+    assert s.store.merge_room_events("!a:srv", hits.view_of()) == 1u64
+    s.active_thread_root_id = "$$root"
+    s.drawer_tab = .Search
+    s.highlighted_event_id = "$$hit"
+    s.timeline_stick_bottom = false
+    s.refresh_derived_cache()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(2048u64, WIN_W, WIN_H)
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let anchor = capture_timeline_anchor(s, w, false)
+    assert anchor is .Some(("$$hit", _))
+    assert std.f32.abs(history_scroll_y(w, anchor, 50.0, 100.0, 500.0) - 50.0) < 0.1
 }

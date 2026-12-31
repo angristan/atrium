@@ -74,6 +74,9 @@ pub struct MatrixStore {
     pub power_levels: Map<str, RoomPowerLevels> = Map.new()
     /// Rooms whose back-pagination reached the beginning of history (`page.end == ""`).
     pub reached_room_start: Set<str> = Set.new()
+    /// First event of the contiguous /sync + /messages window, only when
+    /// older context or relations have been inserted ahead of that window.
+    priv history_heads: Map<str, str> = Map.new()
     pub direct_room_ids: Set<str> = Set.new()
     pub ignored_users: Set<str> = Set.new()
     pub account_data: Map<str, str> = Map.new()
@@ -292,6 +295,7 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
         if jr.timeline_limited {
             let _ = s.reached_room_start.remove(jr.room_id)
             if !jr.timeline_events.is_empty() {
+                let _ = s.history_heads.remove(jr.room_id)
                 clear_room_timeline_keep_local_echoes(mut s, jr.room_id)
             }
         }
@@ -405,6 +409,7 @@ pub fn MatrixStore.remove_room(mut s: MatrixStore, rid: str) {
     let _ = s.receipts.remove(rid)
     let _ = s.power_levels.remove(rid)
     let _ = s.reached_room_start.remove(rid)
+    let _ = s.history_heads.remove(rid)
     let _ = s.event_indices.remove(rid)
     let _ = s.txn_indices.remove(rid)
     let _ = s.dirty_rooms.remove(rid)
@@ -667,6 +672,31 @@ pub fn MatrixStore.remove_local_echo(mut s: MatrixStore, room_id: str, txn_id: s
     true
 }
 
+/// Interleave a newest-first page with the detached rows before `boundary`.
+/// Preserve the relative order of both inputs. A known contiguous suffix
+/// follows the entire page, even if some of its timestamps are smaller.
+priv fn insert_before(
+    move existing: Vec<matrix.types.TimelineEvent>,
+    move incoming: Vec<matrix.types.TimelineEvent>,
+    boundary: u64,
+    replaced: Set<str>,
+) -> Vec<matrix.types.TimelineEvent> {
+    let joined = Vec.with_capacity<matrix.types.TimelineEvent>(existing.len() + incoming.len())
+    let i = 0u64
+    for ev in move existing {
+        let detached = i < boundary
+        i += 1u64
+        if detached && !ev.event_id.is_empty() && replaced.contains(ev.event_id) { continue }
+        while !incoming.is_empty() && (!detached || incoming[incoming.len() - 1u64].origin_server_ts < ev.origin_server_ts) {
+            joined.push(incoming.pop() catch { std.NotFound {} => break })
+        }
+        joined.push(move ev)
+    }
+    incoming.reverse()
+    joined.append_move(move incoming)
+    joined
+}
+
 /// Prepend an older `/messages` (`dir=b`) history page to a room's timeline, deduplicating by `event_id`.
 /// Always reverses `page.chunk` (Matrix `dir=b` is reverse-chronological), backfills lazy-loaded
 /// `page.state` member profiles without clobbering current state, and marks `reached_room_start`
@@ -678,45 +708,35 @@ pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: 
         apply_history_state_event(mut s, room_id, ev)
     }
 
-    let existing_ids: Set<str> = Set.new()
-    if s.event_indices.get_view_str(room_id) is .Some(imap) {
-        let keys = imap.keys_view()
-        for i in 0u64..keys.len() {
-            existing_ids.insert(keys[i].clone())
-        }
-    } else if s.timelines.get_view_str(room_id) is .Some(cur) {
-        for ev in cur {
-            if !ev.event_id.is_empty() {
-                existing_ids.insert(ev.event_id.clone())
-            }
-        }
+    // /context and /relations can put a detached January window ahead
+    // of a March cursor. February belongs between them. Keep server order
+    // within each /messages page, including events with skewed timestamps.
+    let head = s.history_heads.remove(room_id) ?? ""
+    let boundary = s.find_event_index(room_id, head) ?? 0u64
+    let existing = s.timelines.take_or(room_id, [])
+    let seen: Set<str> = Set.new()
+    for i in boundary..existing.len() {
+        let id = existing[i].event_id
+        if !id.is_empty() { seen.insert(id.clone()) }
     }
-
-    // Matrix `dir=b` chunks are always reverse-chronological (newest first); always reverse them.
-    let prefix: Vec<matrix.types.TimelineEvent> = []
-    let n = page.chunk.len()
-    for i in 0u64..n {
-        let idx = n - 1u64 - i
-        let ev = page.chunk[idx]
-        if !ev.event_id.is_empty() && existing_ids.contains(ev.event_id) {
-            continue
-        }
-        if !ev.event_id.is_empty() {
-            existing_ids.insert(ev.event_id.clone())
-        }
-        let cloned = ev.clone()
-        cloned.room_id = room_id.clone()
-        prefix.push(move cloned)
+    let incoming = Vec.with_capacity<matrix.types.TimelineEvent>(page.chunk.len())
+    for ev in move page.chunk {
+        if !ev.event_id.is_empty() && !seen.insert(ev.event_id.clone()) { continue }
+        ev.room_id = room_id.clone()
+        incoming.push(move ev)
     }
-
-    if s.timelines.contains_str(room_id) {
-        let existing = s.timelines.take_or(room_id, [])
-        prefix.append_move(move existing)
-        s.timelines.insert(room_id.clone(), move prefix)
+    let next_head = if !incoming.is_empty() { incoming[incoming.len() - 1u64].event_id.clone() } else { move head }
+    if boundary > 0u64 {
+        // Discard detached copies when /messages reaches those same IDs.
+        incoming = insert_before(move existing, move incoming, boundary, seen)
     } else {
-        s.timelines.insert(room_id.clone(), move prefix)
+        incoming.reverse()
+        incoming.append_move(move existing)
     }
-
+    if !page.end.is_empty() && !next_head.is_empty() && !incoming.is_empty() && incoming[0].event_id != next_head {
+        s.history_heads.insert(room_id.clone(), move next_head)
+    }
+    s.timelines.insert(room_id.clone(), move incoming)
     rebuild_room_event_index(mut s, room_id)
 
     // Always assign `page.end` so an empty `page.end` clears `prev_batch` at room start,
@@ -776,32 +796,30 @@ pub fn MatrixStore.merge_room_events(
     if to_add.is_empty() { return 0u64 }
     let added = to_add.len()
 
-    let merged = s.timelines.take_or(room_id, [])
-    let needs_sort = false
-    for ev in move to_add {
-        if !merged.is_empty() && ev.origin_server_ts < merged[merged.len() - 1u64].origin_server_ts {
-            needs_sort = true
+    let existing = s.timelines.take_or(room_id, [])
+    // A limited sync keeps pending sends ahead of the replacement page.
+    // They can be discarded or confirmed while history is in flight.
+    let previous = ""
+    if !s.history_heads.contains_str(room_id) {
+        for ev in existing {
+            if !ev.is_local_echo && !ev.event_id.is_empty() {
+                previous = ev.event_id.clone()
+                break
+            }
         }
-        merged.push(move ev)
     }
-    if needs_sort {
-        let tagged: Vec<(i64, u64, matrix.types.TimelineEvent)> = Vec.with_capacity(merged.len())
-        let old = std.mem.replace(mut merged, [])
-        let ord: u64 = 0u64
-        for item in move old {
-            tagged.push((item.origin_server_ts, ord, move item))
-            ord += 1u64
-        }
-        tagged.sort_by { a, b =>
-            if a.0 < b.0 { .Less }
-            else if a.0 > b.0 { .Greater }
-            else if a.1 < b.1 { .Less }
-            else if a.1 > b.1 { .Greater }
-            else { .Equal }
-        }
-        for (_, _, item) in move tagged {
-            merged.push(move item)
-        }
+    // Sort only detached events. Re-sorting the server timeline would break
+    // /sync and /messages order when homeserver clocks disagree.
+    to_add.sort_by { a, b =>
+        if a.origin_server_ts < b.origin_server_ts { .Less }
+        else if a.origin_server_ts > b.origin_server_ts { .Greater }
+        else { .Equal }
+    }
+    to_add.reverse()
+    let end = existing.len()
+    let merged = insert_before(move existing, move to_add, end, Set.new())
+    if !previous.is_empty() && merged[0].event_id != previous {
+        s.history_heads.insert(room_id.clone(), move previous)
     }
     s.timelines.insert(room_id.clone(), move merged)
     rebuild_room_event_index(mut s, room_id)
@@ -1503,6 +1521,7 @@ priv fn save_inside_db(
             reached_list.push(reached_items[i].clone())
         }
         upsert_meta(mut d, "reached_room_start", std.json.encode(reached_list))?
+        upsert_meta(mut d, "history_heads", std.json.encode(s.history_heads))?
         upsert_meta(mut d, "recent_shortcodes", std.json.encode(s.emotes.recent_shortcodes))?
         upsert_meta(mut d, "subscribed_rooms", std.json.encode(s.emotes.subscribed_rooms))?
         upsert_meta(mut d, "subscribed_packs", encode_subscribed_packs_meta(s.emotes.subscribed_packs.view_of()))?
@@ -1935,6 +1954,10 @@ priv fn load_inside_db(
                 s.direct_room_ids.insert(rid.clone())
             }
         }
+    }
+    if meta_map.get_view_str("history_heads") is .Some(heads)
+        && (try std.json.decode<Map<str, str>>(heads)) is .Ok(saved) {
+        s.history_heads = move saved
     }
     if meta_map.get_view_str("reached_room_start") is .Some(rrj) {
         if (try std.json.decode<Vec<str>>(rrj)) is .Ok(rrids) {
