@@ -21,7 +21,7 @@ test "a saved soft logout offers the original device only for the exact password
         app.login_password = "example"
         let _ = handle_msg(mut app, .SubmitLogin, ui.Cmds.new<Msg>())
         assert app.pending_worker_cmds[0] is .Login { device_id: "A", user: "@me:srv", .. }
-        assert clear_reauth() && saved_reauth().is_none()
+        assert clear_reauth(atrium.local.account_id(session)) && saved_reauth().is_none()
     }
 }
 
@@ -115,5 +115,102 @@ test "soft logout never creates replacement device files or claims a concurrent 
         assert reauth_available(app)
         assert atrium.overlays.save_session_keychain(session)
         assert !reauth_available(app)
+    }
+}
+
+priv layer InterruptedMarker(stage: str): ui.desktop.CredentialHost needs { ui.desktop.CredentialHost } {
+    fn get(name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+        if stage == "verify" && account == atrium.overlays.REAUTH_ACCOUNT { fail .AccessDenied }
+        ui.desktop.CredentialHost.get(name, account)?
+    }
+
+    fn set(name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } {
+        if stage == "write" && account == atrium.overlays.REAUTH_ACCOUNT { fail .AccessDenied }
+        ui.desktop.CredentialHost.set(name, account, secret)?
+    }
+
+    fn delete(name: str, account: str) fails { ui.desktop.CredentialError } {
+        if stage == "delete" && account == atrium.overlays.KEYCHAIN_ACCOUNT { fail .AccessDenied }
+        ui.desktop.CredentialHost.delete(name, account)?
+    }
+}
+
+test "soft logout retains the original credential through interrupted marker write, verification or deletion" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let app = live_room()
+        let sess = journal_session()
+        app.session = .Some(sess.clone())
+        assert atrium.overlays.save_session_keychain(sess)
+        for stage in ["write", "verify", "delete"] {
+            provide { InterruptedMarker(stage) } {
+                assert !retire_session(mut app, worker, true)
+            }
+            assert atrium.overlays.load_session_keychain()? == .Some(sess.clone())
+            assert saved_reauth().is_some() == (stage != "write")
+        }
+        let newer = sess.clone()
+        newer.access_token = "newer"
+        assert atrium.overlays.save_session_keychain(newer)
+        assert !retire_session(mut app, worker, true)
+        assert atrium.overlays.load_session_keychain()? == .Some(newer.clone())
+        app.session = .Some(newer.clone())
+        assert retire_session(mut app, worker, true)
+        assert atrium.overlays.load_session_keychain()?.is_none()
+        assert saved_reauth() == .Some(reauth_device(sess))
+    }
+}
+
+test "soft logout selects the Atrium device ahead of unrelated Crimson credentials on restart and demo return" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let app = live_room()
+        let sess = journal_session()
+        let legacy = sess.clone()
+        legacy.user_id = "@another:srv"
+        ui.desktop.CredentialHost.set("dev.crimson.matrix", atrium.overlays.KEYCHAIN_ACCOUNT, std.json.encode(legacy))?
+        assert atrium.overlays.save_session_keychain(sess)
+        app.session = .Some(sess.clone())
+        assert retire_session(mut app, worker, true)
+        receive(mut app, .SessionExpired { soft_logout: true, session_gen: 7 })
+        assert reauth_available(app) && reauth_id(app) == sess.device_id
+        let restored = atrium.overlays.load_session_keychain()?
+        assert restored.is_none()
+        let login = init_startup_state(LaunchOptions {}, restored)
+        if saved_reauth() is .Some(d) { offer_reauth(mut login, d) }
+        assert reauth_available(login) && login.login_user == sess.user_id
+        let _ = handle_msg(mut app, .EnterDemoMode, ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut app, .ExitDemoMode, ui.Cmds.new<Msg>())
+        assert app.reauth == .Some(reauth_device(sess)) && reauth_id(app) == sess.device_id
+        assert resume_after_demo(mut app).is_none() && reauth_available(app)
+        let from_demo = init_login_state()
+        assert resume_after_demo(mut from_demo).is_none() && reauth_available(from_demo)
+        assert clear_reauth(atrium.local.account_id(sess))
+        assert atrium.overlays.load_session_keychain()? == .Some(legacy.clone())
+    }
+}
+
+test "signing out another device preserves the pending offer and unrelated credentials" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        let original = journal_session()
+        assert remember_reauth(original)
+        ui.desktop.CredentialHost.set("dev.crimson.matrix", atrium.overlays.KEYCHAIN_ACCOUNT, std.json.encode(original))?
+        let other = original.clone()
+        other.device_id = "B"
+        assert atrium.overlays.save_session_keychain(other)
+        assert atrium.overlays.load_session_keychain()? == .Some(other.clone())
+        let app = live_room()
+        app.session = .Some(other.clone())
+        let _ = handle_msg(mut app, .SignOut, ui.Cmds.new<Msg>())
+        assert dispatch_sign_out(mut app, worker)
+        assert saved_reauth() == .Some(reauth_device(original))
+        assert atrium.overlays.load_session_keychain()?.is_none()
+        assert resume_after_demo(mut app).is_none() && reauth_available(app)
+        assert clear_reauth(atrium.local.account_id(original))
+        assert atrium.overlays.load_session_keychain()? == .Some(original.clone())
     }
 }
