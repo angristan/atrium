@@ -1,0 +1,233 @@
+namespace matrix.api
+
+priv const SIGN_KEYS: str = "/_matrix/client/v3/keys/device_signing/upload"
+priv const SIGN_DEVICES: str = "/_matrix/client/v3/keys/signatures/upload"
+
+priv fn signing_fixture() -> matrix.crypto.OlmAccount {
+    matrix.crypto.OlmAccount.from_seeds("@alice:example.org", "HERE", [11u8; 32], [22u8; 32])
+}
+
+priv fn fixture_record(olm: matrix.crypto.OlmAccount) -> str fails { matrix.types.MatrixError, std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(olm.build_keys_upload_json()?))
+    record_json(c.field("device_keys")?)?
+}
+
+priv fn fixture_query(record: str, keys: str = "", master: str = "") -> str fails { std.json.Bad } {
+    let devices = "\"device_keys\":{\"@alice:example.org\":{\"HERE\":$record}}"
+    if keys.is_empty() { return "{$devices}" }
+    let c = std.json.Cursor.new(std.bytes.of_str(keys))
+    let result = "{$devices"
+    for role in ["master", "self_signing", "user_signing"] {
+        let key = if role == "master" && !master.is_empty() { master } else { record_json(c.field("${role}_key")?)? }
+        result.push(",\"${role}_keys\":{\"@alice:example.org\":$key}")
+    }
+    result.push("}")
+    result
+}
+
+priv fn signing_routes(query: str, who: str = r#"{"user_id":"@alice:example.org","device_id":"HERE"}"#)
+    needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, who)
+    http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200, query)
+}
+
+priv fn signing_refused(account: matrix.types.Session, olm: matrix.crypto.OlmAccount, known: Option<CrossSigningIdentity> = .None)
+    -> Option<CrossSigningError> needs { http.Client, std.sys.Random } {
+    let setup = CrossSigningSetup.begin(account, olm, known) catch { err => return .Some(err) }
+    setup.wipe()
+    .None
+}
+
+test "cross-signing checks local and remote sessions, device bindings, existing and partial identities" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Live } {
+        let account = device_test_session()
+        let olm = signing_fixture()
+        let record = fixture_record(olm)?
+        let query = fixture_query(record)?
+        let other = account.clone()
+        other.user_id = "@bob:example.org"
+        assert signing_refused(other, olm) is .Some(.WrongSession)
+        other = account.clone()
+        other.device_id = "ELSEWHERE"
+        assert signing_refused(other, olm) is .Some(.WrongSession)
+        assert http.ClientStubCtrl.request_count() == 0
+        for who in [r#"{"user_id":"@bob:example.org","device_id":"HERE"}"#, r#"{"user_id":"@alice:example.org","device_id":"OTHER"}"#] {
+            signing_routes(query, who)
+            assert signing_refused(account, olm).is_some()
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+        let replaced = matrix.crypto.OlmAccount.from_seeds(olm.user_id, olm.device_id, [11u8; 32], [33u8; 32])
+        for bad in [
+            fixture_query(fixture_record(replaced)?)?,
+            query.replace("HERE\"", "OTHER\""),
+            query.replace("{\"device_keys\"", "{\"failures\":{\"example.org\":{}},\"device_keys\""),
+            query.replace("{\"device_keys\"", "{\"master_keys\":{},\"master_keys\":{},\"device_keys\""),
+            query.replace("{\"device_keys\"", "{\"user_signing_keys\":null,\"device_keys\""),
+            query.replace("{\"device_keys\"", "{\"self_signing_keys\":{\"@alice:example.org\":{}},\"device_keys\""),
+        ] {
+            signing_routes(bad)
+            assert signing_refused(account, olm).is_some()
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "cross-signing binds UIA to one session, reads back both writes and verifies against independent pins" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Live } {
+        let account = device_test_session()
+        let olm = signing_fixture()
+        let record = fixture_record(olm)?
+        let query = fixture_query(record)?
+        signing_routes(query)
+        let setup = CrossSigningSetup.begin(account, olm, .None)?
+        defer setup.wipe()
+        let pins = setup.identity()
+        let challenge = r#"{"session":"stage","flows":[{"stages":["m.login.password"]}]}"#
+        signing_routes(query)
+        assert signing_refused(account, olm, .Some(pins.clone())) is .Some(.ExistingIdentity)
+        assert (try setup.advance(account, olm, .Some(std.Redacted.new("fake")))) is .Err(.InvalidAuth)
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 401, challenge)
+        assert setup.advance(account, olm, .None)? is .PasswordRequired
+        let first = body_str(http.ClientStubCtrl.requests()[2])
+        assert !first.contains("\"auth\":")
+        for role in [CrossSigningRole.Master, CrossSigningRole.SelfSigning, CrossSigningRole.UserSigning] {
+            assert setup.seed(role).len == 32
+            assert !first.contains(signing_b64(setup.seed(role)))
+        }
+        let pw = Option.Some(std.Redacted.new("fake"))
+        let other = account.clone()
+        other.access_token = "another"
+        signing_routes(query)
+        assert (try setup.advance(other, olm, pw)) is .Err(.WrongSession)
+        other = account.clone()
+        other.homeserver = "https://other.example.org"
+        assert (try setup.advance(other, olm, pw)) is .Err(.WrongSession)
+        assert http.ClientStubCtrl.request_count() == 0
+        let prior = fixture_query(record, first)?
+        signing_routes(query)
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 200, "{}")
+        assert setup.advance(account, olm, pw)? is .KeysSubmitted
+        let upload = body_str(http.ClientStubCtrl.requests()[2])
+        let c = std.json.Cursor.new(std.bytes.of_str(upload))
+        let auth = c.field("auth")?
+        assert auth.field("session")?.as_str()? == "stage"
+        assert auth.field("identifier")?.field("user")?.as_str()? == account.user_id
+        assert auth.field("password")?.as_str()? == "fake"
+        assert fixture_query(record, upload)? == prior
+        signing_routes(prior)
+        assert signing_refused(account, olm).is_some()
+        signing_routes(prior)
+        http.ClientStubCtrl.on_post(SIGN_DEVICES, 200, r#"{"failures":{"@alice:example.org":{"HERE":{"errcode":"M_INVALID_SIGNATURE"}}}}"#)
+        assert (try setup.advance(account, olm, .None)) is .Err(.SignatureUploadFailed)
+        signing_routes(prior)
+        http.ClientStubCtrl.on_post(SIGN_DEVICES, 200, r#"{"failures":{}}"#)
+        assert setup.advance(account, olm, .None)? is .SignaturesSubmitted
+        let signatures = body_str(http.ClientStubCtrl.requests()[2])
+        assert !signatures.contains("\"auth\":")
+        let signed = std.json.Cursor.new(std.bytes.of_str(signatures)).field(account.user_id)?
+        let master = record_json(signed.field(pins.master)?)?
+        let device = signed.field(olm.device_id)?
+        let sig = device.field("signatures")?.field(account.user_id)?.field("ed25519:${pins.self_signing}")?.as_str()?
+        let old_sig = std.json.Cursor.new(std.bytes.of_str(record)).field("signatures")?.field(account.user_id)?.field("ed25519:HERE")?.as_str()?
+        let updated = record.replace("\"$old_sig\"", "\"$old_sig\",\"ed25519:${pins.self_signing}\":\"$sig\"")
+        let full = fixture_query(updated, first, master)?
+        signing_routes(prior)
+        assert (try setup.advance(account, olm, .None)) is .Err(.SignatureUploadFailed)
+        assert http.ClientStubCtrl.request_count() == 2
+        signing_routes(full)
+        assert setup.advance(account, olm, .None)? is .Verified
+        assert http.ClientStubCtrl.request_count() == 2
+        let expected = matrix.crypto.SasTarget { user_id: account.user_id.clone(), device_id: "HERE", record: record.clone() }.checked_device()?
+        verify_own_device(full, pins, expected)?
+        let changed = pins.clone()
+        changed.master = olm.curve25519_key_b64()
+        assert (try verify_own_device(full, changed, expected)).is_err()
+        assert (try verify_own_device(prior, pins, expected)).is_err()
+        for bad in [
+            full.replace(sig, "bad"),
+            full.replace("self_signing_keys", "missing"),
+            full.replace("user_signing_keys", "missing"),
+            full.replace(pins.master, changed.master),
+            full.replace(pins.self_signing, changed.master),
+            full.replace("\"HERE\":{", "\"${pins.master}\":{},\"HERE\":{"),
+            full.replace(olm.curve25519_key_b64(), pins.user_signing),
+        ] {
+            assert (try verify_own_device(bad, pins, expected)).is_err()
+        }
+    }
+}
+
+test "cross-signing stops on unsupported UIA and ambiguous or partial key writes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Live } {
+        let account = device_test_session()
+        let olm = signing_fixture()
+        let record = fixture_record(olm)?
+        let query = fixture_query(record)?
+        signing_routes(query)
+        let setup = CrossSigningSetup.begin(account, olm, .None)?
+        defer setup.wipe()
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 401, r#"{"flows":[{"stages":["m.login.sso"]}]}"#)
+        assert setup.advance(account, olm, .None)? is .UnsupportedAuth
+        signing_routes(query)
+        let retry = CrossSigningSetup.begin(account, olm, .None)?
+        defer retry.wipe()
+        signing_routes(query)
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 500, r#"{"error":"private"}"#)
+        assert (try retry.advance(account, olm, .None)) is .Err(.KeyUploadFailed)
+        let upload = body_str(http.ClientStubCtrl.requests()[2])
+        signing_routes(query)
+        let race = CrossSigningSetup.begin(account, olm, .None)?
+        defer race.wipe()
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 401, r#"{"session":"stage","flows":[{"stages":["m.login.password"]}]}"#)
+        assert race.advance(account, olm, .None)? is .PasswordRequired
+        signing_routes(fixture_query(record, upload)?)
+        assert (try race.advance(account, olm, .Some(std.Redacted.new("fake")))) is .Err(.ExistingIdentity)
+        assert http.ClientStubCtrl.request_count() == 2
+        signing_routes(query)
+        assert (try race.advance(account, olm, .Some(std.Redacted.new("fake")))) is .Err(.ExistingIdentity)
+        assert http.ClientStubCtrl.request_count() == 0
+        let partial = fixture_query(record, upload)?.replace("user_signing_keys", "missing")
+        for unsafe in [query.clone(), partial] {
+            signing_routes(unsafe)
+            assert (try retry.advance(account, olm, .None)) is .Err(.IdentityMismatch)
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "cross-signing without UIA authenticates a second device only with matching public keys and signatures" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Live } {
+        let account = device_test_session()
+        let olm = signing_fixture()
+        let query = fixture_query(fixture_record(olm)?)?
+        signing_routes(query)
+        let setup = CrossSigningSetup.begin(account, olm, .None)?
+        defer setup.wipe()
+        signing_routes(query)
+        http.ClientStubCtrl.on_post(SIGN_KEYS, 200, "{}")
+        assert setup.advance(account, olm, .None)? is .KeysSubmitted
+        let first = body_str(http.ClientStubCtrl.requests()[2])
+        let pins = setup.identity()
+        let other = matrix.crypto.OlmAccount.from_seeds(olm.user_id, "TABLET", [44u8; 32], [55u8; 32])
+        let record = fixture_record(other)?
+        let expected = matrix.crypto.SasTarget { user_id: account.user_id.clone(), device_id: "TABLET", record: record.clone() }.checked_device()?
+        let sig = matrix.crypto.sign_json_with_secret(record, setup.self_signing)?
+        let updated = record.replace("\"signatures\":{\"@alice:example.org\":{", "\"signatures\":{\"@alice:example.org\":{\"ed25519:${pins.self_signing}\":\"$sig\",")
+        let full = fixture_query(updated, first)?.replace("\"HERE\":", "\"TABLET\":")
+        signing_routes(full)
+        check_own_device(account, pins, expected)?
+        assert http.ClientStubCtrl.request_count() == 2
+        let changed = expected.clone()
+        changed.ed25519 = olm.ed25519_key_b64()
+        assert (try check_own_device(account, pins, changed)) is .Err(.WrongDevice)
+        changed = expected.clone()
+        changed.user_id = "@bob:example.org"
+        assert (try check_own_device(account, pins, changed)) is .Err(.WrongSession)
+        assert http.ClientStubCtrl.request_count() == 4
+        signing_routes(full.replace(sig, "bad"))
+        assert (try check_own_device(account, pins, expected)) is .Err(.WrongDevice)
+    }
+}

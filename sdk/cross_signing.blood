@@ -1,0 +1,431 @@
+namespace matrix.api
+
+// https://spec.matrix.org/v1.20/client-server-api/#cross-signing
+// Public pins are account-scoped. The caller must authenticate them independently
+// (e.g. retain the locally generated pins or derive from authenticated recovery).
+@derive(Eq, std.Json)
+pub struct CrossSigningIdentity {
+    pub user_id: str
+    pub master: str
+    pub self_signing: str
+    pub user_signing: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum CrossSigningError {
+    WrongSession
+    WrongDevice
+    ExistingIdentity
+    IdentityMismatch
+    BadResponse
+    QueryFailed
+    KeyUploadFailed
+    SignatureUploadFailed
+    InvalidAuth
+    GenerationFailed
+}
+
+@derive(Copy)
+pub enum CrossSigningStep {
+    PasswordRequired
+    UnsupportedAuth
+    KeysSubmitted
+    SignaturesSubmitted
+    Verified
+}
+
+@derive(Copy)
+pub enum CrossSigningRole { Master, SelfSigning, UserSigning }
+
+pub fn CrossSigningRole.secret_name(role: CrossSigningRole) -> str {
+    match role {
+        .Master => "m.cross_signing.master"
+        .SelfSigning => "m.cross_signing.self_signing"
+        .UserSigning => "m.cross_signing.user_signing"
+    }
+}
+
+@derive(Copy)
+priv enum SigningPhase { Ready, AwaitingKeys, AwaitingSignatures, Blocked }
+
+pub linear struct CrossSigningSetup {
+    priv master: std.crypto.Secret<[u8; 32]>
+    priv self_signing: std.crypto.Secret<[u8; 32]>
+    priv user_signing: std.crypto.Secret<[u8; 32]>
+    priv identity: CrossSigningIdentity
+    priv device: matrix.crypto.SasDevice
+    priv server: str
+    priv bearer: std.Redacted<str>
+    priv oauth: bool
+    priv challenge: Option<str> = .None
+    priv phase: SigningPhase = .Ready
+}
+
+pub fn CrossSigningSetup.wipe(move setup: CrossSigningSetup) {
+    let CrossSigningSetup { master, self_signing, user_signing, .. } = move setup
+    master.wipe()
+    self_signing.wipe()
+    user_signing.wipe()
+}
+
+pub fn CrossSigningSetup.identity(setup: CrossSigningSetup) -> CrossSigningIdentity {
+    setup.identity.clone()
+}
+
+/// Borrow only for protected persistence. SSSS plaintext is standard unpadded
+/// base64 of these 32 bytes. Never serialize the setup itself.
+pub fn CrossSigningSetup.seed(setup: CrossSigningSetup, role: CrossSigningRole) -> [u8] from { setup } {
+    match role {
+        .Master => setup.master.expose_bytes()
+        .SelfSigning => setup.self_signing.expose_bytes()
+        .UserSigning => setup.user_signing.expose_bytes()
+    }
+}
+
+priv fn signing_b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .StandardNoPad) }
+
+priv fn signing_key(key: str) -> [u8; 32] fails { CrossSigningError } {
+    if key.len() != 43 { fail .IdentityMismatch }
+    let bytes = matrix.recovery.decode_b64_loose(key) catch { _ => fail .IdentityMismatch }
+    if bytes.len() != 32 || signing_b64(bytes.view_of()) != key { fail .IdentityMismatch }
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+// Never let a first-wins cursor and last-wins canonicalizer see different keys.
+priv fn unambiguous_keys(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let it = c
+    match c.kind()? {
+        .Object => {
+            if !unique_send_fields(c)? { return false }
+            while it.next_field()? is .Some(field) {
+                if !unambiguous_keys(field.value)? { return false }
+            }
+        }
+        .Array => {
+            while it.next_elem()? is .Some(item) {
+                if !unambiguous_keys(item)? { return false }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn signing_response(body: [u8]) fails { CrossSigningError } {
+    let _ = std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch {
+        _ => fail .BadResponse
+    }
+    let c = std.json.Cursor.new(body)
+    try {
+        if c.kind()? != .Object || !unambiguous_keys(c)? || c.get_field("errcode")?.is_some() { fail .BadResponse }
+        if c.get_field("failures")? is .Some(failures) {
+            let it = failures
+            if it.next_field()?.is_some() { fail .BadResponse }
+        }
+    } catch { _ => fail .BadResponse }
+}
+
+priv fn record_json(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_lossy(c.raw()?)
+}
+
+priv fn signed_by(c: std.json.Cursor, user: str, id: str, key: str) -> bool fails { std.json.Bad, CrossSigningError } {
+    let sig = c.field("signatures")?.field(user)?.field("ed25519:$id")?.as_str()?
+    matrix.crypto.verify_json_signature(record_json(c)?, signing_key(key)?, sig) ?? false
+}
+
+priv fn check_signing_record(
+    root: std.json.Cursor, pins: CrossSigningIdentity, usage: str, key: str,
+) fails { std.json.Bad, CrossSigningError } {
+    let c = root.field("${usage}_keys")?.field(pins.user_id)?
+    let roles = c.field("usage")?
+    let keys = c.field("keys")?
+    let .Some(role) = roles.next_elem()? else { fail .IdentityMismatch }
+    let .Some(entry) = keys.next_field()? else { fail .IdentityMismatch }
+    if c.field("user_id")?.as_str()? != pins.user_id || role.as_str()? != usage || roles.next_elem()?.is_some()
+        || entry.key_str()? != "ed25519:$key" || entry.value.as_str()? != key || keys.next_field()?.is_some() {
+        fail .IdentityMismatch
+    }
+    if usage != "master" && !signed_by(c, pins.user_id, pins.master, pins.master)? { fail .IdentityMismatch }
+}
+
+priv fn check_signing_ids(devices: std.json.Cursor, pins: CrossSigningIdentity, device: matrix.crypto.SasDevice)
+    fails { std.json.Bad, CrossSigningError } {
+    if pins.user_id != device.user_id || pins.master == pins.self_signing
+        || pins.master == pins.user_signing || pins.self_signing == pins.user_signing { fail .IdentityMismatch }
+    for key in [pins.master.clone(), pins.self_signing.clone(), pins.user_signing.clone()] {
+        let _ = signing_key(key)?
+        if devices.get_field(key)?.is_some() || key == device.ed25519 { fail .IdentityMismatch }
+    }
+}
+
+priv fn checked_record(root: std.json.Cursor, device: matrix.crypto.SasDevice) -> str fails { std.json.Bad, CrossSigningError } {
+    let c = root.field("device_keys")?.field(device.user_id)?.field(device.device_id)?
+    let target = matrix.crypto.SasTarget {
+        user_id: device.user_id.clone(), device_id: device.device_id.clone(), record: record_json(c)?
+    }
+    let actual = target.checked_device() catch { _ => fail .WrongDevice }
+    if actual != device { fail .WrongDevice }
+    target.record
+}
+
+priv fn check_identity(root: std.json.Cursor, pins: CrossSigningIdentity, device: matrix.crypto.SasDevice)
+    fails { std.json.Bad, CrossSigningError } {
+    check_signing_ids(root.field("device_keys")?.field(device.user_id)?, pins, device)?
+    check_signing_record(root, pins, "master", pins.master)?
+    check_signing_record(root, pins, "self_signing", pins.self_signing)?
+    check_signing_record(root, pins, "user_signing", pins.user_signing)?
+}
+
+/// Require a complete own-user /keys/query (all devices), independently trusted
+/// public keys and an exact expected device. Success authenticates that binding
+/// through the master -> self-signing -> device chain, not a direct SAS exchange.
+pub fn verify_own_device(query: str, trusted: CrossSigningIdentity, expected: matrix.crypto.SasDevice)
+    fails { CrossSigningError } {
+    let body = std.bytes.of_str(query)
+    signing_response(body.view_of())?
+    let root = std.json.Cursor.new(body.view_of())
+    check_identity(root, trusted, expected) catch { _ => fail .IdentityMismatch }
+    let record = checked_record(root, expected) catch { _ => fail .WrongDevice }
+    let c = std.json.Cursor.new(std.bytes.of_str(record))
+    if !(signed_by(c, trusted.user_id, trusted.self_signing, trusted.self_signing) ?? false) { fail .WrongDevice }
+}
+
+/// Fetch a complete current snapshot for an own device, including a different
+/// device verified earlier. No change to persistent trust or session state.
+pub fn check_own_device(
+    account: matrix.types.Session, trusted: CrossSigningIdentity, expected: matrix.crypto.SasDevice,
+) needs { http.Client } fails { CrossSigningError } {
+    let .Some(base) = login_origin(account.homeserver) else { fail .WrongSession }
+    if !valid_device_session(account) || trusted.user_id != account.user_id || expected.user_id != account.user_id {
+        fail .WrongSession
+    }
+    verify_own_device(signing_query(account, base)?, trusted, expected)?
+}
+
+priv fn signing_session(account: matrix.types.Session, olm: matrix.crypto.OlmAccount) -> str fails { CrossSigningError } {
+    let .Some(base) = login_origin(account.homeserver) else { fail .WrongSession }
+    if !valid_device_session(account) || account.user_id != olm.user_id || account.device_id != olm.device_id
+        || account.device_id == "*" { fail .WrongSession }
+    if std.crypto.ed25519_public(olm.ed25519_seed) != olm.ed25519_pub
+        || std.crypto.x25519_public(olm.curve25519_secret) != olm.curve25519_pub { fail .WrongDevice }
+    base
+}
+
+priv fn signing_query(account: matrix.types.Session, base: str) -> str needs { http.Client } fails { CrossSigningError } {
+    let who = build_request(.Get, "$base/_matrix/client/v3/account/whoami", account.access_token, 12000, 65536) catch { _ => fail .WrongSession }
+    let me = http.Client.execute(who) catch { _ => fail .QueryFailed }
+    if me.status != 200 { fail .QueryFailed }
+    signing_response(me.bytes())?
+    let c = std.json.Cursor.new(me.bytes())
+    if (c.str_or("user_id", "") ?? "") != account.user_id || (c.str_or("device_id", "") ?? "") != account.device_id {
+        fail .WrongSession
+    }
+    let req = build_request(.Post, "$base/_matrix/client/v3/keys/query", account.access_token, 12000, 4_194_304) catch { _ => fail .WrongSession }
+    let body = "{\"device_keys\":{${std.json.encode(account.user_id)}:[]}}"
+    let resp = http.Client.execute(req.with_json_body(body)) catch { _ => fail .QueryFailed }
+    if resp.status != 200 { fail .QueryFailed }
+    signing_response(resp.bytes())?
+    std.text.from_utf8_slice(resp.bytes()) catch { _ => fail .BadResponse }
+}
+
+priv fn require_empty(root: std.json.Cursor) fails { std.json.Bad, CrossSigningError } {
+    for name in ["master_keys", "self_signing_keys", "user_signing_keys"] {
+        if root.get_field(name)? is .Some(keys) {
+            let it = keys
+            if it.next_field()?.is_some() { fail .ExistingIdentity }
+        }
+    }
+}
+
+priv fn signing_seed() -> std.crypto.Secret<[u8; 32]> needs { std.sys.Random } fails { CrossSigningError } {
+    std.crypto.Secret.ed25519_keygen() catch { _ => fail .GenerationFailed }
+}
+
+/// Read-only preflight. Pass any locally known identity, even when the server
+/// appears empty. Never begin a second setup to recover from a partial write.
+pub fn CrossSigningSetup.begin(
+    account: matrix.types.Session, olm: matrix.crypto.OlmAccount, known: Option<CrossSigningIdentity>,
+) -> CrossSigningSetup needs { http.Client, std.sys.Random } fails { CrossSigningError } {
+    if known.is_some() { fail .ExistingIdentity }
+    let base = signing_session(account, olm)?
+    let device = matrix.crypto.SasDevice {
+        user_id: olm.user_id.clone(), device_id: olm.device_id.clone(),
+        ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
+    }
+    let query = signing_query(account, base)?
+    let root = std.json.Cursor.new(std.bytes.of_str(query))
+    require_empty(root) catch { _ => fail .ExistingIdentity }
+    let _ = checked_record(root, device) catch { _ => fail .WrongDevice }
+    let master = signing_seed()?
+    errdefer master.wipe()
+    let self_signing = signing_seed()?
+    errdefer self_signing.wipe()
+    let user_signing = signing_seed()?
+    errdefer user_signing.wipe()
+    let pins = CrossSigningIdentity {
+        user_id: account.user_id.clone()
+        master: signing_b64(master.ed25519_public())
+        self_signing: signing_b64(self_signing.ed25519_public())
+        user_signing: signing_b64(user_signing.ed25519_public())
+    }
+    try {
+        check_signing_ids(root.field("device_keys")?.field(device.user_id)?, pins, device)?
+    } catch { _ => fail .GenerationFailed }
+    CrossSigningSetup {
+        master: move master, self_signing: move self_signing, user_signing: move user_signing,
+        identity: move pins, device: move device, server: move base,
+        bearer: std.Redacted.new(account.access_token.clone()), oauth: account.oauth.is_some()
+    }
+}
+
+priv fn cross_key(user: str, usage: str, key: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("user_id", user)
+    w.key("usage")
+    w.begin_array()
+    w.str(usage)
+    w.end_array()
+    w.key("keys")
+    w.begin_object()
+    w.field_str("ed25519:$key", key)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// Preserve all signed fields, including extensions. Upload only new signatures.
+priv fn write_cross_signature(
+    mut w: std.json.Writer, record: str, pins: CrossSigningIdentity, id: str, sig: str,
+) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(record))
+    w.begin_object()
+    while c.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        if name == "signatures" || name == "unsigned" { continue }
+        w.key(name)
+        w.raw(record_json(field.value)?)?
+    }
+    w.key("signatures")
+    w.begin_object()
+    w.key(pins.user_id)
+    w.begin_object()
+    w.field_str("ed25519:$id", sig)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+}
+
+priv fn signing_upload(setup: CrossSigningSetup, password: Option<std.Redacted<str>>)
+    -> str fails { std.json.Bad, matrix.types.MatrixError } {
+    let pins = setup.identity
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("master_key")
+    w.raw(cross_key(pins.user_id, "master", pins.master))?
+    for usage in ["self_signing", "user_signing"] {
+        let key = if usage == "self_signing" { pins.self_signing } else { pins.user_signing }
+        let record = cross_key(pins.user_id, usage, key)
+        w.key("${usage}_key")
+        write_cross_signature(mut w, record, pins, pins.master, matrix.crypto.sign_json_with_secret(record, setup.master)?)?
+    }
+    if password is .Some(pw) {
+        password_auth(mut w, pins.user_id, DevicePassword { session: setup.challenge.clone() ?? "", password: pw.clone() })
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn signing_challenge(mut setup: CrossSigningSetup, status: u16, body: [u8]) -> CrossSigningStep fails { CrossSigningError } {
+    if status != 401 { fail .KeyUploadFailed }
+    signing_response(body) catch { _ => fail .KeyUploadFailed }
+    if setup.oauth { return .UnsupportedAuth }
+    let challenge = device_challenge(body) catch { _ => fail .KeyUploadFailed }
+    if challenge is .PasswordRequired { session } && !session.is_empty() {
+        setup.challenge = .Some(session.clone())
+        setup.phase = .Ready
+        return .PasswordRequired
+    }
+    .UnsupportedAuth
+}
+
+priv fn submit_keys(mut setup: CrossSigningSetup, account: matrix.types.Session, password: Option<std.Redacted<str>>)
+    -> CrossSigningStep needs { http.Client } fails { CrossSigningError } {
+    let body = signing_upload(setup, password) catch { _ => fail .KeyUploadFailed }
+    let url = "${setup.server}/_matrix/client/v3/keys/device_signing/upload"
+    let req = build_request(.Post, url, account.access_token, 12000, 65536) catch { _ => fail .WrongSession }
+    // A lost response might have committed. Only a fresh query can establish that.
+    setup.phase = .AwaitingKeys
+    setup.challenge = .None
+    let resp = http.Client.execute(req.with_json_body(body)) catch {
+        http.ClientError.Response { kind: .Status, status, body: data, .. } => return signing_challenge(mut setup, status, data)?
+        _ => fail .KeyUploadFailed
+    }
+    if resp.status != 200 { return signing_challenge(mut setup, resp.status, resp.bytes())? }
+    signing_response(resp.bytes()) catch { _ => fail .KeyUploadFailed }
+    .KeysSubmitted
+}
+
+priv fn signature_upload(setup: CrossSigningSetup, olm: matrix.crypto.OlmAccount, device: str)
+    -> str fails { std.json.Bad, matrix.types.MatrixError } {
+    let pins = setup.identity
+    let master = cross_key(pins.user_id, "master", pins.master)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key(pins.user_id)
+    w.begin_object()
+    w.key(olm.device_id)
+    write_cross_signature(mut w, device, pins, pins.self_signing, matrix.crypto.sign_json_with_secret(device, setup.self_signing)?)?
+    w.key(pins.master)
+    write_cross_signature(mut w, master, pins, olm.device_id, matrix.crypto.sign_json_object(master, olm.ed25519_seed)?)?
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Persist encrypted seeds before the first write. Each call checks the same
+/// credential and all current keys, then performs at most one write. Supply a
+/// password only after PasswordRequired. Only Verified confirms publication.
+pub fn CrossSigningSetup.advance(
+    mut setup: CrossSigningSetup, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+    password: Option<std.Redacted<str>>,
+) -> CrossSigningStep needs { http.Client } fails { CrossSigningError } {
+    if setup.phase is .Blocked { fail .ExistingIdentity }
+    if signing_session(account, olm)? != setup.server || !setup.bearer.eq_str(account.access_token)
+        || setup.oauth != account.oauth.is_some() || setup.device.user_id != account.user_id
+        || setup.device.device_id != account.device_id { fail .WrongSession }
+    if setup.device.ed25519 != olm.ed25519_key_b64() || setup.device.curve25519 != olm.curve25519_key_b64() {
+        fail .WrongDevice
+    }
+    if password.is_some() != setup.challenge.is_some() { fail .InvalidAuth }
+    if password is .Some(pw) && pw.expose().is_empty() { fail .InvalidAuth }
+    let query = signing_query(account, setup.server)?
+    let root = std.json.Cursor.new(std.bytes.of_str(query))
+    let device = checked_record(root, setup.device) catch { _ => fail .WrongDevice }
+    if setup.phase is .Ready {
+        require_empty(root) catch { _ => {
+            setup.phase = .Blocked
+            fail .ExistingIdentity
+        } }
+        try {
+            check_signing_ids(root.field("device_keys")?.field(account.user_id)?, setup.identity, setup.device)?
+        } catch { _ => fail .IdentityMismatch }
+        return submit_keys(mut setup, account, password)?
+    }
+    check_identity(root, setup.identity, setup.device) catch { _ => fail .IdentityMismatch }
+    let master = try { root.field("master_keys")?.field(account.user_id)? } catch { _ => fail .IdentityMismatch }
+    if (signed_by(master, account.user_id, account.device_id, setup.device.ed25519) ?? false)
+        && (try verify_own_device(query, setup.identity, setup.device)).is_ok() { return .Verified }
+    if setup.phase is .AwaitingSignatures { fail .SignatureUploadFailed }
+    let body = signature_upload(setup, olm, device) catch { _ => fail .SignatureUploadFailed }
+    let url = "${setup.server}/_matrix/client/v3/keys/signatures/upload"
+    let req = build_request(.Post, url, account.access_token, 12000, 65536) catch { _ => fail .WrongSession }
+    let resp = http.Client.execute(req.with_json_body(body)) catch { _ => fail .SignatureUploadFailed }
+    if resp.status != 200 { fail .SignatureUploadFailed }
+    signing_response(resp.bytes()) catch { _ => fail .SignatureUploadFailed }
+    setup.phase = .AwaitingSignatures
+    .SignaturesSubmitted
+}
