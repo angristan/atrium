@@ -10,7 +10,7 @@ For OAuth sessions, save the replacement from [`matrix.api.rotate_oauth`](oauth_
 
 ## Sync
 
-Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1615-L1659) before [calling `apply_sync`](../app/worker.blood#L4231-L4246). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
+Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1619-L1667) before [calling `apply_sync`](../app/worker.blood#L4216-L4231). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
 
 Create a store with `matrix.store.MatrixStore.new(session.user_id)`. Set `homeserver` and `access_token` on [`ClientConfig`](api.blood). The first request uses an empty `next_batch`; `apply_sync` sets it for the next one.
 
@@ -78,7 +78,7 @@ blood --frozen test sdk
 | OAuth authorization code flow          |  ✅   |  ✅   |  ✅   |
 | Refresh an access token                |  ✅   |  ✅   |  ✅   |
 | Sign out of the current session        |  ✅   |  ✅   |  ✅   |
-| Request an OpenID token                |  ❌   |  ✅   |  ✅   |
+| Request an OpenID token                |  ✅   |  ✅   |  ✅   |
 | List devices                           |  ✅   |  ✅   |  ✅   |
 | Rename a device                        |  ✅   |  ✅   |  ✅   |
 | Delete a device                        |  ✅   |  ✅   |  ✅   |
@@ -118,7 +118,7 @@ blood --frozen test sdk
 | Leave a room                           |  ✅   |  ✅   |  ✅   |
 | Forget a room after leaving            |  ✅   |  ✅   |  ✅   |
 | Invite by Matrix ID                    |  ✅   |  ✅   |  ✅   |
-| Invite by email                        |  ❌   |  ✅   |  ✅   |
+| Invite by email                        |  ✅   |  ✅   |  ✅   |
 | Kick a member                          |  ✅   |  ✅   |  ✅   |
 | Ban a user                             |  ✅   |  ✅   |  ✅   |
 | Unban a user                           |  ✅   |  ✅   |  ✅   |
@@ -131,7 +131,7 @@ blood --frozen test sdk
 | Reply to a message                     |  ✅   |  ✅   |  ✅   |
 | Reply in a thread                      |  ✅   |  ✅   |  ✅   |
 | List thread roots                      |  ✅   |  ✅   |  ✅   |
-| Subscribe to a thread                  |  ❌   |  🧪   |  ❌   |
+| Subscribe to a thread                  |  🧪   |  🧪   |  ❌   |
 | Edit a message                         |  ✅   |  ✅   |  ✅   |
 | Send a reaction                        |  ✅   |  ✅   |  ✅   |
 | Redact an event                        |  ✅   |  ✅   |  ✅   |
@@ -139,7 +139,7 @@ blood --frozen test sdk
 | Read poll responses                    |  🧪   |  🧪   |  🧪   |
 | Schedule a delayed message             |  ✅   |  🧪   |  🧪   |
 | Cancel a delayed message               |  ✅   |  🧪   |  🧪   |
-| Detect an active MatrixRTC call        |  ❌   |  🧪   |  🧪   |
+| Detect an active MatrixRTC call        |  ✅   |  🧪   |  🧪   |
 | Place a VoIP call (`m.call.invite`)    |  ❌   |  ❌   |  ✅   |
 
 | [Receipts and presence][receipts]      | Blood | Rust  |  JS   |
@@ -187,11 +187,11 @@ blood --frozen test sdk
 | :------------------------------------- | :---: | :---: | :---: |
 | Encrypt room messages (Megolm)         |  ✅   |  ✅   |  ✅   |
 | Send custom Olm to-device events       |  ✅   |  🧪   |  ✅   |
-| Set up cross-signing                   |  ❌   |  ✅   |  ✅   |
+| Set up cross-signing                   |  ✅   |  ✅   |  ✅   |
 | Verify a device with SAS               |  ✅   |  ✅   |  ✅   |
 | Verify a device by QR code             |  ❌   |  ✅   |  ✅   |
 | Matrix secret storage                  |  ✅   |  ✅   |  ✅   |
-| Back up room keys to the server        |  ❌   |  ✅   |  ✅   |
+| Back up room keys to the server        |  ✅   |  ✅   |  ✅   |
 | Restore room keys from a backup        |  ✅   |  ✅   |  ✅   |
 | Import an encrypted key file           |  ✅   |  ✅   |  ❌   |
 

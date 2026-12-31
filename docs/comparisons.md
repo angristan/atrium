@@ -10,7 +10,7 @@ The tables compare public APIs in the [Blood package](../sdk/), [matrix-rust-sdk
 
 ## Sign-in and devices
 
-- **Blood:** [Discovery][b-discover], [registration][b-register], [password login][b-password], [login tokens][b-token], [token refresh][b-refresh] and [logout][b-logout]. Build a [loopback SSO redirect][b-sso] or use [native OAuth with PKCE][b-oauth] and [exchange the code][b-exchange]. OAuth requires HTTPS, dynamic registration and endpoints on the issuer’s origin. [Save each rotated grant before verifying the device][b-rotate]. [List and rename devices][b-devices] or [remove another device][b-delete-device] with password authentication when required.
+- **Blood:** [Discovery][b-discover], [registration][b-register], [OpenID tokens][b-openid], [password login][b-password], [login tokens][b-token], [token refresh][b-refresh] and [logout][b-logout]. Build a [loopback SSO redirect][b-sso] or use [native OAuth with PKCE][b-oauth] and [exchange the code][b-exchange]. OAuth requires HTTPS, dynamic registration and endpoints on the issuer’s origin. [Save each rotated grant before verifying the device][b-rotate]. [List and rename devices][b-devices] or [remove another device][b-delete-device] with password authentication when required.
 - **Rust:** [Discovery][r-discover], [registration][r-register], [password login][r-password], [login tokens][r-token], [SSO redirects][r-sso], [OAuth][r-oauth], [refresh][r-refresh], [logout][r-logout], [OpenID][r-openid], [device list][r-devices], [rename and delete][r-manage].
 - **JS:** [Discovery][j-discover], [registration][j-register], [password login][j-password], [login tokens][j-token], [SSO redirects][j-sso], [OAuth][j-oauth], [refresh][j-refresh], [logout][j-logout], [OpenID][j-openid], [device list][j-devices], [rename and delete][j-manage].
 
@@ -28,13 +28,13 @@ The tables compare public APIs in the [Blood package](../sdk/), [matrix-rust-sdk
 
 ## Membership and moderation
 
-- **Blood:** [User search][b-users], [members][b-members], [joining by alias][b-join], [knocking][b-knock], [leaving and forgetting][b-leave], [invitations][b-invite], [kicks, bans and unbans][b-ban], [power changes][b-power] and [reports][b-report].
+- **Blood:** [User search][b-users], [members][b-members], [joining by alias][b-join], [knocking][b-knock], [leaving and forgetting][b-leave], [Matrix ID invitations][b-invite], [email and phone invitations][b-invite-address], [kicks, bans and unbans][b-ban], [power changes][b-power] and [reports][b-report].
 - **Rust:** [User search][r-users], [members][r-members], [joining by alias][r-join], [knocking][r-knock], [leaving][r-leave], [forgetting][r-forget], invitations by [Matrix ID][r-invite] or [third-party ID][r-email], [kicks][r-kick], [bans][r-ban], [unbans][r-unban], [power levels][r-power] and [reports][r-report].
 - **JS:** [User search][j-users], [members][j-members], [joining by alias][j-join], [knocking][j-knock], [leaving][j-leave], [forgetting][j-forget], invitations by [Matrix ID][j-invite] or [email][j-email], [kicks][j-kick], [bans][j-ban], [unbans][j-unban], [power levels][j-power] and [reports][j-report].
 
 ## Messages and calls
 
-- **Blood:** [Markdown formatting][b-markdown], [structured mentions][b-mentions], [replies][b-reply], [thread replies][b-thread], [thread roots][b-roots], [edits][b-edit], [reactions][b-reaction], [redaction][b-redact] and [poll responses][b-poll]. [Schedule a text message][b-delay] within the server’s advertised limits, then [cancel or release it][b-cancel-delay] by ID. Callers must [check room access and encryption][b-delay-room] before scheduling plaintext.
+- **Blood:** [Markdown formatting][b-markdown], [structured mentions][b-mentions], [replies][b-reply], [thread replies][b-thread], [thread roots][b-roots], [edits][b-edit], [reactions][b-reaction], [redaction][b-redact] and [poll responses][b-poll]. [Schedule a text message][b-delay] within the server’s advertised limits, then [cancel or release it][b-cancel-delay] by ID. Callers must [check room access and encryption][b-delay-room] before scheduling plaintext. If the server [advertises MSC4306][b-subscriptions], callers can [read and change thread subscriptions][b-subscribe]. [MatrixRTC detection][b-rtc] uses the stable v1.20 events and requires an application type. The SDK [encodes and decodes VoIP signals][b-call]. Atrium creates WebRTC offers in its [Linux media adapter](../app/voice.blood).
 - **Rust:** [Markdown formatting][r-markdown] requires the `markdown` feature. See [replies, threads and mentions][r-reply], [thread roots][r-roots], [MSC4306 thread subscriptions][r-subscribe], [edits][r-edit], [reactions][r-reaction], [redaction][r-redact], [poll responses][r-poll], [delayed sends][r-delay] and [cancellation][r-cancel-delay]. Rust [detects active MatrixRTC calls][r-rtc] from [membership events][r-rtc-member] using [unstable MSC3401][ruma-rtc], [enabled by the SDK][r-msc]. It also [handles incoming invites][r-incoming-call] and can [decline calls][r-decline]. Its [voice call option][r-widget] configures a [separate widget][r-widget-config].
 - **JS:** Callers supply the [formatted HTML][j-html]. [Typed sends][j-send] accept [replies and mentions][j-reply], [edits][j-edit] and [reactions][j-reaction]. See [thread replies][j-thread], [thread roots][j-roots], [redaction][j-redact], [poll responses][j-poll], [delayed sends][j-delay], [cancellation][j-cancel-delay], [MatrixRTC sessions][j-rtc] and [WebRTC calls][j-call]. The [session manager API][j-rtc-status] is unstable.
 
@@ -64,76 +64,91 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 
 ## Encryption and recovery
 
-- **Blood:** [Megolm room events][b-room] and [Olm encryption][b-device] for [to-device messages][b-send-device]. [Start or accept a SAS request][b-sas] and [advance the exchange][b-sas-step] as events arrive. The client delivers the messages, displays the comparison and checks the [verified device keys][b-sas-result] against the current device record. The recovery API [reads secret storage][b-secret], decrypts a [downloaded backup][b-restore] or [encrypted export][b-keyfile] and [imports sessions][b-backup-import]. The caller fetches the backup. Creating secret storage and uploading backups remain outside this API.
+- **Blood:** [Megolm room events][b-room] and [Olm encryption][b-device] for [to-device messages][b-send-device]. [Start or accept SAS][b-sas] and [advance the exchange][b-sas-step]. The client displays the comparison and checks the [verified keys][b-sas-result] against the current device. [Save and recheck device evidence][b-trust] separately from account trust. For a new identity, [prepare cross-signing][b-cross], protect the seeds, then [publish and verify the signatures][b-publish].
+  - **Recovery:** [Prepare secret storage][b-prepare-storage] and [publish after confirmation][b-advance-storage]. [Select a verified backup version][b-version], [upload encrypted sessions][b-upload-backup] or [resume incremental backup][b-sync-backup]. To restore, [read secret storage][b-secret], decrypt a [downloaded backup][b-restore] or [encrypted export][b-keyfile] and [import the sessions][b-backup-import]. The caller downloads the backup and persists checkpoints.
 - **Rust:** [Room encryption][r-room], [custom to-device messages][r-device], [cross-signing][r-cross], [SAS and QR verification][r-verify], [secret storage][r-secret], [backup uploads][r-backup], [backup restoration for one room][r-restore] or [all rooms][r-restore-all], and [encrypted key file import][r-keyfile]. Enable `qrcode` for QR verification and `experimental-send-custom-to-device` for custom encrypted sends. The lower-level `matrix-sdk-crypto` crate also exposes [per-device encryption][r-raw-device]. File import is unavailable on WebAssembly.
 - **JS:** [Initialize Rust crypto][j-crypto] for [room encryption][j-room], [to-device messages][j-device], [cross-signing][j-cross], [SAS and QR verification][j-verify], [secret storage][j-secret], [backup uploads][j-backup] and [restoration][j-recover]. The [room-key API][j-keyfile] accepts session objects or plaintext JSON. The caller decrypts exported key files.
 
 [b-admin-alias]: ../sdk/room_admin_api.blood#L40-L75
-[b-apply]: ../sdk/store.blood#L338-L350
+[b-openid]: ../sdk/identity.blood#L68-L90
+[b-invite-address]: ../sdk/identity.blood#L118-L145
+[b-subscriptions]: ../sdk/thread_subscriptions.blood#L8-L29
+[b-subscribe]: ../sdk/thread_subscriptions.blood#L98-L111
+[b-rtc]: ../sdk/rtc_store.blood#L262-L296
+[b-call]: ../sdk/calls.blood#L121-L166
+[b-cross]: ../sdk/cross_signing.blood#L316-L348
+[b-publish]: ../sdk/cross_signing.blood#L457-L498
+[b-trust]: ../sdk/peer_trust.blood#L169-L219
+[b-prepare-storage]: ../sdk/secret_storage.blood#L115-L161
+[b-advance-storage]: ../sdk/secret_storage.blood#L244-L298
+[b-version]: ../sdk/backup.blood#L92-L123
+[b-upload-backup]: ../sdk/backup.blood#L229-L259
+[b-sync-backup]: ../sdk/backup_sync.blood#L114-L147
+[b-apply]: ../sdk/store.blood#L341-L353
 [b-at-rest]: ../sdk/secure_store_tests.blood#L48-L81
 [b-backup-import]: ../sdk/recovery.blood#L638-L660
-[b-ban]: ../sdk/api.blood#L1665-L1693
+[b-ban]: ../sdk/api.blood#L1681-L1709
 [b-cancel]: ../sdk/outbox_queue.blood#L6-L20
 [b-cancel-delay]: ../sdk/delayed.blood#L102-L111
 [b-context]: ../sdk/client.blood#L79-L98
-[b-data]: ../sdk/api.blood#L1722-L1747
+[b-data]: ../sdk/api.blood#L1738-L1763
 [b-db]: ../sdk/secure_store.blood#L440-L457
 [b-delay]: ../sdk/delayed.blood#L16-L50
 [b-delay-room]: ../sdk/delayed.blood#L113-L130
-[b-device]: ../sdk/crypto_megolm.blood#L755-L771
+[b-device]: ../sdk/crypto_megolm.blood#L757-L773
 [b-direct-invite]: ../sdk/direct.blood#L3-L33
 [b-discover]: ../sdk/api.blood#L657-L676
 [b-dispatch]: ../sdk/outbox.blood#L83-L120
-[b-dm]: ../sdk/api.blood#L1601-L1630
-[b-download]: ../sdk/api.blood#L1856-L1889
+[b-dm]: ../sdk/api.blood#L1617-L1646
+[b-download]: ../sdk/api.blood#L1871-L1895
 [b-draft]: ../sdk/outbox_queue.blood#L30-L37
-[b-echo]: ../sdk/store.blood#L598-L631
-[b-edit]: ../sdk/api.blood#L1407-L1421
+[b-echo]: ../sdk/store.blood#L614-L647
+[b-edit]: ../sdk/api.blood#L1423-L1437
 [b-file]: ../sdk/crypto_media.blood#L7-L58
 [b-filter]: ../sdk/client.blood#L46-L58
-[b-history]: ../sdk/room_policy.blood#L34-L42
+[b-history]: ../sdk/room_policy.blood#L45-L53
 [b-emoji]: ../sdk/emoji_api.blood#L63-L111
 [b-exchange]: ../sdk/oauth_tokens.blood#L74-L89
 [b-rotate]: ../sdk/oauth_tokens.blood#L91-L108
-[b-ignore]: ../sdk/store.blood#L140-L164
+[b-ignore]: ../sdk/store.blood#L143-L167
 [b-images]: ../sdk/image_registry.blood#L16-L40
 [b-loop]: ../sdk/sync_loop.blood#L56-L100
 [b-oauth]: ../sdk/oauth.blood#L110-L177
 [b-register]: ../sdk/accounts.blood#L160-L236
-[b-invite]: ../sdk/api.blood#L1653-L1663
+[b-invite]: ../sdk/api.blood#L1669-L1679
 [b-join]: ../sdk/join.blood#L3-L39
 [b-keyfile]: ../sdk/recovery.blood#L545-L634
 [b-knock]: ../sdk/room_admin_api.blood#L82-L93
-[b-leave]: ../sdk/api.blood#L1584-L1598
+[b-leave]: ../sdk/api.blood#L1600-L1614
 [b-index]: ../sdk/local_search.blood#L207-L223
-[b-local]: ../sdk/store.blood#L1405-L1439
+[b-local]: ../sdk/store.blood#L1424-L1458
 [b-logout]: ../sdk/api.blood#L823-L829
 [b-markdown]: ../sdk/format.blood#L2601-L2628
-[b-marker]: ../sdk/api.blood#L1546-L1572
-[b-match]: ../sdk/store.blood#L707-L727
+[b-marker]: ../sdk/api.blood#L1562-L1588
+[b-match]: ../sdk/store.blood#L723-L743
 [b-members]: ../sdk/client.blood#L68-L77
-[b-mentions]: ../sdk/api.blood#L1347-L1371
+[b-mentions]: ../sdk/api.blood#L1363-L1387
 [b-packs]: ../sdk/emote_registry.blood#L3-L14
 [b-pages]: ../sdk/client.blood#L19-L29
 [b-sso]: ../sdk/login.blood#L95-L106
 [b-devices]: ../sdk/devices.blood#L45-L75
 [b-delete-device]: ../sdk/devices.blood#L120-L144
 [b-password]: ../sdk/api.blood#L717-L741
-[b-power]: ../sdk/room_admin.blood#L142-L167
+[b-power]: ../sdk/room_admin.blood#L175-L200
 [b-presence]: ../sdk/presence_api.blood#L9-L26
-[b-public]: ../sdk/api.blood#L1926-L1946
-[b-push]: ../sdk/push_rules.blood#L213-L230
-[b-pusher]: ../sdk/push_api.blood#L233-L261
-[b-reaction]: ../sdk/api.blood#L1423-L1441
-[b-receipts]: ../sdk/api.blood#L1525-L1543
+[b-public]: ../sdk/api.blood#L1932-L1952
+[b-push]: ../sdk/push_rules.blood#L224-L241
+[b-pusher]: ../sdk/push_api.blood#L236-L264
+[b-reaction]: ../sdk/api.blood#L1439-L1457
+[b-receipts]: ../sdk/api.blood#L1541-L1559
 [b-recent]: ../sdk/emote_registry.blood#L223-L238
-[b-redact]: ../sdk/api.blood#L1476-L1501
+[b-redact]: ../sdk/api.blood#L1492-L1517
 [b-refresh]: ../sdk/api.blood#L770-L821
 [b-relations]: ../sdk/client.blood#L99-L110
-[b-reply]: ../sdk/api.blood#L1373-L1385
+[b-reply]: ../sdk/api.blood#L1389-L1401
 [b-report]: ../sdk/report.blood#L15-L29
 [b-restore]: ../sdk/recovery.blood#L482-L537
-[b-room]: ../sdk/crypto_megolm.blood#L1186-L1210
+[b-room]: ../sdk/crypto_megolm.blood#L1188-L1212
 [b-room-version]: ../sdk/room_policy_api.blood#L10-L27
 [b-roots]: ../sdk/client.blood#L112-L121
 [b-poll]: ../sdk/poll.blood#L124-L181
@@ -145,23 +160,23 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-sas-step]: ../sdk/sas.blood#L473-L502
 [b-search]: ../sdk/client.blood#L228-L237
 [b-secret]: ../sdk/recovery.blood#L189-L251
-[b-send-device]: ../sdk/api.blood#L2114-L2125
+[b-send-device]: ../sdk/api.blood#L2120-L2131
 [b-set-ignore]: ../sdk/inbox_api.blood#L38-L59
 [b-set-unread]: ../sdk/inbox_api.blood#L3-L9
 [b-shortcode]: ../sdk/format_tests.blood#L264-L274
 [b-space]: ../sdk/client.blood#L123-L133
-[b-state]: ../sdk/api.blood#L1695-L1712
-[b-sticker]: ../sdk/api.blood#L1443-L1474
+[b-state]: ../sdk/api.blood#L1711-L1728
+[b-sticker]: ../sdk/api.blood#L1459-L1490
 [b-sync]: ../sdk/client.blood#L3-L17
-[b-tag]: ../sdk/api.blood#L1749-L1766
-[b-thread]: ../sdk/api.blood#L1387-L1405
+[b-tag]: ../sdk/api.blood#L1765-L1782
+[b-thread]: ../sdk/api.blood#L1403-L1421
 [b-time]: ../sdk/client.blood#L218-L226
 [b-token]: ../sdk/api.blood#L744-L767
-[b-typing]: ../sdk/api.blood#L1503-L1523
-[b-unread]: ../sdk/store.blood#L2917-L2933
+[b-typing]: ../sdk/api.blood#L1519-L1539
+[b-unread]: ../sdk/store.blood#L2970-L2986
 [b-upgrade]: ../sdk/room_policy_store.blood#L113-L122
-[b-upload]: ../sdk/api.blood#L1786-L1810
-[b-users]: ../sdk/api.blood#L1980-L1996
+[b-upload]: ../sdk/api.blood#L1802-L1826
+[b-users]: ../sdk/api.blood#L1986-L2002
 
 [r-account]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1078-L1090
 [r-alias]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1824-L1829

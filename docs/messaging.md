@@ -6,6 +6,12 @@ Choose **Create a Matrix account…** for a new account. Atrium can handle simpl
 
 For OAuth, check the provider shown before choosing **Continue in Browser**. Atrium requires HTTPS, dynamic client registration and endpoints on the issuer’s origin. If your provider ends the grant, sign in again to create a new device. Atrium cannot use a password to resume an expired OAuth session.
 
+### Use two accounts at once
+
+Launch `atrium --profile work` for a separate account window. Choose a local name of up to 32 characters, starting with a lowercase ASCII letter and continuing with lowercase letters, digits or hyphens. `default` is reserved. Launch without `--profile` for your original account.
+
+Each profile has its own files, credentials, preferences and window lock. Only one process can open a given profile. On Linux, put `--profile work` before `--open-uri` to send a Matrix link to that window.
+
 ## Upgrading
 
 Quit older versions of Atrium. Back up `~/Library/Application Support/Atrium` on macOS or `${XDG_STATE_HOME:-$HOME/.local/state}/Atrium` on Linux. Keep the matching Keychain or Secret Service entries. Save your Matrix recovery key separately. Reopen Atrium with your saved session to migrate the same Matrix device. The first run may need a connection to verify its identity.
@@ -21,6 +27,14 @@ The room and thread editors share formatting tools. Select text and use `⌘B` f
 To attach a local file, copy one file in your file manager, focus the room or thread and press `⌘⇧O` (**Paste file**). Check the destination and file name before confirming. Pasting a path as text leaves it in the editor. Linux file drag and drop is unavailable.
 
 Open **Settings → Appearance** to adjust zoom, contrast, text size, motion and density. Zoom ranges from 75% to 160%. Press `⌘0` to reset it.
+
+Press **F6** to cycle between the room list, timeline and composer, or **Shift+F6** to go back. In a list, use **↑**, **↓**, **Home** or **End** to move. Press **Enter** to open the focused room or reply to the focused message.
+
+### Locations and audio
+
+In an empty room composer, choose **Share a location** and enter a latitude and longitude, for example `48.8566, 2.3522`. A plain `geo:` URI also works. Choose **Preview**, check the room, encryption status and coordinates, then choose **Send location**. Atrium does not look up your location or contact a map service.
+
+The optional [Linux voice package](development.md#optional-linux-voice-calls) supports one-to-one voice calls and [voice messages](development.md#voice-messages-on-linux). In a two-person, invite-only room, use **Voice** to check the other person’s Matrix ID before calling or listening for an invitation.
 
 ### Polls
 
@@ -68,6 +82,8 @@ Use a message’s menu to **Save to Inbox** or set a reminder for one hour or 24
 
 To ignore someone, open the room’s member list and confirm **Ignore**. To undo this, use Settings. Ignoring someone also hides their messages in reply previews and search results.
 
+In a thread, choose **Follow** or **Unfollow** to update your subscription on a server that advertises MSC4306. Atrium checks the subscription when you open the thread. After an uncertain response, reopen it to check the server’s decision.
+
 ## Search this device
 
 In the search drawer, choose **New local search** or start with `/local`. Atrium searches cached messages, including decrypted history, without sending the query to your homeserver. For example:
@@ -80,6 +96,8 @@ In the search drawer, choose **New local search** or start with `/local`. Atrium
 Use `in:!room:example.org` in **All Rooms** to limit results to a joined room. `has:` accepts `media`, `file` and `attachment`. `thread:` accepts `yes`, `no` and a thread root event ID. **Save** keeps up to nine searches in this device’s encrypted journal.
 
 ## Invitations and shared rooms
+
+To look inside a room before joining, open **Join Room** while signed in. Choose **Preview** or press **Shift+Enter**. In a world-readable room you can browse up to ten recent text messages with **↑** and **↓**. Atrium checks again while the preview is open.
 
 Open **Settings → Notifications & Privacy → Room invitations** and choose **Refresh**. On a compatible server you can request **Block all invites** or **Restore normal delivery**. A saved preference confirms the server stored it. Enforcement is optional, and ignored users stay ignored.
 
