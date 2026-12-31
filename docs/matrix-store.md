@@ -40,7 +40,8 @@ Use [`matrix.outbox.Queue`](../sdk/outbox_queue.blood) for formatted text, repli
 
 1. Before the first sync, load the queue and its protected timeline together. For a fresh store, create a queue and save it to bind the two. A transaction ID from another device cannot confirm a send.
 2. Call `enqueue` with a unique transaction ID. For replies and threads, wait for the parent’s server event ID. Save the queue before dispatch and after changes, including cancellations, retries and acknowledgements.
-3. After a successful sync, call `reconcile` to drop sends that reached the server. Call [`matrix.outbox.dispatch`](../sdk/outbox.blood) to select ready entries. Check room membership and encryption before sending. The caller encrypts and submits each event and records the outcome.
+3. After a successful sync, call `reconcile` to drop sends that reached the server. Call [`matrix.outbox.dispatch`](../sdk/outbox.blood) to select ready entries. Save again before sending so a restart resumes the outstanding transaction ahead of earlier retries in the same room. Stop on a storage error.
+4. Check current membership and encryption in each room. The caller encrypts and submits each event, keeps the transaction ID for retries and records the outcome.
 
 The snapshot holds up to 256 sends and 256 drafts, with up to 32 KiB of text per entry and 4 MiB total encoded size. Keep attachments separately. The [queue tests](../sdk/outbox_queue_tests.blood) show the save and recovery sequence.
 
