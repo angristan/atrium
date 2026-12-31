@@ -783,9 +783,9 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
         defer { let _ = try std.sys.Poll.close(mut poller) }
         let poll_evs: Vec<std.sys.PollEvent> = []
 
-        for _ in 0u64..400u64 {
-            if handle.is_ready() || handle.is_done() { break }
-            let _ = try std.sys.Poll.wait(mut poller, mut poll_evs, .Some(5_000_000u64))
+        let ready_by = std.sys.Clock.now() + 5_000_000_000u64
+        while !handle.is_ready() && !handle.is_done() && std.sys.Clock.now() < ready_by {
+            let _ = std.sys.Poll.wait(mut poller, mut poll_evs, .Some(5_000_000u64))?
         }
         assert handle.is_ready()
 
@@ -812,7 +812,12 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
         }
         defer { if wake_fd >= 0i32 { let _ = try std.sys.Poll.deregister(mut poller, wake_fd) } }
 
-        // 1. Login against real localhost BoundServer
+        // A wake can end a poll immediately. Give device creation and
+        // durable storage a wall-time budget independent of wake frequency.
+        let started = std.sys.Clock.now()
+        let deadline = started + 15_000_000_000u64
+        let wakes = 0u64
+        let got_unlock = false
         assert worker.send(.Login {
             homeserver: base_url.clone()
             tab: .Password
@@ -836,12 +841,20 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
         let sent_msg = false
         let requested_media = false
 
-        for _ in 0u64..200u64 {
+        while true {
             worker.drain_wake()
             let evs = worker.drain_events()
             for ev in move evs {
                 assert commit_login(mut app, ev, worker, mut keys)
+                // Never print worker payloads, including server error text.
+                let failure = ""
                 match ev {
+                    .UnlockAccount { .. } => { got_unlock = true }
+                    .LoginErr { .. } => { failure = "LoginErr" }
+                    .SessionExpired { .. } => { failure = "SessionExpired" }
+                    .SyncErr { .. } => { failure = "SyncErr" }
+                    .SendFailed { .. } => { failure = "SendFailed" }
+                    .StorageStatus { blocked: true, .. } => { failure = "storage blocked" }
                     .RefreshReady { .. } => {
                         // Open a full image while the UI still holds the old session.
                         app.pending_worker_cmds.push(.DownloadMedia {
@@ -884,7 +897,8 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
                         assert !event_id.is_empty()
                         got_send_ok = true
                     }
-                    .MediaFailed { mxc_url: "mxc://127.0.0.1/full", .. } => { assert false }
+                    .MediaFailed { mxc_url: "mxc://127.0.0.1/full", .. } => { failure = "full image failed" }
+                    .MediaFailed { mxc_url: "mxc://127.0.0.1/avatar_png", .. } => { failure = "avatar failed" }
                     .MediaDecoded { asset, session_gen } if asset.for_lightbox => {
                         assert session_gen == app.session_gen && asset.mxc_url == "mxc://127.0.0.1/full"
                         got_full_image = true
@@ -897,6 +911,10 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
                         got_media = true
                     }
                     _ => {}
+                }
+                if !failure.is_empty() {
+                    std.sys.Stdio.eprintln("MatrixWorker $failure: unlock=$got_unlock login=$got_login initial_sync=$got_initial_sync")
+                    assert false
                 }
                 receive(mut app, move ev)
             }
@@ -911,6 +929,7 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
                 txn = app.outgoing.keys_view()[0].clone()
             }
             flush_worker_cmds(mut app, worker)
+            assert !(app.login_op is .Failed(_))
 
             if got_send_ok && !requested_media {
                 requested_media = true
@@ -927,7 +946,20 @@ test "MatrixWorker live round-trip over real localhost BoundServer" {
             if got_login && got_initial_sync && got_send_ok && got_echo_sync && got_media && got_full_image && app.profile_name_known && app.profile_avatar_known {
                 break
             }
-            let _ = try std.sys.Poll.wait(mut poller, mut poll_evs, .Some(25_000_000u64))
+            let now = std.sys.Clock.now()
+            if now >= deadline || handle.is_done() {
+                let elapsed_ms = (now - started) / 1_000_000u64
+                std.sys.Stdio.eprintln("MatrixWorker incomplete: elapsed_ms=$elapsed_ms wakes=$wakes server_done=${handle.is_done()}")
+                std.sys.Stdio.eprintln("unlock=$got_unlock login=$got_login initial_sync=$got_initial_sync durable=$got_durable send=$got_send_ok echo=$got_echo_sync")
+                std.sys.Stdio.eprintln("avatar=$got_media full=$got_full_image profile_name=${app.profile_name_known} profile_avatar=${app.profile_avatar_known}")
+                assert false
+            }
+            let wait_ns = std.num.min(25_000_000u64, deadline - now)
+            let count = std.sys.Poll.wait(mut poller, mut poll_evs, .Some(wait_ns)) catch { err => {
+                let _ = worker.shutdown()
+                fail err
+            } }
+            if count > 0u64 { wakes += 1u64 }
         }
 
         assert got_login
