@@ -1,0 +1,172 @@
+namespace atrium
+
+@derive(Copy, Eq, Show)
+pub enum SafetyAction {
+    Member
+    ReportRoom
+    ReportUser
+    ReportEvent
+    Moderate(matrix.MemberAction)
+}
+
+pub fn SafetyAction.title(action: SafetyAction) -> str {
+    match action {
+        .Member => "Member actions"
+        .ReportRoom => "Report room"
+        .ReportUser => "Report user"
+        .ReportEvent => "Report message"
+        .Moderate(.Kick) => "Kick"
+        .Moderate(.Ban) => "Ban"
+        .Moderate(.Unban) => "Unban"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SafetyRequest {
+    pub action: SafetyAction
+    pub room_id: str
+    pub target: str = ""
+    pub session_gen: u64
+    pub request_id: u64
+}
+
+@derive(Eq, Show)
+pub struct SafetyDialog {
+    pub request: SafetyRequest
+    pub reason: str = ""
+    pub permissions: Option<matrix.MemberPermissions> = .None
+    pub checking: bool = false
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub enum SafetyMsg {
+    Open { action: SafetyAction, room_id: str, target: str = "" }
+    SetTarget(str)
+    Check
+    Choose(SafetyAction)
+    SetReason(str)
+    Confirm(u64)
+}
+
+// The context menu's sender label is a display name, never an identity.
+pub fn safety_sender(store: matrix.store.MatrixStore, room_id: str, event_id: str) -> Option<str> {
+    let .Some(i) = store.find_event_index(room_id, event_id) else { return .None }
+    let .Some(events) = store.timelines.get_view_str(room_id) else { return .None }
+    if i >= events.len() || events[i].is_local_echo || events[i].event_id != event_id { return .None }
+    .Some(events[i].sender.clone())
+}
+
+pub fn safety_available(store: matrix.store.MatrixStore, req: SafetyRequest) -> bool {
+    if req.room_id.len() > 255 || req.target.len() > 255 { return false }
+    if (try matrix.types.validate_room_id(req.room_id)).is_err() { return false }
+    let .Some(room) = store.rooms.get_view_str(req.room_id) else { return false }
+    match req.action {
+        .ReportRoom => true
+        .ReportUser => req.target != store.me_user_id && (try matrix.types.validate_user_id(req.target)).is_ok()
+        .ReportEvent => {
+            if room.membership != "join" || (try matrix.types.validate_event_id(req.target)).is_err() { return false }
+            safety_sender(store, req.room_id, req.target).is_some()
+        }
+        .Member | .Moderate(_) => {
+            room.membership == "join" && room.tombstone_replacement.is_empty() && room.tombstone_body.is_empty()
+                && req.target != store.me_user_id && (try matrix.types.validate_user_id(req.target)).is_ok()
+        }
+    }
+}
+
+priv fn handle_safety(mut s: AppState, move msg: SafetyMsg, now: u64) {
+    if s.demo_mode || s.session.is_none() { return }
+    if s.safety_pending is .Some(pending) && pending.session_gen == s.session_gen {
+        s.push_toast("Wait for the previous request to finish.", true, now)
+        return
+    }
+    if msg is .Open { action, room_id, target } {
+        if action is .Moderate(_) || room_id.len() > 255 || target.len() > 255 { return }
+        s.safety_seq += 1
+        let request = SafetyRequest { action, room_id: room_id.clone(), target: target.clone(), request_id: s.safety_seq, session_gen: s.session_gen }
+        if !(action is .Member) && !safety_available(s.store, request) {
+            s.push_toast("This target is no longer available.", true, now)
+            return
+        }
+        s.modal = .Safety(SafetyDialog { request })
+        atrium.theme.trigger_modal_pop(mut s, now)
+        return
+    }
+    let .Safety(d) = s.modal.clone() else { return }
+    if d.request.session_gen != s.session_gen { s.modal = .None; return }
+    let req = d.request.clone()
+    match move msg {
+        .Open { .. } => return
+        .SetTarget(value) if req.action is .Member => {
+            s.safety_seq += 1
+            req.request_id = s.safety_seq
+            req.target = value.clone()
+            s.modal = .Safety(SafetyDialog { request: move req })
+            return
+        }
+        .Check if req.action is .Member => {
+            if d.checking { return }
+            if !safety_available(s.store, req) || s.leaving_rooms.contains(req.room_id) {
+                d.error = "Check the user ID and that the room is still active."
+            } else {
+                d.checking = true
+                d.error = ""
+                d.permissions = .None
+                s.pending_worker_cmds.push(.Safety { request: req.clone(), reason: "" })
+            }
+        }
+        .Choose(action) if req.action is .Member => {
+            if action is .Moderate(op) {
+                let .Some(p) = d.permissions else { return }
+                if !p.allows(op) { return }
+            } else if !(action is .ReportUser) { return }
+            req.action = action
+            if !safety_available(s.store, req) {
+                d.error = "Check the user ID and room before continuing."
+            } else {
+                s.safety_seq += 1
+                req.request_id = s.safety_seq
+                s.modal = .Safety(SafetyDialog { request: move req })
+                return
+            }
+        }
+        .SetReason(value) => d.reason = value.clone()
+        .Confirm(id) => {
+            if id != req.request_id || req.action is .Member { return }
+            if !safety_available(s.store, req) || s.leaving_rooms.contains(req.room_id)
+                || ((req.action is .Moderate(_) || req.action is .ReportEvent) && s.active_room_id != req.room_id) {
+                d.error = "Room or target changed. Close and try again."
+            } else {
+                s.safety_pending = .Some(req.clone())
+                s.pending_worker_cmds.push(.Safety { request: move req, reason: d.reason.clone() })
+                s.modal = .None
+                s.push_toast_kind("Submitting…", .Progress, now)
+                return
+            }
+        }
+        _ => return
+    }
+    s.modal = .Safety(move d)
+}
+
+priv fn safety_finished(mut s: AppState, req: SafetyRequest, permissions: matrix.MemberPermissions, error: str, now: u64) {
+    if req.session_gen != s.session_gen { return }
+    if req.action is .Member {
+        let .Safety(d) = s.modal.clone() else { return }
+        if d.request != req || !d.checking { return }
+        d.checking = false
+        d.error = error.clone()
+        if error.is_empty() { d.permissions = .Some(permissions) }
+        s.modal = .Safety(move d)
+        return
+    }
+    if s.safety_pending != .Some(req.clone()) { return }
+    s.safety_pending = .None
+    if !error.is_empty() {
+        s.push_toast("${req.action.title()}: ${error}", true, now)
+    } else {
+        let text = if req.action is .Moderate(_) { "${req.action.title()} succeeded. Syncing room…" } else { "Report submitted to your homeserver." }
+        s.push_toast_kind(text, .Success, now)
+    }
+}

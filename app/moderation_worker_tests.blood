@@ -1,0 +1,65 @@
+namespace atrium.worker
+
+priv fn safety_worker() -> WorkerState {
+    let st = signed_in_worker()
+    st.has_initial_sync = true
+    st.store.rooms.insert("!r", matrix.types.RoomSummary { room_id: "!r" })
+    st
+}
+
+priv fn safety_cmd(action: atrium.SafetyAction, gen: u64 = 7) -> atrium.WorkerCmd {
+    .Safety {
+        request: atrium.SafetyRequest {
+            action, room_id: "!r", target: "@bob:srv", session_gen: gen, request_id: 1
+        }
+        reason: "spam"
+    }
+}
+
+priv fn moderation_state() -> str {
+    r#"[{"type":"m.room.create","sender":"@alice:srv","state_key":"","content":{"room_version":"11"}},{"type":"m.room.power_levels","state_key":"","content":{"users":{"@alice:srv":75}}},{"type":"m.room.member","state_key":"@alice:srv","content":{"membership":"join"}},{"type":"m.room.member","state_key":"@bob:srv","content":{"membership":"join"}}]"#
+}
+
+test "worker checks live permissions before moderation, then syncs without optimistic membership changes" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/%21r/state" }, 200u16, moderation_state())
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/rooms/%21r/ban" }, 200u16, "{}")
+        let st = safety_worker()
+        let preview = dispatch_stubbed(mut st, safety_cmd(.Member))
+        assert preview[0] is .SafetyFinished { error: "", permissions, .. } && permissions.ban
+        assert http.ClientStubCtrl.requests().len() == 1
+        let sent = dispatch_stubbed(mut st, safety_cmd(.Moderate(.Ban)))
+        assert sent[0] is .SafetyFinished { error: "", .. }
+        assert st.force_sync_now && st.store.members.is_empty()
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        assert reqs[2].body is .Json { data } && data == r#"{"user_id":"@bob:srv","reason":"spam"}"#
+    }
+}
+
+test "worker refuses stale sessions, cached upgrades and tombstones arriving after confirmation" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = safety_worker()
+        let state = moderation_state().replace("]", r#",{"type":"m.room.tombstone","state_key":"","content":{}}]"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/rooms/%21r/state" }, 200u16, state)
+        assert dispatch_stubbed(mut st, safety_cmd(.Moderate(.Kick), 6)).is_empty()
+        let result = dispatch_stubbed(mut st, safety_cmd(.Moderate(.Kick)))
+        assert result[0] is .SafetyFinished { error, .. } && !error.is_empty()
+        st.store.rooms.insert("!r", matrix.types.RoomSummary { room_id: "!r", tombstone_replacement: "!new" })
+        let blocked = dispatch_stubbed(mut st, safety_cmd(.Moderate(.Ban)))
+        assert blocked[0] is .SafetyFinished { error, .. } && !error.is_empty()
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}
+
+test "worker reports users without modifying membership or ignoring them and sanitizes errors" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = safety_worker()
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/users/%40bob%3Asrv/report" },
+            429u16, r#"{"errcode":"M_LIMIT_EXCEEDED","error":"private text"}"#)
+        let result = dispatch_stubbed(mut st, safety_cmd(.ReportUser))
+        assert result[0] is .SafetyFinished { error: "Rate limited. Try again later.", .. }
+        assert http.ClientStubCtrl.requests().len() == 1
+        assert !st.force_sync_now && !st.store.is_user_ignored("@bob:srv")
+    }
+}
