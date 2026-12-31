@@ -149,3 +149,72 @@ test "opening the replacement keeps an interrupted edit separate from both rooms
         assert final_state.interrupted_edits.is_empty() && final_state.draft == "ordinary"
     }
 }
+
+test "rejected upgrades keep the first edit recoverable until explicit discard, including after restart" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        s.draft = "ordinary"
+        let _ = handle_msg(mut s, .StartEdit { event_id: "$$first", body: "before" }, ui.Cmds.new<Msg>())
+        s.draft = "first edit"
+        let req = request_upgrade(mut s)
+        receive(mut s, .PolicyResult { req, error: "Denied" })
+        let edit = Msg.StartEdit { event_id: "$$second", body: "second" }
+        let _ = handle_msg(mut s, edit.clone(), ui.Cmds.new<Msg>())
+        assert s.composer_mode is .Normal && s.draft == "ordinary"
+        assert s.toasts[s.toasts.len() - 1].message.contains("discard the saved edit")
+        let retry = request_upgrade(mut s)
+        receive(mut s, .PolicyResult { req: retry, error: "Denied" })
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        let saved = restored.interrupted_edits.get("!a:srv")?
+        assert saved == "first edit" && restored.draft == "ordinary"
+        let _ = handle_msg(mut restored, .CopyMessageBody(saved), ui.Cmds.new<Msg>())
+        assert restored.pending_host_actions[0] == .WriteClipboard("first edit")
+        let _ = handle_msg(mut restored, .DiscardInterruptedEdit("!a:srv"), ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut restored, move edit, ui.Cmds.new<Msg>())
+        assert restored.composer_mode is .Edit { .. } && restored.draft == "second"
+        restored.draft = "second edit"
+        let _ = request_upgrade(mut restored)
+        assert restored.interrupted_edits.get("!a:srv")? == "second edit" && restored.draft == "ordinary"
+    }
+}
+
+test "recovering a failed edit cannot replace an interrupted edit" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .StartEdit { event_id: "$$failed", body: "before" }, ui.Cmds.new<Msg>())
+    s.draft = "failed edit"
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    let txn = fail_message(mut s)
+    s.interrupted_edits.insert("!a:srv", "saved edit")
+    recover_send(mut s, txn, .Edit, 1)
+    assert s.composer_mode is .Normal && s.outgoing.get(txn)?.phase == .Failed
+    assert s.interrupted_edits.get("!a:srv")? == "saved edit"
+    let _ = handle_msg(mut s, .DiscardInterruptedEdit("!a:srv"), ui.Cmds.new<Msg>())
+    recover_send(mut s, txn, .Edit, 2)
+    assert s.composer_mode is .Edit { .. } && s.draft == "failed edit" && s.outgoing.is_empty()
+}
+
+test "All Threads picker survives another room's upgrade and closes when its own target becomes read only" {
+    let s = reaction_feed()
+    s.main_pane = .Room
+    let _ = request_upgrade(mut s)
+    s.main_pane = .AllThreads
+    let _ = handle_msg(mut s, .OpenReactionPicker { room_id: "!b:srv", event_id: "$$reply" }, ui.Cmds.new<Msg>())
+    s.picker_alpha = ui.motion.Track.rest(1.0)
+    s.picker_query = "wave"
+    upgrade_snapshot(mut s, false, false)
+    assert s.picker_open && s.picker_room_id() == "!b:srv" && s.picker_query == "wave"
+    assert s.picker_alpha.sample(2_000_000_000u64).x == 1.0
+    receive(mut s, .SyncOk {
+        session_gen: 7, is_initial: false
+        sync: matrix.types.SyncResponse { next_batch: "moved", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!b:srv", state_events: [matrix.types.TimelineEvent {
+                room_id: "!b:srv", sender: "@other:srv", event_id: "$$moved", state_key: .Some("")
+                event_type: "m.room.tombstone", raw_content: r#"{"replacement_room":"!new"}"#
+            }]
+        }] }
+    })
+    assert !s.picker_open && s.picker_target is .Composer && s.picker_query.is_empty()
+    assert s.pending_focus is .None && s.picker_alpha.sample(2_000_000_000u64).x <= 0.01
+}
