@@ -1,80 +1,91 @@
 namespace atrium.local
 
-// A local pin, not a claim about the current state of the homeserver.
-// Consumers must verify remote records against these exact keys.
-@derive(Eq, std.Json)
+/// Locally authenticated public pins. Compare fresh Matrix records against
+/// these values before trusting any remote device or backup.
+@derive(Eq)
 pub struct RecoveryIdentity {
     pub identity: matrix.api.CrossSigningIdentity
     pub version: str
-    pub recipient: str
-    pub device: str
-    pub ed25519: str
-    pub curve25519: str
+    pub recipient: [u8; 32]
+}
+
+@derive(std.Json)
+priv struct RecoveryBinding {
+    priv identity: matrix.api.CrossSigningIdentity
+    priv version: str
+    priv recipient: str
+    priv device: str
+    priv ed25519: str
+    priv curve25519: str
 }
 
 priv const RECOVERY_FILE: str = "recovery-identity-v1"
 priv const RECOVERY_ERROR: str = "Cannot verify the protected recovery identity."
 
-priv fn recovery_public(value: str) -> bool {
-    if value.len() != 43 { return false }
-    let .Ok(raw) = try matrix.recovery.decode_b64_loose(value) else { return false }
-    raw.len() == 32 && !std.crypto.ct_eq(raw.view_of(), [0u8; 32])
-        && std.enc.base64_str(raw.view_of(), .StandardNoPad) == value
+priv fn recovery_public(value: str) -> [u8; 32] fails { matrix.types.MatrixError } {
+    if value.len() != 43 { fail .Store { message: RECOVERY_ERROR } }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(value), .StandardNoPad) catch { _ => fail .Store { message: RECOVERY_ERROR } }
+    if raw.len() != 32 || std.crypto.ct_eq(raw.view_of(), [0u8; 32])
+        || std.enc.base64_str(raw.view_of(), .StandardNoPad) != value { fail .Store { message: RECOVERY_ERROR } }
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+priv fn checked_recovery_binding(
+    saved: RecoveryBinding, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+) -> RecoveryIdentity fails { matrix.types.MatrixError } {
+    let id = saved.identity
+    if id.user_id != sess.user_id || saved.device != sess.device_id
+        || saved.ed25519 != olm.ed25519_key_b64() || saved.curve25519 != olm.curve25519_key_b64()
+        || saved.version.is_empty() || id.master == id.self_signing || id.master == id.user_signing
+        || id.self_signing == id.user_signing { fail .Store { message: RECOVERY_ERROR } }
+    for value in [id.master.clone(), id.self_signing.clone(), id.user_signing.clone()] {
+        if value == saved.ed25519 { fail .Store { message: RECOVERY_ERROR } }
+        let _ = recovery_public(value)?
+    }
+    RecoveryIdentity { identity: id.clone(), version: saved.version.clone(), recipient: recovery_public(saved.recipient)? }
 }
 
 pub fn load_recovery_identity(
-    account: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+    a: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount,
 ) -> Option<RecoveryIdentity> needs { std.sys.Fs } fails { matrix.types.MatrixError } {
-    if account.id != account_id(sess) || !matrix.api.valid_device_session(sess)
+    if a.id != account_id(sess) || !matrix.api.valid_device_session(sess)
         || matrix.api.login_origin(sess.homeserver) != .Some(sess.homeserver.clone())
         || olm.user_id != sess.user_id || olm.device_id != sess.device_id || olm.device_id == "*"
         || std.crypto.ed25519_public(olm.ed25519_seed) != olm.ed25519_pub
         || std.crypto.x25519_public(olm.curve25519_secret) != olm.curve25519_pub {
         fail .Store { message: RECOVERY_ERROR }
     }
-    match try std.sys.Fs.lstat(account.path(RECOVERY_FILE)) {
+    match try std.sys.Fs.lstat(a.path(RECOVERY_FILE)) {
         .Err(std.sys.IoError { kind: .NotFound, .. }) => return .None
         .Ok(_) => {}
         _ => fail .Store { message: RECOVERY_ERROR }
     }
-    let raw = account.read_text(RECOVERY_FILE, 4096)?
-    let saved = std.json.decode<RecoveryIdentity>(raw) catch { _ => fail .Store { message: RECOVERY_ERROR } }
-    let id = saved.identity
-    if std.json.encode(saved) != raw || id.user_id != sess.user_id || saved.device != sess.device_id
-        || saved.ed25519 != olm.ed25519_key_b64() || saved.curve25519 != olm.curve25519_key_b64()
-        || saved.version.is_empty() || !recovery_public(saved.recipient) || !recovery_public(id.master)
-        || !recovery_public(id.self_signing) || !recovery_public(id.user_signing)
-        || id.master == id.self_signing || id.master == id.user_signing || id.self_signing == id.user_signing {
-        fail .Store { message: RECOVERY_ERROR }
-    }
-    .Some(move saved)
+    let raw = a.read_text(RECOVERY_FILE, 4096)?
+    let saved = std.json.decode<RecoveryBinding>(raw) catch { _ => fail .Store { message: RECOVERY_ERROR } }
+    if std.json.encode(saved) != raw { fail .Store { message: RECOVERY_ERROR } }
+    .Some(checked_recovery_binding(saved, sess, olm)?)
 }
 
-/// Keep the writer private: a caller cannot supply a synthetic Verified
-/// result. The SDK authenticates the local checkpoint and remote bindings.
-pub fn advance_enrollment(
-    mut live: matrix.api.RecoveryEnrollment, account: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount,
-    password: Option<std.Redacted<str>>, retry: bool,
-) -> matrix.api.EnrollmentProgress needs { std.sys.Fs, std.sys.Random, http.Client } fails { matrix.api.EnrollmentError } {
-    let existing = load_recovery_identity(account, sess, olm) catch { _ => fail .Checkpoint }
-    if existing.is_some() { fail .Checkpoint }
-    let progress = live.advance(sess, olm, account.key, password, retry)?
-    if progress is .Verified { .. } {
-        commit_recovery_identity(account, sess, olm, progress) catch { _ => fail .Checkpoint }
-    }
-    move progress
-}
-
-priv fn commit_recovery_identity(
-    account: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, progress: matrix.api.EnrollmentProgress,
+/// Accept only a successful enrollment or an independently authenticated
+/// equivalent. The caller must never construct Verified from a server probe.
+/// Same pins are idempotent; conflicting or unreadable pins stop the write.
+pub fn save_recovery_identity(
+    a: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, verified: matrix.api.EnrollmentProgress,
 ) needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
-    let .Verified { identity, backup } = progress else { fail .Store { message: RECOVERY_ERROR } }
-    let saved = RecoveryIdentity {
+    let .Verified { identity, backup } = verified else { fail .Store { message: RECOVERY_ERROR } }
+    let existing = load_recovery_identity(a, sess, olm)?
+    // This pure constructor checks the opaque backup's server and owner.
+    // Discard the result: no upload, sync checkpoint or enablement.
+    let _ = matrix.api.BackupSync.start(sess, matrix.crypto.CryptoMachine.new(olm.clone()), backup) catch {
+        _ => fail .Store { message: RECOVERY_ERROR }
+    }
+    let record = RecoveryBinding {
         identity: identity.clone(), version: backup.id(), recipient: std.enc.base64_str(backup.public_key(), .StandardNoPad)
         device: sess.device_id.clone(), ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
     }
-    if load_recovery_identity(account, sess, olm)?.is_none() {
-        account.write(RECOVERY_FILE, std.json.encode(saved), 4096)?
-    }
-    if load_recovery_identity(account, sess, olm)? != .Some(move saved) { fail .Store { message: RECOVERY_ERROR } }
+    let pins = checked_recovery_binding(record, sess, olm)?
+    if existing.is_none() { a.write(RECOVERY_FILE, std.json.encode(record), 4096)? }
+    if load_recovery_identity(a, sess, olm)? != .Some(move pins) { fail .Store { message: RECOVERY_ERROR } }
 }
