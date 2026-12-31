@@ -53,3 +53,54 @@ test "OAuth binding survives credential storage and cannot change during rotatio
         assert app.reauth.is_none() && reauth_id(app).is_empty()
     }
 }
+
+test "OAuth expiry retains drafts while disconnected and retires superseded credentials after retry" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-oauth-save-")?
+        defer tmp.close_quiet()
+        let path = tmp.join("alias.sqlite")?
+        let old = journal_session()
+        let sess = old.clone()
+        sess.access_token = "rotated"
+        sess.refresh_token = .Some("refresh")
+        sess.oauth = .Some(matrix.types.OAuthBinding {
+            homeserver: sess.homeserver.clone(), issuer: "https://id.example", client_id: "native"
+            token_endpoint: "https://id.example/token", revocation_endpoint: "https://id.example/revoke"
+        })
+        let a = atrium.local.unlock(sess, path)?
+        let s = live_room()
+        s.session = .Some(sess.clone())
+        restore_journal(mut s, a.clone(), load_journal(a, sess.user_id)?)
+        a.commit()?
+        ui.desktop.CredentialHost.set("dev.crimson.matrix", atrium.overlays.KEYCHAIN_ACCOUNT, std.json.encode(old))?
+        assert atrium.overlays.save_session_keychain(sess)
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        s.window_focused = false
+        assert push_sync(mut s, push_slice("$$before")).notifications.len() == 1
+        assert push_sync(mut s, push_slice("$$before")).notifications.is_empty()
+        std.sys.Fs.rename(a.path("outbox"), a.path("old"))?
+        std.sys.Fs.make_dir_all(a.path("outbox"))?
+        s.draft = "queued"
+        let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+        assert s.outgoing.len() == 1
+        let txn = s.outgoing.keys_view()[0].clone()
+        s.draft = "keep this edit"
+        assert !retire_session(mut s, worker, true)
+        assert s.pending_final_save.is_some() && s.session.is_none()
+        assert push_sync(mut s, push_slice("$$stale")).notifications.is_empty()
+        let _ = handle_msg(mut s, .BeginOAuth, ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, .ApproveOAuth, ui.Cmds.new<Msg>())
+        assert s.pending_worker_cmds.is_empty() && s.draft == "keep this edit" && s.outgoing.contains(txn)
+        assert atrium.overlays.load_session_keychain()? == .Some(sess.clone())
+        std.sys.Fs.remove_tree(a.path("outbox"))?
+        std.sys.Fs.rename(a.path("old"), a.path("outbox"))?
+        let _ = handle_msg(mut s, .ResolveFinalSave(.Retry), ui.Cmds.new<Msg>())
+        assert resolve_final_save(mut s, worker)
+        assert s.pending_final_save.is_none() && s.reauth.is_none() && reauth_id(s).is_empty()
+        assert saved_reauth() == .Some(reauth_device(sess)) && atrium.overlays.load_session_keychain()?.is_none()
+        assert clear_reauth(a.id) && atrium.overlays.load_session_keychain()?.is_none()
+        let saved = load_journal(atrium.local.unlock(sess, path)?, sess.user_id)?
+        assert saved.drafts.active.text == "keep this edit" && saved.outgoing.contains(txn)
+    }
+}

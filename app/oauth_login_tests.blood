@@ -133,3 +133,59 @@ test "OAuth refresh retires other 4xx responses and backs off on server errors" 
         assert !matrix.api.valid_device_session(s)
     }
 }
+
+priv fn expiring_oauth() -> matrix.types.Session {
+    let sess = renewable()
+    sess.expires_at_ms = .Some(0)
+    sess.oauth = .Some(matrix.types.OAuthBinding {
+        homeserver: sess.homeserver.clone(), issuer: "https://id.example", client_id: "native"
+        token_endpoint: "https://id.example/token", revocation_endpoint: "https://id.example/revoke"
+    })
+    move sess
+}
+
+test "OAuth expiry during a poll holds presence and messages until the verified rotation is durable" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = expired_poll()
+        st.session = .Some(expiring_oauth())
+        let update = atrium.PresenceUpdate { state: .Unavailable, message: "brb" }
+        assert dispatch_stubbed(mut st, .Presence { session_gen: 7, update: .Some(move update) }).is_empty()
+        assert dispatch_stubbed(mut st, held_send("pending")).is_empty()
+        assert st.sync_presence == .Offline && st.after_refresh.len() == 2 && begin_refresh(mut st, 1).is_none()
+        let _ = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "next" }, filter_id: "" })
+        assert http.ClientStubCtrl.request_count() == 0 && st.store.next_batch == "next"
+        http.ClientStubCtrl.on_post("/token", 200,
+            r#"{"access_token":"new","refresh_token":"rotated","expires_in":300,"token_type":"Bearer"}"#)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:srv","device_id":"A"}"#)
+        let .Some(due) = begin_refresh(mut st, 1) else { assert false; return }
+        let ready = finish_poll(mut st, due.outcome)
+        let .RefreshReady { serial, previous, replacement, .. } = ready[0] else { assert false; return }
+        assert previous.oauth == replacement.oauth && replacement.refresh_token == .Some("rotated")
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 6, serial }).is_empty()
+        assert st.sync_presence == .Offline && http.ClientStubCtrl.request_count() == 2
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/presence/%40alice%3Asrv/status" }, 200, "{}")
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/rooms/room/send/m.room.message/pending" },
+            200, r#"{"event_id":"$sent"}"#)
+        let sent = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial })
+        assert sent.len() == 2 && sent[0] is .PresenceResult { result: .Ok(_), .. }
+        assert sent[1] is .SendConfirmed { txn_id: "pending", .. } && st.after_refresh.is_empty()
+        assert st.sync_presence == .Unavailable
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 4 && calls[0].url == "https://id.example/token"
+        for i in 1..4 { assert calls[i].headers.get("Authorization") == .Some("Bearer new") }
+    }
+}
+
+test "abandoning a fresh expired OAuth device revokes only its grant once and skips legacy login" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = WorkerState { active_session_gen: 7, uncommitted_login: .Some(expiring_oauth()) }
+        http.ClientStubCtrl.on_post("/revoke", 200, "")
+        let _ = dispatch_stubbed(mut st, .AbandonLogin { session_gen: 6 })
+        assert st.uncommitted_login.is_some() && http.ClientStubCtrl.request_count() == 0
+        let _ = dispatch_stubbed(mut st, .AbandonLogin { session_gen: 7 })
+        let _ = dispatch_stubbed(mut st, .StopSession { session_gen: 8 })
+        assert st.uncommitted_login.is_none() && st.session.is_none()
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2 && calls[0].url == "https://id.example/revoke" && calls[1].url == calls[0].url
+    }
+}
