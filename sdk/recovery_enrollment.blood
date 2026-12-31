@@ -49,6 +49,8 @@ priv struct EnrollmentRecord {
     priv phase: EnrollmentPhase
     priv version: str = ""
     priv storage_id: str = ""
+    @std.Json(omit_empty)
+    priv completed_journal: Vec<u8> = []
 }
 
 pub linear struct RecoveryEnrollment {
@@ -59,7 +61,7 @@ pub linear struct RecoveryEnrollment {
     priv challenge: Option<str> = .None
     priv bearer: std.Redacted<str>
     priv oauth: bool
-    priv verified_journal: Vec<u8> = []
+    priv verified: bool = false
 }
 
 pub fn RecoveryDraft.wipe(move draft: RecoveryDraft) {
@@ -104,15 +106,20 @@ priv fn enrollment_context(sess: matrix.types.Session, olm: matrix.crypto.OlmAcc
     "matrix/recovery-enrollment/v1/$binding"
 }
 
+// Allow one bounded enrollment plus its sealed journal as a JSON byte array.
+priv const ENROLLMENT_LIMIT: u64 = STORAGE_LIMIT + 4 * (STORAGE_LIMIT + 49)
+
 priv fn enrollment_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { EnrollmentError } {
-    read_storage_file(path) catch { _ => fail .Checkpoint }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, ENROLLMENT_LIMIT + 49) catch { _ => fail .Checkpoint }
+    std.bytes.Bytes.into_vec(move bytes)
 }
 
 priv fn enrollment_write(
     path: str, last: Vec<u8>, key: matrix.vault.Key, context: str, record: EnrollmentRecord,
 ) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { EnrollmentError } {
     let raw = std.json.encode(record)
-    if raw.len() > STORAGE_LIMIT { fail .Checkpoint }
+    let limit = if record.phase == .Complete { ENROLLMENT_LIMIT } else { STORAGE_LIMIT }
+    if raw.len() > limit { fail .Checkpoint }
     let sealed = matrix.vault.seal(key, context, raw) catch { _ => fail .Checkpoint }
     if last.is_empty() { enrollment_empty(path)? }
     else if enrollment_read(path)? != last { fail .Checkpoint }
@@ -269,9 +276,19 @@ priv fn enrollment_journal(
     sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key, path: str,
     record: EnrollmentRecord, saved: [u8; 32],
 ) -> (StorageJournal, StorageSetup) needs { std.sys.Fs } fails { EnrollmentError } {
-    let journal = StorageJournal.resume(sess, olm, vault, path, saved) catch { e => fail .Storage { reason: e } }
     let context = storage_context(sess, olm) catch { _ => fail .Checkpoint }
-    let setup = open_storage_file(sess, vault, context, journal.last.view_of()) catch { _ => fail .Checkpoint }
+    // Complete carries the exact sealed journal so interrupted cleanup can
+    // revalidate it without recreating a sidecar or accepting a replacement.
+    let data = if record.phase == .Complete && !record.completed_journal.is_empty() {
+        if record.completed_journal.len() > STORAGE_LIMIT + 49 { fail .Checkpoint }
+        if enrollment_present(path)? && enrollment_read(path)? != record.completed_journal { fail .Checkpoint }
+        record.completed_journal.clone()
+    } else {
+        read_storage_file(path) catch { e => fail .Storage { reason: e } }
+    }
+    let setup = open_storage_file(sess, vault, context, data.view_of()) catch { e => fail .Storage { reason: e } }
+    let _ = acknowledge_secret_storage(setup.plan, saved) catch { e => fail .Storage { reason: e } }
+    let journal = StorageJournal { path: path.clone(), last: move data }
     let .Some(keys) = setup.plan.signing else { fail .Checkpoint }
     let pins = record.pins.identity
     if setup.plan.backup.version != record.version || signing_b64(setup.plan.backup.recipient) != record.recipient
@@ -300,7 +317,10 @@ pub fn RecoveryEnrollment.resume(
         || pins.device_id != sess.device_id || pins.ed25519 != olm.ed25519_key_b64()
         || pins.curve25519 != olm.curve25519_key_b64() { fail .Checkpoint }
     let storage = record.phase == .StoreSecrets || record.phase == .Complete
-    if (storage || record.phase == .PrepareStorage) == record.version.is_empty()
+    if record.phase != .Complete && !record.completed_journal.is_empty() { fail .Checkpoint }
+    // CheckBackup may have an acknowledged version or a lost response.
+    let needs_version = storage || record.phase == .PrepareStorage
+    if (record.phase != .CheckBackup && needs_version == record.version.is_empty())
         || storage == record.storage_id.is_empty() || storage != record.wrapped.is_empty() { fail .Checkpoint }
     if storage {
         let _ = enrollment_journal(sess, olm, vault, "${path}.storage", record, saved)?
@@ -344,21 +364,12 @@ priv fn enrollment_signing(
     }
     defer setup.wipe()
     enrollment_absent(sess, true)?
-    if live.record.phase == .PublishKeys {
-        let _ = enrollment_step(mut live, vault, context, .CheckKeys)?
-    } else {
-        let _ = enrollment_step(mut live, vault, context, .CheckSignatures)?
-    }
-    let step = setup.advance(sess, olm, password) catch { e => {
-        // Ready means advance failed during the read-only preflight, before
-        // submit_keys could mark its request as potentially committed.
-        if setup.phase is .Ready {
-            let _ = enrollment_step(mut live, vault, context, .PublishKeys)?
-        } else {
-            live.challenge = .None
-        }
-        fail .Signing { reason: e }
-    } }
+    let action = signing_preflight(mut setup, sess, olm, password) catch { e => fail .Signing { reason: e } }
+    if action is .Verified { return enrollment_step(mut live, vault, context, .CreateBackup)? }
+    let intent = if action is .Keys { .. } { EnrollmentPhase.CheckKeys } else { EnrollmentPhase.CheckSignatures }
+    let _ = enrollment_step(mut live, vault, context, intent)?
+    live.challenge = .None
+    let step = submit_signing(mut setup, action) catch { e => fail .Signing { reason: e } }
     live.challenge = setup.challenge.clone()
     match step {
         .PasswordRequired => {
@@ -413,7 +424,7 @@ pub fn RecoveryEnrollment.advance(
     mut live: RecoveryEnrollment, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key,
     password: Option<std.Redacted<str>> = .None, retry_missing: bool = false,
 ) -> EnrollmentProgress needs { std.sys.Fs, std.sys.Random, http.Client } fails { EnrollmentError } {
-    live.verified_journal = []
+    live.verified = false
     let context = enrollment_context(sess, olm)?
     if !live.bearer.eq_str(sess.access_token) || live.oauth != sess.oauth.is_some() { fail .Signing { reason: .WrongSession } }
     let phase = live.record.phase
@@ -430,13 +441,20 @@ pub fn RecoveryEnrollment.advance(
     if phase == .StoreSecrets || phase == .Complete {
         let (journal, setup) = enrollment_journal(sess, olm, vault, path, live.record, saved)?
         enrollment_verified(sess, live.record.pins)?
-        enrollment_inventory(sess, .Some(move setup))?
-        let step = journal.advance(sess, olm, vault, retry_missing) catch { e => fail .Storage { reason: e } }
-        if step != .Complete { return .Continue { phase: .StoreSecrets } }
+        enrollment_inventory(sess, .Some(setup.clone()))?
+        if phase == .Complete {
+            reconcile_storage(sess, mut setup, .Some(enrollment_device(live.record.pins))) catch { e => fail .Storage { reason: e } }
+        } else {
+            let step = journal.advance(sess, olm, vault, retry_missing) catch { e => fail .Storage { reason: e } }
+            if step != .Complete { return .Continue { phase: .StoreSecrets } }
+        }
         let recipient = signing_key(live.record.recipient) catch { _ => fail .Checkpoint }
         let backup = check_backup(sess, recipient, live.record.version) catch { e => fail .Backup { reason: e } }
-        if phase != .Complete { let _ = enrollment_step(mut live, vault, context, .Complete)? }
-        live.verified_journal = journal.last.clone()
+        if live.record.completed_journal.is_empty() {
+            live.record.completed_journal = journal.last.clone()
+            let _ = enrollment_step(mut live, vault, context, .Complete)?
+        }
+        live.verified = true
         return .Verified { identity: live.record.pins.identity.clone(), backup: move backup }
     }
     if phase != .PrepareStorage && enrollment_present(path)? { fail .Checkpoint }
@@ -454,22 +472,28 @@ pub fn RecoveryEnrollment.advance(
         let backup = check_backup(sess, std.crypto.x25519_public(secret), live.record.version) catch { e => fail .Backup { reason: e } }
         return enrollment_storage(mut live, sess, olm, vault, context, saved, backup, bytes.view_of())?
     }
-    let backup = if phase == .CreateBackup {
+    let recipient = std.crypto.x25519_public(secret)
+    if phase == .CreateBackup {
+        require_backup_missing(sess) catch { e => fail .Backup { reason: e } }
         let _ = enrollment_step(mut live, vault, context, .CheckBackup)?
-        create_first_backup(sess, secret) catch { e => fail .Backup { reason: e } }
-    } else {
-        lookup_backup(sess, secret) catch { e => fail .Backup { reason: e } }
+        live.record.version = post_first_backup(sess, recipient) catch { e => fail .Backup { reason: e } }
+        // Once acknowledged, only this exact version can complete the step.
+        let _ = enrollment_step(mut live, vault, context, .CheckBackup)?
     }
+    let backup = check_backup(sess, recipient, live.record.version) catch { e => fail .Backup { reason: e } }
     live.record.version = backup.id()
     enrollment_step(mut live, vault, context, .PrepareStorage)?
 }
 
 /// Only after storing the verified identity elsewhere. Removes the sealed
-/// files belonging to this completed run. Always wipe the handle separately.
+/// files belonging to this completed run. After an interruption, resume and
+/// advance to Verified again before retrying cleanup. Wipe each handle separately.
 pub fn RecoveryEnrollment.cleanup(live: RecoveryEnrollment) needs { std.sys.Fs } fails { EnrollmentError } {
     let path = "${live.path}.storage"
-    if live.record.phase != .Complete || live.verified_journal.is_empty()
-        || enrollment_read(live.path)? != live.last || enrollment_read(path)? != live.verified_journal { fail .Checkpoint }
-    std.sys.Fs.remove(path) catch { _ => fail .Checkpoint }
+    if live.record.phase != .Complete || !live.verified || enrollment_read(live.path)? != live.last { fail .Checkpoint }
+    if enrollment_present(path)? {
+        if enrollment_read(path)? != live.record.completed_journal { fail .Checkpoint }
+        std.sys.Fs.remove(path) catch { _ => fail .Checkpoint }
+    }
     std.sys.Fs.remove(live.path) catch { _ => fail .Checkpoint }
 }

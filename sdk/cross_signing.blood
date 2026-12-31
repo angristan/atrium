@@ -180,13 +180,16 @@ priv fn unambiguous_keys(c: std.json.Cursor) -> bool fails { std.json.Bad } {
     true
 }
 
-priv fn signing_response(body: [u8]) fails { CrossSigningError } {
+priv fn signing_response(body: [u8], password_challenge: bool = false) fails { CrossSigningError } {
     let _ = std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch {
         _ => fail .BadResponse
     }
     let c = std.json.Cursor.new(body)
     try {
-        if c.kind()? != .Object || !unambiguous_keys(c)? || c.get_field("errcode")?.is_some() { fail .BadResponse }
+        if c.kind()? != .Object || !unambiguous_keys(c)? { fail .BadResponse }
+        if c.get_field("errcode")? is .Some(code) && (!password_challenge || code.as_str()? != "M_FORBIDDEN") {
+            fail .BadResponse
+        }
         if c.get_field("failures")? is .Some(failures) {
             let it = failures
             if it.next_field()?.is_some() { fail .BadResponse }
@@ -422,7 +425,7 @@ priv fn signing_upload(setup: CrossSigningSetup, password: Option<std.Redacted<s
 
 priv fn signing_challenge(mut setup: CrossSigningSetup, status: u16, body: [u8]) -> CrossSigningStep fails { CrossSigningError } {
     if status != 401 { fail .KeyUploadFailed }
-    signing_response(body) catch { _ => fail .KeyUploadFailed }
+    signing_response(body, true) catch { _ => fail .KeyUploadFailed }
     if setup.oauth { return .UnsupportedAuth }
     let challenge = device_challenge(body) catch { _ => fail .KeyUploadFailed }
     if challenge is .PasswordRequired { session } && !session.is_empty() {
@@ -433,15 +436,12 @@ priv fn signing_challenge(mut setup: CrossSigningSetup, status: u16, body: [u8])
     .UnsupportedAuth
 }
 
-priv fn submit_keys(mut setup: CrossSigningSetup, account: matrix.types.Session, password: Option<std.Redacted<str>>)
+priv fn submit_keys(mut setup: CrossSigningSetup, req: http.ClientRequest)
     -> CrossSigningStep needs { http.Client } fails { CrossSigningError } {
-    let body = signing_upload(setup, password) catch { _ => fail .KeyUploadFailed }
-    let url = "${setup.server}/_matrix/client/v3/keys/device_signing/upload"
-    let req = build_request(.Post, url, account.access_token, 12000, 65536) catch { _ => fail .WrongSession }
     // A lost response might have committed. Only a fresh query can establish that.
     setup.phase = .AwaitingKeys
     setup.challenge = .None
-    let resp = http.Client.execute(req.with_json_body(body)) catch {
+    let resp = http.Client.execute(req) catch {
         http.ClientError.Response { kind: .Status, status, body: data, .. } => return signing_challenge(mut setup, status, data)?
         _ => fail .KeyUploadFailed
     }
@@ -474,6 +474,20 @@ pub fn CrossSigningSetup.advance(
     mut setup: CrossSigningSetup, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
     password: Option<std.Redacted<str>>,
 ) -> CrossSigningStep needs { http.Client } fails { CrossSigningError } {
+    let action = signing_preflight(mut setup, account, olm, password)?
+    submit_signing(mut setup, action)?
+}
+
+priv enum SigningAction {
+    Keys { request: http.ClientRequest }
+    Signatures { request: http.ClientRequest }
+    Verified
+}
+
+priv fn signing_preflight(
+    mut setup: CrossSigningSetup, account: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+    password: Option<std.Redacted<str>>,
+) -> SigningAction needs { http.Client } fails { CrossSigningError } {
     if setup.phase is .Blocked { fail .ExistingIdentity }
     if signing_session(account, olm)? != setup.server || !setup.bearer.eq_str(account.access_token)
         || setup.oauth != account.oauth.is_some() || setup.device.user_id != account.user_id
@@ -494,7 +508,10 @@ pub fn CrossSigningSetup.advance(
         try {
             check_signing_ids(root.field("device_keys")?.field(account.user_id)?, setup.identity, setup.device)?
         } catch { _ => fail .IdentityMismatch }
-        return submit_keys(mut setup, account, password)?
+        let body = signing_upload(setup, password) catch { _ => fail .KeyUploadFailed }
+        let url = "${setup.server}/_matrix/client/v3/keys/device_signing/upload"
+        let req = build_request(.Post, url, account.access_token, 12000, 65536) catch { _ => fail .WrongSession }
+        return .Keys { request: req.with_json_body(body) }
     }
     check_identity(root, setup.identity, setup.device) catch { _ => fail .IdentityMismatch }
     let master = try { root.field("master_keys")?.field(account.user_id)? } catch { _ => fail .IdentityMismatch }
@@ -504,7 +521,17 @@ pub fn CrossSigningSetup.advance(
     let body = signature_upload(setup, olm, device) catch { _ => fail .SignatureUploadFailed }
     let url = "${setup.server}/_matrix/client/v3/keys/signatures/upload"
     let req = build_request(.Post, url, account.access_token, 12000, 65536) catch { _ => fail .WrongSession }
-    let resp = http.Client.execute(req.with_json_body(body)) catch { _ => fail .SignatureUploadFailed }
+    .Signatures { request: req.with_json_body(body) }
+}
+
+priv fn submit_signing(mut setup: CrossSigningSetup, action: SigningAction)
+    -> CrossSigningStep needs { http.Client } fails { CrossSigningError } {
+    let request = match action {
+        .Keys { request } => return submit_keys(mut setup, request)?
+        .Signatures { request } => request
+        .Verified => return .Verified
+    }
+    let resp = http.Client.execute(request) catch { _ => fail .SignatureUploadFailed }
     if resp.status != 200 { fail .SignatureUploadFailed }
     signing_response(resp.bytes()) catch { _ => fail .SignatureUploadFailed }
     setup.phase = .AwaitingSignatures
