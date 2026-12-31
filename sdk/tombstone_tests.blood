@@ -1,0 +1,89 @@
+namespace matrix.store
+
+priv fn move_event() -> matrix.types.TimelineEvent {
+    let ev = make_state_ev("!old:s", "@a:s", "m.room.tombstone", "", r#"{"replacement_room":"!next","body":"Moved"}"#)
+    ev.event_id = "$$move"
+    ev
+}
+
+priv fn move_redaction() -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: "$$r", room_id: "!old:s", sender: "@a:s", event_type: "m.room.redaction", redacts: "$$move"
+    }
+}
+
+priv fn sync_moves(mut s: MatrixStore, move state: Vec<matrix.types.TimelineEvent>, move timeline: Vec<matrix.types.TimelineEvent>) {
+    s.apply_sync(matrix.types.SyncResponse {
+        next_batch: "after"
+        joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!old:s", state_events: state, timeline_events: timeline
+        }]
+    })
+}
+
+priv fn check_no_move(s: MatrixStore) {
+    let .Some(room) = s.rooms.get_view_str("!old:s") else { assert false; return }
+    assert !room.upgraded() && room.tombstone_body.is_empty() && room.tombstone_replacement.is_empty()
+    assert room.policy.tombstone_id.is_empty() && room.policy.replacement_via.is_empty()
+}
+
+test "confirmed redactions before state or timeline tombstones win over replay but not a new upgrade" {
+    let s = MatrixStore.new("@me:s")
+    sync_moves(mut s, [], [move_redaction(), move_event()])
+    check_no_move(s)
+    sync_moves(mut s, [move_event()], [])
+    check_no_move(s)
+    let fresh = move_event()
+    fresh.event_id = "$$fresh"
+    sync_moves(mut s, [move fresh], [])
+    assert s.rooms.get("!old:s")?.upgraded()
+    sync_moves(mut s, [move_event()], [])
+    check_no_move(s)
+}
+
+test "detached redactions and redacted copies suppress later tombstones in both caches" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-redacted-upgrade-")?
+        defer { let _ = try dir.close() }
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        for kind in ["redaction", "copy"] {
+            let path = std.path.join(dir.path(), "${kind}.sqlite")
+            let sealed = std.path.join(dir.path(), "${kind}-sealed.sqlite")
+            let s = MatrixStore.new("@me:s")
+            sync_moves(mut s, [], [])
+            let ev = if kind == "redaction" { move_redaction() } else { move_event() }
+            if kind == "copy" { ev.msgtype = .Redacted }
+            let _ = s.merge_room_page("!old:s", [move ev])
+            sync_moves(mut s, [move_event()], [])
+            check_no_move(s)
+            // Simulate the inconsistent summary written by older clients.
+            let rows = s.rooms.values_view_mut()
+            apply_policy(mut rows[0], move_event())
+            assert s.rooms.get("!old:s")?.upgraded()
+            save_to_sqlite(s, path)?
+            save_protected_sqlite(mut s, sealed, key)?
+            let plain = load_from_sqlite(path, "@me:s")?
+            let loaded = load_protected_sqlite(sealed, "@me:s", key)?
+            check_no_move(plain)
+            check_no_move(loaded)
+            sync_moves(mut plain, [move_event()], [])
+            sync_moves(mut loaded, [], [move_event()])
+            check_no_move(plain)
+            check_no_move(loaded)
+        }
+    }
+}
+
+test "limited sync consults detached redactions before dropping the old window" {
+    let s = MatrixStore.new("@me:s")
+    sync_moves(mut s, [], [])
+    let _ = s.merge_room_page("!old:s", [move_redaction()])
+    s.apply_sync(matrix.types.SyncResponse {
+        next_batch: "limited"
+        joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!old:s", timeline_limited: true, timeline_events: [move_event()]
+        }]
+    })
+    check_no_move(s)
+    assert s.timelines.get("!old:s")?[0].msgtype == .Redacted
+}
