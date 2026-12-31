@@ -30,9 +30,10 @@ run `nix build --offline --no-link --rebuild -f . flatpak`.
 Use a clean desktop test account with Flatpak, the x86-64 Freedesktop
 26.08 runtime and matching graphics extensions already installed. An
 offline bundle contains only the app. You also need a desktop portal
-backend and an unlocked Secret Service keyring. Native and Flatpak
-builds use the same keyring identifiers with different profile directories.
-Avoid using both under the same desktop account.
+backend and an unlocked Secret Service keyring. Native and Flatpak builds
+have separate profiles. When `FLATPAK_ID` is `dev.atrium.matrix`, Atrium
+adds `.flatpak` to its Secret Service names. Signing out of one installation
+leaves the other installation’s saved session and storage keys in place.
 
 ```sh
 flatpak info org.freedesktop.Platform//26.08

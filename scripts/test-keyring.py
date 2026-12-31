@@ -113,23 +113,30 @@ def main():
         test_id = secrets.token_hex(16).encode()
         key = secrets.token_hex(32).encode()
         with private_bus(tmp) as env:
-            def probe(action):
-                subprocess.run([client, action], input=test_id, env=env, cwd=tmp,
+            env.pop("FLATPAK_ID", None)
+
+            def probe(action, *, flatpak=False):
+                profile = dict(env, FLATPAK_ID="dev.atrium.matrix") if flatpak else env
+                subprocess.run([client, action], input=test_id, env=profile, cwd=tmp,
                                check=True, timeout=45, capture_output=True)
 
             probe("unavailable")
             with unlocked(env, key):
                 probe("store")
+                probe("removed", flatpak=True)
+                probe("store", flatpak=True)
                 lock(env)
                 probe("locked")
             # Reopen the same on-disk keyring in a new daemon. Both the
             # binary secret and the saved session must still be intact.
             with unlocked(env, key):
+                probe("reopen", flatpak=True)
+                probe("removed", flatpak=True)
                 probe("reopen")
                 probe("removed")
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={tmp}/missing"
             probe("unavailable")
-    print("Secret Service: binary round trip, locked session, replacement, deletion and unavailable service/bus")
+    print("Secret Service: native and Flatpak profiles, binary round trip, lock, replacement, deletion and unavailable service/bus")
 
 
 if __name__ == "__main__":
