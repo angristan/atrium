@@ -184,7 +184,7 @@ static struct {
     GSource *grace;
     char *owner;
     GList *items;
-    guint subscription, epoch, pending;
+    guint watch, subscription, epoch, pending;
     gboolean resolved, stopping;
 } alerts = { .fd = -1 };
 
@@ -343,15 +343,13 @@ static gpointer alert_thread(gpointer unused) {
     (void)unused;
     g_main_context_push_thread_default(alerts.context);
     alerts.cancel = g_cancellable_new();
-    guint watch = g_bus_watch_name(G_BUS_TYPE_SESSION, NOTIFICATIONS, G_BUS_NAME_WATCHER_FLAGS_NONE,
-                                   alert_appeared, alert_vanished, NULL, NULL);
     g_main_loop_run(alerts.loop);
     if (alerts.grace) {
         g_source_destroy(alerts.grace);
         g_source_unref(alerts.grace);
     }
     flush_closes();
-    g_bus_unwatch_name(watch);
+    if (alerts.watch) g_bus_unwatch_name(alerts.watch);
     alert_vanished(NULL, NULL, NULL);
     g_clear_object(&alerts.cancel);
     g_main_context_pop_thread_default(alerts.context);
@@ -365,7 +363,16 @@ static gboolean alert_command(gpointer data) {
     if (!cmd->title) {
         if (!*cmd->key) clear_alerts(TRUE);
         else if (a) retire_alert(a, TRUE);
-    } else if ((!alerts.resolved || alerts.owner) && (a || alerts.pending < MAX_ALERTS)) {
+    } else if (a || alerts.pending < MAX_ALERTS) {
+        // Start on demand only. After an owner exits the next alert gets a
+        // fresh activation attempt, without retrying while idle or replaying
+        // undelivered previews when an unavailable service later appears.
+        if (!alerts.owner && (!alerts.watch || alerts.resolved)) {
+            if (alerts.watch) g_bus_unwatch_name(alerts.watch);
+            alerts.resolved = FALSE;
+            alerts.watch = g_bus_watch_name(G_BUS_TYPE_SESSION, NOTIFICATIONS,
+                G_BUS_NAME_WATCHER_FLAGS_AUTO_START, alert_appeared, alert_vanished, NULL, NULL);
+        }
         if (!a) {
             if (g_list_length(alerts.items) >= MAX_ALERTS) retire_alert(alerts.items->data, TRUE);
             a = g_new0(Alert, 1);

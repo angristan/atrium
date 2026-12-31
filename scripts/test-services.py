@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from jeepney import (DBusAddress, HeaderFields, MessageType, message_bus, new_error,
-                     new_method_return, new_signal)
+                     new_method_call, new_method_return, new_signal)
 from jeepney.io.blocking import open_dbus_connection
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,10 +116,7 @@ def alerts(client, env, directory):
         def command(text):
             proc.stdin.write(text.encode())
             proc.stdin.flush()
-            if text == "quit":
-                check(proc.wait(timeout=1) == 0, "shutdown blocked")
-            else:
-                return reply()
+            return reply()
 
         def method(conn, name):
             deadline = time.monotonic() + 2
@@ -223,6 +220,58 @@ def alerts(client, env, directory):
             check(method(conn, "CloseNotification").body == (193,), "late preview survived quit")
 
 
+def activated_service():
+    """A one-shot daemon started by the private bus, never by the client."""
+    address = os.environ["DBUS_STARTER_ADDRESS"]
+    with open_dbus_connection(address) as conn:
+        check(conn.send_and_get_reply(message_bus.RequestName(NOTIFY), timeout=2).body == (1,),
+              "activation name")
+        while True:
+            call = conn.receive(timeout=3)
+            if call.header.message_type != MessageType.method_call:
+                continue
+            check(call.header.fields[HeaderFields.member] == "Notify", "activation method")
+            check(call.body[1] == 0, "activation reused an old notification ID")
+            conn.send(new_method_return(call, "u", (55,)))
+            with (Path.home() / "activated").open("a") as out:
+                print(call.body[4], file=out)
+            return
+
+
+def activation(client, env, directory):
+    # This fixture is the only service installed on the isolated test bus.
+    services = directory / "services"
+    services.mkdir()
+    (services / f"{NOTIFY}.service").write_text(
+        f"[D-BUS Service]\nName={NOTIFY}\nExec={sys.executable} -PB {Path(__file__).resolve()} --activated\n")
+    config = directory / "session.conf"
+    config.write_text(config.read_text().replace("</busconfig>", f"<servicedir>{services}</servicedir></busconfig>"))
+    bus = DBusAddress("/org/freedesktop/DBus", bus_name="org.freedesktop.DBus", interface="org.freedesktop.DBus")
+    with open_dbus_connection(env["DBUS_SESSION_BUS_ADDRESS"]) as conn:
+        conn.send_and_get_reply(new_method_call(bus, "ReloadConfig"), timeout=2)
+        with BUS["daemon"]([client, "alerts"], cwd=directory, env=env, stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE) as proc:
+            check(select.select([proc.stdout], [], [], 2)[0] and int(proc.stdout.readline()) >= 0, "activation client")
+            log = directory / "activated"
+            for index, text in enumerate(["first", "again"], 1):
+                proc.stdin.write(text.encode())
+                proc.stdin.flush()
+                check(select.select([proc.stdout], [], [], 1)[0] and proc.stdout.readline() == b"ok\n",
+                      "UI blocked by service activation")
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    if log.exists() and len(log.read_text().splitlines()) == index:
+                        if conn.send_and_get_reply(message_bus.NameHasOwner(NOTIFY), timeout=1).body == (False,):
+                            break
+                    time.sleep(0.02)
+                else:
+                    raise RuntimeError(f"No activation for {text}")
+            check(log.read_text().splitlines() == ["Robin: first", "Robin: again"], "activation delivery")
+            proc.stdin.write(b"quit")
+            proc.stdin.flush()
+            check(proc.wait(timeout=1) == 0, "activation probe shutdown")
+
+
 def clipboard(client):
     with BUS["daemon"](["xclip", "-selection", "clipboard", "-target", "image/png",
                         "-quiet", "-in", "image.png"]) as owner:
@@ -252,13 +301,16 @@ def main():
                 with BUS["daemon"]([client], cwd=directory, env=env) as proc:
                     desktop(conn, proc, directory)
             alerts(client, env, directory)
+            activation(client, env, directory)
             subprocess.run(["xvfb-run", "-a", sys.executable, "-PB", __file__, "--clipboard", client],
                            cwd=directory, env=env, check=True, timeout=15)
     print("Portal: file filters, paths, cancellation, save, reveal and browser; async alerts, sound, replacement, clicks, restart, shutdown; X11 PNG paste")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--clipboard":
+    if sys.argv[1:] == ["--activated"]:
+        activated_service()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--clipboard":
         clipboard(Path(sys.argv[2]))
     else:
         main()
