@@ -355,6 +355,8 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
         if resp.full_state && s.rooms.index_of_str_opt(jr.room_id) is .Some(i) {
             let rooms = s.rooms.values_view_mut()
             reset_policy(mut rooms[i])
+            rooms[i].pinned_event_ids.clear()
+            rooms[i].pinned_state_id = ""
             s.emotes.remove_all_room_packs(jr.room_id)
         }
         mark_room_dirty(mut s, jr.room_id)
@@ -1171,7 +1173,7 @@ pub fn MatrixStore.aggregated_timeline(s: MatrixStore, room_id: str) -> Vec<matr
 
     for i in 0u64..events.len() {
         let ev = events[i]
-        if is_hidden_from_main_timeline(ev) { continue }
+        if !notice_allowed(s, ev) || is_hidden_from_main_timeline(ev) { continue }
         if s.ignored_users.contains(ev.sender) {
             if agg.threads.contains_str(ev.event_id) {
                 out.push(thread_root_message(s, room_id, events.view_of(), agg, ev, mut profile_cache))
@@ -1201,12 +1203,13 @@ pub fn MatrixStore.thread_timeline(
 
     if agg.by_id.lookup_str(root_event_id) is .Some(root_idx) {
         let root_ev = events[root_idx]
+        if !notice_allowed(s, root_ev) { return [] }
         out.push(thread_root_message(s, room_id, events.view_of(), agg, root_ev, mut profile_cache))
     }
 
     for i in 0u64..events.len() {
         let ev = events[i]
-        if ev.relation.kind == .Thread && ev.relation.event_id == root_event_id {
+        if notice_allowed(s, ev) && ev.relation.kind == .Thread && ev.relation.event_id == root_event_id {
             if !s.ignored_users.contains(ev.sender) {
                 out.push(build_aggregated_message(s, room_id, events.view_of(), agg, ev, mut profile_cache))
             }
@@ -1778,6 +1781,12 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
     let _ = d.exec(
         "CREATE TABLE IF NOT EXISTS timeline_events (room_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, sender TEXT NOT NULL, event_type TEXT NOT NULL, state_key TEXT, origin_server_ts INTEGER NOT NULL, txn_id TEXT NOT NULL, msgtype TEXT NOT NULL, body TEXT NOT NULL, formatted_body TEXT NOT NULL, media_url TEXT NOT NULL, media_info_json TEXT NOT NULL, encrypted_file_json TEXT NOT NULL, relation_kind TEXT NOT NULL, relation_event_id TEXT NOT NULL, relation_key TEXT NOT NULL, relation_falling_back INTEGER NOT NULL, relation_reply_to TEXT NOT NULL, redacts TEXT NOT NULL, is_encrypted INTEGER NOT NULL, decrypted_ok INTEGER NOT NULL, is_local_echo INTEGER NOT NULL, send_failed INTEGER NOT NULL, bundled_edit_body TEXT NOT NULL, bundled_edit_formatted TEXT NOT NULL, bundled_thread_count INTEGER NOT NULL, raw_content TEXT NOT NULL, provisional_order INTEGER NOT NULL DEFAULT 0, bundled_edit_id TEXT NOT NULL DEFAULT '', thread_listed INTEGER NOT NULL DEFAULT 0, bundled_participated INTEGER NOT NULL DEFAULT 0, bundled_latest_id TEXT NOT NULL DEFAULT '', bundled_edit_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (room_id, event_id))"
     )?
+    if !has_cache_column(mut d, "rooms", "is_server_notice")? {
+        let _ = d.exec("ALTER TABLE rooms ADD COLUMN is_server_notice INTEGER NOT NULL DEFAULT 0")?
+    }
+    if !has_cache_column(mut d, "rooms", "pinned_state_id")? {
+        let _ = d.exec("ALTER TABLE rooms ADD COLUMN pinned_state_id TEXT NOT NULL DEFAULT ''")?
+    }
     if !has_cache_column(mut d, "rooms", "direct_inviter")? {
         let _ = d.exec("ALTER TABLE rooms ADD COLUMN direct_inviter TEXT NOT NULL DEFAULT ''")?
     }
@@ -2115,9 +2124,11 @@ priv fn upsert_room_row(mut d: bsqlite.Database, r: matrix.types.RoomSummary) ne
         bsqlite.OwnedVal.text(r.prev_batch),
         bsqlite.OwnedVal.text(std.json.encode(r.policy)),
         bsqlite.OwnedVal.text(r.direct_inviter),
+        bsqlite.OwnedVal.bool(r.is_server_notice),
+        bsqlite.OwnedVal.text(r.pinned_state_id),
     ]
     let _ = d.exec_params(
-        "INSERT OR REPLACE INTO rooms (room_id, name, canonical_alias, topic, avatar_url, kind, membership, is_encrypted, is_favourite, is_low_priority, unread_count, highlight_count, last_message_sender, last_message_body, last_message_ts, parent_spaces_json, child_rooms_json, typing_users_json, member_count, joined_member_count, invited_member_count, heroes_json, tombstone_body, tombstone_replacement, fully_read_event_id, marked_unread, tag_order, pinned_event_ids_json, prev_batch, policy_json, direct_inviter) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO rooms (room_id, name, canonical_alias, topic, avatar_url, kind, membership, is_encrypted, is_favourite, is_low_priority, unread_count, highlight_count, last_message_sender, last_message_body, last_message_ts, parent_spaces_json, child_rooms_json, typing_users_json, member_count, joined_member_count, invited_member_count, heroes_json, tombstone_body, tombstone_replacement, fully_read_event_id, marked_unread, tag_order, pinned_event_ids_json, prev_batch, policy_json, direct_inviter, is_server_notice, pinned_state_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
@@ -2433,10 +2444,12 @@ priv fn load_inside_db(
         }
     }
 
+    let notice_column = if has_cache_column(mut db, "rooms", "is_server_notice")? { "is_server_notice" } else { "0" }
+    let pin_column = if has_cache_column(mut db, "rooms", "pinned_state_id")? { "pinned_state_id" } else { "''" }
     let inviter_column = if has_cache_column(mut db, "rooms", "direct_inviter")? { "direct_inviter" } else { "''" }
     let policy_column = if has_cache_column(mut db, "rooms", "policy_json")? { "policy_json" } else { "'{}'" }
     let room_rows = db.query(
-        "SELECT room_id, name, canonical_alias, topic, avatar_url, kind, membership, is_encrypted, is_favourite, is_low_priority, unread_count, highlight_count, last_message_sender, last_message_body, last_message_ts, parent_spaces_json, child_rooms_json, typing_users_json, member_count, joined_member_count, invited_member_count, heroes_json, tombstone_body, tombstone_replacement, fully_read_event_id, marked_unread, tag_order, pinned_event_ids_json, prev_batch, ${policy_column}, ${inviter_column} FROM rooms"
+        "SELECT room_id, name, canonical_alias, topic, avatar_url, kind, membership, is_encrypted, is_favourite, is_low_priority, unread_count, highlight_count, last_message_sender, last_message_body, last_message_ts, parent_spaces_json, child_rooms_json, typing_users_json, member_count, joined_member_count, invited_member_count, heroes_json, tombstone_body, tombstone_replacement, fully_read_event_id, marked_unread, tag_order, pinned_event_ids_json, prev_batch, ${policy_column}, ${inviter_column}, ${notice_column}, ${pin_column} FROM rooms"
     )?
     for r in 0u64..room_rows.len() {
         let rid = col_str(room_rows, r, 0u64)
@@ -2477,6 +2490,8 @@ priv fn load_inside_db(
             pinned_event_ids: move pe
             prev_batch: col_str(room_rows, r, 28u64)
             direct_inviter: col_str(room_rows, r, 30u64)
+            is_server_notice: col_bool(room_rows, r, 31u64)
+            pinned_state_id: col_str(room_rows, r, 32u64)
             policy: std.json.decode<matrix.types.RoomPolicy>(col_str(room_rows, r, 29u64)) ?? matrix.types.RoomPolicy {}
         }
         s.rooms.insert(rid, move summary)
@@ -3005,7 +3020,12 @@ priv fn ensure_room(mut s: MatrixStore, room_id: str, membership: str) {
         })
     } else if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
         let vals = s.rooms.values_view_mut()
-        if membership != "join" || vals[slot].membership != "join" { reset_policy(mut vals[slot]) }
+        if membership != "join" || vals[slot].membership != "join" {
+            reset_policy(mut vals[slot])
+            vals[slot].is_server_notice = false
+            vals[slot].pinned_event_ids.clear()
+            vals[slot].pinned_state_id = ""
+        }
         vals[slot].membership = membership.clone()
         vals[slot].direct_inviter = ""
         if vals[slot].kind != .Space {
@@ -3155,10 +3175,13 @@ priv fn apply_state_event(mut s: MatrixStore, room_id: str, ev: matrix.types.Tim
     } else if ev.event_type == "m.room.power_levels" && ev.state_key == .Some("")
         && (ev.room_id.is_empty() || ev.room_id == room_id) {
         apply_power_levels(mut s, room_id, ev.raw_content)
-    } else if ev.event_type == "m.room.pinned_events" {
-        let pinned = json_str_array_field(ev.raw_content, "pinned")
+    } else if ev.event_type == "m.room.pinned_events" && ev.state_key is .Some("")
+        && (ev.room_id.is_empty() || ev.room_id == room_id) {
+        let pinned: Vec<str> = if was_redacted(ev) || redaction_known(s, room_id, ev.event_id) { [] }
+            else { json_str_array_field(ev.raw_content, "pinned") }
         if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
             let vals = s.rooms.values_view_mut()
+            vals[slot].pinned_state_id = ev.event_id.clone()
             vals[slot].pinned_event_ids = move pinned
         }
     } else if ev.event_type == "m.space.child" || ev.event_type == "m.space.parent" {
@@ -3221,6 +3244,7 @@ priv fn apply_power_levels(mut s: MatrixStore, room_id: str, raw_content: str) {
 priv fn apply_room_tags(mut s: MatrixStore, room_id: str, content_json: str) {
     let fav = false
     let low = false
+    let notice = false
     let fav_order: Option<f64> = .None
     let low_order: Option<f64> = .None
 
@@ -3241,7 +3265,9 @@ priv fn apply_room_tags(mut s: MatrixStore, room_id: str, content_json: str) {
                             } else {
                                 .None
                             }
-                            if tag == "m.favourite" {
+                            if tag == "m.server_notice" {
+                                notice = (try fld.value.kind()) is .Ok(.Object)
+                            } else if tag == "m.favourite" {
                                 fav = true
                                 fav_order = order_opt
                             } else if tag == "m.lowpriority" {
@@ -3266,6 +3292,7 @@ priv fn apply_room_tags(mut s: MatrixStore, room_id: str, content_json: str) {
 
     if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
         let vals = s.rooms.values_view_mut()
+        vals[slot].is_server_notice = notice
         vals[slot].is_favourite = fav
         vals[slot].is_low_priority = low
         vals[slot].tag_order = order
@@ -3385,6 +3412,12 @@ priv fn clear_redacted_event_fields(mut ev: matrix.types.TimelineEvent) {
 }
 
 priv fn redact_cached_event(mut s: MatrixStore, room_id: str, target: str) -> bool {
+    if !target.is_empty() && s.rooms.index_of_str_opt(room_id) is .Some(i)
+        && s.rooms.values_view()[i].pinned_state_id == target {
+        let rooms = s.rooms.values_view_mut()
+        rooms[i].pinned_event_ids.clear()
+        mark_room_dirty(mut s, room_id)
+    }
     if !target.is_empty() && s.rooms.index_of_str_opt(room_id) is .Some(i)
         && s.rooms.values_view()[i].policy.tombstone_id == target {
         let rooms = s.rooms.values_view_mut()
@@ -3585,7 +3618,7 @@ priv fn merge_timeline_event(
 }
 
 priv fn is_last_message_candidate(ev: matrix.types.TimelineEvent) -> bool {
-    if ev.msgtype == .Redacted || ev.send_failed {
+    if ev.msgtype == .Redacted || ev.send_failed || notice_message(ev) {
         return false
     }
     if ev.relation.kind == .Replace || ev.relation.kind == .Annotation {

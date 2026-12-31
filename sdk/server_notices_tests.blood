@@ -1,0 +1,87 @@
+namespace matrix.store
+
+priv fn notice_sync() -> matrix.types.SyncResponse fails { matrix.types.MatrixError } {
+    matrix.types.parse_sync_response_json(r#"{
+        "next_batch":"a","rooms":{"join":{"!r:s":{
+            "account_data":{"events":[{"type":"m.tag","content":{"tags":{"m.server_notice":{},"m.favourite":{}}}}]},
+            "state":{"events":[{"type":"m.room.pinned_events","state_key":"","event_id":"$pins","sender":"@a:s",
+                "content":{"pinned":["$n","$other","$n","$bad"]}}]},
+            "timeline":{"events":[
+                {"event_id":"$n","type":"m.room.message","sender":"@a:s","origin_server_ts":1,
+                 "content":{"msgtype":"m.server_notice","body":"Quota reached","limit_type":"monthly_active_user",
+                 "server_notice_type":"m.server_notice.usage_limit_reached","admin_contact":"mailto:admin@example.org"}},
+                {"event_id":"$other","type":"m.room.message","sender":"@a:s","origin_server_ts":2,
+                 "content":{"msgtype":"m.notice","body":"Ordinary pin"}},
+                {"event_id":"$bad","type":"m.room.message","sender":"@a:s","origin_server_ts":3,
+                 "content":{"msgtype":"m.server_notice","body":"Missing contact","server_notice_type":"m.server_notice.usage_limit_reached"}}
+            ]}
+        }}}
+    }"#)?
+}
+
+test "only joined tagged rooms expose notices, with ordinary pins kept separate" {
+    let s = MatrixStore.new("@me:s")
+    let resp = notice_sync()?
+    s.apply_sync(resp)
+    let active = s.current_server_notices("!r:s")
+    assert active.len() == 1 && active[0].body == "Quota reached"
+    assert active[0].admin_contact == "mailto:admin@example.org" && active[0].limit_type == "monthly_active_user"
+    assert s.ordinary_pin_ids("!r:s") == [r"$other"]
+    assert s.rooms.get("!r:s")?.is_favourite
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!r:s", account_data: [matrix.types.AccountDataEvent { event_type: "m.tag", content_json: r#"{"tags":{}}"# }]
+    }] })
+    assert s.current_server_notices("!r:s").is_empty()
+    assert s.aggregated_timeline("!r:s").len() == 1
+    assert !s.push_decision(resp.joined_rooms[0].timeline_events[0]).notify
+    assert s.rooms.get("!r:s")?.last_message_body == "Ordinary pin"
+    s.apply_sync(resp)
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "c", knocked_room_ids: ["!r:s"] })
+    assert s.current_server_notices("!r:s").is_empty()
+}
+
+test "redacting either the message or the current pin state clears cached notices" {
+    let targets: Vec<str> = [r"$pins", r"$n"]
+    for target in targets {
+        let s = MatrixStore.new("@me:s")
+        s.apply_sync(notice_sync()?)
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("matrix-notices-")?
+            defer dir.close_quiet()
+            let path = std.path.join(dir.path(), "store.sqlite")
+            save_to_sqlite(s, path)?
+            s = load_from_sqlite(path, "@me:s")?
+        }
+        assert s.current_server_notices("!r:s").len() == 1
+        s.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!r:s", timeline_events: [matrix.types.TimelineEvent {
+                event_id: r"$red", room_id: "!r:s", sender: "@a:s", event_type: "m.room.redaction", redacts: target.clone()
+            }]
+        }] })
+        assert s.current_server_notices("!r:s").is_empty()
+    }
+}
+
+test "a detached notice waits for contiguous history and historical pins never undo an unpin" {
+    let s = MatrixStore.new("@me:s")
+    let resp = notice_sync()?
+    s.apply_sync(resp)
+    let rows = resp.joined_rooms[0].timeline_events
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!r:s", timeline_limited: true, prev_batch: "older", timeline_events: [rows[1].clone()]
+    }] })
+    assert s.current_server_notices("!r:s").is_empty()
+    let context: Vec<matrix.types.TimelineEvent> = [rows[0].clone()]
+    assert s.merge_room_events("!r:s", context.view_of()) == 1
+    assert s.current_server_notices("!r:s").is_empty()
+    s.prepend_history("!r:s", matrix.types.MessagesPage { start: "older", end: "", chunk: [rows[0].clone()] })
+    assert s.current_server_notices("!r:s").len() == 1
+    let unpin = resp.joined_rooms[0].state_events[0].clone()
+    unpin.event_id = r"$unpin"
+    unpin.raw_content = r#"{"pinned":[]}"#
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "c", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!r:s", state_events: [unpin]
+    }] })
+    s.prepend_history("!r:s", matrix.types.MessagesPage { start: "", end: "", chunk: resp.joined_rooms[0].state_events.clone() })
+    assert s.current_server_notices("!r:s").is_empty()
+}
