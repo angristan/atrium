@@ -1,0 +1,53 @@
+namespace atrium.worker
+
+priv fn run_schedule(st: WorkerState, room: str, job: atrium.ScheduleJob) -> atrium.ScheduleReply needs { http.Client } {
+    let .Some(session) = st.session else { return .Err("Sign in again.") }
+    let cfg = make_client_cfg(session, 10_000u64)
+    if job is .Create { .. } | .Change(_, .Send) {
+        if !st.has_initial_sync || st.storage_blocked || !(st.store.rooms.get_view_str(room) is .Some(r)
+            && r.membership == "join" && !r.upgraded() && !r.is_encrypted) {
+            return .Err("Room changed or sync unavailable.")
+        }
+    }
+    match job {
+        .Probe => {
+            let limits = matrix.api.delay_limits(cfg) catch { _ => return .Err("Could not check server scheduling.") }
+            .Limits(move limits)
+        }
+        .Create { txn, delay, body, html, mentions } => {
+            let limits = matrix.api.delay_limits(cfg) catch { _ => return .Err("Could not check server scheduling.") }
+            let .Some(cap) = limits else { return .Err("Server scheduling unavailable.") }
+            if !cap.allows(delay) { return .Err("Server limit changed. Reopen Send later.") }
+            if mentions.room && !st.store.can_notify_room(room, session.user_id) { return .Err("Room mention no longer allowed.") }
+            matrix.api.check_delay_room(cfg, room, session.user_id) catch { _ => return .Err("Cannot verify a joined, unencrypted room.") }
+            match try matrix.api.delay_text(cfg, cap, room, txn, delay, body, html, mentions) {
+                .Ok(id) => .Created(id.clone())
+                .Err(.Http { status: 429, .. }) => .Err("Server busy or schedule full. Try later.")
+                .Err(.Http { status, .. }) if status >= 400u16 && status < 500u16 && status != 408u16 => .Err("Server rejected this schedule. Check limits.")
+                .Err(_) => .Err("Unconfirmed: may still send. Avoid resending.")
+            }
+        }
+        .Review(item) => {
+            match try matrix.api.delayed_text(cfg, item.room_id, item.id) {
+                .Ok(info) => {
+                    if info.finalised is .Some(f) {
+                        let message = if f.error.is_some() { "Scheduled delivery failed." }
+                            else if f.event_id.is_some() { "Already sent." } else { "Already cancelled." }
+                        return .Done(item.clone(), message)
+                    }
+                    .Details(info.clone())
+                }
+                .Err(.Http { status: 404, errcode: "M_NOT_FOUND", .. }) => .Done(item.clone(), "No longer on server. Delivery unknown.")
+                .Err(_) => .Err("Could not check scheduled message.")
+            }
+        }
+        .Change(item, op) => {
+            if op == .Send {
+                if item.room_id != room { return .Err("Open the original room to send now.") }
+                matrix.api.check_delay_room(cfg, room, session.user_id) catch { _ => return .Err("Cannot verify a joined, unencrypted room.") }
+            }
+            matrix.api.update_delay(cfg, item.id, op) catch { _ => return .Err("Change unconfirmed. Refresh before retrying.") }
+            .Done(item.clone(), if op == .Send { "Sent." } else { "Cancelled." })
+        }
+    }
+}

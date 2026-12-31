@@ -1,0 +1,114 @@
+namespace atrium
+
+priv fn schedule_action(mut s: AppState, move action: ScheduleAction) {
+    let _ = handle_msg(mut s, .Schedule {
+        room: s.active_room_id.clone(), gen: s.session_gen, serial: s.schedule.serial, action
+    }, ui.Cmds.new<Msg>())
+}
+
+priv fn schedule_reply(mut s: AppState, move reply: ScheduleReply) {
+    receive(mut s, .ScheduleResult {
+        room: "!a:srv", gen: s.session_gen, serial: s.schedule.serial, reply
+    })
+}
+
+priv fn open_schedule(mut s: AppState) {
+    s.sync_phase = .Live { megolm_in: 0u64, megolm_out: 0u64 }
+    schedule_action(mut s, .Toggle)
+    assert s.schedule.open && s.schedule.busy
+    schedule_reply(mut s, .Limits(.Some(matrix.api.DelayLimits { max_delay_ms: 60000u64, max_scheduled: 2u64 })))
+}
+
+test "send later keeps explicit mentions and changes only the draft submitted, without echo or immediate fallback" {
+    let s = live_room()
+    mention_members(mut s)
+    s.store.power_levels.insert("!a:srv", matrix.store.RoomPowerLevels { users_default: 50i64 })
+    s.draft = "@a:srv @room @b:srv"
+    s.draft_marks = [MentionMark { start: 0u64, id: "@a:srv" }, MentionMark { start: 7u64, id: "@room" }]
+    open_schedule(mut s)
+    schedule_action(mut s, .Later(60001u64))
+    assert !s.schedule.busy
+    schedule_action(mut s, .Later(60000u64))
+    schedule_action(mut s, .Later(60000u64))
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 2u64 && s.outgoing.is_empty()
+    let .ScheduleJob { job: .Create { mentions, .. }, .. } = s.pending_worker_cmds[1] else { assert false; return }
+    assert mentions.user_ids == ["@a:srv"] && mentions.room
+    receive(mut s, .ScheduleResult { room: "!a:srv", gen: 6u64, serial: s.schedule.serial, reply: .Created("old") })
+    assert s.schedule.items.is_empty() && s.schedule.busy
+    schedule_reply(mut s, .Err("Unconfirmed"))
+    assert !s.schedule.busy && !s.draft.is_empty() && s.schedule.items.is_empty()
+    schedule_action(mut s, .Later(60000u64))
+    reset_draft(mut s, "A new thought")
+    schedule_reply(mut s, .Created("d"))
+    assert s.draft == "A new thought" && s.schedule.items.len() == 1u64
+    assert s.outgoing.is_empty() && s.store.timelines.is_empty()
+}
+
+test "send later review survives journal restart and keeps cancellation after a room change" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        open_schedule(mut s)
+        s.draft = "later"
+        schedule_action(mut s, .Later(60000u64))
+        schedule_reply(mut s, .Created("d"))
+        assert s.draft.is_empty()
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        assert restored.schedule.items == s.schedule.items && restored.outgoing.is_empty()
+        assert restored.pending_worker_cmds.is_empty()
+        open_schedule(mut restored)
+        let item = restored.schedule.items[0].clone()
+        schedule_action(mut restored, .Review(item.clone()))
+        schedule_reply(mut restored, .Details(matrix.api.DelayedText {
+            room_id: "!a:srv", delay_id: "d", delayed_since_ts: 100u64, delay_ms: 60000u64
+            content: matrix.api.DelayedContent { body: "later", msgtype: "m.text" }
+        }))
+        let rows_is_encrypted = restored.store.rooms.values_view_mut()
+        rows_is_encrypted[0].is_encrypted = true
+        schedule_action(mut restored, .Change(item.clone(), .Send))
+        assert !restored.schedule.busy
+        let rows_tombstone_replacement = restored.store.rooms.values_view_mut()
+        rows_tombstone_replacement[0].tombstone_replacement = "!new"
+        schedule_action(mut restored, .Later(60000u64))
+        assert !restored.schedule.busy
+        let _ = restored.store.rooms.remove("!a:srv")
+        schedule_action(mut restored, .Change(item.clone(), .Cancel))
+        assert restored.schedule.busy
+        schedule_reply(mut restored, .Err("Refresh"))
+        assert restored.schedule.items.len() == 1u64
+        schedule_action(mut restored, .Change(item.clone(), .Cancel))
+        schedule_reply(mut restored, .Done(item, "Cancelled"))
+        assert restored.schedule.items.is_empty()
+    }
+}
+
+test "headless scheduling offers only supported delays and hides immediate release after encryption" {
+    let s = live_room()
+    s.draft = "later"
+    open_schedule(mut s)
+    s.refresh_derived_cache()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(2048u64, WIN_W, WIN_H)
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let chat = ui.Id.root().child("atrium-root").child("workspace").child("chat-pane")
+    let panel = chat.child("scheduled")
+    assert w.rect_of(chat.child("composer-z").child("composer-col").child("composer-status").child("later")).is_some()
+    assert w.rect_of(panel.child("choices").child("later-60000")).is_some()
+    assert w.rect_of(panel.child("choices").child("later-300000")).is_none()
+    s.schedule.items.push(ScheduledRef { room_id: "!a:srv", id: "d" })
+    s.schedule.review = .Some(matrix.api.DelayedText {
+        room_id: "!a:srv", delay_id: "d", delayed_since_ts: 100u64, delay_ms: 60000u64
+        content: matrix.api.DelayedContent { body: "later", msgtype: "m.text" }
+    })
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    assert w.rect_of(panel.child("manage").child("send")).is_some()
+    let rows_is_encrypted = s.store.rooms.values_view_mut()
+    rows_is_encrypted[0].is_encrypted = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    assert w.rect_of(panel.child("manage").child("send")).is_none()
+    assert w.rect_of(panel.child("manage").child("cancel")).is_some()
+    assert w.rect_of(panel.child("choices")).is_none()
+}

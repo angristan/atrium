@@ -1,0 +1,151 @@
+namespace atrium
+
+// There is no list endpoint in v1.20. Remember only acknowledged IDs in
+// the account journal. Never replay a scheduling request from the outbox.
+@derive(std.Json, Eq, Show)
+pub struct ScheduledRef {
+    pub room_id: str
+    pub id: str
+}
+
+@derive(Eq, Show)
+pub enum ScheduleAction {
+    Toggle
+    Later(u64)
+    Review(ScheduledRef)
+    Change(ScheduledRef, matrix.api.DelayAction)
+}
+
+pub enum ScheduleJob {
+    Probe
+    Create { txn: str, delay: u64, body: str, html: str, mentions: matrix.types.Mentions }
+    Review(ScheduledRef)
+    Change(ScheduledRef, matrix.api.DelayAction)
+}
+
+pub enum ScheduleReply {
+    Limits(Option<matrix.api.DelayLimits>)
+    Created(str)
+    Details(matrix.api.DelayedText)
+    Done(ScheduledRef, str)
+    Err(str)
+}
+
+pub struct SchedulePanel {
+    pub open: bool = false
+    pub index: u64 = 0u64
+    pub serial: u64 = 0u64
+    pub busy: bool = false
+    pub limits: Option<matrix.api.DelayLimits> = .None
+    pub notice: str = ""
+    pub review: Option<matrix.api.DelayedText> = .None
+    pub items: Vec<ScheduledRef> = []
+    priv submitting_room: str = ""
+    priv original: str = ""
+    priv marks: Vec<MentionMark> = []
+}
+
+pub fn AppState.can_schedule(s: AppState, rid: str) -> bool {
+    !s.demo_mode && !s.storage_failed() && s.policy_ready(rid)
+        && s.store.rooms.get_view_str(rid) is .Some(r) && r.membership == "join" && !r.upgraded() && !r.is_encrypted
+}
+
+priv fn schedule_click(mut s: AppState, room: str, gen: u64, serial: u64, move action: ScheduleAction) {
+    if gen != s.session_gen || room != s.active_room_id || serial != s.schedule.serial || s.demo_mode { return }
+    if action is .Toggle && s.schedule.open {
+        s.schedule.open = false
+        return
+    }
+    if s.schedule.busy { return }
+    if !s.schedule.open && !(action is .Toggle) { return }
+    let job: ScheduleJob = match move action {
+        .Toggle => {
+            s.schedule.open = true
+            s.schedule.limits = .None
+            s.schedule.review = .None
+            .Probe
+        }
+        .Later(delay) => {
+            let .Some(cap) = s.schedule.limits else { return }
+            if !cap.allows(delay) || !s.can_schedule(room) || !(s.composer_mode is .Normal) { return }
+            let raw = s.draft.trim()
+            if raw.is_empty() { return }
+            let emotes = resolve_draft_shortcodes(s, raw)
+            let targets = selected_mentions(s, s.draft, s.draft_marks.view_of())
+            let composed = matrix.format.compose_with_mentions(raw, emotes.view_of(), targets.user_ids.view_of())
+            s.schedule.original = s.draft.clone()
+            s.schedule.marks = s.draft_marks.clone()
+            s.schedule.submitting_room = room.clone()
+            .Create {
+                txn: s.alloc_txn_id(), delay, body: composed.body, mentions: move targets
+                html: if composed.has_html { composed.formatted_body.clone() } else { "" }
+            }
+        }
+        .Review(item) => {
+            if !s.schedule.items.contains(item) { return }
+            s.schedule.review = .None
+            for i in 0u64..s.schedule.items.len() {
+                if s.schedule.items[i] == item { s.schedule.index = i }
+            }
+            .Review(move item)
+        }
+        .Change(item, op) => {
+            let .Some(detail) = s.schedule.review else { return }
+            if !s.schedule.items.contains(item) || item.id != detail.delay_id || item.room_id != detail.room_id
+                || detail.finalised.is_some() || (op == .Send && (room != item.room_id || !s.can_schedule(room))) { return }
+            .Change(move item, op)
+        }
+    }
+    s.schedule.busy = true
+    s.schedule.serial += 1u64
+    s.schedule.notice = ""
+    s.pending_worker_cmds.push(.ScheduleJob { room: room.clone(), gen, serial: s.schedule.serial, job })
+}
+
+priv fn clear_scheduled_draft(mut s: AppState, room: str) {
+    if room == s.active_room_id {
+        if !(s.composer_mode is .Normal) || s.draft != s.schedule.original || s.draft_marks != s.schedule.marks { return }
+        reset_draft(mut s, "")
+        stop_live_typing(mut s)
+        refresh_shortcode_autocomplete(mut s)
+    } else if s.room_drafts.lookup(room) != .Some(s.schedule.original.clone())
+        || (s.saved_marks.lookup(room) ?? []) != s.schedule.marks { return }
+    let _ = s.saved_marks.remove(room)
+    let _ = s.room_drafts.remove(room)
+}
+
+priv fn schedule_result(mut s: AppState, room: str, gen: u64, serial: u64, move reply: ScheduleReply, now: u64) {
+    if gen != s.session_gen || serial != s.schedule.serial || !s.schedule.busy { return }
+    s.schedule.busy = false
+    let error = reply is .Err(_)
+    let notice = match move reply {
+        .Limits(cap) => {
+            s.schedule.limits = move cap
+            if s.schedule.limits is .Some(c) && c.allows(1u64) { "" } else { "Server scheduling unavailable or disabled." }
+        }
+        .Created(id) => {
+            s.schedule.index = s.schedule.items.len()
+            s.schedule.items.push(ScheduledRef { room_id: room.clone(), id })
+            s.schedule.review = .None
+            s.journal.dirty = true
+            clear_scheduled_draft(mut s, room)
+            "Scheduled on the server."
+        }
+        .Details(info) => {
+            s.schedule.review = .Some(move info)
+            ""
+        }
+        .Done(item, message) => {
+            s.schedule.items = s.schedule.items.filter { entry => entry != item }
+            s.schedule.review = .None
+            s.journal.dirty = true
+            move message
+        }
+        .Err(message) => move message
+    }
+    s.schedule.submitting_room = ""
+    s.schedule.original = ""
+    s.schedule.marks = []
+    if !notice.is_empty() { s.push_toast(notice, error, now) }
+    s.schedule.notice = move notice
+}

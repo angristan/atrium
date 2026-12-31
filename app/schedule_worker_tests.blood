@@ -1,0 +1,79 @@
+namespace atrium.worker
+
+priv fn later_command(gen: u64) -> atrium.WorkerCmd {
+    .ScheduleJob {
+        room: "!a:srv", gen, serial: 1u64
+        job: .Create { txn: "t", delay: 10000u64, body: "hello", html: "", mentions: matrix.types.Mentions {} }
+    }
+}
+
+test "schedule worker checks current and live room state, never downgrades on timeout" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        let room = matrix.types.RoomSummary { room_id: "!a:srv" }
+        st.store.rooms.insert("!a:srv", room.clone())
+        assert dispatch_stubbed(mut st, later_command(6u64)).is_empty()
+        for change in ["leave", "upgrade", "encryption"] {
+            let r = room.clone()
+            if change == "leave" { r.membership = "leave" }
+            if change == "upgrade" { r.tombstone_replacement = "!b:srv" }
+            if change == "encryption" { r.is_encrypted = true }
+            st.store.rooms.insert("!a:srv", move r)
+            assert dispatch_stubbed(mut st, later_command(7u64))[0] is .ScheduleResult { reply: .Err(_), .. }
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+        st.store.rooms.insert("!a:srv", room)
+        let cap = "/_matrix/client/v3/capabilities"
+        http.ClientStubCtrl.on(.Get, .Exact { path: cap.clone() }, 200u16, r#"{"capabilities":{}}"#)
+        assert dispatch_stubbed(mut st, later_command(7u64))[0] is .ScheduleResult { reply: .Err(_), .. }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let base = "/_matrix/client/v3/rooms/%21a%3Asrv/state"
+        for encrypted in [true, false] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Get, .Exact { path: cap.clone() }, 200u16,
+                r#"{"capabilities":{"m.delayed_events":{"max_delay_ms":30000,"max_scheduled":2}}}"#)
+            http.ClientStubCtrl.on(.Get, .Exact { path: "${base}/m.room.member/%40alice%3Asrv" }, 200u16, r#"{"membership":"join"}"#)
+            let absent = r#"{"errcode":"M_NOT_FOUND","error":"absent"}"#
+            http.ClientStubCtrl.on(.Get, .Exact { path: "${base}/m.room.tombstone" }, 404u16, absent.clone())
+            http.ClientStubCtrl.on(.Get, .Exact { path: "${base}/m.room.encryption" }, if encrypted { 200u16 } else { 404u16 }, absent.clone())
+            http.ClientStubCtrl.on_error(.Put, .Exact { path: "/_matrix/client/v3/rooms/%21a%3Asrv/delayed_event/m.room.message/t" }, .Connect { detail: "timeout" })
+            let result = dispatch_stubbed(mut st, later_command(7u64))
+            assert result[0] is .ScheduleResult { reply: .Err(msg), .. } && msg.contains(if encrypted { "verify" } else { "Unconfirmed" })
+            assert http.ClientStubCtrl.request_count() == (if encrypted { 5u64 } else { 10u64 })
+        }
+    }
+}
+
+test "server review, send now and cancellation use the original delayed id even after departure" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        st.store.rooms.insert("!a:srv", matrix.types.RoomSummary { room_id: "!a:srv" })
+        let item = atrium.ScheduledRef { room_id: "!a:srv", id: "d" }
+        let path = "/_matrix/client/v1/delayed_events/d"
+        let base = "/_matrix/client/v3/rooms/%21a%3Asrv/state"
+        http.ClientStubCtrl.on(.Get, .Exact { path: "${base}/m.room.member/%40alice%3Asrv" }, 200u16, r#"{"membership":"join"}"#)
+        for kind in ["m.room.tombstone", "m.room.encryption"] {
+            http.ClientStubCtrl.on(.Get, .Exact { path: "${base}/${kind}" }, 404u16, r#"{"errcode":"M_NOT_FOUND","error":"absent"}"#)
+        }
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/_matrix/client/v3/capabilities" }, 200u16,
+            r#"{"capabilities":{"m.delayed_events":{"max_delay_ms":30000,"max_scheduled":2}}}"#)
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/rooms/%21a%3Asrv/delayed_event/m.room.message/t" }, 200u16, r#"{"delay_id":"d"}"#)
+        let created = dispatch_stubbed(mut st, later_command(7u64))
+        assert created[0] is .ScheduleResult { reply: .Created("d"), .. }
+        http.ClientStubCtrl.on(.Get, .Exact { path: path.clone() }, 200u16,
+            r#"{"room_id":"!a:srv","delay_id":"d","type":"m.room.message","delay_ms":10000,"delayed_since_ts":200,"content":{"body":"hello","msgtype":"m.text"}}"#)
+        assert run_schedule(st, "!a:srv", .Review(item.clone())) is .Details(info) && info.content.body == "hello"
+        http.ClientStubCtrl.on(.Post, .Exact { path: "${path}/send" }, 200u16, "{}")
+        assert run_schedule(st, "!a:srv", .Change(item.clone(), .Send)) is .Done(_, "Sent.")
+        let _ = st.store.rooms.remove("!a:srv")
+        assert run_schedule(st, "!a:srv", .Change(item.clone(), .Send)) is .Err(_)
+        http.ClientStubCtrl.on(.Post, .Exact { path: "${path}/cancel" }, 409u16, r#"{"errcode":"M_UNKNOWN","error":"sent"}"#)
+        assert run_schedule(st, "", .Change(item.clone(), .Cancel)) is .Err(_)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Exact { path }, 200u16,
+            r#"{"room_id":"!a:srv","delay_id":"d","type":"m.room.message","delay_ms":10000,"delayed_since_ts":200,"content":{"body":"hello","msgtype":"m.text"},"finalised":{"finalised_ts":220,"event_id":"$sent"}}"#)
+        assert run_schedule(st, "", .Review(item.clone())) is .Done(_, "Already sent.")
+    }
+}
