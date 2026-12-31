@@ -21,9 +21,11 @@
   <img src="docs/screenshots/workspace-dark.png" alt="Atrium workspace in Dark theme" width="100%" />
 </p>
 
-Atrium is a native Apple Silicon desktop client for the [Matrix](https://matrix.org) protocol written in [Blood](https://github.com/anomalyco/blood). It renders directly on Metal with `pkg/ui` and `pkg/motion` (no Electron or WebView), backed by an in-repo Matrix Client-Server v1.11+ SDK with SQLite persistence and pure-Blood Olm/Megolm end-to-end encryption.
+Atrium is a native Apple Silicon desktop client for the [Matrix](https://matrix.org) protocol written in [Blood](https://github.com/anomalyco/blood). It renders directly on Metal with `pkg/ui` and `pkg/motion` (no Electron or WebView), backed by an in-repo Matrix SDK with SQLite persistence and pure-Blood Olm/Megolm end-to-end encryption.
 
-> **Security note:** Blood's `std.crypto` and `pkg/tls` are pre-alpha and unaudited. Do not rely on Atrium's E2EE implementation for high-risk security workloads until audited.
+Atrium targets the [Matrix v1.20 Desktop profile](https://spec.matrix.org/v1.20/client-server-api/#feature-profiles). Support is incomplete. For example, Atrium lacks voice calls and outgoing `m.mentions` metadata.
+
+> **Security note:** Blood's `std.crypto` and `pkg/tls` are pre-alpha and unaudited. Keep sensitive conversations off Atrium for now. Device keys and room sessions live in local files outside Keychain. The seven-emoji display is a preview; it cannot verify another device.
 
 ## Screenshots
 
@@ -41,10 +43,10 @@ Atrium is a native Apple Silicon desktop client for the [Matrix](https://matrix.
 
 ## Features
 
-- **Native Metal GPU UI**: Native macOS binary with Obsidian Dark and Warm Alabaster Light themes (`⌘⇧L`), 120 FPS spring animations, resizable sidebar and contextual right drawer, and VoiceOver labels.
-- **Matrix CS API v1.11+ & E2EE**: Spaces, DMs, Favorites, Low Priority, Invites, Replies, Edits, Redactions, MSC3440 Threads, Typing Indicators, MSC3771 threaded Read Receipts, Authenticated Media with legacy v3 fallback, `bsqlite` local WAL cache, and pure-Blood Olm v1 / Megolm v1 encryption with SSSS recovery key unlock and cross-signing device verification.
+- **Native Metal GPU UI**: Native macOS binary with Obsidian Dark and Warm Alabaster Light themes (`⌘⇧L`), spring animations, resizable sidebar and contextual right drawer, and VoiceOver labels.
+- **Matrix messaging and E2EE**: Spaces, DMs, Favorites, Low Priority, Invites, Replies, Edits, Redactions, MSC3440 Threads, Typing Indicators, MSC3771 threaded Read Receipts, Authenticated Media with legacy v3 fallback, `bsqlite` local WAL cache, and pure-Blood Olm v1 / Megolm v1 encryption with SSSS recovery key unlock and cross-signing device verification.
 - **Custom Emojis & Stickers (MSC2545)**: Inline custom `<img data-mx-emoticon>` rendering, animated GIF playback, jumbo emoji-only messages, `:shortcode:` composer autocomplete, custom `mxc://` reactions, a multi-pack Emoji & Sticker Picker (`⌘E`), and a built-in Emoji Studio drawer (`⌘⇧E`).
-- **Slack-Style Threads**: Dedicated full-width Threads catch-up view (`⌘⇧T`) with `Following`, `Unread`, and `All` filters, per-thread `Mark read`, `Mark all read`, and automatic read clearing when leaving Threads.
+- **Slack-Style Threads**: Dedicated full-width Threads catch-up view (`⌘⇧T`) with `Following`, `Unread`, and `All` filters, per-thread `Mark read`, `Mark all read`, and automatic read clearing when leaving Threads with the window focused.
 - **Keyboard-First Desktop UX**: `⌘[` / `⌘]` navigation history, `⌘K` Quick Switcher, `⌘1–9` Space switching, hybrid local + homeserver Search (`⌘F` / `⌘⇧F`), Jump to Date (`⌘G`), Markdown formatting shortcuts in both composers, macOS Keychain session storage, Dock unread badges, and native Communication Notifications with sender avatars.
 
 ## Keyboard Shortcuts
@@ -73,7 +75,7 @@ Press `⌘/` (or `⌘?`) anywhere in the workspace to open the in-app cheat shee
 
 ## Architecture
 
-Atrium is a two-package Blood workspace (`workspace.blood`) with a compiler-enforced boundary between Matrix protocol logic and the desktop interface:
+Atrium is a three-package Blood workspace (`workspace.blood`) with a compiler-enforced boundary between Matrix protocol logic and the desktop interface:
 
 ```text
 atrium/
@@ -84,19 +86,31 @@ atrium/
 │                          HTML/Markdown codecs). Zero UI or macOS dependencies.
 ├── app/                   `atrium` package (`atrium.main`): Metal UI, reducer,
 │   └── native/            worker actors, media cache, and macOS notification FFI.
+├── bench/                 `atrium_bench` package: synthetic Matrix SDK benchmarks
 ├── assets/                App icon sources (`Atrium.icns`, `Atrium-1024.png`)
-├── docs/                  README logo and demo-mode screenshots
+├── docs/                  Benchmark results, logo and demo-mode screenshots
 └── scripts/
-    └── build-app.sh       Release build, `.app` bundle assembly, and codesigning
+    ├── check.sh           Frozen workspace checks, lint and tests
+    └── build-app.sh       Release build, `.app` bundle assembly and code signing
 ```
+
+## Delivery and history
+
+- If a send fails, choose **Retry** to reuse the original transaction ID or **Discard** to remove the pending send. For text, **Edit** puts the message back in its composer. Sending the edited version starts a new transaction. Wait for confirmation before replying or reacting to a pending message.
+- Pending sends live in memory. Quitting, signing out or leaving the room clears them. Atrium retains up to 128 MiB of pending file data across rooms. Once the server returns a media URI, retrying the message reuses the upload.
+- After you join or create a room, you can draft a message while Atrium syncs the room’s encryption settings. Send becomes available when the settings arrive.
+- When you leave a room, Atrium waits for the server to confirm before switching rooms. If the request fails, your draft stays available.
+- Incoming messages stay unread while the window is in the background. When you return, Atrium catches up if you’re viewing the latest messages.
+- Opening a search result outside the local cache requests the surrounding messages. The thread drawer can load earlier replies and retry a failed page.
+- Retrying a message moves it below messages that arrived while the send was failing. Sync determines the final order, even when your clock differs from the server’s.
 
 ## Build & Run
 
 ### Requirements
 
 - macOS 15+ on Apple Silicon (arm64)
-- Clang 16+ (Xcode Command Line Tools)
-- [Blood](https://github.com/anomalyco/blood) `0.0.28`
+- Clang 16+ (Xcode Command Line Tools) and Git
+- [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) on `PATH`
 
 ### Commands
 
@@ -119,7 +133,22 @@ open ./Atrium.app
 ./atrium --demo --dark --width 1360 --height 860 --frames 6 --screenshot /tmp/atrium.png
 ```
 
-CI verifies the compiler archive against its SHA-256 digest and runs the same checks on Linux x86-64 and Apple Silicon. The macOS job also builds the app and verifies its ad-hoc signature.
+[CI](.github/workflows/ci.yml) verifies the Blood archive against its SHA-256 digest, fetches locked packages, then runs the checks and links a release on Linux x86-64 and Apple Silicon. The macOS job verifies the bundle’s deployment target, architecture and ad-hoc signature. Tests use synthetic data, including a loopback homeserver. They need no Matrix account.
+
+See [SDK benchmarks](docs/benchmarks.md) for the release-mode command, fixtures and results.
+
+### Desktop support
+
+macOS 15+ on Apple Silicon is the supported desktop. CI checks that the Linux executable links. Blood can fall back to a headless build, so graphical Linux sessions still need testing. Windows path and wakeup behavior have unit tests. The Windows build and desktop session remain untested. The table shows how Atrium selects desktop services.
+
+| Service | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Account data | `~/Library/Application Support/Atrium` | `$XDG_STATE_HOME/Atrium` | `%LOCALAPPDATA%\Atrium` |
+| Preferences | Same directory as account data | `$XDG_CONFIG_HOME/Atrium` | `%APPDATA%\Atrium` |
+| Worker wakeup | Unix socket | Unix socket | Poll at most 16 ms apart while idle |
+| Attachments | Open or reveal | `xdg-open` for recognized file types | Reveal in Explorer |
+
+On Linux the default state and config roots are `~/.local/state` and `~/.config`. If Atrium can’t locate or create the account directory, it stops sign-in. Atrium never falls back to a temporary directory for account data. Check that the directory is writable: signing in can still succeed if a later database or key write fails. Blood 0.0.28 provides [credential storage and notifications on macOS only](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/pkg/ui/desktop/README.md); its Linux desktop host also lacks file reveal.
 
 ## License
 

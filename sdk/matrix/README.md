@@ -1,6 +1,6 @@
 # matrix (Blood Matrix SDK)
 
-A pure-Blood Matrix Client-Server v1.11+ library (`Package { name: "matrix" }`) located in `sdk/matrix/` inside the Atrium workspace. It has no dependency on `app/`, UI packages, or macOS FFI.
+A pure-Blood library for the Matrix Client-Server API (`Package { name: "matrix" }`) located in `sdk/matrix/` inside the Atrium workspace. It has no dependency on `app/`, UI packages, or macOS FFI.
 
 > **Security note:** Blood's `std.crypto` and `pkg/tls` are pre-alpha and unaudited. Do not rely on this E2EE implementation for high-risk security workloads until audited.
 
@@ -13,12 +13,23 @@ A pure-Blood Matrix Client-Server v1.11+ library (`Package { name: "matrix" }`) 
 - `matrix.store` — Incremental `/sync` reducer, `bsqlite` SQLite persistence, timeline & thread aggregator, Space hierarchy organizer, fuzzy room search, and MSC2545 `EmoteRegistry`.
 - `matrix.crypto` — Pure-Blood Matrix Canonical JSON + Ed25519 signing, FIPS-197 AES-256-CBC/CTR, Olm v1 (3DH + Double Ratchet), Megolm v1 group sessions, encrypted media attachments, and `CryptoMachine`.
 
+## Timeline order and persistence
+
+Use `apply_sync` for the live timeline and `prepend_history` for backward `/messages` pages. Use `merge_room_events` for disconnected `/context` windows and thread replies. It places those events by timestamp until the server supplies their position in the timeline. Historical room state must never replace current membership or permissions.
+
+Give each outgoing message a temporary event ID and a unique transaction ID before calling `add_local_echo`. Call `confirm_local_echo` with the server ID after a successful PUT. `apply_sync` can also confirm the event by transaction ID. To retry a failed send, call `retry_local_echo` with the original transaction ID and the new local timestamp. Reuse that transaction ID for the PUT.
+
+`TimelineEvent.position` distinguishes sends awaiting sync from detached search and thread results. Consecutive sends keep their relative order while the server returns them in separate syncs. A matching `/sync` or `/messages` event takes precedence over a timestamp-based position.
+
+Existing v2 SQLite caches stay readable. The next save adds a `provisional_order` column to `timeline_events` to track positions across restarts. The SDK stores timeline rows; the desktop app keeps unsent payloads in memory.
+
 ## Development
 
-From the workspace root:
+Use the Blood version pinned in `workspace.blood`. From the workspace root:
 
 ```sh
-blood check sdk/matrix
-blood lint sdk/matrix
-blood test sdk/matrix
+blood pkg fetch
+blood --frozen check sdk/matrix
+blood --frozen lint sdk/matrix
+blood --frozen test sdk/matrix
 ```

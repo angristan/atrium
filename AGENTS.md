@@ -1,8 +1,10 @@
-This is a two-package Blood workspace (`workspace.blood`):
+This is a three-package Blood workspace (`workspace.blood`):
 
 - `sdk/matrix/` (`matrix` package): Pure Matrix SDK (CS API, store, SQLite persistence, Olm/Megolm E2EE, formatting, custom emotes). Must not depend on `app/`, UI packages, or macOS FFI.
 - `app/` (`atrium` package, entry `atrium.main`): Atrium native macOS desktop client depending on `matrix` via workspace path `../sdk/matrix`.
+- `bench/` (`atrium_bench` package): Deterministic Matrix SDK workloads. Keep it independent of the app, UI, live accounts and homeservers.
 
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide packages` for workspace conventions.
-Run `blood check`, `blood lint`, and `blood test` from the repository root (all auto-sync disk across both packages).
+Use the Blood version pinned in `workspace.blood`. Run `blood pkg fetch` after a fresh checkout, then `./scripts/check.sh` from the root for frozen checks, lint and tests across all packages.
+Run `blood --frozen run --release atrium_bench.main` for SDK benchmarks. See `docs/benchmarks.md`.
 Build and sign `Atrium.app` with `./scripts/build-app.sh`.
