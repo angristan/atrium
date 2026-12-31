@@ -1,24 +1,42 @@
 namespace atrium.worker
 
+// The state GET and the event PUT each get at most one bearer retry.
+// Preserve the GET budget even if the replacement expires during its save.
+priv struct HeldCommand {
+    priv cmd: atrium.WorkerCmd
+    priv retried_check: bool = false
+}
+
+priv struct RefreshSendCheck {}
+
 priv fn verify_send_state(
-    mut st: WorkerState, room_id: str, txn_id: str, encrypted: bool, reaction: bool = false,
-) -> Option<atrium.WorkerEvent> needs { http.Client } {
+    mut st: WorkerState, room_id: str, txn_id: str, encrypted: bool, retried_check: bool, reaction: bool = false,
+) -> Option<atrium.WorkerEvent> needs { http.Client } fails { RefreshSendCheck } {
+    let transient = false
     if st.session is .Some(sess) && sess.user_id == st.store.me_user_id
-        && st.store.rooms.get_view_str(room_id) is .Some(room)
-        && (try matrix.api.checked_send_members(make_client_cfg(sess), room, encrypted)) is .Ok(joined)
-        && joined.contains_str(sess.user_id) {
-        // A departure can retire the outbound Megolm session at the next
-        // sync. Do not share keys or replay ciphertext ahead of that sync.
-        let departed = false
-        if encrypted && !reaction && st.store.members.get_view_str(room_id) is .Some(members) {
-            for member in members.values_view() {
-                if member.membership == "join" && !joined.contains_str(member.user_id) {
-                    departed = true
-                    break
-                }
+        && st.store.rooms.get_view_str(room_id) is .Some(room) {
+        let result = try matrix.api.checked_send_members(make_client_cfg(sess), room, encrypted)
+        if result is .Err(err) {
+            transient = err is .Transport { .. }
+            if err is .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } && sess.refresh_token.is_some() {
+                st.refresh_required = true
+                if !retried_check { fail RefreshSendCheck {} }
             }
         }
-        if !departed { return .None }
+        if result is .Ok(joined) && joined.contains_str(sess.user_id) {
+            // A departure can retire the outbound Megolm session at the next
+            // sync. Do not share keys or replay ciphertext ahead of that sync.
+            let departed = false
+            if encrypted && !reaction && st.store.members.get_view_str(room_id) is .Some(members) {
+                for member in members.values_view() {
+                    if member.membership == "join" && !joined.contains_str(member.user_id) {
+                        departed = true
+                        break
+                    }
+                }
+            }
+            if !departed { return .None }
+        }
     }
     // Do not trust the same cache for subsequent commands until a new
     // sync has started and completed after this conflicting observation.
@@ -26,26 +44,27 @@ priv fn verify_send_state(
     replay_sync(mut st)
     .Some(.SendFailed {
         room_id: room_id.clone(), txn_id: txn_id.clone(), session_gen: st.active_session_gen
-        error: "Could not verify room membership or encryption. Sync before retrying.", remove_echo: reaction
+        error: "Could not verify room membership or encryption. Sync before retrying.", remove_echo: reaction, transient
     })
 }
 
-priv fn check_delayed_send(mut st: WorkerState, cmd: atrium.WorkerCmd) -> Option<atrium.WorkerEvent> needs { http.Client } {
+priv fn check_delayed_send(mut st: WorkerState, cmd: atrium.WorkerCmd, retried_check: bool)
+    -> Option<atrium.WorkerEvent> needs { http.Client } fails { RefreshSendCheck } {
     let stale = st.refreshed_since_sync || st.last_sync_errored || st.recheck_sends
     match cmd {
         .SendComposed { room_id, txn_id, encrypted, recheck, .. }
         | .SendThreadReply { room_id, txn_id, encrypted, recheck, .. }
         | .SendSticker { room_id, txn_id, encrypted, recheck, .. } => {
             if !stale && !recheck { return .None }
-            verify_send_state(mut st, room_id, txn_id, encrypted)
+            verify_send_state(mut st, room_id, txn_id, encrypted, retried_check)?
         }
         // The upload is irreversible. Its separate event PUT may be delayed
         // by the upload itself, a journal commit, or an application restart.
         .UploadAndSendAttachment { room_id, txn_id, encrypted, .. }
         | .SendUploadedAttachment { room_id, txn_id, encrypted, .. } =>
-            verify_send_state(mut st, room_id, txn_id, encrypted)
+            verify_send_state(mut st, room_id, txn_id, encrypted, retried_check)?
         .ToggleReaction { room_id, txn_id, encrypted_room, .. } if stale =>
-            verify_send_state(mut st, room_id, txn_id, encrypted_room, true)
+            verify_send_state(mut st, room_id, txn_id, encrypted_room, retried_check, true)?
         _ => .None
     }
 }

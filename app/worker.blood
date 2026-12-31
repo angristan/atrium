@@ -145,7 +145,7 @@ priv struct WorkerState {
     priv pending_refresh: Option<matrix.types.Session> = .None
     priv refresh_required: bool = false
     priv rejected_put: Option<RoomPut> = .None
-    priv after_refresh: Vec<atrium.WorkerCmd> = []
+    priv after_refresh: Vec<HeldCommand> = []
     priv refresh_serial: u64 = 0
     priv recheck_sends: bool = false
     priv refreshed_since_sync: bool = false
@@ -2122,9 +2122,16 @@ priv fn send_uploaded_attachment(
         })
         // The outbox commits the MXC and attachment keys before PUT.
         if st.account.is_some() { return }
-        if verify_send_state(mut st, room_id, txn_id, encrypted) is .Some(rejection) {
-            emit_event(ev_sink, wake_tx, move rejection)
-            return
+        match try verify_send_state(mut st, room_id, txn_id, encrypted, false) {
+            .Err(_) => {
+                // The media POST succeeded. Only its event may be replayed.
+                st.after_refresh.push(HeldCommand {
+                    cmd: .SendUploadedAttachment { room_id, txn_id, content_json, encrypted }, retried_check: true
+                })
+                return
+            }
+            .Ok(.Some(rejection)) => { emit_event(ev_sink, wake_tx, move rejection); return }
+            .Ok(.None) => {}
         }
     }
     let .Some(sess) = st.session.clone() else {
@@ -2272,13 +2279,14 @@ priv fn handle_cmd_http(
     wake_tx: std.sync.Sink<u8>,
     move cmd: atrium.WorkerCmd,
     use_local: bool,
+    retried_check: bool = false,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     let now_ms = atrium.overlays.wall_time_ms()
     // Login, logout and shutdown must always be able to cancel the queue.
     // Preserve each command intact, including transaction IDs and uploads.
     if requires_bearer(cmd) && bearer_blocked(st, now_ms) {
         st.refresh_required = true
-        st.after_refresh.push(move cmd)
+        st.after_refresh.push(HeldCommand { cmd: move cmd, retried_check })
         return
     }
     let watch = st.uncommitted_login.is_some() || (cmd is .Login { tab: .Password, .. })
@@ -2296,9 +2304,15 @@ priv fn handle_cmd_http(
         emit_event(ev_sink, wake_tx, move rejection)
         return
     }
-    if st.session.is_some() && check_delayed_send(mut st, cmd) is .Some(rejection) {
-        emit_event(ev_sink, wake_tx, move rejection)
-        return
+    if st.session.is_some() {
+        match try check_delayed_send(mut st, cmd, retried_check) {
+            .Err(_) => {
+                st.after_refresh.push(HeldCommand { cmd: move cmd, retried_check: true })
+                return
+            }
+            .Ok(.Some(rejection)) => { emit_event(ev_sink, wake_tx, move rejection); return }
+            .Ok(.None) => {}
+        }
     }
     match move cmd {
         .Shutdown => { st.should_stop = true }
@@ -2381,7 +2395,7 @@ priv fn handle_cmd_http(
             retry_rejected_put(mut st, ev_sink, wake_tx)
             let held = std.mem.replace(mut st.after_refresh, [])
             for queued in move held {
-                handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move queued, use_local)
+                handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move queued.cmd, use_local, queued.retried_check)
             }
         }
         .SessionCommitted { session_gen } => {
