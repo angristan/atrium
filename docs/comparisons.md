@@ -1,146 +1,330 @@
-# Feature comparison sources
+# Matrix SDK comparison sources
 
-The tables compare features in the linked source revisions. **✓** includes features that require a build option, a compatible server or a configured store. **?** means the source was inconclusive.
+[SDK comparison](../sdk/matrix/README.md#sdk-comparison) · [Matrix v1.20 coverage](matrix-coverage.md)
 
-## Desktop clients
+The tables compare public APIs in the [Blood package](../sdk/matrix/), [matrix-rust-sdk at `760b1864`](https://github.com/matrix-org/matrix-rust-sdk/tree/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc) (`matrix-sdk` and `matrix-sdk-ui`) and [matrix-js-sdk at `2675f824`](https://github.com/matrix-org/matrix-js-sdk/tree/2675f8248baa189c245cf624463ac98398856a5d). Ratings come from source inspection. The comparison excludes features implemented by client apps or available only through a separate library.
 
-[Desktop comparison](../README.md#desktop-client-comparison) · [Atrium’s Matrix coverage and tests](matrix-coverage.md)
+- ✅ A public SDK method or typed event supports the operation. This includes [Ruma event types][r-reexport] that the [Rust SDK re-exports][r-common]. It may require a compatible server, build option or persistent store.
+- 🧪 The SDK labels the feature experimental or uses an unstable API or protocol.
+- ❌ No dedicated API found. Generic HTTP, JSON and [arbitrary Ruma requests][r-raw] don’t count.
 
-Desktop support requires a graphical client that can sign in. Atrium’s [Linux build and Windows tests](development.md#desktop-support) cover only parts of that path. A native UI renders the main window without an embedded browser. Atrium uses [Blood’s UI toolkit](../app/package.blood) with Metal.
+## Sign-in and devices
 
-Atrium [encrypts](../app/local.blood) its [drafts and pending sends](../app/journal.blood) and [restores them on restart](../app/journal_tests.blood). In [Settings](../app/settings.blood) you can unignore a user. The emoji preview uses local keys only.
+- **Blood:** [Discovery][b-discover], [password login][b-password], [login tokens][b-token], [token refresh][b-refresh] and [logout][b-logout]. For SSO, the caller handles the browser redirect.
+- **Rust:** [Discovery][r-discover], [registration][r-register], [password login][r-password], [login tokens][r-token], [SSO redirects][r-sso], [OAuth][r-oauth], [refresh][r-refresh], [logout][r-logout], [OpenID][r-openid], [device list][r-devices], [rename and delete][r-manage].
+- **JS:** [Discovery][j-discover], [registration][j-register], [password login][j-password], [login tokens][j-token], [SSO redirects][j-sso], [OAuth][j-oauth], [refresh][j-refresh], [logout][j-logout], [OpenID][j-openid], [device list][j-devices], [rename and delete][j-manage].
 
-### Element Desktop
+## Sync and search
 
-[Element Desktop][e-os] runs [Element Web in Electron][e-host]. The same code handles [direct messages][e-dm], [encrypted attachments][e-file], [thread replies][e-threads] and the [cross-room list of unread threads][e-unread].
+- **Blood:** Each [`sync` call][b-sync] fetches one batch. The caller runs the loop. [`apply_sync`][b-apply] advances the token. See [filters][b-filter], [history][b-pages], [events and context][b-context], [relations][b-relations], [timestamp lookup][b-time], [local search][b-local] and [server search][b-search].
+- **Rust:** [Single requests][r-once], [continuous sync][r-loop], [filters][r-filter], [Sliding Sync][r-slide] ([stable and unstable][r-slide-versions]), [history][r-pages], [events][r-event], [context][r-context] and [relations][r-relations]. [Message search][r-search] uses a local index behind [`experimental-search`][r-index]. It does not call `/search`.
+- **JS:** [Sync loop][j-loop], [filters][j-filter], [history][j-pages], [events][j-event], [relations][j-relations], [timestamp lookup][j-time] and [server search][j-search]. Enable `timelineSupport` for [`getEventTimeline`][j-context]. Its [initial `/context` request][j-initial-context] uses `limit: 0`. Call [`paginateEventTimeline`][j-paginate] to load neighboring events. [Sliding Sync][j-slide] uses the unstable endpoint.
 
-The composer [saves room drafts][e-draft] as [plain JSON in local storage][e-draft-test]. An [encrypted-room test][e-queue] shows two unsent messages reappearing after reload. The user clicks **Retry all** to send them.
+## Rooms and spaces
 
-- [Private receipts][e-receipts], [typing][e-typing] and [presence][e-presence]. Element falls back to public receipts on servers without private receipt support.
-- [Stickers][e-sticker] and [structured mentions][e-mentions]. Element [renders custom emoji][e-emoji]; sending from an MSC2545 pack is unverified.
-- [Ignore and unignore][e-ignore], [room upgrades][e-upgrade] and [history visibility][e-history].
-- [Emoji verification][e-sas] and [voice calls][e-call].
+- **Blood:** [Public rooms][b-public], [direct rooms][b-dm], [state events][b-state], [Space hierarchy][b-space], [tags][b-tag] and [replacement room IDs][b-upgrade]. Blood can assign an alias when it creates a room.
+- **Rust:** [Public rooms][r-public], [direct rooms][r-dm], [aliases][r-alias], [state events][r-state], [Space children][r-space], [tags][r-tag], [replacement rooms][r-upgrade] and [history visibility][r-history].
+- **JS:** [Public rooms][j-public], [direct rooms][j-dm], [aliases][j-alias], [state events][j-state], [Space hierarchy][j-space], [tags][j-tag], [replacement rooms][j-upgrade], [upgrading a room][j-room-version] and [history visibility][j-history].
 
-### Nheko
+## Membership and moderation
 
-Nheko ships [desktop packages][n-os] using [Qt Quick][n-ui]. Its [feature list][n-chat] covers encryption, presence, typing and calls. See also [private chats][n-dm] and [encrypted uploads][n-file].
+- **Blood:** [User search][b-users], [members][b-members], [joining by alias][b-join], [leaving and forgetting][b-leave], [invitations][b-invite] and [kicks, bans and unbans][b-ban]. To change power levels, the caller supplies the `m.room.power_levels` JSON to [`put_room_state`][b-state].
+- **Rust:** [User search][r-users], [members][r-members], [joining by alias][r-join], [knocking][r-knock], [leaving][r-leave], [forgetting][r-forget], invitations by [Matrix ID][r-invite] or [third-party ID][r-email], [kicks][r-kick], [bans][r-ban], [unbans][r-unban], [power levels][r-power] and [reports][r-report].
+- **JS:** [User search][j-users], [members][j-members], [joining by alias][j-join], [knocking][j-knock], [leaving][j-leave], [forgetting][j-forget], invitations by [Matrix ID][j-invite] or [email][j-email], [kicks][j-kick], [bans][j-ban], [unbans][j-unban], [power levels][j-power] and [reports][j-report].
 
-Nheko [saves pending messages][n-save] and [retries failed sends][n-retry]. When sync returns a nonempty, limited timeline for a room, Nheko [clears that room’s pending queue][n-clear]. Recovery on restart is unverified.
+## Messages and calls
 
-The [composer history][n-draft] doesn’t establish whether Nheko persists or encrypts drafts. Nheko supports [individual threads][n-thread]; a cross-room unread view is unverified.
+- **Blood:** [Markdown formatting][b-markdown], [replies][b-reply], [thread replies][b-thread], [thread roots][b-roots], [edits][b-edit], [reactions][b-reaction] and [redaction][b-redact].
+- **Rust:** [Markdown formatting][r-markdown] requires the `markdown` feature. See [replies, threads and mentions][r-reply], [thread roots][r-roots], [MSC4306 thread subscriptions][r-subscribe], [edits][r-edit], [reactions][r-reaction], [redaction][r-redact], [poll responses][r-poll], [delayed sends][r-delay] and [cancellation][r-cancel-delay]. Rust [detects active MatrixRTC calls][r-rtc] from [membership events][r-rtc-member] using [unstable MSC3401][ruma-rtc], [enabled by the SDK][r-msc]. It also [handles incoming invites][r-incoming-call] and can [decline calls][r-decline]. Its [voice call option][r-widget] configures a [separate widget][r-widget-config].
+- **JS:** Callers supply the [formatted HTML][j-html]. [Typed sends][j-send] accept [replies and mentions][j-reply], [edits][j-edit] and [reactions][j-reaction]. See [thread replies][j-thread], [thread roots][j-roots], [redaction][j-redact], [poll responses][j-poll], [delayed sends][j-delay], [cancellation][j-cancel-delay], [MatrixRTC sessions][j-rtc] and [WebRTC calls][j-call]. The [session manager API][j-rtc-status] is unstable.
 
-- [Hidden receipts][n-private] use the [read receipt setting][n-receipts].
-- [Stickers][n-sticker], [custom emoji from packs][n-pack] with [inline image markup][n-emoji], and [structured mentions][n-mentions].
-- [Ignore and unignore][n-ignore], [room upgrades][n-upgrade] and [history visibility][n-history].
-- [Emoji verification][n-sas]. Calls [require GStreamer][n-gst] and [default to off on macOS and Windows][n-call].
+Poll responses use [MSC3381 events][j-poll-types]. Delayed sends require MSC4140 support on the server. The VoIP row covers creating a [WebRTC offer and sending `m.call.invite`][j-offer] in the SDK.
 
-## SDKs
+## Receipts and presence
 
-[SDK comparison](../sdk/matrix/README.md#sdk-comparison) · [Blood API](../sdk/matrix/api.blood) · [Store tests](../sdk/matrix/store_tests.blood)
+- **Blood:** [Typing][b-typing], [incoming presence][b-apply], [public, private and threaded receipts][b-receipts] and [fully read markers][b-marker]. The store reads [unread flags][b-unread] and [ignored users][b-ignore]. To update either on the server, the caller builds the [account data JSON][b-data].
+- **Rust:** [Typing][r-typing], [incoming][r-in-presence] and [outgoing presence][r-presence], [thread receipts][r-receipts], [public and private receipts, fully read markers][r-marker], [unread flags][r-unread], [ignore list checks][r-ignore] and [updates][r-set-ignore], [push actions][r-push] and [pushers][r-pusher].
+- **JS:** [Typing][j-typing], [incoming][j-in-presence] and [outgoing presence][j-presence], [public and threaded receipts][j-receipts], [read markers][j-marker], [typed unread flags][j-unread] via [room account data][j-data], [ignored users][j-ignore], [push actions][j-push] and [pushers][j-pusher]. Enable [`threadSupport`][j-threads] for threaded receipts. The SDK labels [private receipts][j-private] experimental and [checks server support][j-marker] when setting read markers.
 
-A managed sync loop issues successive requests and advances the token. A persistent send queue retains enough data to resend after restart. Atrium implements [the sync loop](../app/worker.blood), [the outbox](../app/journal.blood) and [secret storage recovery](../app/recovery.blood) outside the `matrix` package.
+## Media and emoji
 
-### matrix-rust-sdk
+- **Blood:** [Upload][b-upload], [authenticated downloads and thumbnails][b-download], [attachment encryption and decryption][b-file], [stickers][b-sticker], [shortcode expansion][b-shortcode] and [legacy `im.ponies.*` packs][b-packs]. The registry keeps [recent shortcodes][b-recent] locally.
+- **Rust:** [Upload][r-upload], [authenticated downloads][r-download], [thumbnails][r-thumb], [attachment encryption][r-file], [decryption][r-decrypt] and [stickers][r-sticker]. The [pack registry][r-packs] uses [stable names][r-pack-names] from the [pinned Ruma version][r-lock]: [`m.room.image_pack`][ruma-state] and [`m.image_pack.rooms`][ruma-account]. Use [`set_account_data`][r-account] with [`RecentEmojiEventContent`][ruma-recent] for `m.recent_emoji`. The [experimental helper][r-recent] writes `io.element.recent_emoji`.
+- **JS:** [Upload][j-upload] and [stickers][j-sticker]. The SDK [builds media and thumbnail URLs][j-urls]. The caller [fetches the bytes with authorization][j-fetch] and handles attachment encryption and decryption. The SDK defines [encrypted file metadata][j-file] and accepts [`m.recent_emoji`][j-recent] in [account data][j-account].
 
-- [One `/sync` request][r-once], [continuous sync][r-loop], [direct rooms][r-dm] and [media uploads][r-upload].
-- [Local echoes][r-echo] and [send queue][r-queue]. The queue retries transient failures and can reload persisted requests.
-- [Thread receipts][r-thread], [private receipts][r-rr], [typing][r-typing], [ignored users][r-ignore] and [presence][r-presence].
-- [Replacement rooms][r-upgrade], [history visibility][r-history] and [mentions in replies][r-mentions].
-- [Encryption][r-crypto], [secret storage][r-secret] and [SAS and QR verification][r-verify]. QR support requires the `qrcode` feature.
-- [SQLite and IndexedDB][r-store] are separate build options.
-- The [call API][r-call] can decline a MatrixRTC notification. Placing a WebRTC voice call through the SDK is unverified.
+## Delivery and storage
 
-### matrix-js-sdk
+A persistent store can restore unsent messages after restart. An SDK that resumes the queue can retry them without a separate call for each message.
 
-- [Sync loop][j-loop], [direct room creation][j-dm], [media uploads][j-upload], [local echoes and automatic retries][j-send].
-- [Detached pending events][j-restore] can [survive reload][j-queue]. The [IndexedDB store][j-pending] encrypts them at rest only when configured with `pendingEventsKey`, even in encrypted rooms.
-- [Thread receipts][j-receipts], [private receipts][j-private], [typing][j-typing], [ignored users][j-ignore] and [presence][j-presence].
-- [Replacement rooms][j-upgrade], [history visibility][j-history] and [structured mentions][j-mentions].
-- [Encryption][j-crypto], [secret storage][j-secret], [SAS and QR verification][j-verify] and [WebRTC voice calls][j-call].
-- The [built-in stores][j-stores] include [IndexedDB][j-store] and memory. Applications can supply other backends.
+- **Blood:** [Local echoes][b-echo] and [transaction matching][b-match] live in the store. [Atrium’s journal](../app/journal.blood) keeps drafts and outgoing requests. The [protected SQLite store][b-db] encrypts [individual records][b-at-rest].
+- **Rust:** [Local echoes][r-echo], [transaction matching][r-match], [cancellation][r-cancel] and [room drafts][r-draft]. The [queue][r-queue] retries transient failures. To resume after restart, reopen a room queue or call [`respawn_tasks_for_rooms_with_unsent_requests`][r-resume]. [SQLite and IndexedDB][r-store] are build options. [SQLite encryption][r-at-rest] takes a key or passphrase.
+- **JS:** [Local echoes][j-echo], [transaction matching][j-match], [automatic retries][j-retry] with the [default scheduler][j-scheduler] and [cancellation][j-cancel]. For persistence, use `PendingEventOrdering.Detached` and [start the IndexedDB store][j-store]. [Saved messages][j-queue] come back as [`NOT_SENT`][j-restore]. Call [`resendEvent`][j-resend] for each. Without [`pendingEventsKey`][j-pending], pending content can persist in plaintext even in encrypted rooms. See [built-in stores][j-stores].
 
-[e-os]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/README.md#L20-L27
-[e-host]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/README.md#L70-L76
-[e-dm]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/createRoom.ts#L187-L189
-[e-file]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/ContentMessages.ts#L309-L347
-[e-threads]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/structures/ThreadView.tsx#L442-L464
-[e-unread]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/views/spaces/threads-activity-centre/ThreadsActivityCentre.tsx#L41-L67
-[e-draft]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/views/rooms/SendMessageComposer.tsx#L526-L583
-[e-draft-test]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/views/rooms/SendMessageComposer.test.tsx#L231-L263
-[e-queue]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/playwright/e2e/room/room-status-bar.spec.ts#L136-L169
-[e-receipts]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/structures/TimelinePanel.tsx#L972-L996
-[e-typing]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/stores/TypingStore.ts#L52-L103
-[e-presence]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/views/rooms/PresenceLabel.tsx#L34-L58
-[e-sticker]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/ContentMessages.ts#L404-L416
-[e-emoji]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/renderer/emoticon.tsx#L13-L21
-[e-mentions]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/utils/messages.ts#L54-L126
-[e-ignore]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/viewmodels/right_panel/user_info/UserInfoIgnoreButtonViewModel.tsx#L31-L54
-[e-upgrade]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/views/rooms/MessageComposer.tsx#L634-L651
-[e-history]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/views/settings/tabs/room/SecurityRoomSettingsTab.tsx#L222-L235
-[e-sas]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/views/right_panel/VerificationPanel.tsx#L157-L181
-[e-call]: https://github.com/element-hq/element-web/blob/a54100448e47af8fac256523e7b0b3d76e5a68f5/apps/web/src/components/views/rooms/RoomHeader/RoomHeader.tsx#L213-L257
+## Encryption and recovery
 
-[n-os]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/README.md#L61-L67
-[n-ui]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/resources/qml/MessageView.qml#L5-L18
-[n-chat]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/README.md#L41-L54
-[n-dm]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/ChatPage.cpp#L1569-L1618
-[n-file]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/timeline/InputBar.cpp#L1331-L1360
-[n-thread]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/CHANGELOG.md#L380-L385
-[n-draft]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/timeline/InputBar.cpp#L310-L364
-[n-save]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/Cache.cpp#L3974-L3990
-[n-clear]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/Cache.cpp#L4068-L4089
-[n-retry]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/timeline/EventStore.cpp#L158-L182
-[n-private]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/CHANGELOG.md#L726-L735
-[n-receipts]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/timeline/TimelineModel.cpp#L1403-L1420
-[n-sticker]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/timeline/InputBar.cpp#L850-L885
-[n-pack]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/CombinedImagePackModel.cpp#L11-L27
-[n-emoji]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/CombinedImagePackModel.cpp#L77-L86
-[n-mentions]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/timeline/InputBar.cpp#L498-L566
-[n-ignore]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/ui/UserProfile.cpp#L242-L275
-[n-upgrade]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/timeline/TimelineModel.cpp#L2937-L2961
-[n-history]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/resources/qml/dialogs/RoomSettingsDialog.qml#L477-L520
-[n-sas]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/src/encryption/DeviceVerificationFlow.cpp#L210-L224
-[n-call]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/CMakeLists.txt#L73-L78
-[n-gst]: https://github.com/Nheko-Reborn/nheko/blob/b15dcd137e5384e0aabfd35583b5a6eba5f71ed9/CMakeLists.txt#L639-L644
+- **Blood:** [Megolm room events][b-room] and [Olm encryption][b-device] for [to-device messages][b-send-device]. The [SAS emoji helper][b-sas] derives a sequence but leaves the verification exchange to the caller. Atrium implements [secret storage, backup recovery and key file import](../app/recovery.blood) outside the SDK.
+- **Rust:** [Room encryption][r-room], [custom to-device messages][r-device], [cross-signing][r-cross], [SAS and QR verification][r-verify], [secret storage][r-secret], [backup uploads][r-backup], [backup restoration for one room][r-restore] or [all rooms][r-restore-all], and [encrypted key file import][r-keyfile]. Enable `qrcode` for QR verification and `experimental-send-custom-to-device` for custom encrypted sends. The lower-level `matrix-sdk-crypto` crate also exposes [per-device encryption][r-raw-device]. File import is unavailable on WebAssembly.
+- **JS:** [Initialize Rust crypto][j-crypto] for [room encryption][j-room], [to-device messages][j-device], [cross-signing][j-cross], [SAS and QR verification][j-verify], [secret storage][j-secret], [backup uploads][j-backup] and [restoration][j-recover]. The [room-key API][j-keyfile] accepts session objects or plaintext JSON. The caller decrypts exported key files.
 
-[r-once]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L3831-L3866
-[r-loop]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L3931-L3944
+[b-apply]: ../sdk/matrix/store.blood#L289-L303
+[b-at-rest]: ../sdk/matrix/secure_store_tests.blood#L47-L80
+[b-ban]: ../sdk/matrix/api.blood#L1664-L1692
+[b-context]: ../sdk/matrix/client.blood#L75-L94
+[b-data]: ../sdk/matrix/api.blood#L1713-L1738
+[b-db]: ../sdk/matrix/secure_store.blood#L429-L446
+[b-device]: ../sdk/matrix/crypto_megolm.blood#L755-L771
+[b-discover]: ../sdk/matrix/api.blood#L646-L665
+[b-dm]: ../sdk/matrix/api.blood#L1600-L1629
+[b-download]: ../sdk/matrix/api.blood#L1846-L1870
+[b-echo]: ../sdk/matrix/store.blood#L480-L510
+[b-edit]: ../sdk/matrix/api.blood#L1386-L1421
+[b-file]: ../sdk/matrix/crypto_media.blood#L7-L58
+[b-filter]: ../sdk/matrix/client.blood#L42-L54
+[b-ignore]: ../sdk/matrix/store.blood#L118-L141
+[b-invite]: ../sdk/matrix/api.blood#L1652-L1662
+[b-join]: ../sdk/matrix/api.blood#L1574-L1581
+[b-leave]: ../sdk/matrix/api.blood#L1583-L1597
+[b-local]: ../sdk/matrix/store.blood#L1180-L1206
+[b-logout]: ../sdk/matrix/api.blood#L788-L794
+[b-markdown]: ../sdk/matrix/format.blood#L2580-L2594
+[b-marker]: ../sdk/matrix/api.blood#L1543-L1569
+[b-match]: ../sdk/matrix/store.blood#L554-L574
+[b-members]: ../sdk/matrix/client.blood#L64-L73
+[b-packs]: ../sdk/matrix/emote_registry.blood#L3-L16
+[b-pages]: ../sdk/matrix/client.blood#L15-L25
+[b-password]: ../sdk/matrix/api.blood#L706-L729
+[b-public]: ../sdk/matrix/api.blood#L1907-L1927
+[b-reaction]: ../sdk/matrix/api.blood#L1423-L1441
+[b-receipts]: ../sdk/matrix/api.blood#L1522-L1540
+[b-recent]: ../sdk/matrix/emote_registry.blood#L223-L238
+[b-redact]: ../sdk/matrix/api.blood#L1475-L1498
+[b-refresh]: ../sdk/matrix/api.blood#L758-L774
+[b-relations]: ../sdk/matrix/client.blood#L95-L106
+[b-reply]: ../sdk/matrix/api.blood#L1317-L1343
+[b-room]: ../sdk/matrix/crypto_megolm.blood#L1186-L1210
+[b-roots]: ../sdk/matrix/client.blood#L108-L117
+[b-sas]: ../sdk/matrix/crypto_olm.blood#L1102-L1123
+[b-search]: ../sdk/matrix/client.blood#L224-L233
+[b-send-device]: ../sdk/matrix/api.blood#L2095-L2106
+[b-shortcode]: ../sdk/matrix/format_tests.blood#L271-L281
+[b-space]: ../sdk/matrix/client.blood#L119-L129
+[b-state]: ../sdk/matrix/api.blood#L1694-L1711
+[b-sticker]: ../sdk/matrix/api.blood#L1443-L1473
+[b-sync]: ../sdk/matrix/client.blood#L3-L13
+[b-tag]: ../sdk/matrix/api.blood#L1740-L1757
+[b-thread]: ../sdk/matrix/api.blood#L1345-L1384
+[b-time]: ../sdk/matrix/client.blood#L214-L222
+[b-token]: ../sdk/matrix/api.blood#L732-L755
+[b-typing]: ../sdk/matrix/api.blood#L1500-L1520
+[b-unread]: ../sdk/matrix/store.blood#L2503-L2519
+[b-upgrade]: ../sdk/matrix/store.blood#L2648-L2655
+[b-upload]: ../sdk/matrix/api.blood#L1777-L1801
+[b-users]: ../sdk/matrix/api.blood#L1961-L1977
+
+[r-account]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1078-L1090
+[r-alias]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1824-L1829
+[r-at-rest]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-sqlite/src/state_store.rs#L106-L123
+[r-backup]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/encryption/backups/mod.rs#L77-L98
+[r-ban]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L2089-L2097
+[r-cancel]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/send_queue/mod.rs#L3228-L3249
+[r-cancel-delay]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L3392-L3428
+[r-common]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/lib.rs#L27-L37
+[r-context]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L1051-L1071
+[r-cross]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/encryption/mod.rs#L1663-L1682
+[r-decline]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/calls.rs#L50-L61
+[r-decrypt]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/media.rs#L1031-L1049
+[r-delay]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/futures.rs#L229-L252
+[r-device]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/encryption/mod.rs#L1027-L1061
+[r-devices]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L3451-L3455
+[r-discover]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/builder/mod.rs#L229-L249
 [r-dm]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L2286-L2316
-[r-upload]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/media.rs#L225-L250
+[r-download]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/media.rs#L1003-L1020
+[r-draft]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L4145-L4174
 [r-echo]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/send_queue/mod.rs#L374-L393
-[r-queue]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/send_queue/mod.rs#L19-L51
-[r-thread]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L2283-L2326
-[r-rr]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L5041-L5047
-[r-typing]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L2222-L2243
-[r-ignore]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L4350-L4353
-[r-presence]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L944-L970
-[r-upgrade]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-base/src/room/tombstone.rs#L41-L54
+[r-edit]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-ui/src/timeline/mod.rs#L597-L622
+[r-email]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L2179-L2191
+[r-event]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L854-L870
+[r-file]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/encryption/mod.rs#L707-L722
+[r-filter]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L2005-L2023
+[r-forget]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L3857-L3871
 [r-history]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-base/src/room/mod.rs#L376-L390
-[r-mentions]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/reply.rs#L121-L144
-[r-crypto]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-crypto/README.md#L1-L15
+[r-ignore]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L4350-L4353
+[r-in-presence]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-base/src/sync.rs#L46-L59
+[r-incoming-call]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-ui/src/timeline/event_handler.rs#L460-L468
+[r-index]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/lib.rs#L72-L79
+[r-invite]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L2138-L2147
+[r-join]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L2138-L2153
+[r-keyfile]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/encryption/mod.rs#L1964-L1984
+[r-kick]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L2116-L2131
+[r-knock]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L4335-L4347
+[r-leave]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L474-L481
+[r-lock]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/Cargo.lock#L5532-L5536
+[r-logout]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1938-L1951
+[r-loop]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L3931-L3944
+[r-manage]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L3680-L3709
+[r-markdown]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/utils/mod.rs#L231-L242
+[r-marker]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L2344-L2361
+[r-match]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-ui/src/timeline/controller/mod.rs#L957-L993
+[r-members]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L1290-L1301
+[r-msc]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/Cargo.toml#L71-L96
+[r-oauth]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/authentication/oauth/mod.rs#L1098-L1126
+[r-once]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L3831-L3866
+[r-openid]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L163-L171
+[r-pack-names]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1159-L1172
+[r-packs]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-ui/src/image_packs.rs#L76-L97
+[r-pages]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L619-L636
+[r-password]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/authentication/matrix/mod.rs#L174-L180
+[r-poll]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-ui/src/timeline/event_handler.rs#L443-L458
+[r-power]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L3044-L3066
+[r-presence]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L944-L970
+[r-public]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L2352-L2388
+[r-push]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L3791-L3801
+[r-pusher]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/pusher.rs#L36-L44
+[r-queue]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/send_queue/mod.rs#L19-L51
+[r-raw]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L2390-L2408
+[r-raw-device]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-crypto/src/identities/device.rs#L483-L515
+[r-reaction]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-ui/src/timeline/mod.rs#L686-L696
+[r-receipts]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L2301-L2320
+[r-recent]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1558-L1569
+[r-redact]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L3491-L3512
+[r-reexport]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-common/src/lib.rs#L25-L28
+[r-refresh]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1915-L1930
+[r-register]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/authentication/matrix/mod.rs#L599-L615
+[r-relations]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L4580-L4597
+[r-reply]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/reply.rs#L121-L144
+[r-report]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L3969-L3996
+[r-restore]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/encryption/backups/mod.rs#L454-L478
+[r-restore-all]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/encryption/backups/mod.rs#L857-L876
+[r-resume]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/send_queue/mod.rs#L224-L244
+[r-room]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/futures.rs#L400-L422
+[r-roots]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L4557-L4576
+[r-rtc]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-base/src/room/call.rs#L43-L60
+[r-rtc-member]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-base/src/room/room_info.rs#L453-L476
+[r-search]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/message_search.rs#L133-L175
 [r-secret]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/encryption/mod.rs#L2069-L2077
-[r-verify]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-crypto/src/verification/mod.rs#L229-L247
-[r-call]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/calls.rs#L50-L65
+[r-set-ignore]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1288-L1303
+[r-slide]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/sliding_sync/client.rs#L192-L212
+[r-slide-versions]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/sliding_sync/client.rs#L41-L56
+[r-space]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-ui/src/spaces/room_list.rs#L262-L290
+[r-sso]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/authentication/matrix/mod.rs#L87-L115
+[r-state]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L3333-L3348
+[r-sticker]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-ui/src/timeline/mod.rs#L454-L471
 [r-store]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/builder/mod.rs#L302-L355
+[r-subscribe]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L4599-L4634
+[r-tag]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L1814-L1827
+[r-thumb]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/media.rs#L521-L552
+[r-token]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/authentication/matrix/mod.rs#L285-L295
+[r-typing]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L2222-L2243
+[r-unban]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L2105-L2114
+[r-unread]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/room/mod.rs#L4014-L4036
+[r-upgrade]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-base/src/room/tombstone.rs#L41-L54
+[r-upload]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/media.rs#L225-L250
+[r-users]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L911-L925
+[r-verify]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk-crypto/src/verification/mod.rs#L224-L247
+[r-widget]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/widget/settings/element_call.rs#L127-L149
+[r-widget-config]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/widget/settings/element_call.rs#L177-L192
 
-[j-loop]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/sync.ts#L867-L890
-[j-dm]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/@types/requests.ts#L200-L229
-[j-upload]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7692-L7702
-[j-send]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/README.md#L143-L164
-[j-queue]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/models/room.ts#L2902-L2927
-[j-restore]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/models/room.ts#L535-L554
-[j-pending]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/store/indexeddb.ts#L486-L496
-[j-receipts]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4030-L4067
-[j-private]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7502-L7530
-[j-typing]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4221-L4242
-[j-ignore]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2481-L2488
-[j-presence]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4694-L4716
-[j-upgrade]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4311-L4337
-[j-history]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/models/room.ts#L3630-L3636
-[j-mentions]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/@types/events.ts#L21-L27
-[j-crypto]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/README.md#L321-L344
-[j-secret]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/README.md#L346-L354
-[j-verify]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/crypto-api/verification.ts#L119-L154
+[ruma-account]: https://github.com/ruma/ruma/blob/94200a9f6db48a55a235259c3de455942c2f9a5f/crates/ruma-events/src/image_pack/rooms.rs#L11-L26
+[ruma-recent]: https://github.com/ruma/ruma/blob/94200a9f6db48a55a235259c3de455942c2f9a5f/crates/ruma-events/src/recent_emoji.rs#L9-L28
+[ruma-rtc]: https://github.com/ruma/ruma/blob/94200a9f6db48a55a235259c3de455942c2f9a5f/crates/ruma-events/src/enums.rs#L242-L244
+[ruma-state]: https://github.com/ruma/ruma/blob/94200a9f6db48a55a235259c3de455942c2f9a5f/crates/ruma-events/src/room/image_pack.rs#L13-L27
+
+[j-account]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2346-L2363
+[j-alias]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7587-L7599
+[j-backup]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/rust-crypto/backup.ts#L425-L475
+[j-ban]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4476-L4483
 [j-call]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/webrtc/call.ts#L472-L478
-[j-store]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/store/indexeddb.ts#L142-L158
+[j-cancel]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2610-L2634
+[j-cancel-delay]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L3911-L3924
+[j-context]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4859-L4892
+[j-cross]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/crypto-api/index.ts#L372-L385
+[j-crypto]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/README.md#end-to-end-encryption-support
+[j-data]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2716-L2727
+[j-delay]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L3664-L3688
+[j-device]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L8860-L8878
+[j-devices]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L8050-L8055
+[j-discover]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/autodiscovery.ts#L305-L343
+[j-dm]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/@types/requests.ts#L200-L229
+[j-echo]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2947-L2964
+[j-edit]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/@types/events.ts#L42-L53
+[j-email]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4377-L4396
+[j-event]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7315-L7325
+[j-fetch]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/README.md#authenticated-media
+[j-file]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/@types/media.ts#L20-L53
+[j-filter]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L6050-L6063
+[j-forget]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4485-L4503
+[j-history]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/models/room.ts#L3630-L3636
+[j-html]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L3578-L3598
+[j-ignore]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2461-L2488
+[j-in-presence]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/sync.ts#L1131-L1147
+[j-initial-context]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4824-L4842
+[j-invite]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4352-L4367
+[j-join]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2491-L2505
+[j-keyfile]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/crypto-api/index.ts#L146-L185
+[j-kick]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4524-L4538
+[j-knock]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2560-L2576
+[j-leave]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4419-L4425
+[j-logout]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7143-L7165
+[j-loop]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/sync.ts#L867-L892
+[j-manage]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L8078-L8106
+[j-marker]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7508-L7530
+[j-match]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/models/room.ts#L3197-L3207
+[j-members]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7330-L7355
+[j-oauth]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/oauth/index.ts#L184-L233
+[j-offer]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/webrtc/call.ts#L2138-L2177
+[j-openid]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L6147-L6158
+[j-pages]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4736-L4775
+[j-paginate]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L5256-L5284
+[j-password]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7062-L7075
+[j-pending]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/store/indexeddb.ts#L51-L55
+[j-poll]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/models/poll.ts#L111-L124
+[j-poll-types]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/@types/polls.ts#L80-L86
+[j-power]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2734-L2765
+[j-presence]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4694-L4716
+[j-private]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4098-L4110
+[j-public]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7564-L7582
+[j-push]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4561-L4571
+[j-pusher]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L8151-L8160
+[j-queue]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/models/room.ts#L2902-L2927
+[j-reaction]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/@types/events.ts#L108-L119
+[j-receipts]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4030-L4067
+[j-recent]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/@types/event.ts#L485-L493
+[j-recover]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/crypto-api/index.ts#L675-L691
+[j-redact]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L3354-L3380
+[j-refresh]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7003-L7023
+[j-register]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L6923-L6944
+[j-relations]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L6740-L6763
+[j-reply]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/@types/events.ts#L21-L35
+[j-report]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L8971-L8983
+[j-resend]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2586-L2599
+[j-restore]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/models/room.ts#L535-L554
+[j-retry]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/scheduler.ts#L54-L89
+[j-room]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/rust-crypto/RoomEncryptor.ts#L316-L341
+[j-room-version]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7357-L7376
+[j-roots]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/models/room.ts#L2205-L2224
+[j-rtc]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/matrixrtc/MatrixRTCSessionManager.ts#L164-L177
+[j-rtc-status]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/matrixrtc/MatrixRTCSessionManager.ts#L38-L45
+[j-scheduler]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/matrix.ts#L120-L134
+[j-search]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L5882-L5926
+[j-secret]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/crypto-api/index.ts#L408-L425
+[j-send]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2810-L2831
+[j-slide]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L9122-L9144
+[j-space]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L9012-L9033
+[j-sso]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7093-L7108
+[j-state]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7400-L7428
+[j-sticker]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L3537-L3569
+[j-store]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/store/indexeddb.ts#L421-L438
 [j-stores]: https://github.com/matrix-org/matrix-js-sdk/tree/2675f8248baa189c245cf624463ac98398856a5d/src/store
+[j-tag]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2680-L2693
+[j-thread]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L2855-L2885
+[j-threads]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L9146-L9152
+[j-time]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L9226-L9248
+[j-token]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7111-L7137
+[j-typing]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4221-L4242
+[j-unban]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4505-L4522
+[j-unread]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/@types/event.ts#L452-L459
+[j-upgrade]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4311-L4337
+[j-upload]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7692-L7702
+[j-urls]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L4655-L4681
+[j-users]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/client.ts#L7669-L7682
+[j-verify]: https://github.com/matrix-org/matrix-js-sdk/blob/2675f8248baa189c245cf624463ac98398856a5d/src/crypto-api/verification.ts#L119-L154

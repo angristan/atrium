@@ -14,8 +14,7 @@
   <a href="#screenshots">Screenshots</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
   <a href="docs/messaging.md">Delivery and recovery</a> ·
-  <a href="sdk/matrix/README.md">Matrix SDK</a> ·
-  <a href="#desktop-client-comparison">Comparison</a>
+  <a href="sdk/matrix/README.md">Matrix SDK</a>
 </p>
 
 ![Atrium in dark mode](docs/screenshots/workspace-dark.png)
@@ -73,37 +72,4 @@ Before upgrading, back up your data and recovery keys. Reopen your saved session
 
 <a name="matrix-feature-coverage"></a>
 
-## Desktop client comparison
-
-✓ Yes · ✗ No · ? Unverified · [Sources](docs/comparisons.md#desktop-clients)
-
-| Feature                         | Atrium | Element Desktop | Nheko |
-| :------------------------------ | :----: | :-------------: | :---: |
-| macOS                           |   ✓    |        ✓        |   ✓   |
-| Linux                           |   ✗    |        ✓        |   ✓   |
-| Windows                         |   ✗    |        ✓        |   ✓   |
-| Native desktop UI               |   ✓    |        ✗        |   ✓   |
-| Direct messages                 |   ✓    |        ✓        |   ✓   |
-| End-to-end encrypted messages   |   ✓    |        ✓        |   ✓   |
-| Encrypted attachments           |   ✓    |        ✓        |   ✓   |
-| Threaded replies                |   ✓    |        ✓        |   ✓   |
-| Unread threads across rooms     |   ✓    |        ✓        |   ?   |
-| Restore room drafts             |   ✓    |        ✓        |   ?   |
-| Encrypt saved drafts            |   ✓    |        ✗        |   ?   |
-| Recover unsent text on reload   |   ✓    |        ✓        |   ?   |
-| Private read receipts           |   ✓    |        ✓        |   ✓   |
-| Typing indicators               |   ✓    |        ✓        |   ✓   |
-| Show online status              |   ✓    |        ✓        |   ✓   |
-| Send stickers                   |   ✓    |        ✓        |   ✓   |
-| Send custom emoji from packs    |   ✓    |        ?        |   ✓   |
-| Send `m.mentions`               |   ✗    |        ✓        |   ✓   |
-| Ignore a user                   |   ✗    |        ✓        |   ✓   |
-| Unignore a user                 |   ✓    |        ✓        |   ✓   |
-| Follow a room upgrade           |   ✗    |        ✓        |   ✓   |
-| Change room history visibility  |   ✗    |        ✓        |   ✓   |
-| Verify a device by emoji        |   ✗    |        ✓        |   ✓   |
-| Voice calls                     |   ✗    |        ✓        |   ✓   |
-
-Nheko requires GStreamer for calls and disables them by default on macOS and Windows.
-
-Atrium doesn’t yet meet the [Matrix v1.20 Desktop profile](docs/matrix-coverage.md). The tracker covers all 11 required and 36 optional modules.
+Atrium doesn’t yet meet the [Matrix v1.20 Desktop profile](docs/matrix-coverage.md).

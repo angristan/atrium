@@ -52,37 +52,151 @@ blood --frozen lint sdk/matrix
 blood --frozen test sdk/matrix
 ```
 
-[Timeline order](../../docs/matrix-store.md#timeline-order) · [Synapse tests](../../docs/development.md#test-against-synapse) · [Benchmarks](../../docs/benchmarks.md) · [Matrix v1.20 coverage](../../docs/matrix-coverage.md) · [Desktop comparison](../../README.md#desktop-client-comparison)
+[Timeline order](../../docs/matrix-store.md#timeline-order) · [Synapse tests](../../docs/development.md#test-against-synapse) · [Benchmarks](../../docs/benchmarks.md) · [Matrix v1.20 coverage](../../docs/matrix-coverage.md)
 
 <a name="matrix-feature-coverage"></a>
 
 ## SDK comparison
 
-✓ Yes · ✗ No · ? Unverified · [Sources](../../docs/comparisons.md#sdks)
+[Blood: `matrix`](package.blood) · [Rust: `matrix-rust-sdk`](https://github.com/matrix-org/matrix-rust-sdk/tree/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc) · [JS: `matrix-js-sdk`](https://github.com/matrix-org/matrix-js-sdk/tree/2675f8248baa189c245cf624463ac98398856a5d)
 
-| Feature                         | matrix (Blood) | matrix-rust-sdk | matrix-js-sdk |
-| :------------------------------ | :------------: | :-------------: | :-----------: |
-| Classic `/sync`                 |       ✓        |        ✓        |       ✓       |
-| Managed sync loop               |       ✗        |        ✓        |       ✓       |
-| Create a direct message room    |       ✓        |        ✓        |       ✓       |
-| Upload media                    |       ✓        |        ✓        |       ✓       |
-| Local echo                      |       ✓        |        ✓        |       ✓       |
-| Persistent send queue           |       ✗        |        ✓        |       ✓       |
-| Automatic send retries          |       ✗        |        ✓        |       ✓       |
-| Threaded read receipts          |       ✓        |        ✓        |       ✓       |
-| Private read receipts           |       ✓        |        ✓        |       ✓       |
-| Send typing notifications       |       ✓        |        ✓        |       ✓       |
-| Check if a user is ignored      |       ✓        |        ✓        |       ✓       |
-| Set presence                    |       ✗        |        ✓        |       ✓       |
-| Read the replacement room ID    |       ✓        |        ✓        |       ✓       |
-| Typed history visibility        |       ✗        |        ✓        |       ✓       |
-| Typed `m.mentions`              |       ✗        |        ✓        |       ✓       |
-| End-to-end encryption           |       ✓        |        ✓        |       ✓       |
-| Matrix secret storage           |       ✗        |        ✓        |       ✓       |
-| SAS device verification         |       ✗        |        ✓        |       ✓       |
-| QR code device verification     |       ✗        |        ✓        |       ✓       |
-| Place a WebRTC voice call       |       ✗        |        ?        |       ✓       |
-| SQLite store                    |       ✓        |        ✓        |       ✗       |
-| IndexedDB store                 |       ✗        |        ✓        |       ✓       |
+✅ Supported · 🧪 Experimental · ❌ No dedicated API · [Sources and options](../../docs/comparisons.md)
 
-The SDK matches [local echoes](../../docs/matrix-store.md#local-echoes) to server events by transaction ID. [Atrium’s outbox](../../app/journal.blood) saves pending sends and retries them.
+| [Sign-in and devices][auth]            | Blood | Rust  |  JS   |
+| :------------------------------------- | :---: | :---: | :---: |
+| Discover a homeserver                  |  ✅   |  ✅   |  ✅   |
+| Register an account                    |  ❌   |  ✅   |  ✅   |
+| Sign in with a password                |  ✅   |  ✅   |  ✅   |
+| Exchange a login token                 |  ✅   |  ✅   |  ✅   |
+| Build an SSO redirect URL              |  ❌   |  ✅   |  ✅   |
+| OAuth authorization code flow          |  ❌   |  ✅   |  ✅   |
+| Refresh an access token                |  ✅   |  ✅   |  ✅   |
+| Sign out of the current session        |  ✅   |  ✅   |  ✅   |
+| Request an OpenID token                |  ❌   |  ✅   |  ✅   |
+| List devices                           |  ❌   |  ✅   |  ✅   |
+| Rename a device                        |  ❌   |  ✅   |  ✅   |
+| Delete a device                        |  ❌   |  ✅   |  ✅   |
+
+| [Sync and search][sync]                | Blood | Rust  |  JS   |
+| :------------------------------------- | :---: | :---: | :---: |
+| Classic `/sync`                        |  ✅   |  ✅   |  ✅   |
+| Managed sync loop                      |  ❌   |  ✅   |  ✅   |
+| Upload a sync filter                   |  ✅   |  ✅   |  ✅   |
+| Sliding Sync                           |  ❌   |  ✅   |  🧪   |
+| Paginate room history                  |  ✅   |  ✅   |  ✅   |
+| Fetch an event by ID                   |  ✅   |  ✅   |  ✅   |
+| Load surrounding events                |  ✅   |  ✅   |  ✅   |
+| Fetch related events                   |  ✅   |  ✅   |  ✅   |
+| Find an event by timestamp             |  ✅   |  ❌   |  ✅   |
+| Search messages locally                |  ✅   |  🧪   |  ❌   |
+| Search messages on the server          |  ✅   |  ❌   |  ✅   |
+
+| [Rooms and spaces][rooms]              | Blood | Rust  |  JS   |
+| :------------------------------------- | :---: | :---: | :---: |
+| Search public rooms                    |  ✅   |  ✅   |  ✅   |
+| Create a direct message room           |  ✅   |  ✅   |  ✅   |
+| Add an alias to an existing room       |  ❌   |  ✅   |  ✅   |
+| Send a room state event                |  ✅   |  ✅   |  ✅   |
+| List child rooms in a Space            |  ✅   |  ✅   |  ✅   |
+| Set room tags                          |  ✅   |  ✅   |  ✅   |
+| Read the replacement room ID           |  ✅   |  ✅   |  ✅   |
+| Upgrade a room to a new version        |  ❌   |  ❌   |  ✅   |
+| Read room history visibility           |  ❌   |  ✅   |  ✅   |
+
+| [Membership and moderation][members]   | Blood | Rust  |  JS   |
+| :------------------------------------- | :---: | :---: | :---: |
+| Search the user directory              |  ✅   |  ✅   |  ✅   |
+| List room members                      |  ✅   |  ✅   |  ✅   |
+| Join a room by alias                   |  ✅   |  ✅   |  ✅   |
+| Knock to join                          |  ❌   |  ✅   |  ✅   |
+| Leave a room                           |  ✅   |  ✅   |  ✅   |
+| Forget a room after leaving            |  ✅   |  ✅   |  ✅   |
+| Invite by Matrix ID                    |  ✅   |  ✅   |  ✅   |
+| Invite by email                        |  ❌   |  ✅   |  ✅   |
+| Kick a member                          |  ✅   |  ✅   |  ✅   |
+| Ban a user                             |  ✅   |  ✅   |  ✅   |
+| Unban a user                           |  ✅   |  ✅   |  ✅   |
+| Change a member’s power level          |  ❌   |  ✅   |  ✅   |
+| Report an event                        |  ❌   |  ✅   |  ✅   |
+
+| [Messages and calls][messages]         | Blood | Rust  |  JS   |
+| :------------------------------------- | :---: | :---: | :---: |
+| Convert Markdown to Matrix HTML        |  ✅   |  ✅   |  ❌   |
+| Reply to a message                     |  ✅   |  ✅   |  ✅   |
+| Reply in a thread                      |  ✅   |  ✅   |  ✅   |
+| List thread roots                      |  ✅   |  ✅   |  ✅   |
+| Subscribe to a thread                  |  ❌   |  🧪   |  ❌   |
+| Edit a message                         |  ✅   |  ✅   |  ✅   |
+| Send a reaction                        |  ✅   |  ✅   |  ✅   |
+| Redact an event                        |  ✅   |  ✅   |  ✅   |
+| Send structured `m.mentions`           |  ❌   |  ✅   |  ✅   |
+| Read poll responses                    |  ❌   |  🧪   |  🧪   |
+| Schedule a delayed message             |  ❌   |  🧪   |  🧪   |
+| Cancel a delayed message               |  ❌   |  🧪   |  🧪   |
+| Detect an active MatrixRTC call        |  ❌   |  🧪   |  🧪   |
+| Place a VoIP call (`m.call.invite`)    |  ❌   |  ❌   |  ✅   |
+
+| [Receipts and presence][receipts]      | Blood | Rust  |  JS   |
+| :------------------------------------- | :---: | :---: | :---: |
+| Send typing notifications              |  ✅   |  ✅   |  ✅   |
+| Read presence from sync                |  ✅   |  ✅   |  ✅   |
+| Set presence                           |  ❌   |  ✅   |  ✅   |
+| Send public read receipts              |  ✅   |  ✅   |  ✅   |
+| Send private read receipts             |  ✅   |  ✅   |  🧪   |
+| Send threaded read receipts            |  ✅   |  ✅   |  ✅   |
+| Set the fully read marker              |  ✅   |  ✅   |  ✅   |
+| Set the room’s unread flag             |  ❌   |  ✅   |  ✅   |
+| Check whether a user is ignored        |  ✅   |  ✅   |  ✅   |
+| Update the account’s ignore list       |  ❌   |  ✅   |  ✅   |
+| Evaluate push rules                    |  ❌   |  ✅   |  ✅   |
+| Register a pusher                      |  ❌   |  ✅   |  ✅   |
+
+| [Media and emoji][media]               | Blood | Rust  |  JS   |
+| :------------------------------------- | :---: | :---: | :---: |
+| Upload media                           |  ✅   |  ✅   |  ✅   |
+| Download authenticated media           |  ✅   |  ✅   |  ❌   |
+| Download thumbnails                    |  ✅   |  ✅   |  ❌   |
+| Encrypt attachment bytes               |  ✅   |  ✅   |  ❌   |
+| Decrypt attachment bytes               |  ✅   |  ✅   |  ❌   |
+| Send a sticker                         |  ✅   |  ✅   |  ✅   |
+| Expand custom emoji shortcodes         |  ✅   |  ❌   |  ❌   |
+| Read `im.ponies.*` emoji packs         |  ✅   |  ❌   |  ❌   |
+| Read `m.room.image_pack`               |  ❌   |  ✅   |  ❌   |
+| Save `m.recent_emoji` to account data  |  ❌   |  ✅   |  ✅   |
+
+| [Delivery and storage][delivery]       | Blood | Rust  |  JS   |
+| :------------------------------------- | :---: | :---: | :---: |
+| Local echo                             |  ✅   |  ✅   |  ✅   |
+| Match echoes by transaction ID         |  ✅   |  ✅   |  ✅   |
+| Retry sends after network errors       |  ❌   |  ✅   |  ✅   |
+| Cancel a queued message                |  ❌   |  ✅   |  ✅   |
+| Save unsent messages for retry         |  ❌   |  ✅   |  ✅   |
+| Resume a send queue after restart      |  ❌   |  ✅   |  ❌   |
+| Save room drafts                       |  ❌   |  ✅   |  ❌   |
+| SQLite store                           |  ✅   |  ✅   |  ❌   |
+| Encrypt SQLite records                 |  ✅   |  ✅   |  ❌   |
+| IndexedDB store                        |  ❌   |  ✅   |  ✅   |
+
+| [Encryption and recovery][crypto]      | Blood | Rust  |  JS   |
+| :------------------------------------- | :---: | :---: | :---: |
+| Encrypt room messages (Megolm)         |  ✅   |  ✅   |  ✅   |
+| Send custom Olm to-device events       |  ✅   |  🧪   |  ✅   |
+| Set up cross-signing                   |  ❌   |  ✅   |  ✅   |
+| Verify a device with SAS               |  ❌   |  ✅   |  ✅   |
+| Verify a device by QR code             |  ❌   |  ✅   |  ✅   |
+| Matrix secret storage                  |  ❌   |  ✅   |  ✅   |
+| Back up room keys to the server        |  ❌   |  ✅   |  ✅   |
+| Restore room keys from a backup        |  ❌   |  ✅   |  ✅   |
+| Import an encrypted key file           |  ❌   |  ✅   |  ❌   |
+
+Atrium handles [drafts and retries](../../docs/messaging.md#offline-delivery) and [key recovery](../../docs/messaging.md#history) outside the SDK.
+
+[auth]: ../../docs/comparisons.md#sign-in-and-devices
+[sync]: ../../docs/comparisons.md#sync-and-search
+[rooms]: ../../docs/comparisons.md#rooms-and-spaces
+[members]: ../../docs/comparisons.md#membership-and-moderation
+[messages]: ../../docs/comparisons.md#messages-and-calls
+[receipts]: ../../docs/comparisons.md#receipts-and-presence
+[media]: ../../docs/comparisons.md#media-and-emoji
+[delivery]: ../../docs/comparisons.md#delivery-and-storage
+[crypto]: ../../docs/comparisons.md#encryption-and-recovery
