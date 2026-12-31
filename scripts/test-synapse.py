@@ -79,6 +79,8 @@ def run(directory, interop):
             "federation_domain_whitelist": [],
             "enable_registration": True,
             "enable_registration_without_verification": True,
+            "refreshable_access_token_lifetime": 10,
+            "refresh_token_lifetime": 50,
             "macaroon_secret_key": secrets.token_hex(32),
             "signing_key_path": "server.signing.key",
             "database": {"name": "sqlite3", "args": {"database": "server.db"}},
