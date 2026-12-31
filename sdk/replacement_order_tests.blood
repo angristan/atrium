@@ -1,0 +1,98 @@
+namespace matrix.store
+
+priv fn ordered_source() -> matrix.types.TimelineEvent fails { matrix.types.MatrixError } {
+    matrix.types.parse_timeline_event_str("!private:example.org", r#"{
+        "event_id":"$source","type":"m.room.message","sender":"@a:x","origin_server_ts":1,
+        "content":{"body":"original","msgtype":"m.text"},
+        "unsigned":{"m.relations":{"m.replace":{
+            "event_id":"$m","origin_server_ts":22,"sender":"@a:x","type":"m.room.message",
+            "content":{"m.new_content":{"msgtype":"m.text","body":"revised","m.mentions":{}}}
+        }}}
+    }"#)?
+}
+
+priv fn ordered_delta(id: str, ts: i64) -> matrix.types.TimelineEvent {
+    let ev = make_msg_ev(id, "!private:example.org", "@a:x", ts, "mention $id")
+    ev.relation = matrix.types.EventRelation { kind: .Replace, event_id: "$$source" }
+    ev.raw_content = matrix.api.message_content(ev.body, "", ev.relation, matrix.types.Mentions { user_ids: ["@me:x"] })
+    move ev
+}
+
+test "replacement ordering: protected event JSON predating bundled timestamps still decodes" {
+    let source = ordered_source()?
+    let old = std.json.encode(source).replace(r#""bundled_edit_ts":22,"#, "")
+    assert !old.contains("bundled_edit_ts")
+    let row = std.json.decode<matrix.types.TimelineEvent>(old)?
+    assert row.bundled_edit_ts == 0i64 && row.bundled_edit_body == "revised"
+}
+
+test "replacement ordering: history, search, inbox and both caches agree until redaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("replacement-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([6u8; 32])?
+        let source = ordered_source()?
+        let rid = source.room_id
+        let delta = ordered_delta("$$z", 11i64)
+        let s = MatrixStore.new("@me:x")
+        cache_sync(mut s, delta.clone())
+        s.prepend_history(rid, matrix.types.MessagesPage { chunk: [source.clone()] })
+        let plain = std.path.join(dir.path(), "store.sqlite")
+        let protected = std.path.join(dir.path(), "protected.sqlite")
+        save_to_sqlite(s, plain)?
+        save_protected_sqlite(mut s, protected, key)?
+        for store in [load_from_sqlite(plain, "@me:x")?, load_protected_sqlite(protected, "@me:x", key)?] {
+            let row = store.aggregated_timeline(rid)[0]
+            assert row.event.body == "revised" && row.edited_ts == 22i64
+            assert store.rooms.get(rid)?.last_message_body == "revised"
+            assert store.resolved_mentions(rid, "$$source").user_ids.is_empty()
+            assert store.recent_activity(rid).is_empty()
+            assert store.search_local_events("mention", .None, 5u64).is_empty()
+            assert store.search_local_events("revised", .None, 5u64).len() == 1u64
+            assert store.push_previews(rid, [delta.clone()]).edits.get("$$source")?.event_id == "$$m"
+            let restored = store.clone()
+            cache_sync(mut restored, matrix.types.TimelineEvent {
+                event_id: "$$r", room_id: rid.clone(), sender: "@a:x", event_type: "m.room.redaction", redacts: "$$m",
+            })
+            assert restored.rooms.get(rid)?.last_message_body == delta.body
+            assert restored.recent_activity(rid)[0].preview == delta.body
+            assert restored.push_previews(rid, [source.clone()]).edits.get("$$source")?.event_id == "$$z"
+        }
+    }
+}
+
+test "replacement ordering: event IDs break timestamp ties across bundles and standalone edits" {
+    let source = ordered_source()?
+    let rid = source.room_id
+    let s = MatrixStore.new("@me:x")
+    cache_sync(mut s, source.clone())
+    for id in ["$$a", "$$z", "$$b"] {
+        cache_sync(mut s, ordered_delta(id, 22i64))
+        let expected = if id == "$$a" { "revised" } else { "mention $$z" }
+        assert s.aggregated_timeline(rid)[0].event.body == expected
+        assert s.rooms.get(rid)?.last_message_body == expected
+        assert s.push_previews(rid, [source.clone()]).edits.get("$$source")?.body == expected
+    }
+}
+
+test "replacement ordering: duplicate pages promote new bundles and stale sync cannot undo them" {
+    let source = ordered_source()?
+    let rid = source.room_id
+    let bare = make_msg_ev("$$source", rid, "@a:x", 1i64, "original")
+    for path in ["history", "context", "thread"] {
+        let s = MatrixStore.new("@me:x")
+        cache_sync(mut s, bare.clone())
+        cache_sync(mut s, ordered_delta("$$z", 11i64))
+        if path == "history" {
+            s.prepend_history(rid, matrix.types.MessagesPage { chunk: [source.clone()] })
+        } else if path == "context" {
+            assert s.merge_room_page(rid, [source.clone()]).changed()
+        } else {
+            assert s.merge_thread_page(rid, [source.clone()])
+        }
+        assert s.rooms.get(rid)?.last_message_body == "revised"
+        cache_sync(mut s, bare.clone())
+        assert s.aggregated_timeline(rid)[0].edited_ts == 22i64
+        assert s.rooms.get(rid)?.last_message_body == "revised"
+    }
+}

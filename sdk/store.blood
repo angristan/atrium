@@ -799,8 +799,14 @@ pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: 
     }
     let new_edit = false
     let incoming = Vec.with_capacity<matrix.types.TimelineEvent>(page.chunk.len())
+    let refreshed = false
     for ev in move page.chunk {
-        if !ev.event_id.is_empty() && !seen.insert(ev.event_id.clone()) { continue }
+        check_bundled_edit(s, room_id, mut ev)
+        if !ev.event_id.is_empty() && !seen.insert(ev.event_id.clone()) {
+            if s.find_event_index(room_id, ev.event_id) is .Some(idx)
+                && merge_bundled_edit(mut existing[idx], ev) { refreshed = true }
+            continue
+        }
         // An older page can replace a detached copy. Keep a redaction
         // learned from a more recent response for the same event.
         if was_redacted(ev) || redaction_known(s, room_id, ev.event_id)
@@ -810,8 +816,10 @@ pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: 
         }
         ev.room_id = room_id.clone()
         ev.position = .Ordered
-        check_bundled_edit(s, room_id, mut ev)
         if ev.relation.kind == .Replace { new_edit = true }
+        if s.find_event_index(room_id, ev.event_id) is .Some(idx) {
+            let _ = merge_bundled_edit(mut ev, existing[idx])
+        }
         incoming.push(move ev)
     }
     let next_head = if !incoming.is_empty() { incoming[incoming.len() - 1u64].event_id.clone() } else { move head }
@@ -843,7 +851,7 @@ pub fn MatrixStore.prepend_history(mut s: MatrixStore, room_id: str, move page: 
     // A redacted row may already have replaced the detached preview.
     // In that case there is no second copy for apply_page_redactions to clear.
     let _ = apply_page_redactions(mut s, room_id, redacted)
-    if new_edit || !redacted.is_empty() || has_provisional || boundary > 0u64
+    if new_edit || refreshed || !redacted.is_empty() || has_provisional || boundary > 0u64
         || (s.rooms.get_view_str(room_id) is .Some(r) && r.last_message_ts == 0i64) {
         recompute_last_message(mut s, room_id)
     }
@@ -937,14 +945,14 @@ pub struct TimelineMerge {
     pub decrypted: u64 = 0u64
     pub inserted: u64 = 0u64
     pub redacted: u64 = 0u64
+    pub refreshed: bool = false
 }
 
 pub fn TimelineMerge.changed(m: TimelineMerge) -> bool {
-    m.inserted > 0u64 || m.redacted > 0u64 || m.decrypted > 0u64
+    m.inserted > 0u64 || m.redacted > 0u64 || m.decrypted > 0u64 || m.refreshed
 }
 
-/// Also report redactions applied to cached rows. A duplicate carrying
-/// `unsigned.redacted_because` can change the cache without inserting any rows.
+/// Unsigned redactions or updated bundles can change a cached row without inserting one.
 pub fn MatrixStore.merge_room_page(
     mut s: MatrixStore,
     room_id: str,
@@ -967,11 +975,23 @@ pub fn MatrixStore.merge_room_page(
 
     let to_add: Vec<matrix.types.TimelineEvent> = []
     let new_edit = false
+    let refreshed = false
     // Process in reverse order because Matrix /relations returns newest-first by default.
     let n = events.len()
     for i in 0u64..n {
         let ev = events[n - 1u64 - i]
-        if !ev.event_id.is_empty() && existing_ids.contains(ev.event_id) { continue }
+        if !ev.event_id.is_empty() && existing_ids.contains(ev.event_id) {
+            if !ev.bundled_edit_id.is_empty() && !redaction_known(s, room_id, ev.bundled_edit_id)
+                && s.find_event_index(room_id, ev.event_id) is .Some(idx)
+                && s.timelines.index_of_str_opt(room_id) is .Some(slot) {
+                let rows = s.timelines.values_view_mut()
+                if merge_bundled_edit(mut rows[slot][idx], ev) {
+                    mark_event_dirty(mut s, room_id, ev.event_id)
+                    refreshed = true
+                }
+            }
+            continue
+        }
         if !ev.event_id.is_empty() { existing_ids.insert(ev.event_id.clone()) }
         let cloned = ev.clone()
         cloned.room_id = room_id.clone()
@@ -988,9 +1008,9 @@ pub fn MatrixStore.merge_room_page(
         insert_detached_events(mut s, room_id, move to_add)
     }
     let removed = apply_page_redactions(mut s, room_id, redacted)
-    if new_edit || removed > 0u64 { recompute_last_message(mut s, room_id) }
-    if removed > 0u64 || added > 0u64 { mark_room_dirty(mut s, room_id) }
-    TimelineMerge { inserted: added, redacted: removed, decrypted }
+    if new_edit || refreshed || removed > 0u64 { recompute_last_message(mut s, room_id) }
+    if refreshed || removed > 0u64 || added > 0u64 { mark_room_dirty(mut s, room_id) }
+    TimelineMerge { inserted: added, redacted: removed, refreshed, decrypted }
 }
 
 priv fn insert_detached_events(mut s: MatrixStore, room_id: str, move to_add: Vec<matrix.types.TimelineEvent>) {
@@ -1635,7 +1655,7 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
         "CREATE TABLE IF NOT EXISTS rooms (room_id TEXT PRIMARY KEY, name TEXT NOT NULL, canonical_alias TEXT NOT NULL, topic TEXT NOT NULL, avatar_url TEXT NOT NULL, kind TEXT NOT NULL, membership TEXT NOT NULL, is_encrypted INTEGER NOT NULL, is_favourite INTEGER NOT NULL, is_low_priority INTEGER NOT NULL, unread_count INTEGER NOT NULL, highlight_count INTEGER NOT NULL, last_message_sender TEXT NOT NULL, last_message_body TEXT NOT NULL, last_message_ts INTEGER NOT NULL, parent_spaces_json TEXT NOT NULL, child_rooms_json TEXT NOT NULL, typing_users_json TEXT NOT NULL, member_count INTEGER NOT NULL, joined_member_count INTEGER NOT NULL, invited_member_count INTEGER NOT NULL, heroes_json TEXT NOT NULL, tombstone_body TEXT NOT NULL, tombstone_replacement TEXT NOT NULL, fully_read_event_id TEXT NOT NULL, marked_unread INTEGER NOT NULL, tag_order REAL NOT NULL, pinned_event_ids_json TEXT NOT NULL, prev_batch TEXT NOT NULL)"
     )?
     let _ = d.exec(
-        "CREATE TABLE IF NOT EXISTS timeline_events (room_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, sender TEXT NOT NULL, event_type TEXT NOT NULL, state_key TEXT, origin_server_ts INTEGER NOT NULL, txn_id TEXT NOT NULL, msgtype TEXT NOT NULL, body TEXT NOT NULL, formatted_body TEXT NOT NULL, media_url TEXT NOT NULL, media_info_json TEXT NOT NULL, encrypted_file_json TEXT NOT NULL, relation_kind TEXT NOT NULL, relation_event_id TEXT NOT NULL, relation_key TEXT NOT NULL, relation_falling_back INTEGER NOT NULL, relation_reply_to TEXT NOT NULL, redacts TEXT NOT NULL, is_encrypted INTEGER NOT NULL, decrypted_ok INTEGER NOT NULL, is_local_echo INTEGER NOT NULL, send_failed INTEGER NOT NULL, bundled_edit_body TEXT NOT NULL, bundled_edit_formatted TEXT NOT NULL, bundled_thread_count INTEGER NOT NULL, raw_content TEXT NOT NULL, provisional_order INTEGER NOT NULL DEFAULT 0, bundled_edit_id TEXT NOT NULL DEFAULT '', thread_listed INTEGER NOT NULL DEFAULT 0, bundled_participated INTEGER NOT NULL DEFAULT 0, bundled_latest_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (room_id, event_id))"
+        "CREATE TABLE IF NOT EXISTS timeline_events (room_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, sender TEXT NOT NULL, event_type TEXT NOT NULL, state_key TEXT, origin_server_ts INTEGER NOT NULL, txn_id TEXT NOT NULL, msgtype TEXT NOT NULL, body TEXT NOT NULL, formatted_body TEXT NOT NULL, media_url TEXT NOT NULL, media_info_json TEXT NOT NULL, encrypted_file_json TEXT NOT NULL, relation_kind TEXT NOT NULL, relation_event_id TEXT NOT NULL, relation_key TEXT NOT NULL, relation_falling_back INTEGER NOT NULL, relation_reply_to TEXT NOT NULL, redacts TEXT NOT NULL, is_encrypted INTEGER NOT NULL, decrypted_ok INTEGER NOT NULL, is_local_echo INTEGER NOT NULL, send_failed INTEGER NOT NULL, bundled_edit_body TEXT NOT NULL, bundled_edit_formatted TEXT NOT NULL, bundled_thread_count INTEGER NOT NULL, raw_content TEXT NOT NULL, provisional_order INTEGER NOT NULL DEFAULT 0, bundled_edit_id TEXT NOT NULL DEFAULT '', thread_listed INTEGER NOT NULL DEFAULT 0, bundled_participated INTEGER NOT NULL DEFAULT 0, bundled_latest_id TEXT NOT NULL DEFAULT '', bundled_edit_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (room_id, event_id))"
     )?
     if !has_cache_column(mut d, "rooms", "direct_inviter")? {
         let _ = d.exec("ALTER TABLE rooms ADD COLUMN direct_inviter TEXT NOT NULL DEFAULT ''")?
@@ -1645,6 +1665,9 @@ priv fn ensure_v2_schema_in_tx(mut d: bsqlite.Database, needs_migration: bool) n
     }
     if !has_cache_column(mut d, "timeline_events", "provisional_order")? {
         let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN provisional_order INTEGER NOT NULL DEFAULT 0")?
+    }
+    if !has_cache_column(mut d, "timeline_events", "bundled_edit_ts")? {
+        let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN bundled_edit_ts INTEGER NOT NULL DEFAULT 0")?
     }
     if !has_cache_column(mut d, "timeline_events", "bundled_edit_id")? {
         let _ = d.exec("ALTER TABLE timeline_events ADD COLUMN bundled_edit_id TEXT NOT NULL DEFAULT ''")?
@@ -2027,9 +2050,10 @@ priv fn upsert_timeline_event_row(
         bsqlite.OwnedVal.bool(ev.thread_listed),
         bsqlite.OwnedVal.bool(ev.bundled_participated),
         bsqlite.OwnedVal.text(ev.bundled_latest_id),
+        bsqlite.OwnedVal.Int(ev.bundled_edit_ts),
     ]
     let _ = d.exec_params(
-        "INSERT OR REPLACE INTO timeline_events (room_id, event_id, seq, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, provisional_order, bundled_mentions, bundled_edit_id, thread_listed, bundled_participated, bundled_latest_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO timeline_events (room_id, event_id, seq, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, provisional_order, bundled_mentions, bundled_edit_id, thread_listed, bundled_participated, bundled_latest_id, bundled_edit_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
@@ -2327,12 +2351,13 @@ priv fn load_inside_db(
 
     let mention_column = if has_cache_column(mut db, "timeline_events", "bundled_mentions")? { "bundled_mentions" } else { "'{}'" }
     let position_column = if has_cache_column(mut db, "timeline_events", "provisional_order")? { "provisional_order" } else { "0" }
+    let bundled_edit_ts = if has_cache_column(mut db, "timeline_events", "bundled_edit_ts")? { "bundled_edit_ts" } else { "0" }
     let bundled_edit_id = if has_cache_column(mut db, "timeline_events", "bundled_edit_id")? { "bundled_edit_id" } else { "''" }
     let thread_listed = if has_cache_column(mut db, "timeline_events", "thread_listed")? { "thread_listed" } else { "0" }
     let bundled_participated = if has_cache_column(mut db, "timeline_events", "bundled_participated")? { "bundled_participated" } else { "0" }
     let bundled_latest_id = if has_cache_column(mut db, "timeline_events", "bundled_latest_id")? { "bundled_latest_id" } else { "''" }
     let ev_rows = db.query(
-        "SELECT room_id, event_id, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, ${position_column}, ${mention_column}, ${bundled_edit_id}, ${thread_listed}, ${bundled_participated}, ${bundled_latest_id} FROM timeline_events ORDER BY room_id, seq ASC"
+        "SELECT room_id, event_id, sender, event_type, state_key, origin_server_ts, txn_id, msgtype, body, formatted_body, media_url, media_info_json, encrypted_file_json, relation_kind, relation_event_id, relation_key, relation_falling_back, relation_reply_to, redacts, is_encrypted, decrypted_ok, is_local_echo, send_failed, bundled_edit_body, bundled_edit_formatted, bundled_thread_count, raw_content, ${position_column}, ${mention_column}, ${bundled_edit_id}, ${thread_listed}, ${bundled_participated}, ${bundled_latest_id}, ${bundled_edit_ts} FROM timeline_events ORDER BY room_id, seq ASC"
     )?
     for r in 0u64..ev_rows.len() {
         let rid = col_str(ev_rows, r, 0u64)
@@ -2380,6 +2405,7 @@ priv fn load_inside_db(
             thread_listed: col_bool(ev_rows, r, 30u64)
             bundled_participated: col_bool(ev_rows, r, 31u64)
             bundled_latest_id: col_str(ev_rows, r, 32u64)
+            bundled_edit_ts: col_i64(ev_rows, r, 33u64)
             position: if local || hint == 1i64 { .AwaitingSync } else if hint == 2i64 { .Detached } else if hint == 3i64 { .ThreadOrdered } else { .Ordered }
         }
         s.timelines.push_entry(rid, move ev)
@@ -3105,9 +3131,31 @@ priv fn was_redacted(ev: matrix.types.TimelineEvent) -> bool {
     ev.msgtype == .Redacted && (ev.event_type != "m.room.redaction" || ev.raw_content.is_empty())
 }
 
+/// Duplicate pages can omit unsigned relations or carry an older snapshot.
+/// Keep the latest identified replacement until a redaction removes it.
+priv fn merge_bundled_edit(
+    mut row: matrix.types.TimelineEvent, candidate: matrix.types.TimelineEvent, refresh_unidentified: bool = false,
+) -> bool {
+    if row.sender != candidate.sender || row.is_local_echo || was_redacted(row) || was_redacted(candidate) { return false }
+    if candidate.bundled_edit_id.is_empty() {
+        if !refresh_unidentified || !row.bundled_edit_id.is_empty()
+            || (row.bundled_edit_body == candidate.bundled_edit_body && row.bundled_edit_formatted == candidate.bundled_edit_formatted
+                && row.bundled_mentions == candidate.bundled_mentions) { return false }
+    } else if (candidate.bundled_edit_body.is_empty() && candidate.bundled_edit_formatted.is_empty())
+        || (!row.bundled_edit_id.is_empty() && !newer_edit(candidate.bundled_edit_ts, candidate.bundled_edit_id,
+            row.bundled_edit_ts, row.bundled_edit_id)) { return false }
+    row.bundled_edit_id = candidate.bundled_edit_id.clone()
+    row.bundled_edit_ts = candidate.bundled_edit_ts
+    row.bundled_mentions = candidate.bundled_mentions.clone()
+    row.bundled_edit_body = candidate.bundled_edit_body.clone()
+    row.bundled_edit_formatted = candidate.bundled_edit_formatted.clone()
+    true
+}
+
 priv fn clear_bundled_edit(mut ev: matrix.types.TimelineEvent) {
     ev.bundled_mentions = matrix.types.Mentions {}
     ev.bundled_edit_id = ""
+    ev.bundled_edit_ts = 0i64
     ev.bundled_edit_body = ""
     ev.bundled_edit_formatted = ""
 }
@@ -3252,6 +3300,9 @@ priv fn merge_timeline_event(mut s: MatrixStore, room_id: str, ev: matrix.types.
         clear_redacted_event_fields(mut item)
     }
 
+    if cached is .Some(idx) && s.timelines.get_view_str(room_id) is .Some(rows) {
+        let _ = merge_bundled_edit(mut item, rows[idx])
+    }
     let ev_id = item.event_id.clone()
     let txn_id = item.txn_id.clone()
     let is_replace = item.relation.kind == .Replace && !item.relation.event_id.is_empty()
@@ -3451,9 +3502,6 @@ priv fn recompute_last_message(mut s: MatrixStore, room_id: str) {
     let best_ts = 0i64
     let best_sender = ""
     let best_body = ""
-    let best_eid = ""
-    let best_type = ""
-    let best_is_state = false
     let found = false
 
     if s.timelines.get_view_str(room_id) is .Some(evs) {
@@ -3465,39 +3513,20 @@ priv fn recompute_last_message(mut s: MatrixStore, room_id: str) {
             best_ts = ev.origin_server_ts
             best_sender = ev.sender.clone()
             best_body = if redacted_ids.contains(ev.bundled_edit_id) { ev.body.clone() } else { last_message_preview_body(ev) }
-            best_eid = ev.event_id.clone()
-            best_type = ev.event_type.clone()
-            best_is_state = ev.state_key.is_some()
-        }
-
-        // Apply the latest valid `m.replace` edit targeting the latest message (CS spec §13.2.1.6).
-        if found && !best_eid.is_empty() && !best_is_state {
-            let has_edit = false
-            let best_edit_ts = 0i64
-            let edited_body = ""
-            for i in 0u64..evs.len() {
-                let ev = evs[i]
-                if ev.send_failed || ev.relation.kind != .Replace || ev.relation.event_id != best_eid {
-                    continue
+            if !ev.event_id.is_empty() && ev.state_key.is_none() {
+                let winner: Option<u64> = .None
+                for j in 0u64..evs.len() {
+                    let edit = evs[j]
+                    if edit.send_failed || edit.relation.kind != .Replace || edit.relation.event_id != ev.event_id
+                        || redacted_ids.contains_str(edit.event_id) || !eligible_edit(ev, edit, redacted_ids) { continue }
+                    if winner is .Some(k) && !newer_edit(edit.origin_server_ts, edit.event_id,
+                        evs[k].origin_server_ts, evs[k].event_id) { continue }
+                    winner = .Some(j)
                 }
-                if !ev.event_id.is_empty() && redacted_ids.contains(ev.event_id) {
-                    continue
+                if winner is .Some(j) {
+                    let (body, _, _) = extract_edit_content(evs[j])
+                    best_body = move body
                 }
-                if s.ignored_users.contains(ev.sender) {
-                    continue
-                }
-                if ev.sender != best_sender || ev.event_type != best_type {
-                    continue
-                }
-                if !has_edit || ev.origin_server_ts >= best_edit_ts {
-                    let (nb, _, _) = extract_edit_content(ev)
-                    has_edit = true
-                    best_edit_ts = ev.origin_server_ts
-                    edited_body = move nb
-                }
-            }
-            if has_edit {
-                best_body = edited_body
             }
         }
     }
@@ -3715,6 +3744,21 @@ priv fn resolve_member_profile_cached(
 // Private Timeline Aggregation Helpers
 // ============================================================================
 
+/// Matrix v1.20, Applying replacements: break timestamp ties by largest event ID.
+priv fn newer_edit(ts: i64, id: str, previous_ts: i64, previous_id: str) -> bool {
+    ts > previous_ts || (ts == previous_ts && std.text.cmp(id, previous_id) == .Greater)
+}
+
+/// Leave the bundled fallback visible unless a valid standalone edit wins.
+/// Prefer the full event when the same replacement appears in both forms.
+priv fn eligible_edit(target: matrix.types.TimelineEvent, ev: matrix.types.TimelineEvent, redacted: Set<str>) -> bool {
+    target.sender == ev.sender && target.event_type == ev.event_type
+        && target.relation.kind != .Replace && target.state_key.is_none()
+        && ((target.bundled_edit_body.is_empty() && target.bundled_edit_formatted.is_empty())
+            || redacted.contains_str(target.bundled_edit_id)
+            || !newer_edit(target.bundled_edit_ts, target.bundled_edit_id, ev.origin_server_ts, ev.event_id))
+}
+
 priv struct EditRecord {
     index: u64
     mentions: matrix.types.Mentions
@@ -3817,24 +3861,13 @@ priv fn build_aggregation_state(
 
         if ev.relation.kind == .Replace && !ev.relation.event_id.is_empty() {
             let target_id = ev.relation.event_id
-            // Matrix CS spec §13.2.1.6 validation:
-            // 1. Target must exist and not be a state event.
-            // 2. Same sender.
-            // 3. Same event type.
-            // 4. Target must NOT itself be an m.replace edit.
             let valid = match by_id.lookup_str(target_id) {
-                .Some(tidx) => {
-                    let target = events[tidx]
-                    target.sender == ev.sender
-                        && target.event_type == ev.event_type
-                        && target.relation.kind != .Replace
-                        && target.state_key.is_none()
-                }
+                .Some(tidx) => eligible_edit(events[tidx], ev, redacted_ids)
                 .None => false
             }
             if valid {
                 let keep = match edits.get_view_str(target_id) {
-                    .Some(prev) => ev.origin_server_ts >= prev.ts
+                    .Some(prev) => newer_edit(ev.origin_server_ts, ev.event_id, prev.ts, events[prev.index].event_id)
                     .None => true
                 }
                 if keep {
@@ -4051,6 +4084,7 @@ priv fn build_aggregated_message(
     } else if (!ev.bundled_edit_body.is_empty() || !ev.bundled_edit_formatted.is_empty())
         && !agg.redacted_ids.contains(ev.bundled_edit_id) {
         edited = true
+        edited_ts = ev.bundled_edit_ts
         if !ev.bundled_edit_body.is_empty() {
             out_ev.body = ev.bundled_edit_body.clone()
         }
