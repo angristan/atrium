@@ -1,0 +1,176 @@
+namespace atrium
+
+@derive(Copy, Eq, Show)
+pub enum GalleryFilter { All, Images, Video, Audio, Files }
+
+@derive(Eq, Show)
+pub enum GalleryAction {
+    Filter(GalleryFilter)
+    Select(u64)
+    Visit { index: u64, event: str, jump: bool }
+}
+
+pub struct Gallery {
+    pub room: str = ""
+    pub gen: u64 = 0
+    pub revision: u64 = 0
+    pub filter: GalleryFilter = .All
+    pub rows: Vec<u64> = []
+    pub selected: u64 = 0
+    pub anchor: str = ""
+    pub preview: str = ""
+    pub names: Vec<str> = []
+    pub visible: Set<str> = Set.new()
+    pub page: Option<(u64, u64)> = .None
+}
+
+priv fn gallery_kind(ev: matrix.types.TimelineEvent) -> GalleryFilter {
+    match ev.msgtype {
+        .Image => .Images
+        .Video => .Video
+        .Audio => .Audio
+        _ => .Files
+    }
+}
+
+priv fn gallery_name(ev: matrix.types.TimelineEvent) -> str {
+    if ev.media_info.voice.is_some() && ev.msgtype == .Audio { return "Voice message" }
+    if !ev.media_info.filename.is_empty() { return ev.media_info.filename.clone() }
+    let name = matrix.format.preview_without_reply(ev.body.clone())
+    if !name.is_empty() { return name }
+    match ev.msgtype {
+        .Image => "Image"
+        .Video => "Video"
+        .Audio => "Audio"
+        _ => "Attachment"
+    }
+}
+
+priv fn gallery_poster(ev: matrix.types.TimelineEvent) -> view str {
+    if ev.msgtype == .Image { return ev.media_url }
+    if ev.msgtype == .Video && ev.encrypted_file.is_none() { return ev.media_info.thumbnail_url }
+    ""
+}
+
+priv fn gallery_page(s: AppState) -> (u64, u64) {
+    let first = s.gallery.selected / s.gallery_capacity * s.gallery_capacity
+    (first, std.num.min(first + s.gallery_capacity, s.gallery.rows.len()))
+}
+
+priv fn refresh_gallery(mut s: AppState, filter_changed: bool = false) {
+    if !s.gallery.preview.is_empty() && s.modal is .None { s.gallery.preview = "" }
+    let g = s.gallery
+    let active = s.drawer_tab == .Gallery && s.screen == .Workspace && s.main_pane == .Room && s.signout is .Idle
+        && !s.leaving_rooms.contains(s.active_room_id) && s.store.searchable_room(s.active_room_id)
+    let same = active && g.room == s.active_room_id && g.gen == s.session_gen
+    let rebuild = filter_changed || !same || g.revision != s.store_revision
+    if !active && g.room.is_empty() { return }
+    if rebuild {
+        let next = Gallery {}
+        if active {
+            next.room = s.active_room_id.clone()
+            next.gen = s.session_gen
+            next.revision = s.store_revision
+            if same { next.filter = g.filter }
+            if s.store.timelines.get_view_str(next.room) is .Some(events) {
+                for i in s.store.attachment_indices(next.room) {
+                    let ev = events[i]
+                    if same && g.preview == ev.event_id { next.preview = ev.event_id.clone() }
+                    if next.filter != .All && next.filter != gallery_kind(ev) { continue }
+                    if same && g.anchor == ev.event_id {
+                        next.selected = next.rows.len()
+                        next.anchor = ev.event_id.clone()
+                    }
+                    next.rows.push(i)
+                }
+            }
+        }
+        if !g.preview.is_empty() && next.preview.is_empty() && s.modal is .Lightbox { .. } {
+            s.modal = .None
+            s.lightbox_full_requested = ""
+        }
+        s.gallery = move next
+    }
+    if !active { return }
+
+    // Only the mounted page can enqueue thumbnails. Reuse timeline requests,
+    // texture slots, animation visibility and eviction; never prefetch files.
+    let page = gallery_page(s)
+    if s.gallery.page == .Some(page) { return }
+    let names: Vec<str> = []
+    let visible: Set<str> = Set.new()
+    let requests: Vec<(str, Option<matrix.types.EncryptedFile>)> = []
+    if s.store.timelines.get_view_str(s.active_room_id) is .Some(events) {
+        for i in page.0..page.1 {
+            let ev = events[s.gallery.rows[i]]
+            names.push(atrium.theme.truncate_ellipsis(gallery_name(ev), 160).replace("\n", " ").replace("\r", " "))
+            let url = gallery_poster(ev).to_owned()
+            if url.is_empty() || (try matrix.types.parse_mxc(url)).is_err() { continue }
+            if s.auto_load_media && !s.demo_mode && s.session.is_some() && !s.failed_mxc.contains(url)
+                && !s.gpu_images.contains(url) && !s.requested_mxc.contains(url) {
+                requests.push((url.clone(), ev.encrypted_file.clone()))
+            }
+            let _ = visible.insert(move url)
+        }
+    }
+    s.gallery.names = move names
+    s.gallery.visible = move visible
+    s.gallery.page = .Some(page)
+    for (url, file) in requests { request_mxc_if_unseen(mut s, url, true, 512, 512, file) }
+}
+
+priv fn gallery_action(mut s: AppState, move action: GalleryAction) -> Msg {
+    if !can_navigate(s) || !(s.signout is .Idle) || s.drawer_tab != .Gallery || s.main_pane != .Room
+        || s.leaving_rooms.contains(s.active_room_id) || !s.store.searchable_room(s.active_room_id) { return .Noop }
+    match move action {
+        .Filter(filter) => {
+            s.gallery.filter = filter
+            s.gallery.anchor = ""
+            refresh_gallery(mut s, true)
+            s.pending_focus = .Gallery
+        }
+        .Select(index) => {
+            if index >= s.gallery.rows.len() { return .Noop }
+            let .Some(events) = s.store.timelines.get_view_str(s.active_room_id) else { return .Noop }
+            s.gallery.anchor = events[s.gallery.rows[index]].event_id.clone()
+            s.gallery.selected = index
+            refresh_gallery(mut s)
+            s.pending_focus = .Gallery
+        }
+        .Visit { index, event, jump } => {
+            if index >= s.gallery.rows.len() { return .Noop }
+            let .Some(events) = s.store.timelines.get_view_str(s.active_room_id) else { return .Noop }
+            let .Some(ev) = events.get_view(s.gallery.rows[index]) else { return .Noop }
+            if ev.event_id != event || s.store.is_user_ignored(ev.sender)
+                || s.store.known_redaction(s.active_room_id, event) { return .Noop }
+            s.gallery.selected = index
+            s.gallery.anchor = event.clone()
+            if jump {
+                let root = if ev.relation.kind == .Thread { ev.relation.event_id.clone() } else { "" }
+                return .JumpToSearchHit { room_id: ev.room_id.clone(), event_id: event, thread_root_id: root }
+            }
+            if s.session.is_none() && !s.demo_mode { return .Noop }
+            let filename = gallery_name(ev)
+            let url = ev.media_url.clone()
+            let file = ev.encrypted_file.clone()
+            match ev.msgtype {
+                .Image => {
+                    let w = ev.media_info.w
+                    let h = ev.media_info.h
+                    s.gallery.preview = move event
+                    open_lightbox(mut s, move filename, move url, w, h, false, .Attachment(move file))
+                }
+                .Video => return .PlayVideo { mxc_url: move url, filename, encrypted_file: move file }
+                .Audio if ev.media_info.voice.is_some() => {
+                    if note_allowed(s) && s.note.step == .Closed && ev.media_info.size <= atrium.voice.NOTE_LIMIT {
+                        return note_msg(s, .Play(move event))
+                    }
+                    s.push_toast("Voice playback unavailable.", true, s.clock.now_ns())
+                }
+                .Audio | .File => return .OpenFileAttachment { mxc_url: move url, filename, encrypted_file: move file }
+                _ => {}
+            }
+        }
+    }
+    .Noop
+}

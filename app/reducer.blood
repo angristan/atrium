@@ -279,6 +279,8 @@ fn focus_target_id(target: FocusTarget, search_field: str = "room-search-field")
             .child("atrium-root").child("login-root").child("login-scroll")
             .child("login-center").child("login-form").child("login-fields")
             .child("fld-hs").child("inp-wrap").child("login-hs")
+        .Gallery => ui.Id.root().child("atrium-root").child("workspace").child("right-drawer")
+            .child("drawer-inner").child("gallery")
         .RoomSearch => ui.Id.root()
             .child("atrium-root").child("workspace").child("right-drawer")
             .child("drawer-inner").child("search-tab-col").child("search-input-pad")
@@ -316,6 +318,7 @@ fn focus_target_expected(s: AppState, target: FocusTarget) -> bool {
         .Composer => s.location.room.is_empty() && (s.screen is .Workspace) && (s.main_pane is .Room) && (s.modal is .None) && !s.picker_open && !s.active_room_id.is_empty() && !s.room_read_only()
         .Switcher => (s.screen is .Workspace) && (s.modal is .QuickSwitcher)
         .ThreadComposer => (s.screen is .Workspace) && (s.main_pane is .Room) && (s.modal is .None) && !s.picker_open && (s.drawer_tab is .Thread) && !s.active_thread_root_id.is_empty() && !s.room_read_only()
+        .Gallery => s.drawer_tab == .Gallery && can_navigate(s) && !s.gallery.room.is_empty()
         .RoomSearch => (s.screen is .Workspace) && (s.modal is .None) && !s.picker_open && (s.drawer_tab is .Search)
         .PickerSearch => (s.screen is .Workspace) && (s.modal is .None) && s.picker_open
         .CreateRoomName => (s.screen is .Workspace) && (s.modal is .CreateJoinRoom) && (s.create_join_tab is .Create)
@@ -1403,6 +1406,47 @@ priv fn resolve_draft_shortcodes(s: AppState, raw: str, key: str) -> Option<Vec<
     .Some(out)
 }
 
+priv enum LightboxSource {
+    Timeline
+    Attachment(Option<matrix.types.EncryptedFile>)
+}
+
+priv fn open_lightbox(mut s: AppState, move title: str, move mxc_url: str, w: u32, h: u32,
+    is_sticker: bool, move source: LightboxSource) {
+    let now = s.clock.now_ns()
+    s.picker_open = false
+    s.picker_anchor = .None
+    atrium.theme.trigger_picker(mut s, false, now)
+    let url_copy = mxc_url.clone()
+    s.modal = .Lightbox { title, mxc_url, w, h, is_sticker }
+    atrium.theme.trigger_modal_pop(mut s, now)
+    // Inline timeline images are fetched/decoded at 512px to keep VRAM low;
+    // clicking an image immediately shows that preview (or hits the 6-slot GPU Lightbox
+    // LRU cache in 0ms) and fetches the full-res original up to 2560px on a cache miss.
+    if !s.demo_mode && (s.session is .Some(_)) && url_copy.starts_with("mxc://") && !is_sticker {
+        let already_full_lb = s.touch_lightbox_cache(url_copy)
+        if !already_full_lb && s.lightbox_full_requested != url_copy {
+            let _ = s.failed_mxc.remove(url_copy)
+            s.lightbox_id += 1
+            s.lightbox_full_requested = url_copy.clone()
+            let ef = match move source {
+                .Timeline => find_encrypted_file_for_mxc(s, url_copy)
+                .Attachment(file) => move file
+            }
+            s.pending_worker_cmds.push(.DownloadMedia {
+                mxc_url: move url_copy
+                is_thumbnail: false
+                width: atrium.media.MAX_LIGHTBOX_IMAGE_DIM
+                height: atrium.media.MAX_LIGHTBOX_IMAGE_DIM
+                encrypted_file: move ef
+                session_gen: s.session_gen
+                lightbox_id: s.lightbox_id
+                for_lightbox: true
+            })
+        }
+    }
+}
+
 priv fn find_encrypted_file_for_mxc(s: AppState, mxc_url: str) -> Option<matrix.types.EncryptedFile> {
     if mxc_url.is_empty() { return .None }
     if !s.active_room_id.is_empty() {
@@ -1457,6 +1501,7 @@ priv fn request_mxc_if_unseen(
     let use_thumb = is_thumbnail && (encrypted_file is .None)
     s.pending_worker_cmds.push(.DownloadMedia {
         mxc_url: mxc_url.clone()
+        session_gen: s.session_gen
         is_thumbnail: use_thumb
         width: width
         height: height
@@ -1925,7 +1970,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         | .SetDraft(_) | .SetThreadDraft(_) | .ChooseMention { .. } | .ToggleReplyPing { .. }
         | .SelectAutocomplete(_) | .AutocompleteConfirm | .StartReply { .. } | .StartEdit { .. }
         | .EditLastOwnMessage | .StartThreadReplyTo { .. } | .CancelComposerMode | .ClearThreadReplyTo
-        | .OpenThread(_) | .OpenDrawer(.Thread) | .ShowDrawer(.Thread) | .OpenDrawer(.Emotes)) {
+        | .OpenThread(_) | .OpenDrawer(.Thread) | .ShowDrawer(.Thread) | .OpenDrawer(.Emotes)
+        | .OpenDrawer(.Gallery) | .ShowDrawer(.Gallery)) {
         return move cmds
     }
     if !s.location.room.is_empty() {
@@ -2789,6 +2835,12 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
 
         // --- Threads & Right Drawer ---
+        .Gallery { gen, room, revision, action } => {
+            if gen != s.session_gen || room != s.active_room_id || revision != s.store_revision
+                || s.gallery.gen != gen || s.gallery.room != room || s.gallery.revision != revision { return move cmds }
+            let next = gallery_action(mut s, move action)
+            if !(next is .Noop) { return handle_msg(mut s, move next, move cmds) }
+        }
         .OpenDrawer(tab) => {
             cancel_thread_jump(mut s)
             if tab is .None {
@@ -2806,6 +2858,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             } else {
                 s.drawer_tab = tab
                 s.last_drawer_tab = tab
+                if tab == .Gallery { s.pending_focus = .Gallery }
                 if tab is .Thread || tab is .AllThreads { begin_thread_list(mut s) }
                 atrium.theme.trigger_drawer(mut s, true, now)
                 if tab is .Search {
@@ -2826,6 +2879,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             } else {
                 s.drawer_tab = tab
                 s.last_drawer_tab = tab
+                if tab == .Gallery { s.pending_focus = .Gallery }
                 if tab is .Thread || tab is .AllThreads { begin_thread_list(mut s) }
                 atrium.theme.trigger_drawer(mut s, true, now)
                 if tab is .Search {
@@ -2880,6 +2934,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             if !s.demo_mode && !mxc_url.is_empty() {
                 s.push_toast("Downloading ${filename}…", false, now)
                 s.pending_worker_cmds.push(.DownloadAndOpenFile {
+                    session_gen: s.session_gen
                     mxc_url: move mxc_url
                     filename: move filename
                     encrypted_file: move encrypted_file
@@ -3172,7 +3227,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.modal = .None
                 s.jump_date_busy = false
                 s.jump_date_error = ""
-                s.pending_focus = .Composer
+                s.pending_focus = if s.drawer_tab == .Gallery { .Gallery } else { .Composer }
             } else if s.picker_open {
                 let was_thread = s.picker_target is .ThreadComposer
                 s.picker_open = false
@@ -3477,34 +3532,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .OpenLightbox { title, mxc_url, w, h, is_sticker } => {
-            s.picker_open = false
-            s.picker_anchor = .None
-            atrium.theme.trigger_picker(mut s, false, now)
-            let url_copy = mxc_url.clone()
-            s.modal = .Lightbox { title, mxc_url, w, h, is_sticker }
-            atrium.theme.trigger_modal_pop(mut s, now)
-            // Inline timeline images are fetched/decoded at 512px to keep VRAM low;
-            // clicking an image immediately shows that preview (or hits the 6-slot GPU Lightbox
-            // LRU cache in 0ms) and fetches the full-res original up to 2560px on a cache miss.
-            if !s.demo_mode && (s.session is .Some(_)) && url_copy.starts_with("mxc://") && !is_sticker {
-                let already_full_lb = s.touch_lightbox_cache(url_copy)
-                if !already_full_lb && s.lightbox_full_requested != url_copy {
-                    let _ = s.failed_mxc.remove(url_copy)
-                    s.lightbox_id += 1
-                    s.lightbox_full_requested = url_copy.clone()
-                    let ef = find_encrypted_file_for_mxc(s, url_copy)
-                    s.pending_worker_cmds.push(.DownloadMedia {
-                        mxc_url: move url_copy
-                        is_thumbnail: false
-                        width: atrium.media.MAX_LIGHTBOX_IMAGE_DIM
-                        height: atrium.media.MAX_LIGHTBOX_IMAGE_DIM
-                        encrypted_file: move ef
-                        session_gen: s.session_gen
-                        lightbox_id: s.lightbox_id
-                        for_lightbox: true
-                    })
-                }
-            }
+            s.gallery.preview = ""
+            open_lightbox(mut s, move title, move mxc_url, w, h, is_sticker, .Timeline)
         }
         .DismissToast(id) => {
             let kept: Vec<ToastItem> = []
@@ -4160,6 +4189,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             } else {
                 s.push_toast("Opening video…", false, now)
                 s.pending_worker_cmds.push(.DownloadVideoFile {
+                    session_gen: s.session_gen
                     mxc_url: move mxc_url
                     filename: move filename
                     encrypted_file: move encrypted_file

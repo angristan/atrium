@@ -1,0 +1,205 @@
+namespace atrium
+
+priv fn gallery_event(id: str, move kind: matrix.types.MsgType, ts: i64) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        room_id: "!a:srv", event_id: id.clone(), sender: "@sender:srv", event_type: "m.room.message",
+        msgtype: kind, body: "${id}.dat", media_url: "mxc://srv/${id}", origin_server_ts: ts,
+    }
+}
+
+priv fn gallery_fixture() -> AppState {
+    let s = live_room()
+    s.session = .Some(matrix.types.Session {
+        homeserver: "https://srv", user_id: "@me:srv", device_id: "A", access_token: "test",
+    })
+    let photo = gallery_event("photo", .Image, 50)
+    photo.encrypted_file = .Some(matrix.types.EncryptedFile { url: photo.media_url.clone(), key_k: "k", iv: "iv", sha256: "h" })
+    photo.is_encrypted = true
+    let video = gallery_event("movie", .Video, 40)
+    video.media_info.thumbnail_url = "mxc://srv/poster"
+    let reply = gallery_event("sound", .Audio, 30)
+    reply.relation = matrix.types.EventRelation { kind: .Thread, event_id: "movie" }
+    let file = gallery_event("file", .File, 20)
+    file.body = ""
+    file.media_info.filename = "notes.pdf"
+    let ignored = gallery_event("ignored", .Image, 90)
+    ignored.sender = "@hidden:srv"
+    let failed = gallery_event("failed", .File, 80)
+    failed.txn_id = "failed-send"
+    let invalid = gallery_event("link", .Image, 70)
+    invalid.media_url = "https://example.org/link"
+    let locked = gallery_event("locked", .Video, 60)
+    locked.is_encrypted = true
+    locked.decrypted_ok = false
+    let edit = gallery_event("replacement", .Image, 100)
+    edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "photo" }
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "n", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [
+            file, video, reply, photo, ignored, invalid, locked, edit, gallery_event("old", .Image, 10),
+        ] },
+    ] })
+    s.store.add_local_echo(move failed)
+    s.store.mark_local_echo_failed("!a:srv", "failed-send")
+    s.store.apply_ignore_list(r#"{"ignored_users":{"@hidden:srv":{}}}"#)
+    s.auto_load_media = false
+    s.gallery_capacity = 2
+    s.drawer_tab = .Gallery
+    s.refresh_derived_cache()
+    s
+}
+
+priv fn gallery_send(mut s: AppState, move action: GalleryAction) {
+    let msg = gallery_msg(s.gallery, move action)
+    let _ = handle_msg(mut s, move msg, ui.Cmds.new<Msg>())
+    s.refresh_derived_cache()
+}
+
+priv fn gallery_text(s: AppState) -> str {
+    let scene = ui.Scene.open<Msg>(512, 350.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}) { state, mut v =>
+        draw_gallery(state, atrium.theme.palette(.Dark), 350.0, mut v)
+    }
+    std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+}
+
+test "gallery pages cache only visible previews and never download audio or files passively" {
+    let s = gallery_fixture()
+    assert s.gallery.rows.len() == 5 && s.pending_worker_cmds.is_empty()
+    let text = gallery_text(s)
+    assert text.contains("photo.dat") && text.contains("movie.dat") && !text.contains("notes.pdf")
+    assert !text.contains("ignored") && !text.contains("replacement")
+    s.auto_load_media = true
+    s.gallery.page = .None
+    s.refresh_derived_cache()
+    s.refresh_derived_cache()
+    assert s.pending_worker_cmds.len() == 2
+    assert s.pending_worker_cmds[0] is .DownloadMedia { is_thumbnail: false, session_gen: 7, encrypted_file: .Some(f), .. } && f.key_k == "k"
+    assert s.pending_worker_cmds[1] is .DownloadMedia { is_thumbnail: true, mxc_url: "mxc://srv/poster", .. }
+    assert s.is_mxc_currently_visible("mxc://srv/poster")
+    gallery_send(mut s, .Select(2))
+    assert !s.is_mxc_currently_visible("mxc://srv/poster") && s.pending_worker_cmds.len() == 2
+    assert gallery_text(s).contains("notes.pdf")
+    gallery_send(mut s, .Select(4))
+    assert s.pending_worker_cmds.len() == 3 && s.pending_worker_cmds[2] is .DownloadMedia { mxc_url: "mxc://srv/old", .. }
+}
+
+test "gallery activation reuses previews, downloads and thread positioning" {
+    let s = gallery_fixture()
+    gallery_send(mut s, .Visit { index: 0, event: "photo", jump: false })
+    assert s.modal is .Lightbox { mxc_url: "mxc://srv/photo", .. }
+    assert s.pending_worker_cmds.len() == 1
+    assert s.pending_worker_cmds[0] is .DownloadMedia { for_lightbox: true, session_gen: 7, encrypted_file: .Some(f), .. } && f.sha256 == "h"
+    let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    s.refresh_derived_cache()
+    s.pending_worker_cmds.clear()
+    gallery_send(mut s, .Filter(.Video))
+    gallery_send(mut s, .Visit { index: 0, event: "movie", jump: false })
+    assert s.pending_worker_cmds[0] is .DownloadVideoFile { session_gen: 7, mxc_url: "mxc://srv/movie", .. }
+    gallery_send(mut s, .Filter(.Files))
+    gallery_send(mut s, .Visit { index: 0, event: "file", jump: false })
+    assert s.pending_worker_cmds[1] is .DownloadAndOpenFile { session_gen: 7, filename: "notes.pdf", .. }
+    gallery_send(mut s, .Visit { index: 0, event: "file", jump: true })
+    assert s.highlighted_event_id == "file" && s.timeline_search_anchor == "file"
+    gallery_send(mut s, .Filter(.Audio))
+    gallery_send(mut s, .Visit { index: 0, event: "sound", jump: true })
+    assert s.drawer_tab == .Thread && s.active_thread_root_id == "movie" && s.pending_thread_jump == "sound"
+}
+
+test "gallery removes redacted previews and rejects stale room, session and revision actions" {
+    let s = gallery_fixture()
+    let stale = gallery_msg(s.gallery, .Visit { index: 0, event: "photo", jump: false })
+    gallery_send(mut s, .Visit { index: 0, event: "photo", jump: false })
+    s.pending_worker_cmds.clear()
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "n2", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [
+            matrix.types.TimelineEvent { room_id: "!a:srv", event_id: "remove", event_type: "m.room.redaction",
+                sender: "@sender:srv", redacts: "photo" },
+        ] },
+    ] })
+    s.store_revision += 1
+    s.refresh_derived_cache()
+    assert s.modal is .None && s.gallery.rows.len() == 4 && !gallery_text(s).contains("photo.dat")
+    let _ = handle_msg(mut s, move stale, ui.Cmds.new<Msg>())
+    gallery_send(mut s, .Filter(.Files))
+    let open = gallery_msg(s.gallery, .Visit { index: 0, event: "file", jump: false })
+    s.session_gen += 1
+    s.refresh_derived_cache()
+    let _ = handle_msg(mut s, open.clone(), ui.Cmds.new<Msg>())
+    assert s.gallery.filter == .All
+    let current = gallery_msg(s.gallery, .Visit { index: 0, event: "movie", jump: false })
+    s.active_room_id = "!b:srv"
+    s.store.rooms.insert("!b:srv", matrix.types.RoomSummary { room_id: "!b:srv" })
+    let _ = handle_msg(mut s, move current, ui.Cmds.new<Msg>())
+    s.refresh_derived_cache()
+    assert s.pending_worker_cmds.is_empty() && s.gallery.rows.is_empty()
+    assert gallery_text(s).contains("No media in loaded history")
+}
+
+test "gallery preserves the selected message across sync and clears it on ignore" {
+    let s = gallery_fixture()
+    gallery_send(mut s, .Select(2))
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "n2", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [gallery_event("new", .Image, 120)] },
+    ] })
+    s.store_revision += 1
+    s.refresh_derived_cache()
+    assert s.gallery.selected == 3 && s.gallery.anchor == "sound" && gallery_text(s).contains("sound.dat")
+    gallery_send(mut s, .Filter(.Audio))
+    gallery_send(mut s, .Visit { index: 0, event: "sound", jump: false })
+    assert s.pending_worker_cmds[0] is .DownloadAndOpenFile { mxc_url: "mxc://srv/sound", .. }
+    s.store.apply_ignore_list(r#"{"ignored_users":{"@sender:srv":{}}}"#)
+    s.store_revision += 1
+    s.refresh_derived_cache()
+    assert s.gallery.rows.is_empty() && s.gallery.anchor.is_empty()
+    assert gallery_text(s).contains("Show all media")
+}
+
+test "room keyboard shortcut opens gallery and navigates without editing the draft" {
+    provide { ui.WindowHost } {
+        let s = gallery_fixture()
+        s.drawer_tab = .None
+        s.motion_pref = .Instant
+        s.draft = "keep this"
+        s.pending_focus = .Composer
+        let w = ui.Scene.open<Msg>(2048, 1180.0, 620.0)
+        let sh = ui.Window.headless(.Dark)
+        w.prefer(.Instant)
+        keyboard_frame(mut s, mut w, mut sh)
+        press_key(mut s, mut w, mut sh, .Char { ch: 103 }, ui.Mods { cmd: true, shift: true })
+        assert s.drawer_tab == .Gallery && s.gallery_capacity == 4
+        assert w.focused() == gallery_focus_id(s)
+        let mods = ui.Mods {}
+        press_key(mut s, mut w, mut sh, .Right, mods)
+        assert s.gallery.filter == .Images
+        press_key(mut s, mut w, mut sh, .Down, mods)
+        assert s.gallery.selected == 1
+        press_key(mut s, mut w, mut sh, .Enter, mods)
+        assert s.modal is .Lightbox { mxc_url: "mxc://srv/old", .. } && s.draft == "keep this"
+        press_key(mut s, mut w, mut sh, .Escape)
+        assert w.focused() == gallery_focus_id(s)
+        press_key(mut s, mut w, mut sh, .Enter, ui.Mods { shift: true })
+        assert s.highlighted_event_id == "old"
+        press_key(mut s, mut w, mut sh, .Escape)
+        assert s.drawer_tab == .None && s.modal is .None
+    }
+}
+
+test "gallery fits the narrow drawer and renders only the current page with correct aspect" {
+    let s = gallery_fixture()
+    s.gpu_images.insert("mxc://srv/photo", ui.ImageId { raw: 3 })
+    s.gpu_image_dims.insert("mxc://srv/photo", (400, 200))
+    let scene = ui.Scene.open<Msg>(512, 274.0, 360.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}) { state, mut v =>
+        draw_gallery(state, atrium.theme.palette(.Dark), 274.0, mut v)
+    }
+    let root = ui.Id.root().child("gallery")
+    let open = root.child("media-photo").child("open")
+    let .Some(image) = scene.rect_of(open.child("poster").child("image")) else { fail NotFound {} }
+    assert image.w == 48.0 && image.h == 24.0
+    assert scene.rect_of(root.child("media-sound")).is_none()
+    let .Some(jump) = scene.rect_of(root.child("media-movie").child("source")) else { fail NotFound {} }
+    assert jump.x + jump.w <= 274.0 && jump.y + jump.h <= 360.0
+    assert scene.a11y.speak(open).contains("photo.dat")
+}
