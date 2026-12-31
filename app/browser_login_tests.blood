@@ -78,17 +78,43 @@ test "browser sign-in uses real ephemeral loopback and exchanges only a valid ca
                     }
                 }
                 let req = BrowserLogin { origin: origin.clone(), session_gen: 7, db_path: "" }
-                let result = browser_session(req, commands, tx, pulse)
+                let control = commands.sink()
+                defer control.release()
+                let deferred: Vec<WorkerInput> = []
+                let _ = commands.try_send(.SyncDone(SyncDone {
+                    session_gen: 1, is_initial: false, was_manual: false,
+                    outcome: .Err { message: "old", retry_after_ms: 0 }
+                }))
+                let _ = commands.try_send(.RetryProfile { session_gen: 1, retry_at_ns: 0 })
+                let result = browser_session(req, commands, mut deferred, tx, pulse)
+                assert deferred.len() >= 2 && deferred[0] is .SyncDone(_) && deferred[1] is .RetryProfile { .. }
                 let _ = std.sys.Thread.join(move thread)
                 let requests = http.ClientStubCtrl.requests()
                 if cancel {
                     assert result.is_err() && requests.len() == 1
-                    assert commands.try_recv() is .Ok(.Cmd(.StopSession { session_gen: 8 }))
+                    assert deferred.len() == 3 && deferred[2] is .Cmd(.StopSession { session_gen: 8 })
                 } else {
                     assert result is .Ok(session) && session.homeserver == origin && session.access_token == "access"
                     assert requests.len() == 2 && requests[1].url == url
                     assert requests[1].headers.get("Authorization").is_none()
                     assert requests[1].body is .Json { data } && data == r#"{"type":"m.login.token","token":"once+only","initial_device_display_name":"Atrium"}"#
+                    // The exchange won the race with cancellation. Even once
+                    // UnlockAccount has been emitted, the actor owns cleanup.
+                    let .Ok(new_device) = move result else { assert false; return }
+                    let st = WorkerState { active_session_gen: 7 }
+                    let ui_events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+                    let ui_tx = ui_events.sink()
+                    defer ui_tx.release()
+                    defer ui_events.release()
+                    http.ClientStubCtrl.on_post("/_matrix/client/v3/logout", 200u16, "{}")
+                    let _ = commands.try_send(.Cmd(.StopSession { session_gen: 8 }))
+                    accept_new_login(mut st, ui_tx, pulse, new_device, "/data/test.sqlite", true)
+                    assert ui_events.try_recv() is .Ok(.UnlockAccount { fresh_login: true, session_gen: 7, .. })
+                    let .Ok(.Cmd(cancel_cmd)) = commands.try_recv() else { assert false; return }
+                    let _ = dispatch_with_storage(mut st, move cancel_cmd)
+                    let after = http.ClientStubCtrl.requests()
+                    assert after.len() == 3 && after[2].url == "${origin}/_matrix/client/v3/logout"
+                    assert after[2].headers.get("Authorization") == .Some("Bearer access")
                 }
             }
         }

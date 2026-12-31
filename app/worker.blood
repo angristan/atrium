@@ -133,6 +133,7 @@ priv enum ProfileLookup {
 /// Internal worker-thread state owned exclusively by the background OS thread.
 priv struct WorkerState {
     pub sync_presence: matrix.types.Presence = .Offline
+    priv uncommitted_login: Option<matrix.types.Session> = .None
     priv browser_login: Option<BrowserLogin> = .None
     pub account: Option<atrium.local.Account> = .None
     priv pending_session: Option<PendingSession> = .None
@@ -2202,10 +2203,19 @@ priv fn activate_session_http(
     move account: Option<atrium.local.Account> = .None,
     fresh_login: bool = false,
 ) needs { http.Client, std.sys.Random, std.sys.Fs } {
+    if !matrix.api.valid_device_session(sess) {
+        revoke_uncommitted_login(mut st)
+        emit_event(ev_sink, wake_tx, .LoginErr {
+            message: "The homeserver did not return a valid device-bound session."
+            session_gen: st.active_session_gen
+        })
+        return
+    }
     // An explicitly empty path is the worker's in-memory mode. Never
     // redirect an invalid storage path there or write to the login alias.
     let db_path = atrium.platform.authenticated_db_path(db_hint, sess.user_id)
     if !db_hint.is_empty() && db_path.is_empty() {
+        revoke_uncommitted_login(mut st)
         emit_event(ev_sink, wake_tx, .LoginErr {
             message: "Cannot open the account database. Check your data folder."
             session_gen: st.active_session_gen
@@ -2224,13 +2234,6 @@ priv fn activate_session_http(
         refresh_token: sess.refresh_token.clone()
     }
 
-    if !db_path.is_empty() && (norm_sess.device_id.is_empty() || norm_sess.user_id.is_empty()) {
-        emit_event(ev_sink, wake_tx, .LoginErr {
-            message: "The homeserver did not identify this user and device. Sign in with a device-bound session."
-            session_gen: st.active_session_gen
-        })
-        return
-    }
     if !db_path.is_empty() && account.is_none() {
         // CredentialHost belongs to the desktop thread. Only the authenticated
         // session can select the Keychain item and account directory.
@@ -2264,6 +2267,7 @@ priv fn activate_session_http(
         st.pending_session = .Some(PendingSession { session: norm_sess.clone(), upload: move upload })
     } else {
         // The in-memory worker has no credentials to commit.
+        st.uncommitted_login = .None
         publish_keys(mut st, norm_sess, upload)
         st.session = .Some(norm_sess.clone())
     }
@@ -2348,35 +2352,14 @@ priv fn handle_cmd_http(
                 })
                 return
             }
-            if !use_local && matrix.api.suggested_login_origin(homeserver) is .Some(target) {
-                emit_event(ev_sink, wake_tx, .LoginErr {
-                    message: "Domain delegates to ${target}. Verify and enter the full homeserver URL.", session_gen,
-                })
+            if !use_local && login_discovery_error(homeserver) is .Some(message) {
+                emit_event(ev_sink, wake_tx, .LoginErr { message, session_gen })
                 return
             }
-            let fresh_login = true
-            let login_res: Result<matrix.types.Session, matrix.types.MatrixError> = match tab {
-                .Password => try atrium.overlays.live_login(base, .Password, user, password, "")
-                .Token => {
-                    let clean_tok = token.trim().clone()
-                    let probe_cfg = matrix.api.ClientConfig {
-                        homeserver: base.clone(), access_token: clean_tok.clone(), timeout_ms: 10_000u64,
-                    }
-                    if (try matrix.api.whoami(probe_cfg)) is .Ok((uid, dev_id)) {
-                        fresh_login = false
-                        .Ok(matrix.types.Session {
-                            homeserver: base.clone(), user_id: move uid,
-                            device_id: move dev_id,
-                            access_token: move clean_tok,
-                        })
-                    } else {
-                        try atrium.overlays.live_login(base, .Token, "", "", clean_tok)
-                    }
-                }
-            }
-            match move login_res {
-                .Ok(sess) => {
-                    activate_session_http(mut st, ev_sink, wake_tx, sess, db_path, use_local, .None, fresh_login)
+            match try atrium.overlays.live_login(base, tab, user, password, token) {
+                .Ok(sess) => match tab {
+                    .Password => accept_new_login(mut st, ev_sink, wake_tx, sess, db_path, use_local)
+                    .Token => activate_session_http(mut st, ev_sink, wake_tx, sess, db_path, use_local)
                 }
                 .Err(_) => emit_event(ev_sink, wake_tx, .LoginErr {
                     message: "Check your homeserver and credentials.", session_gen,
@@ -2384,8 +2367,17 @@ priv fn handle_cmd_http(
             }
         }
 
+        .AbandonLogin { session_gen } => {
+            if session_gen == st.active_session_gen && st.uncommitted_login.is_some() {
+                cache.reset()
+                clear_worker_session_state(mut st)
+            }
+        }
+
         .StartSession { session, db_path, session_gen, account, fresh_login, .. } => {
             if account.is_some() && session_gen != st.active_session_gen { return }
+            if account.is_some() && fresh_login && st.uncommitted_login.is_none() { return }
+            if account.is_some() && st.uncommitted_login is .Some(new_session) && new_session != session { return }
             cache.reset()
             if account.is_none() { clear_worker_session_state(mut st) }
             st.active_session_gen = session_gen
@@ -2395,6 +2387,7 @@ priv fn handle_cmd_http(
         .SessionCommitted { session_gen } => {
             if session_gen != st.active_session_gen { return }
             let .Some(pending) = move st.pending_session.take() else { return }
+            st.uncommitted_login = .None
             publish_keys(mut st, pending.session, pending.upload)
             st.session = .Some(move pending.session)
             if st.keys_dirty { save_store_wal(mut st, mut cache, ev_sink, wake_tx) }
@@ -3658,7 +3651,8 @@ priv fn handle_cmd_http(
     }
 }
 
-priv fn clear_worker_session_state(mut st: WorkerState) {
+priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
+    revoke_uncommitted_login(mut st)
     st.sync_presence = .Offline
     st.browser_login = .None
     st.session = .None
@@ -4089,7 +4083,7 @@ priv fn drain_priority_inputs(
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
-    batch.clear()
+    // A browser callback wait may already have buffered earlier messages.
     let _ = cmd_ch.drain(mut batch)
     if batch.is_empty() { return }
     let drained = std.mem.replace(mut batch, [])
@@ -4660,7 +4654,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             if move st.browser_login.take() is .Some(req) {
-                run_browser_login(mut st, req, cmd_ch, ev_sink, wake_tx)
+                run_browser_login(mut st, req, cmd_ch, mut batch, ev_sink, wake_tx)
                 continue
             }
 
@@ -4694,6 +4688,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                 .Err(_) => { st.should_stop = true }
             }
         }
+        revoke_uncommitted_login(mut st)
     }
 
     cache.close()

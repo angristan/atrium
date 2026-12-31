@@ -1,0 +1,137 @@
+namespace atrium.worker
+
+priv fn credential_command(tab: atrium.LoginTab, generation: u64, db: str, server: str = "https://localhost") -> atrium.WorkerCmd {
+    .Login {
+        homeserver: server.clone(), tab, user: "test", password: "example", token: "pasted",
+        db_path: db.clone(), allow_local_http: false, session_gen: generation
+    }
+}
+
+test "pasted access tokens only use whoami even on transport, status, or response errors" {
+    let path = "/_matrix/client/v3/account/whoami"
+    for status in [0u16, 200u16, 401u16, 429u16, 500u16] {
+        provide { http.Client.Stub(.empty()) } {
+            if status == 0 {
+                http.ClientStubCtrl.on_error(.Get, .Exact { path: path.clone() }, .Timeout { phase: .Total })
+            } else {
+                http.ClientStubCtrl.on_get(path, status, "{")
+            }
+            let st = WorkerState {}
+            let events = dispatch_stubbed(mut st, credential_command(.Token, 1, "/data/test.sqlite"))
+            assert events[0] is .LoginErr { .. }
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 1 && requests[0].method == .Get && requests[0].url == "https://localhost${path}"
+            assert requests[0].headers.get("Authorization") == .Some("Bearer pasted")
+        }
+    }
+}
+
+test "failed or malformed domain discovery never submits credentials" {
+    for status in [200u16, 503u16] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/.well-known/matrix/client", status, "{}")
+            let st = WorkerState {}
+            let events = dispatch_stubbed(mut st, credential_command(.Password, 1, "/data/test.sqlite", "localhost"))
+            assert events[0] is .LoginErr { .. } && http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "abandoning a pasted access token or restored session cannot revoke that device" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200u16,
+            r#"{"user_id":"@test:localhost","device_id":"test"}"#)
+        let st = WorkerState {}
+        let events = dispatch_stubbed(mut st, credential_command(.Token, 1, "/data/test.sqlite"))
+        let .UnlockAccount { session, fresh_login: false, .. } = events[0] else { assert false; return }
+        let _ = dispatch_stubbed(mut st, .AbandonLogin { session_gen: 1 })
+        let _ = dispatch_stubbed(mut st, .StopSession { session_gen: 1 })
+        let restored = dispatch_stubbed(mut st, .StartSession {
+            session: session.clone(), session_gen: 2, db_path: "/data/test.sqlite", allow_local_http: false
+        })
+        assert restored[0] is .UnlockAccount { fresh_login: false, .. }
+        let _ = dispatch_stubbed(mut st, .StopSession { session_gen: 2 })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a fresh password device is revoked exactly once on unlock failure or supersession" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/login", 200u16,
+            r#"{"user_id":"@test:localhost","device_id":"test","access_token":"new"}"#)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/logout", 503u16, "{}")
+        let st = WorkerState {}
+        let events = dispatch_stubbed(mut st, credential_command(.Password, 1, "/data/test.sqlite"))
+        assert events[0] is .UnlockAccount { fresh_login: true, .. }
+        let _ = dispatch_stubbed(mut st, .AbandonLogin { session_gen: 1 })
+        let _ = dispatch_stubbed(mut st, .StopSession { session_gen: 1 })
+        let _ = dispatch_stubbed(mut st, credential_command(.Password, 2, "/data/test.sqlite"))
+        let _ = dispatch_stubbed(mut st, .AbandonLogin { session_gen: 1 })
+        assert http.ClientStubCtrl.request_count() == 3 && st.uncommitted_login.is_some()
+        let _ = dispatch_stubbed(mut st, .BrowserLogin { origin: "https://localhost", db_path: "/data/test.sqlite", session_gen: 3 })
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 4 && st.uncommitted_login.is_none()
+        for i in [1u64, 3u64] {
+            assert requests[i].url == "https://localhost/_matrix/client/v3/logout"
+            assert requests[i].headers.get("Authorization") == .Some("Bearer new")
+        }
+    }
+}
+
+test "late credential commit failure revokes only the new device and preserves encrypted files and legacy data" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-commit-")?
+        defer tmp.close_quiet()
+        let path = tmp.join("test.sqlite")?
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/login", 200u16,
+            r#"{"user_id":"@test:localhost","device_id":"test","access_token":"new"}"#)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/logout", 200u16, "{}")
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200u16, r#"{"device_keys":{"@test:localhost":{}}}"#)
+        let st = WorkerState {}
+        let events = dispatch_with_storage(mut st, credential_command(.Password, 1, path))
+        let .UnlockAccount { session, db_path, fresh_login, .. } = events[0] else { assert false; return }
+        std.sys.write_text(db_path, "legacy")?
+        let account = atrium.local.unlock(session, db_path)?
+        let ready = dispatch_with_storage(mut st, .StartSession {
+            session: session.clone(), db_path: db_path.clone(), session_gen: 1, allow_local_http: false,
+            fresh_login, account: .Some(account.clone())
+        })
+        assert ready[0] is .LoginOk { .. } && st.pending_session.is_some()
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert (try account.commit()).is_err()
+        let _ = dispatch_with_storage(mut st, .StopSession { session_gen: 1 })
+        assert st.pending_session.is_none() && st.session.is_none()
+        assert std.sys.Fs.read_text(db_path)? == "legacy"
+        let intact = atrium.local.unlock(session, db_path)?
+        assert intact.exists("olm")? && (try read_keys(intact, session)).is_ok()
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[2].url.ends_with("/logout")
+    }
+}
+
+test "committed fresh login survives cancellation and a subsequent local stop" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-committed-")?
+        defer tmp.close_quiet()
+        let st = WorkerState {}
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/login", 200u16,
+            r#"{"user_id":"@test:localhost","device_id":"test","access_token":"new"}"#)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200u16, r#"{"device_keys":{"@test:localhost":{}}}"#)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/upload", 200u16, "{}")
+        let events = dispatch_with_storage(mut st, credential_command(.Password, 1, tmp.join("test.sqlite")?))
+        let .UnlockAccount { session, db_path, fresh_login, .. } = events[0] else { assert false; return }
+        let a = atrium.local.unlock(session, db_path)?
+        let ready = dispatch_with_storage(mut st, .StartSession {
+            session: session.clone(), db_path: db_path.clone(), session_gen: 1, allow_local_http: false,
+            fresh_login, account: .Some(a.clone())
+        })
+        assert ready[0] is .LoginOk { .. }
+        a.commit()?
+        let _ = dispatch_with_storage(mut st, .SessionCommitted { session_gen: 1 })
+        let _ = dispatch_with_storage(mut st, .AbandonLogin { session_gen: 1 })
+        assert st.session.is_some() && st.uncommitted_login.is_none()
+        let _ = dispatch_with_storage(mut st, .StopSession { session_gen: 1 })
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[2].url.ends_with("/keys/upload")
+    }
+}

@@ -1,0 +1,59 @@
+namespace atrium
+
+/// This check runs at submission, including --login. It only reads, and
+/// cannot guarantee a later write will succeed or that access won't change.
+priv fn login_credentials_available(mut app: AppState, generation: u64) -> bool needs { ui.desktop.CredentialHost } {
+    if generation != app.session_gen { return false }
+    if (try atrium.overlays.load_session_keychain()).is_ok() { return true }
+    app.login_op = .Failed("Cannot access protected credentials. Unlock your credential store and try again.")
+    app.fresh_login_pending_verify = false
+    false
+}
+
+priv fn open_browser_login(mut app: AppState, port: u16, nonce: str, generation: u64) needs { ui.desktop.Host } {
+    if generation != app.session_gen { return }
+    let .Browser(origin) = app.login_op else { return }
+    if matrix.api.sso_redirect_url(origin, port, nonce) is .Some(url) && atrium.overlays.open_url_safely(url) { return }
+    let _ = handle_msg(mut app, .CancelBrowserLogin, ui.Cmds.new<Msg>())
+    app.login_op = .Failed("Cannot open the browser. Check your default browser and try again.")
+}
+
+/// A credential write may succeed before verification or worker handoff
+/// fails. Roll back only our own exact primary value. Never delete the legacy
+/// session, the device storage key or another login's replacement.
+priv fn undo_login_save(session: matrix.types.Session, previous: [u8]) needs { ui.desktop.CredentialHost } {
+    let service = atrium.overlays.KEYCHAIN_SERVICE
+    let name = atrium.overlays.KEYCHAIN_ACCOUNT
+    let .Ok(current) = try ui.desktop.CredentialHost.get(service, name) else { return }
+    defer std.Vec.zeroize(mut current)
+    if !std.crypto.ct_eq(current.view_of(), std.json.encode(session)) { return }
+    if previous.len > 0 {
+        if !std.crypto.ct_eq(current.view_of(), previous) {
+            let _ = try ui.desktop.CredentialHost.set(service, name, previous)
+        }
+    } else {
+        let _ = try ui.desktop.CredentialHost.delete(service, name)
+    }
+}
+
+priv fn save_login(
+    session: matrix.types.Session, account: atrium.local.Account, worker: atrium.worker.MatrixWorker, generation: u64,
+) -> bool needs { ui.desktop.CredentialHost } {
+    // CredentialHost forbids empty values, so [] unambiguously means absent.
+    let previous = ui.desktop.CredentialHost.get(
+        atrium.overlays.KEYCHAIN_SERVICE, atrium.overlays.KEYCHAIN_ACCOUNT,
+    ) catch {
+        ui.desktop.CredentialError.NotFound => []
+        ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.Unsupported
+        | ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret
+        | ui.desktop.CredentialError.Failed => return false
+    }
+    defer std.Vec.zeroize(mut previous)
+    let a = account.clone()
+    if (try a.commit()).is_err() { return false }
+    if atrium.overlays.save_session_keychain(session) && worker.send(.SessionCommitted { session_gen: generation }) {
+        return true
+    }
+    undo_login_save(session, previous.view_of())
+    false
+}

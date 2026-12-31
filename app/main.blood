@@ -1166,11 +1166,16 @@ priv fn resume_after_demo(mut app: AppState) -> Option<WorkerCmd>
 /// expose a live device after both its storage key and session are available.
 priv fn commit_login(mut app: AppState, event: WorkerEvent, worker: atrium.worker.MatrixWorker) -> bool
     needs { ui.desktop.CredentialHost } {
+    if event is .UnlockAccount { session_gen, fresh_login: true, .. } && session_gen != app.session_gen {
+        let _ = worker.send(.AbandonLogin { session_gen })
+        return false
+    }
     let .LoginOk { session_gen, session, local_state: .Some((a, _)), .. } = event else { return true }
-    if session_gen != app.session_gen { return false }
-    let account = a.clone()
-    if (try account.commit()).is_ok() && atrium.overlays.save_session_keychain(session)
-        && worker.send(.SessionCommitted { session_gen }) { return true }
+    if session_gen != app.session_gen {
+        let _ = worker.send(.AbandonLogin { session_gen })
+        return false
+    }
+    if save_login(session, a, worker, session_gen) { return true }
     let _ = worker.send(.StopSession { session_gen })
     app.session_gen += 1u64
     app.session = .None
@@ -1258,13 +1263,14 @@ priv fn flush_worker_cmds(mut app: AppState, worker: atrium.worker.MatrixWorker)
         }
         match move cmd {
             .BrowserLogin { origin, session_gen, .. } => {
-                if session_gen != app.session_gen || !(app.login_op is .Browser(_)) { continue }
+                if !(app.login_op is .Browser(_)) || !login_credentials_available(mut app, session_gen) { continue }
                 let db_path = atrium.overlays.default_db_path_for_user(origin)
                 if db_path.is_empty() || !worker.send(.BrowserLogin { origin, db_path, session_gen }) {
                     app.login_op = .Failed("Cannot start browser sign-in. Check your data folder and try again.")
                 }
             }
             .Login { homeserver, tab, user, password, token, db_path, allow_local_http, session_gen } => {
+                if !login_credentials_available(mut app, session_gen) { continue }
                 let resolved_db = if db_path.is_empty() {
                     let key = if !user.is_empty() { user.clone() } else { homeserver.clone() }
                     atrium.overlays.default_db_path_for_user(key)
@@ -1285,8 +1291,15 @@ priv fn flush_worker_cmds(mut app: AppState, worker: atrium.worker.MatrixWorker)
                 })
             }
             .StartSession { session, db_path, allow_local_http, session_gen, fresh_login, .. } => {
-                if session_gen != app.session_gen { continue }
+                if session_gen != app.session_gen || !matrix.api.valid_device_session(session) {
+                    if fresh_login { let _ = worker.send(.AbandonLogin { session_gen }) }
+                    if session_gen == app.session_gen {
+                        app.login_op = .Failed("Cannot open an invalid device session.")
+                    }
+                    continue
+                }
                 let account = atrium.local.unlock(session, db_path) catch { err => {
+                    if fresh_login { let _ = worker.send(.AbandonLogin { session_gen }) }
                     let message = match err {
                         .Store { message: detail } => detail.clone()
                         _ => "Cannot open protected storage."
@@ -1854,10 +1867,8 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                         let _ = sh.clipboard_write(clip_text)
                     }
                     .OpenBrowserLogin { port, nonce, session_gen } => {
-                        if session_gen == app.session_gen && app.login_op is .Browser(origin)
-                            && matrix.api.sso_redirect_url(origin, port, nonce) is .Some(url) {
-                            atrium.overlays.open_url_safely(url)
-                        }
+                        open_browser_login(mut app, port, nonce, session_gen)
+                        w.invalidate()
                     }
                     _ => {
                         let linux = std.os.target() is .Linux

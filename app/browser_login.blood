@@ -68,10 +68,31 @@ priv fn read_callback(peer: std.os.Fd, port: u16, nonce: str, deadline: u64) -> 
     .None
 }
 
+/// Keep every message for the actor's normal ordered drain. Only control
+/// commands that end this attempt may interrupt browser authentication.
+priv fn browser_cancelled(
+    cmd_ch: std.sync.Channel<WorkerInput>, mut deferred: Vec<WorkerInput>, generation: u64,
+) -> bool {
+    if cmd_ch.is_closed() { return true }
+    let from = deferred.len()
+    let _ = cmd_ch.drain(mut deferred)
+    for i in from..deferred.len() {
+        let .Cmd(cmd) = deferred[i] else { continue }
+        match cmd {
+            .Shutdown | .StopSession { .. } | .SignOut { .. } | .Login { .. } | .BrowserLogin { .. } => return true
+            .StartSession { session_gen, .. } => { if session_gen > generation { return true } }
+            .AbandonLogin { session_gen } => { if session_gen == generation { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// No socket survives the callback, a timeout or cancellation. The actor owns
-/// the channel; leave queued control messages in place for its normal drain.
+/// the channel; retain queued messages for its normal drain.
 priv fn await_browser(
     cmd_ch: std.sync.Channel<WorkerInput>,
+    mut deferred: Vec<WorkerInput>,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
     session_gen: u64,
@@ -85,9 +106,9 @@ priv fn await_browser(
     defer { let _ = try std.sys.Net.close(move listener) }
     if (try std.sys.Net.set_nonblocking(listener, true)).is_err() { return .None }
     let .Ok(port) = try std.sys.Net.local_port(listener) else { return .None }
-    if cmd_ch.is_closed() || cmd_ch.len() > 0 { return .None }
+    if browser_cancelled(cmd_ch, mut deferred, session_gen) { return .None }
     emit_event(ev_sink, wake_tx, .BrowserReady { session_gen, port, nonce: nonce.clone() })
-    while std.sys.Clock.now() < deadline && !cmd_ch.is_closed() && cmd_ch.len() == 0 {
+    while std.sys.Clock.now() < deadline && !browser_cancelled(cmd_ch, mut deferred, session_gen) {
         let peer = std.sys.Net.accept_nonblocking(listener) catch {
             e => {
                 if e.kind != .WouldBlock { return .None }
@@ -106,12 +127,11 @@ priv fn await_browser(
 priv fn browser_session(
     req: BrowserLogin,
     cmd_ch: std.sync.Channel<WorkerInput>,
+    mut deferred: Vec<WorkerInput>,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) -> Result<matrix.types.Session, str> needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random } {
-    if matrix.api.suggested_login_origin(req.origin) is .Some(target) {
-        return .Err("Domain delegates to ${target}. Verify and enter the full homeserver URL.")
-    }
+    if login_discovery_error(req.origin) is .Some(message) { return .Err(message) }
     let .Ok(info) = try matrix.api.discover_login(req.origin) else {
         return .Err("Could not check sign-in methods. Enter the full homeserver origin.")
     }
@@ -119,18 +139,16 @@ priv fn browser_session(
         return .Err("This server does not offer browser SSO.")
     }
     let deadline = std.sys.Clock.now() + 180_000_000_000u64
-    let .Some(token) = await_browser(cmd_ch, ev_sink, wake_tx, req.session_gen, deadline) else {
+    let .Some(token) = await_browser(cmd_ch, mut deferred, ev_sink, wake_tx, req.session_gen, deadline) else {
         return .Err("Browser sign-in expired or was interrupted. Try again.")
     }
-    if cmd_ch.is_closed() || cmd_ch.len() > 0 { return .Err("Browser sign-in cancelled.") }
+    if browser_cancelled(cmd_ch, mut deferred, req.session_gen) { return .Err("Browser sign-in cancelled.") }
     // A loginToken is never a bearer credential. Exchange it once, without
     // whoami, discovery, retry, redirects or a request for refresh privileges.
     let .Ok(session) = try matrix.api.login_token(info.origin, token, "Atrium") else {
         return .Err("The homeserver could not complete browser sign-in.")
     }
-    if session.access_token.is_empty() || session.device_id.is_empty() || (try matrix.types.validate_user_id(session.user_id)).is_err() {
-        return .Err("The server did not return a device-bound session.")
-    }
+
     .Ok(move session)
 }
 
@@ -138,21 +156,22 @@ priv fn run_browser_login(
     mut st: WorkerState,
     req: BrowserLogin,
     cmd_ch: std.sync.Channel<WorkerInput>,
+    mut deferred: Vec<WorkerInput>,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Dns } {
     let local = atrium.overlays.is_local_homeserver(req.origin)
     let result = if local {
         provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-            browser_session(req, cmd_ch, ev_sink, wake_tx)
+            browser_session(req, cmd_ch, mut deferred, ev_sink, wake_tx)
         }
     } else {
         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
-            browser_session(req, cmd_ch, ev_sink, wake_tx)
+            browser_session(req, cmd_ch, mut deferred, ev_sink, wake_tx)
         }
     }
     match move result {
-        .Ok(session) => activate_session_http(mut st, ev_sink, wake_tx, session, req.db_path, local, .None, true)
+        .Ok(session) => accept_new_login(mut st, ev_sink, wake_tx, session, req.db_path, local)
         .Err(message) => emit_event(ev_sink, wake_tx, .LoginErr { message, session_gen: req.session_gen })
     }
 }
