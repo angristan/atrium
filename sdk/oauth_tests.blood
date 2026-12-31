@@ -1,0 +1,83 @@
+namespace matrix.api
+
+priv fn oauth_fixture() -> str {
+    r#"{"issuer":"https://id.example/","authorization_endpoint":"https://id.example/auth","registration_endpoint":"https://id.example/reg","token_endpoint":"https://id.example/token","revocation_endpoint":"https://id.example/revoke","grant_types_supported":["authorization_code","refresh_token"],"response_modes_supported":["query","fragment"],"response_types_supported":["code"],"code_challenge_methods_supported":["S256"]}"#
+}
+
+test "OAuth metadata requires secure unambiguous endpoints and the native code profile" {
+    let m = std.json.decode<OAuthMetadata>(oauth_fixture())?
+    assert oauth_profile(m)
+    for endpoint in ["https://id.example.evil/token", "http://id.example/token", "https://id.example@evil",
+        "https://id.example/../x", "https://id.example/t#x", "https://id.example/t?a=b", "https://id.example/%2e"] {
+        m.token_endpoint = endpoint.clone()
+        assert !oauth_profile(m)
+    }
+    for value in ["S256", "authorization_code", "refresh_token", "code", "query", "fragment"] {
+        let bad = oauth_fixture().replace("\"${value}\"", "\"other\"")
+        assert !oauth_profile(std.json.decode<OAuthMetadata>(bad)?)
+    }
+    assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "OAuth delegated discovery, native registration, exact callback, PKCE, refresh and revocation" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let base = "https://matrix.example"
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/auth_metadata", 200, oauth_fixture())
+        let m = discover_oauth(base)?
+        let path = oauth_path(m.issuer)
+        let reg = r#"{"client_id":"test+id","redirect_uris":["http://127.0.0.1/PATH"],"token_endpoint_auth_method":"none","application_type":"native","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}"#
+        http.ClientStubCtrl.on_post("/reg", 201, reg.replace("/PATH", path))
+        let a = register_oauth(base, m, "Test", "https://app.example")?
+        let url = a.browser_url(54321)
+        assert url.starts_with("https://id.example/auth?client_id=test%2Bid")
+        assert url.contains("code_challenge_method=S256") && !url.contains(a.verifier)
+        assert url.contains(oauth_encode("http://127.0.0.1:54321${path}"))
+        let target = "${path}?state=${a.state}&code=c%2B%26"
+        assert a.callback(target) == .Some("c+&")
+        assert a.callback("${target}&error=access_denied") == .Some("")
+        for wrong in [target.replace(path, "/other"), target.replace(a.state, "other"),
+            "${target}&%63ode=x", "${target}&state=y", "${target}&iss=https://other", "${target}#fragment"] {
+            assert a.callback(wrong).is_none()
+        }
+        let strict = a.clone()
+        strict.require_iss = true
+        assert strict.callback(target).is_none()
+        assert strict.callback("${target}&iss=https%3A%2F%2Fid.example%2F") == .Some("c+&")
+        let who = r#"{"user_id":"@alice:example","device_id":"DEVICE"}"#.replace("DEVICE", a.device)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, who)
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"at","refresh_token":"rt+","expires_in":300,"token_type":"Bearer"}"#)
+        let verifier = a.verifier.clone()
+        let s = exchange_oauth(move a, 54321, target)?
+        assert s.user_id == "@alice:example" && s.expires_in_ms == .Some(300000)
+        assert std.json.decode<matrix.types.Session>(std.json.encode(s))? == s
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4 && sent[1].url == "https://id.example/reg"
+        assert body_str(sent[1]).contains("http://127.0.0.1${path}") && !body_str(sent[1]).contains(":54321")
+        assert sent[2].headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        assert body_str(sent[2]).contains("code=c%2B%26") && body_str(sent[2]).contains("code_verifier=${verifier}")
+        assert sent[3].headers.get("Authorization") == .Some("Bearer at")
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, who)
+            http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"next","refresh_token":"rotated","expires_in":60,"token_type":"bearer"}"#)
+            http.ClientStubCtrl.on_post("/revoke", 200, "")
+            let next = refresh_session(s)?
+            assert next.refresh_token == .Some("rotated") && next.oauth == s.oauth
+            assert revoke_oauth(next)
+            let calls = http.ClientStubCtrl.requests()
+            assert calls.len() == 4 && calls[0].url == "https://id.example/token"
+            assert body_str(calls[0]) == "grant_type=refresh_token&refresh_token=rt%2B&client_id=test%2Bid"
+            assert body_str(calls[2]).contains("token=rotated&") && body_str(calls[3]).contains("token=next&")
+            assert calls[2].headers.get("Authorization").is_none()
+        }
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, who.replace("alice", "mallory"))
+            http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"bad","expires_in":60,"token_type":"Bearer"}"#)
+            http.ClientStubCtrl.on_post("/revoke", 200, "")
+            assert (try refresh_session(s)).is_err()
+            assert http.ClientStubCtrl.requests().len() == 4
+            s.homeserver = "https://different.example"
+            assert (try refresh_session(s)).is_err() && !revoke_oauth(s)
+            assert http.ClientStubCtrl.requests().len() == 4
+        }
+    }
+}

@@ -1,0 +1,89 @@
+namespace matrix.api
+
+priv fn oauth_form(url: str, body: str) -> str needs { http.Client } fails { matrix.types.MatrixError } {
+    let req = build_request(.Post, url, "", 10_000, 65536)?
+        .with_header("Content-Type", "application/x-www-form-urlencoded") catch { _ => fail oauth_error() }
+    oauth_execute(req.with_bytes_body(std.bytes.of_str(body)), 200)?
+}
+
+priv fn bound_oauth(s: matrix.types.Session) -> matrix.types.OAuthBinding fails { matrix.types.MatrixError } {
+    let .Some(b) = s.oauth else { fail oauth_error() }
+    let origin = oauth_origin(b.issuer)
+    if origin.is_empty() || oauth_origin(b.token_endpoint) != origin || oauth_origin(b.revocation_endpoint) != origin
+        || !valid_access_token(b.client_id) || b.homeserver != s.homeserver || oauth_origin(s.homeserver).is_empty()
+        || login_origin(s.homeserver) != .Some(s.homeserver.clone()) { fail oauth_error() }
+    b.clone()
+}
+
+/// RFC 7009: try both independently, including when revoking the refresh
+/// token fails or the provider does not cascade revocation.
+pub fn revoke_oauth(s: matrix.types.Session) -> bool needs { http.Client } {
+    let .Ok(b) = try bound_oauth(s) else { return false }
+    let client = oauth_encode(b.client_id)
+    let ok = true
+    if s.refresh_token is .Some(refresh) && valid_access_token(refresh) {
+        ok = (try oauth_form(b.revocation_endpoint,
+            "token=${oauth_encode(refresh)}&token_type_hint=refresh_token&client_id=${client}")).is_ok()
+    }
+    if !valid_access_token(s.access_token) { return false }
+    (try oauth_form(b.revocation_endpoint,
+        "token=${oauth_encode(s.access_token)}&token_type_hint=access_token&client_id=${client}")).is_ok() && ok
+}
+
+@derive(std.Json)
+priv struct OAuthTokens {
+    access_token: str
+    refresh_token: Option<str> = .None
+    token_type: str
+    expires_in: u64
+    scope: Option<str> = .None
+}
+
+priv fn oauth_tokens(move s: matrix.types.Session, body: str) -> matrix.types.Session
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let tokens = std.json.decode<OAuthTokens>(body) catch { _ => fail oauth_error() }
+    s.access_token = move tokens.access_token
+    if tokens.refresh_token.is_some() { s.refresh_token = move tokens.refresh_token }
+    errdefer { let _ = revoke_oauth(s) }
+    if !std.text.eq_ignore_ascii_case(tokens.token_type, "Bearer") || !valid_access_token(s.access_token)
+        || !valid_access_token(s.refresh_token ?? "") || tokens.expires_in == 0
+        || tokens.expires_in > std.u64.MAX / 1000 { fail oauth_error() }
+    if tokens.scope is .Some(scope) {
+        let grants = scope.split(" ")
+        if grants.len() != 2 || !grants.contains("urn:matrix:client:api:*")
+            || !grants.contains("urn:matrix:client:device:${s.device_id}") { fail oauth_error() }
+    }
+    s.expires_in_ms = .Some(tokens.expires_in * 1000)
+    s.expires_at_ms = .None
+    let cfg = ClientConfig { homeserver: s.homeserver.clone(), access_token: s.access_token.clone(), timeout_ms: 10_000 }
+    let (user, device) = whoami(cfg) catch { _ => fail oauth_error() }
+    if device != s.device_id || (!s.user_id.is_empty() && user != s.user_id) { fail oauth_error() }
+    s.user_id = move user
+    if !valid_device_session(s) { fail oauth_error() }
+    move s
+}
+
+pub fn exchange_oauth(move a: OAuthAttempt, port: u16, target: str) -> matrix.types.Session
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let .Some(code) = a.callback(target) else { fail oauth_error() }
+    if code.is_empty() || port == 0 { fail oauth_error() }
+    let redirect = oauth_encode(oauth_redirect(a, port))
+    let form = "grant_type=authorization_code&code=${oauth_encode(code)}&redirect_uri=${redirect}"
+    form.push("&client_id=${oauth_encode(a.binding.client_id)}&code_verifier=${a.verifier}")
+    let body = oauth_form(a.binding.token_endpoint, form)?
+    let s = matrix.types.Session {
+        homeserver: a.binding.homeserver.clone(), device_id: move a.device, user_id: "", access_token: ""
+        oauth: .Some(move a.binding)
+    }
+    oauth_tokens(move s, body)?
+}
+
+priv fn refresh_oauth(s: matrix.types.Session) -> matrix.types.Session
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let b = bound_oauth(s)?
+    let .Some(refresh) = s.refresh_token else { fail oauth_error() }
+    if !valid_access_token(refresh) || !valid_device_session(s) { fail oauth_error() }
+    let form = "grant_type=refresh_token&refresh_token=${oauth_encode(refresh)}&client_id=${oauth_encode(b.client_id)}"
+    let body = oauth_form(b.token_endpoint, form)?
+    oauth_tokens(s.clone(), body)?
+}

@@ -1,0 +1,177 @@
+namespace matrix.api
+
+/// Matrix v1.20 native authorization-code profile. The homeserver can delegate
+/// to an issuer, but this client supports only endpoints on that issuer's origin.
+@derive(std.Json)
+pub struct OAuthMetadata {
+    pub issuer: str
+    pub authorization_endpoint: str
+    pub registration_endpoint: str
+    pub token_endpoint: str
+    pub revocation_endpoint: str
+    pub grant_types_supported: Vec<str>
+    pub response_types_supported: Vec<str>
+    pub response_modes_supported: Vec<str>
+    pub code_challenge_methods_supported: Vec<str>
+    pub authorization_response_iss_parameter_supported: bool = false
+    pub token_endpoint_auth_methods_supported: Option<Vec<str>> = .None
+}
+
+priv fn oauth_origin(url: str) -> str {
+    if !url.starts_with("https://") || url != url.trim() || url.ends_with("//") || login_origin(url).is_none() { return "" }
+    let end = url.find_from("/", 8) ?? url.len()
+    url[0..end].clone()
+}
+
+priv fn oauth_profile(m: OAuthMetadata) -> bool {
+    let origin = oauth_origin(m.issuer)
+    if origin.is_empty() { return false }
+    for url in [m.authorization_endpoint.clone(), m.registration_endpoint.clone(), m.token_endpoint.clone(), m.revocation_endpoint.clone()] {
+        if oauth_origin(url) != origin { return false }
+    }
+    if m.token_endpoint_auth_methods_supported is .Some(methods) && !methods.contains("none") { return false }
+    m.grant_types_supported.contains("authorization_code") && m.grant_types_supported.contains("refresh_token")
+        && m.response_types_supported.contains("code") && m.response_modes_supported.contains("query")
+        && m.response_modes_supported.contains("fragment") && m.code_challenge_methods_supported.contains("S256")
+}
+
+priv fn oauth_error() -> matrix.types.MatrixError {
+    .Parse { message: "Invalid OAuth response or configuration" }
+}
+
+// Don't propagate upstream URLs, response bodies, or request errors.
+priv fn oauth_execute(req: http.ClientRequest, expected: u16) -> str
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Response { kind: .Status, status, body, .. } => fail oauth_status(status, body)
+        _ => fail .Transport { message: "OAuth request failed" }
+    }
+    if resp.status != expected { fail oauth_status(resp.status, resp.bytes()) }
+    std.text.from_utf8_slice(resp.bytes()) catch { _ => fail oauth_error() }
+}
+
+priv fn oauth_status(status: u16, body: [u8]) -> matrix.types.MatrixError {
+    let invalid = status == 400 && (std.json.Cursor.new(body).str_or("error", "") ?? "") == "invalid_grant"
+    .Http { status, errcode: if invalid { "invalid_grant" } else { "oauth_error" }, message: "OAuth request rejected" }
+}
+
+pub fn discover_oauth(base: str) -> OAuthMetadata needs { http.Client } fails { matrix.types.MatrixError } {
+    if oauth_origin(base).is_empty() || login_origin(base) != .Some(base.clone()) { fail oauth_error() }
+    let req = build_request(.Get, "${base}/_matrix/client/v1/auth_metadata", "", 10_000, 65536)?
+    let body = oauth_execute(req, 200)?
+    let m = std.json.decode<OAuthMetadata>(body) catch { _ => fail oauth_error() }
+    if !oauth_profile(m) { fail oauth_error() }
+    move m
+}
+
+@derive(std.Json)
+priv struct NativeRegistration {
+    client_name: str
+    client_uri: str
+    application_type: str = "native"
+    token_endpoint_auth_method: str = "none"
+    redirect_uris: Vec<str>
+    grant_types: Vec<str> = ["authorization_code", "refresh_token"]
+    response_types: Vec<str> = ["code"]
+}
+
+@derive(std.Json)
+priv struct RegisteredClient {
+    client_id: str
+    redirect_uris: Vec<str>
+    token_endpoint_auth_method: str
+    application_type: str
+    grant_types: Vec<str>
+    response_types: Vec<str>
+    client_secret: Option<str> = .None
+}
+
+/// RFC 9700 §4.4.2.2: issuer-specific redirect even without RFC 9207.
+/// Matrix registration omits the ephemeral port (RFC 8252 §7.3).
+priv fn oauth_path(issuer: str) -> str {
+    "/atrium/oauth/${std.enc.hex_32(std.crypto.sha256(issuer))}"
+}
+
+pub struct OAuthAttempt {
+    priv binding: matrix.types.OAuthBinding
+    priv authorization_endpoint: str
+    priv require_iss: bool
+    priv state: str
+    priv verifier: str
+    priv device: str
+}
+
+priv fn oauth_random() -> str needs { std.sys.Random } fails { matrix.types.MatrixError } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail oauth_error() }
+    if bytes.len() != 32 { fail oauth_error() }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+pub fn register_oauth(base: str, m: OAuthMetadata, name: str, client_uri: str) -> OAuthAttempt
+    needs { http.Client, std.sys.Random } fails { matrix.types.MatrixError } {
+    if !oauth_profile(m) || oauth_origin(base).is_empty() || login_origin(base) != .Some(base.clone())
+        || oauth_origin(client_uri).is_empty() || name.is_empty() { fail oauth_error() }
+    let registration = NativeRegistration {
+        client_name: name.clone(), client_uri: client_uri.clone()
+        redirect_uris: ["http://127.0.0.1${oauth_path(m.issuer)}"]
+    }
+    let req = build_request(.Post, m.registration_endpoint, "", 10_000, 65536)?.with_json_body(std.json.encode(registration))
+    let body = oauth_execute(req, 201)?
+    let client = std.json.decode<RegisteredClient>(body) catch { _ => fail oauth_error() }
+    if !valid_access_token(client.client_id) || client.client_id.len() > 512 || client.client_secret.is_some()
+        || client.application_type != "native" || client.token_endpoint_auth_method != "none"
+        || client.redirect_uris != registration.redirect_uris || !client.grant_types.contains("authorization_code")
+        || !client.grant_types.contains("refresh_token") || !client.response_types.contains("code") { fail oauth_error() }
+    OAuthAttempt {
+        binding: matrix.types.OAuthBinding {
+            homeserver: base.clone(), issuer: m.issuer.clone(), client_id: move client.client_id
+            token_endpoint: m.token_endpoint.clone(), revocation_endpoint: m.revocation_endpoint.clone()
+        }
+        authorization_endpoint: m.authorization_endpoint.clone()
+        require_iss: m.authorization_response_iss_parameter_supported
+        state: oauth_random()?, verifier: oauth_random()?, device: oauth_random()?
+    }
+}
+
+priv fn oauth_encode(s: str) -> str { matrix.types.url_encode_component(s).replace("%20", "+") }
+
+priv fn oauth_redirect(a: OAuthAttempt, port: u16) -> str {
+    "http://127.0.0.1:${port}${oauth_path(a.binding.issuer)}"
+}
+
+priv fn pkce_challenge(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) }
+
+pub fn OAuthAttempt.browser_url(a: OAuthAttempt, port: u16) -> str {
+    let scope = "urn:matrix:client:api:* urn:matrix:client:device:${a.device}"
+    let url = "${a.authorization_endpoint}?client_id=${oauth_encode(a.binding.client_id)}&response_type=code&response_mode=query"
+    url.push("&redirect_uri=${oauth_encode(oauth_redirect(a, port))}&scope=${oauth_encode(scope)}")
+    url.push("&state=${a.state}&code_challenge=${pkce_challenge(a.verifier)}&code_challenge_method=S256")
+    move url
+}
+
+priv fn oauth_decode(raw: str) -> Option<str> {
+    let value = ""
+    if (try std.url.decode_component(raw.replace("+", " "), mut value)).is_err() { return .None }
+    .Some(move value)
+}
+
+/// Validate the exact request target after the listener has checked Host.
+/// Ignore unrelated navigations, but consume an authenticated denial.
+pub fn OAuthAttempt.callback(a: OAuthAttempt, target: str) -> Option<str> {
+    let prefix = "${oauth_path(a.binding.issuer)}?"
+    if !target.starts_with(prefix) || target.contains("#") || target.contains(" ") || target.len() > 8192 { return .None }
+    let params: Map<str, str> = Map.new()
+    for pair in target[prefix.len()..target.len()].clone().split("&") {
+        let .Ok(eq) = try pair.find("=") else { return .None }
+        let .Some(k) = oauth_decode(pair[0..eq]) else { return .None }
+        let .Some(v) = oauth_decode(pair[eq + 1..pair.len()]) else { return .None }
+        if k.is_empty() || params.contains(k) { return .None }
+        params.insert(move k, move v)
+    }
+    if params.lookup("state") != .Some(a.state.clone()) { return .None }
+    if (a.require_iss || params.contains("iss")) && params.lookup("iss") != .Some(a.binding.issuer.clone()) { return .None }
+    if params.contains("error") { return .Some("") }
+    let .Some(code) = params.lookup("code") else { return .None }
+    if !valid_access_token(code) || code.len() > 4096 { return .None }
+    .Some(move code)
+}
