@@ -1,0 +1,137 @@
+namespace matrix.outbox
+
+priv fn device_fixture() -> Device {
+    Device { homeserver: "https://srv", user_id: "@me:srv", device_id: "A", context: "primary" }
+}
+
+priv fn outgoing(txn: str, target: Target = .Room) -> Send {
+    Send {
+        room_id: "!one:srv", txn_id: txn.clone(), encrypted: true, target: target.clone()
+        body: "secret-message", formatted_body: "<b>secret-message</b>"
+    }
+}
+
+test "protected restart preserves drafts, ordered replies and retry state, skipping delivered sends" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("outbox-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "queue")
+        let key = matrix.vault.Key.from_bytes([3u8; 32])?
+        let device = device_fixture()
+        let store = matrix.store.MatrixStore.new(device.user_id)
+        let q = Queue.new(device)?
+        q.drafts = [
+            Draft { room_id: "!one:srv", text: "secret-room" }
+            Draft { room_id: "!one:srv", thread_root: "root", text: "secret-thread" }
+        ]
+        q.enqueue(mut store, outgoing("a"), 1)?
+        q.enqueue(mut store, outgoing("b", .Reply("parent")), 2)?
+        q.enqueue(mut store, outgoing("c", .Thread { root: "root", reply_to: "" }), 3)?
+        q.enqueue(mut store, outgoing("d"), 4)?
+        assert (try q.enqueue(mut store, outgoing("a"), 5)).is_err()
+        q.save(mut store, path, key)?
+        assert dispatch(mut q.items) { _ => false } == [0u64]
+        assert store.confirm_local_echo("!one:srv", "a", "server")
+        assert settle(mut q.items, "!one:srv", "a")
+        assert dispatch(mut q.items) { _ => false } == [0u64]
+        let entries = q.items.values_view_mut()
+        assert send_failed(mut entries[0], Failure { transient: true, durable: true })
+        assert !send_failed(mut entries[2], Failure { transient: false, durable: true })
+        q.save(mut store, path, key)?
+        assert dispatch(mut q.items) { _ => false } == [0u64]
+        assert store.confirm_local_echo("!one:srv", "c", "server2")
+        let disk = std.sys.Fs.read(path)?
+        assert !std.enc.hex_str(disk.view_of()).contains(std.enc.hex_str("secret-"))
+        let recovered = Queue.load(device, mut store, path, key)?
+        assert recovered.drafts[0].text == "secret-room" && recovered.drafts[1].text == "secret-thread"
+        assert recovered.drafts[1].thread_root == "root"
+        assert recovered.items.len() == 2u64 && recovered.items.keys_view()[0] == "b"
+        let reply = recovered.items.get("b")?
+        assert reply.recheck && reply.retried && reply.phase == .Waiting && reply.command.encrypted
+        assert reply.echo.origin_server_ts == 2 && reply.echo.raw_content == outgoing("b", .Reply("parent")).content()
+        assert reply.echo.raw_content.contains("m.in_reply_to") && reply.echo.raw_content.contains("parent")
+        assert recovered.items.get("d")?.phase == .Failed
+        let rows = store.timelines.get("!one:srv")?
+        assert rows.len() == 4u64 && rows[3].send_failed
+        assert dispatch(mut recovered.items) { _ => false } == [0u64]
+        let fresh = matrix.store.MatrixStore.new(device.user_id)
+        let restarted = Queue.load(device, mut fresh, path, key)?
+        assert restarted.items.get("c")?.echo.relation.is_falling_back
+        assert restarted.items.get("c")?.command.content().contains("m.thread")
+        assert fresh.confirm_local_echo("!one:srv", "b", "server3")
+        assert restarted.reconcile(mut fresh)? == 1u64 && restarted.items.keys_view()[0] == "c"
+        assert restarted.reconcile(mut fresh)? == 0u64
+    }
+}
+
+test "cancellation refuses saving and sending and commits removal with the next snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("outbox-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "queue")
+        let key = matrix.vault.Key.from_bytes([3u8; 32])?
+        let device = device_fixture()
+        let store = matrix.store.MatrixStore.new(device.user_id)
+        let q = Queue.new(device)?
+        q.enqueue(mut store, outgoing("a"), 1)?
+        q.enqueue(mut store, outgoing("b"), 2)?
+        stage(mut q.items)
+        assert cancel(mut q.items, mut store, "!one:srv", "a") == .InFlight
+        q.save(mut store, path, key)?
+        assert dispatch(mut q.items) { _ => false } == [0u64]
+        assert cancel(mut q.items, mut store, "!one:srv", "a") == .InFlight
+        assert cancel(mut q.items, mut store, "!two:srv", "b") == .Missing
+        assert cancel(mut q.items, mut store, "!one:srv", "b") == .Cancelled
+        assert store.timelines.get("!one:srv")?.len() == 1u64
+        q.save(mut store, path, key)?
+        let restored = Queue.load(device, mut store, path, key)?
+        assert restored.items.len() == 1u64 && restored.items.get("a")?.phase == .Waiting
+    }
+}
+
+test "invalid snapshots never replace committed sends or partially restore echoes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("outbox-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "queue")
+        let key = matrix.vault.Key.from_bytes([3u8; 32])?
+        let device = device_fixture()
+        let store = matrix.store.MatrixStore.new(device.user_id)
+        let q = Queue.new(device)?
+        assert (try Queue.load(device, mut store, path, key)).is_err()
+        q.enqueue(mut store, outgoing("a"), 1)?
+        q.save(mut store, path, key)?
+        let original = std.sys.Fs.read(path)?
+        q.enqueue(mut store, outgoing("b"), 2)?
+        let draft = Draft { room_id: "!one:srv", text: "draft" }
+        q.drafts = [draft.clone(), draft.clone()]
+        assert (try q.save(mut store, path, key)).is_err()
+        assert q.items.get("b")?.phase == .Failed && q.items.get("a")?.phase == .Waiting
+        assert std.sys.Fs.read(path)? == original
+        let big = outgoing("large")
+        big.body = std.text.from_utf8(Vec.filled(TEXT + 1u64, 65u8))?
+        assert (try q.enqueue(mut store, move big, 3)).is_err()
+        assert (try q.enqueue(mut store, outgoing("bad", .Reply("")), 3)).is_err()
+        let fresh = matrix.store.MatrixStore.new(device.user_id)
+        let other = device.clone()
+        other.context = "other"
+        assert (try Queue.load(other, mut fresh, path, key)).is_err()
+        other = device.clone()
+        other.device_id = "B"
+        assert (try Queue.load(other, mut fresh, path, key)).is_err()
+        other = device.clone()
+        other.homeserver = "https://other"
+        assert (try Queue.load(other, mut fresh, path, key)).is_err()
+        let wrong = matrix.store.MatrixStore.new("@other:srv")
+        assert (try Queue.load(device, mut wrong, path, key)).is_err()
+        original[40] = original[40] ^ 1u8
+        std.sys.Fs.write(path, original)?
+        assert (try Queue.load(device, mut fresh, path, key)).is_err()
+        let row = Saved { send: outgoing("a"), timestamp: 1, failed: false, retried: false }
+        let raw = std.json.encode(Snapshot { version: 1u64, drafts: [], sends: [row.clone(), move row] })
+        let duplicate = matrix.vault.seal(key, binding(device), raw)?
+        std.sys.Fs.write(path, duplicate)?
+        assert (try Queue.load(device, mut fresh, path, key)).is_err()
+        assert fresh.timelines.is_empty()
+    }
+}

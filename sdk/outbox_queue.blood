@@ -1,0 +1,258 @@
+namespace matrix.outbox
+
+@derive(Copy, Eq)
+pub enum Cancellation { Missing, InFlight, Cancelled }
+
+/// Serialise cancellation with saves. Commit the changed queue before reporting
+/// durable cancellation. A dispatched PUT may already have reached the server.
+pub fn cancel<C, M>(
+    mut items: Map<str, Entry<C, M>>, mut store: matrix.store.MatrixStore, room_id: str, txn_id: str,
+) -> Cancellation {
+    let .Some(slot) = find(items, room_id, txn_id) else { return .Missing }
+    let item = items.values_view()[slot]
+    if !valid_echo(item.echo, store.me_user_id) { return .Missing }
+    if item.phase is .Sending || item.phase is .Saving { return .InFlight }
+    let _ = items.shift_remove(txn_id)
+    let _ = store.remove_local_echo(room_id, txn_id)
+    .Cancelled
+}
+
+/// Stable device identity and a client-chosen name for this queue.
+@derive(std.Json)
+pub struct Device {
+    pub homeserver: str
+    pub user_id: str
+    pub device_id: str
+    pub context: str
+}
+
+@derive(std.Json)
+pub struct Draft {
+    pub room_id: str
+    pub thread_root: str = ""
+    pub text: str
+}
+
+@derive(std.Json)
+pub enum Target {
+    Room
+    Reply(str)
+    Thread { root: str, reply_to: str }
+}
+
+/// Only m.text sends. Preserve the transaction ID and original protection
+/// across attempts. An empty thread reply_to selects a fallback to the root.
+@derive(std.Json)
+pub struct Send {
+    pub room_id: str
+    pub txn_id: str
+    pub encrypted: bool
+    pub body: str
+    pub formatted_body: str = ""
+    pub target: Target = .Room
+}
+
+priv fn relation(target: Target) -> matrix.types.EventRelation {
+    match target {
+        .Room => matrix.types.EventRelation {}
+        .Reply(id) => matrix.types.EventRelation { kind: .Reply, reply_to_event_id: id.clone() }
+        .Thread { root, reply_to } => matrix.types.EventRelation {
+            kind: .Thread, event_id: root.clone()
+            reply_to_event_id: reply_to.clone(), is_falling_back: reply_to.is_empty()
+        }
+    }
+}
+
+/// Pass this content through the encrypted send path whenever encrypted is set.
+pub fn Send.content(send: Send) -> str {
+    matrix.api.message_content(send.body, send.formatted_body, relation(send.target))
+}
+
+/// Single writer. Use enqueue for new sends and the generic outbox transitions
+/// on items. Keep up to 256 drafts and 256 sends, each with up to 32 KiB of
+/// text (including HTML), within a 4 MiB encoded snapshot. Save after edits, cancellations, acknowledgements and retries.
+pub struct Queue {
+    priv device: Device
+    pub drafts: Vec<Draft> = []
+    pub items: Map<str, Entry<Send, ()>> = Map.new()
+}
+
+@derive(std.Json)
+priv struct Saved {
+    pub send: Send
+    pub timestamp: i64
+    pub failed: bool
+    pub retried: bool
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    pub version: u64
+    pub drafts: Vec<Draft>
+    pub sends: Vec<Saved>
+}
+
+priv const INVALID: str = "Invalid outbox snapshot or device"
+priv const LIMIT: u64 = 4u64 * 1024u64 * 1024u64
+priv const COUNT: u64 = 256u64
+priv const TEXT: u64 = 32768u64
+
+priv fn identifier(id: str) -> bool {
+    !id.is_empty() && id.len() <= 1024u64
+}
+
+pub fn Queue.new(device: Device) -> Queue fails { matrix.types.MatrixError } {
+    if !identifier(device.homeserver) || !identifier(device.user_id)
+        || !identifier(device.device_id) || !identifier(device.context) {
+        fail .Store { message: INVALID }
+    }
+    Queue { device: device.clone() }
+}
+
+priv fn binding(device: Device) -> str {
+    "matrix/outbox/v1/${std.json.encode(device)}"
+}
+
+priv fn validate_drafts(drafts: [Draft]) fails { matrix.types.MatrixError } {
+    if drafts.len > COUNT { fail .Store { message: INVALID } }
+    let seen: Set<str> = Set.new()
+    for draft in drafts {
+        if !identifier(draft.room_id) || draft.thread_root.len() > 1024u64 || draft.text.len() > TEXT
+            || !seen.insert("${draft.room_id.len()}:${draft.room_id}${draft.thread_root}") {
+            fail .Store { message: INVALID }
+        }
+    }
+}
+
+priv fn echo_for(send: Send, me: str, timestamp: i64) -> matrix.types.TimelineEvent fails { matrix.types.MatrixError } {
+    let valid_target = match send.target {
+        .Room => true
+        .Reply(id) => identifier(id)
+        .Thread { root, reply_to } => identifier(root) && reply_to.len() <= 1024u64
+    }
+    if !valid_target || !identifier(send.room_id) || !identifier(send.txn_id)
+        || send.body.is_empty() || send.body.len() + send.formatted_body.len() > TEXT {
+        fail .Store { message: INVALID }
+    }
+    let content = send.content()
+    if content.len() > 60000u64 { fail .Store { message: INVALID } }
+    matrix.types.TimelineEvent {
+        event_id: "~local:${send.txn_id}", room_id: send.room_id.clone(), txn_id: send.txn_id.clone()
+        sender: me.clone(), event_type: "m.room.message", origin_server_ts: timestamp
+        is_local_echo: true, is_encrypted: send.encrypted, relation: relation(send.target)
+        body: send.body.clone(), formatted_body: send.formatted_body.clone(), raw_content: move content
+    }
+}
+
+priv fn insert_send(mut queue: Queue, move send: Send, timestamp: i64, saved: Option<Checkpoint>)
+    fails { matrix.types.MatrixError } {
+    if queue.items.len() >= COUNT || queue.items.contains_str(send.txn_id) { fail .Store { message: INVALID } }
+    let echo = echo_for(send, queue.device.user_id, timestamp)?
+    let txn = send.txn_id.clone()
+    let item = Entry<Send, ()> {
+        room_id: send.room_id.clone(), preview: send.body.clone(), echo: move echo, command: move send, metadata: ()
+    }
+    if saved is .Some(checkpoint) { restore(mut item, checkpoint) }
+    queue.items.insert(move txn, move item)
+}
+
+pub fn Queue.enqueue(mut queue: Queue, mut store: matrix.store.MatrixStore, move send: Send, timestamp: i64)
+    fails { matrix.types.MatrixError } {
+    if store.me_user_id != queue.device.user_id || delivered(store, send.room_id, send.txn_id)
+        || store.find_event_index(send.room_id, "~local:${send.txn_id}").is_some() {
+        fail .Store { message: INVALID }
+    }
+    insert_send(mut queue, move send, timestamp, .None)?
+    store.add_local_echo(queue.items.values_view()[queue.items.len() - 1u64].echo.clone())
+}
+
+priv fn publish(queue: Queue, path: str, key: matrix.vault.Key)
+    needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    validate_drafts(queue.drafts.view_of())?
+    if queue.items.len() > COUNT { fail .Store { message: INVALID } }
+    // Reject oversized batches before allocating a single escaped JSON buffer.
+    let size = 0u64
+    for draft in queue.drafts {
+        size += std.json.encode(draft).len()
+        if size > LIMIT { fail .Store { message: INVALID } }
+    }
+    let sends: Vec<Saved> = []
+    for i in 0u64..queue.items.len() {
+        let item = queue.items.values_view()[i]
+        let timestamp = item.echo.origin_server_ts
+        if queue.items.keys_view()[i] != item.command.txn_id || item.room_id != item.command.room_id
+            || item.echo != echo_for(item.command, queue.device.user_id, timestamp)? {
+            fail .Store { message: INVALID }
+        }
+        size += std.json.encode(item.command).len()
+        if size > LIMIT { fail .Store { message: INVALID } }
+        sends.push(Saved {
+            send: item.command.clone(), timestamp, failed: item.phase is .Failed, retried: item.retried
+        })
+    }
+    let raw = std.json.encode(Snapshot { version: 1u64, drafts: queue.drafts.clone(), sends: move sends })
+    if raw.len() > LIMIT { fail .Store { message: INVALID } }
+    let sealed = matrix.vault.seal(key, binding(queue.device), raw)?
+    std.sys.Fs.write_durable(path, sealed.view_of(), .Stable) catch {
+        _ => fail .Store { message: "Cannot write protected outbox" }
+    }
+}
+
+/// Atomically replace one file in a private directory. Only a successful save
+/// enables newly queued sends. Stop dispatch on error until storage recovers.
+pub fn Queue.save(mut queue: Queue, mut store: matrix.store.MatrixStore, path: str, key: matrix.vault.Key)
+    needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    if store.me_user_id != queue.device.user_id { fail .Store { message: INVALID } }
+    stage(mut queue.items)
+    errdefer finish(mut queue.items, mut store, false)
+    publish(queue, path, key)?
+    finish(mut queue.items, mut store, true)
+}
+
+/// Call after each successful sync, before dispatch. A server echo can arrive
+/// even after a timeout; remove its local copy and preserve survivor order.
+pub fn Queue.reconcile(mut queue: Queue, mut store: matrix.store.MatrixStore) -> u64 fails { matrix.types.MatrixError } {
+    if store.me_user_id != queue.device.user_id { fail .Store { message: INVALID } }
+    let acknowledged: Vec<str> = []
+    for item in queue.items.values_view() {
+        let txn = item.echo.txn_id
+        if delivered(store, item.room_id, txn) {
+            let _ = store.remove_local_echo(item.room_id, txn)
+            acknowledged.push(txn.clone())
+        }
+    }
+    for txn in acknowledged { let _ = queue.items.shift_remove(txn) }
+    acknowledged.len()
+}
+
+/// Load after restoring the timeline, before dispatch. Missing files fail:
+/// explicitly create a new queue only on first use. Reconcile again after sync
+/// with Queue.reconcile, then check eligibility for each slot returned by dispatch.
+pub fn Queue.load(device: Device, mut store: matrix.store.MatrixStore, path: str, key: matrix.vault.Key)
+    -> Queue needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let queue = Queue.new(device)?
+    if store.me_user_id != device.user_id { fail .Store { message: INVALID } }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, LIMIT + 49u64) catch {
+        _ => fail .Store { message: "Missing or unreadable protected outbox" }
+    }
+    let bytes = matrix.vault.open(key, binding(device), data.view_of())?
+    defer std.Vec.zeroize(mut bytes)
+    let raw = std.text.from_utf8(bytes) catch { _ => fail .Store { message: INVALID } }
+    let record = std.json.decode<Snapshot>(raw) catch { _ => fail .Store { message: INVALID } }
+    if record.version != 1u64 || record.sends.len() > COUNT { fail .Store { message: INVALID } }
+    validate_drafts(record.drafts.view_of())?
+    queue.drafts = move record.drafts
+    for row in move record.sends {
+        insert_send(mut queue, move row.send, row.timestamp, .Some(Checkpoint {
+            failed: row.failed, retried: row.retried
+        }))?
+    }
+    // Validate even acknowledged entries before modifying the caller's store.
+    let _ = queue.reconcile(mut store)?
+    for item in queue.items.values_view() {
+        let _ = store.remove_local_echo(item.room_id, item.echo.txn_id)
+        store.add_local_echo(item.echo.clone())
+        if item.phase is .Failed { store.mark_local_echo_failed(item.room_id, item.echo.txn_id) }
+    }
+    queue
+}
