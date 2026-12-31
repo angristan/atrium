@@ -79,7 +79,7 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-discover]: ../sdk/api.blood#L657-L676
 [b-dm]: ../sdk/api.blood#L1600-L1629
 [b-download]: ../sdk/api.blood#L1854-L1878
-[b-echo]: ../sdk/store.blood#L536-L569
+[b-echo]: ../sdk/store.blood#L572-L605
 [b-edit]: ../sdk/api.blood#L1406-L1420
 [b-file]: ../sdk/crypto_media.blood#L7-L58
 [b-filter]: ../sdk/client.blood#L46-L58
@@ -90,11 +90,11 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-keyfile]: ../sdk/recovery.blood#L545-L634
 [b-knock]: ../sdk/room_admin_api.blood#L82-L93
 [b-leave]: ../sdk/api.blood#L1583-L1597
-[b-local]: ../sdk/store.blood#L1328-L1354
+[b-local]: ../sdk/store.blood#L1364-L1390
 [b-logout]: ../sdk/api.blood#L822-L828
 [b-markdown]: ../sdk/format.blood#L2608-L2635
 [b-marker]: ../sdk/api.blood#L1545-L1571
-[b-match]: ../sdk/store.blood#L638-L658
+[b-match]: ../sdk/store.blood#L674-L694
 [b-members]: ../sdk/client.blood#L68-L77
 [b-mentions]: ../sdk/api.blood#L1346-L1370
 [b-packs]: ../sdk/emote_registry.blood#L3-L16
@@ -136,7 +136,7 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-time]: ../sdk/client.blood#L218-L226
 [b-token]: ../sdk/api.blood#L744-L767
 [b-typing]: ../sdk/api.blood#L1502-L1522
-[b-unread]: ../sdk/store.blood#L2788-L2804
+[b-unread]: ../sdk/store.blood#L2824-L2840
 [b-upgrade]: ../sdk/room_policy_store.blood#L112-L121
 [b-upload]: ../sdk/api.blood#L1785-L1809
 [b-users]: ../sdk/api.blood#L1969-L1985
