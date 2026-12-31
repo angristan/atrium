@@ -2,22 +2,18 @@ namespace atrium.worker
 
 test "login shutdown budget applies only to uncommitted devices and never waits on unrelated work" {
     provide { std.sys.Clock.Test } {
-        // Leave the worker completion channel open to model a blocked sync join.
-        let done = std.sync.Channel.unbounded<u8>()
-        let tx = done.sink()
-        defer done.release()
-        defer tx.release()
         let gate = new_login_gate()
         defer release_login_gate(move gate)
-        assert !shutdown_wait(done, gate, 120)
+        assert (shutdown_wait(gate, 120) { true })
+        assert !(shutdown_wait(gate, 120) { false })
         assert std.sys.Clock.now() == 120_000_000
         assert begin_login_gate(gate)
         close_login_gate(gate)
         assert !begin_login_gate(gate)
-        assert !shutdown_wait(done, gate, 120)
+        assert !(shutdown_wait(gate, 120) { false })
         assert std.sys.Clock.now() == 6_120_000_000
         finish_login_gate(gate)
-        assert !shutdown_wait(done, gate, 120)
+        assert !(shutdown_wait(gate, 120) { false })
         assert std.sys.Clock.now() == 6_240_000_000
     }
 }
@@ -143,7 +139,7 @@ test "bounded quit lets delayed login and logout finish, and cancels a waiting S
             close_login_gate(worker.login_gate)
             assert worker.send(.Shutdown)
             worker.cmd_sink.close()
-            let _ = shutdown_wait(worker.done_ch, worker.login_gate, 120)
+            let _ = shutdown_wait(worker.login_gate, 120) { worker.thread.is_finished() }
             assert !pending_login_gate(worker.login_gate)
             if phase is .Browser {
                 if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(callback), .None)) is .Ok(peer) {
@@ -154,5 +150,39 @@ test "bounded quit lets delayed login and logout finish, and cancels a waiting S
                 assert signals.try_recv() is .Ok(2)
             }
         }
+    }
+}
+
+test "a stalled lightbox cannot hold the profile lock past the worker deadline" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Net.set_nonblocking(listener, true)?
+        let worker = MatrixWorker.start()?
+        defer { let _ = worker.shutdown() }
+        let sess = matrix.types.Session {
+            homeserver: "http://127.0.0.1:${port}", user_id: "@alice:localhost",
+            device_id: "test", access_token: "fixture"
+        }
+        assert worker.fetch_lightbox_media(sess, true, "", "mxc://localhost/stalled", 0, 0, .None)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(3_000_000_000u64))? == 1
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        // Keep this response open while the Matrix worker and its waker exit.
+        defer { let _ = try std.sys.Net.close(move peer) }
+        close_login_gate(worker.login_gate)
+        assert worker.send(.Shutdown)
+        worker.cmd_sink.close()
+        worker.urgent_media_sink.close()
+        assert (shutdown_wait(worker.login_gate, 3_000) {
+            worker.thread.is_finished() && worker.waker_thread.is_finished()
+        })
+        assert !ready_to_join(worker.login_gate, 120, worker.thread, worker.urgent_media_thread, worker.waker_thread)
+        assert !worker.urgent_media_thread.is_finished()
     }
 }
