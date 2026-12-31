@@ -36,3 +36,116 @@ test "dispatch checks joined state and encryption before uploading or retrying" 
     }).is_none()
     assert check_outgoing(st, .ManualSync).is_none()
 }
+
+priv fn signed_in_worker() -> WorkerState {
+    let st = WorkerState {
+        active_session_gen: 7u64
+        session: .Some(matrix.types.Session {
+            homeserver: "https://example.org", user_id: "@alice:srv", device_id: "A", access_token: "test"
+        })
+        store: matrix.store.MatrixStore.new("@alice:srv")
+    }
+    st.store.rooms.insert("room", matrix.types.RoomSummary { room_id: "room", membership: "join" })
+    st
+}
+
+/// Exercise the command handler, Matrix requests and UI events together.
+priv fn dispatch_stubbed(
+    mut st: WorkerState, move cmd: atrium.WorkerCmd,
+) -> Vec<atrium.WorkerEvent> needs { http.Client } {
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let event_tx = events.sink()
+    let wake_tx = wake.sink()
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.MemFs
+    } {
+        handle_cmd_http(mut st, event_tx, wake_tx, move cmd, false)
+    }
+    event_tx.release()
+    wake_tx.release()
+    let out: Vec<atrium.WorkerEvent> = []
+    let pulses: Vec<u8> = []
+    let count = events.drain(mut out)
+    assert wake.drain(mut pulses) == count
+    events.release()
+    wake.release()
+    out
+}
+
+test "worker retries a failed attachment event PUT without a second upload" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let put = "/_matrix/client/v3/rooms/room/send/m.room.message/t"
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/media/v3/upload?filename=note.txt" },
+            200u16, r#"{"content_uri":"mxc://srv/123"}"#)
+        http.ClientStubCtrl.on(.Put, .Target { target: put.clone() }, 503u16, "{}")
+        let first = dispatch_stubbed(mut st, .UploadAndSendAttachment {
+            room_id: "room", txn_id: "t", filename: "note.txt", mime_type: "text/plain", data: [1u8],
+            width: 0u32, height: 0u32, is_image: false
+        })
+        assert first.len() == 2u64
+        let .AttachmentUploaded { room_id, txn_id, content_json, session_gen } = first[0] else { assert false; return }
+        assert room_id == "room" && txn_id == "t" && session_gen == 7u64
+        assert std.json.Cursor.new(std.bytes.of_str(content_json)).field("url")?.as_str()? == "mxc://srv/123"
+        assert first[1] is .SendFailed { txn_id: "t", session_gen: 7u64, .. }
+        assert !st.force_sync_now
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Put, .Target { target: put }, 200u16, r#"{"event_id":"$file"}"#)
+        let retry = dispatch_stubbed(mut st, .SendUploadedAttachment {
+            room_id: room_id.clone(), txn_id: txn_id.clone(), content_json: content_json.clone(), encrypted: false
+        })
+        assert retry.len() == 1u64 && retry[0] is .SendConfirmed {
+            room_id: "room", txn_id: "t", event_id: "$$file", session_gen: 7u64
+        }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3u64 && requests[1].url == requests[2].url
+        for i in 1u64..3u64 {
+            assert requests[i].body is .Json { data } && data == content_json
+        }
+        assert st.force_sync_now
+    }
+}
+
+test "worker reports a failed main read marker and only sends a receipt for a thread" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/_matrix/client/v3/rooms/room/receipt/m.read/event" }, 200u16, "{}")
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/_matrix/client/v3/rooms/room/read_markers" }, 503u16, "{}")
+        let main = dispatch_stubbed(mut st, .SendReadReceipt { room_id: "room", event_id: "event", thread_id: "main" })
+        assert main.len() == 1u64 && main[0] is .ReceiptFailed {
+            room_id: "room", event_id: "event", thread_id: "main", receipt_type: "m.read", session_gen: 7u64
+        }
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let thread = dispatch_stubbed(mut st, .SendReadReceipt { room_id: "room", event_id: "event", thread_id: "root" })
+        assert thread.is_empty()
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3u64
+        let .Json { data } = requests[2].body else { assert false; return }
+        assert std.json.Cursor.new(std.bytes.of_str(data)).field("thread_id")?.as_str()? == "root"
+    }
+}
+
+test "worker preserves the room and outstanding sync on failed leave, then rejects queued sends after leaving" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.sync_in_flight_gen = .Some(7u64)
+        let leave = "/_matrix/client/v3/rooms/room/leave"
+        http.ClientStubCtrl.on(.Post, .Target { target: leave.clone() }, 503u16, "{}")
+        let failed = dispatch_stubbed(mut st, .LeaveRoom { room_id: "room" })
+        assert failed.len() == 1u64 && failed[0] is .LeaveFailed { room_id: "room", session_gen: 7u64, .. }
+        assert st.store.rooms.contains("room") && !st.force_sync_now && !st.repeat_in_flight_sync
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Target { target: leave }, 200u16, "{}")
+        let left = dispatch_stubbed(mut st, .LeaveRoom { room_id: "room" })
+        assert left.len() == 1u64 && left[0] is .RoomLeft { room_id: "room", session_gen: 7u64 }
+        assert !st.store.rooms.contains("room") && st.force_sync_now && st.repeat_in_flight_sync
+        let blocked = dispatch_stubbed(mut st, .SendUploadedAttachment {
+            room_id: "room", txn_id: "t", content_json: "{}", encrypted: false
+        })
+        assert blocked.len() == 1u64 && blocked[0] is .SendFailed { txn_id: "t", session_gen: 7u64, .. }
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
