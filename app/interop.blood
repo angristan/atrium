@@ -92,15 +92,20 @@ priv fn exchange_history(store: matrix.store.MatrixStore, h: ExchangeHistory) ->
     if root.reactions.len() != 1u64 || !root.reactions[0].me_reacted || root.reactions[0].key != "👍" { return false }
     if thread[1].event.event_id != h.reply || thread[1].event.sender != "@bob:atrium.test"
         || thread[1].event.body != "peer reply" { return false }
-    if thread[2].event.sender != "@alice:atrium.test" || thread[2].event.body != "worker reply" { return false }
+    if thread[2].event.sender != "@alice:atrium.test" || thread[2].event.body != "worker reply"
+        || thread[2].event.relation.reply_to_event_id != h.reply || thread[2].event.relation.is_falling_back { return false }
     for msg in store.aggregated_timeline(h.room) {
         if msg.event.event_id == h.hello {
-            return msg.event.sender == "@alice:atrium.test" && msg.edited && msg.event.body == "worker revised"
+            return msg.event.sender == "@alice:atrium.test" && msg.edited && msg.event.body == "worker revised @bob:atrium.test"
                 && msg.reactions.len() == 1u64 && msg.reactions[0].key == "🌱"
                 && msg.reactions[0].senders == ["@bob:atrium.test"]
         }
     }
     false
+}
+
+priv fn exchange_action(mut app: AppState, move msg: Msg) {
+    let _ = handle_msg(mut app, move msg, ui.Cmds.new<Msg>())
 }
 
 priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd, room: str, encrypted: bool) -> ExchangeHistory
@@ -117,7 +122,8 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
     let root = ""
     let reply = ""
     let hello = ""
-    let requested = false
+    let edited = false
+    let deferred: Vec<WorkerEvent> = []
     let loaded = false
     let confirmed: Set<str> = Set.new()
     let prior: Set<str> = Set.new()
@@ -166,15 +172,46 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
                     let _ = prior.insert(event_id.clone())
                     if confirmed.len() == 1u64 { hello = event_id.clone() }
                 }
-                .ThreadRepliesLoaded { request_id, events, error, .. } => {
-                    if request_id == 42u64 && error.is_empty() {
-                        for ev in events {
-                            if ev.event_id == reply && ev.relation.event_id == root { loaded = true }
-                        }
+                .ThreadRepliesLoaded { request_id, room_id, root_event_id, session_gen, error, next_token, .. } => {
+                    let key = thread_draft_key(room, root)
+                    let .Some(.Loading { request_id: pending, .. }) = app.thread_pages.lookup(key) else { fail InteropFailure {} }
+                    if pending != request_id || room_id != room || root_event_id != root || session_gen != app.session_gen
+                        || !error.is_empty() || !next_token.is_empty() || app.store.find_event_index(room, reply).is_some() {
+                        fail InteropFailure {}
                     }
+                    let _ = apply_worker_event(mut app, move event, 1u64, mut retries)
+                    if !(app.thread_pages.lookup(key) is .Some(.Complete)) { fail InteropFailure {} }
+                    let thread = app.store.thread_timeline(room, root)
+                    if thread.len() != 2u64 || thread[1].event.event_id != reply || thread[1].event.body != "peer reply"
+                        || thread[1].event.sender != "@bob:atrium.test" || thread[1].event.is_encrypted != encrypted
+                        || !thread[1].event.decrypted_ok { fail InteropFailure {} }
+                    loaded = true
+                    for sync in move std.mem.replace(mut deferred, []) {
+                        let _ = apply_worker_event(mut app, move sync, 1u64, mut retries)
+                    }
+                    exchange_action(mut app, .ToggleReaction { event_id: root.clone(), key: "👍" })
+                    exchange_action(mut app, .StartThreadReplyTo {
+                        event_id: reply.clone(), sender: thread[1].event.sender.clone(), preview: thread[1].event.body.clone()
+                    })
+                    exchange_action(mut app, .SetThreadDraft("worker reply"))
+                    exchange_action(mut app, .SendThreadDraft)
+                    continue
                 }
                 .LoginErr { .. } | .SyncErr { .. } | .SendFailed { .. } | .StorageStatus { blocked: true, .. } => fail InteropFailure {}
                 _ => {}
+            }
+            // Exercise the ordering where /relations reaches the reducer before
+            // the matching /sync. Deliver all held syncs in order afterwards.
+            if !loaded && !reply.is_empty() && event is .SyncOk { .. } {
+                if deferred.is_empty() {
+                    std.sys.Stdio.write_out("thread\n")?
+                    if app.store.find_event_index(room, reply).is_some() { fail InteropFailure {} }
+                    exchange_action(mut app, .OpenThread(root.clone()))
+                    let key = thread_draft_key(room, root)
+                    if !(app.thread_pages.lookup(key) is .Some(.Loading { .. })) { fail InteropFailure {} }
+                }
+                deferred.push(move event)
+                continue
             }
             let _ = apply_worker_event(mut app, move event, 1u64, mut retries)
         }
@@ -184,27 +221,20 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
             let .Some(summary) = app.store.rooms.get_view_str(room) else { fail InteropFailure {} }
             if summary.is_encrypted != encrypted { fail InteropFailure {} }
             if !encrypted && !request_history(mut app) { fail InteropFailure {} }
-            app.draft = "worker original"
-            let _ = handle_msg(mut app, .SendDraft, ui.Cmds.new<Msg>())
+            exchange_action(mut app, .SetDraft("worker original"))
+            exchange_action(mut app, .SendDraft)
             sent = true
         }
-        flush_worker_cmds(mut app, worker)
-        if !requested && !reply.is_empty() && !hello.is_empty() {
-            requested = true
+        if !edited && !root.is_empty() && !hello.is_empty() && app.outgoing.is_empty() {
             std.sys.Stdio.write_out("relations\n")?
-            if !worker.send(.LoadThreadReplies {
-                room_id: room.clone(), root_event_id: root.clone(), need_root: false, session_gen: 1u64, request_id: 42u64
-            }) || !worker.send(.SendComposed {
-                room_id: room.clone(), txn_id: "edit", encrypted
-                composed: matrix.format.ComposedMessage { body: "worker revised", formatted_body: "" }
-                mode: .Edit { event_id: hello.clone(), original_body: "worker original" }
-            }) || !worker.send(.ToggleReaction {
-                room_id: room.clone(), txn_id: "react", event_id: root.clone(), key: "👍", remove_event_id: ""
-            }) || !worker.send(.SendThreadReply {
-                room_id: room.clone(), txn_id: "thread", root_event_id: root.clone()
-                body: "worker reply", formatted_body: "", encrypted
-            }) { fail InteropFailure {} }
+            exchange_action(mut app, .StartEdit { event_id: hello.clone(), body: "worker original" })
+            exchange_action(mut app, .SetDraft("worker revised @bob"))
+            if !app.choosing_mention(false) { fail InteropFailure {} }
+            exchange_action(mut app, .AutocompleteConfirm)
+            exchange_action(mut app, .SendDraft)
+            edited = true
         }
+        flush_worker_cmds(mut app, worker)
         if (encrypted || paged) && loaded && confirmed.len() == 4u64 && app.outgoing.is_empty() {
             let history = ExchangeHistory {
                 room: room.clone(), encrypted, database: app.db_path.clone()

@@ -25,6 +25,7 @@ class Peer:
         self.token = None
         self.since = None
         self.events = []
+        self.reply = None
         login = self.request("POST", "/login", {
             "type": "m.login.password",
             "identifier": {"type": "m.id.user", "user": "bob"},
@@ -83,7 +84,9 @@ class Peer:
         self.send("react", {"m.relates_to": {
             "rel_type": "m.annotation", "event_id": hello, "key": "🌱",
         }}, "m.reaction")
-        self.send("thread", {**text("peer reply"), "m.relates_to": {
+
+    def respond_to_edit(self):
+        self.reply = self.send("thread", {**text("peer reply"), "m.relates_to": {
             "rel_type": "m.thread", "event_id": self.root, "is_falling_back": True,
             "m.in_reply_to": {"event_id": self.root},
         }})
@@ -95,11 +98,14 @@ class Peer:
         require(len(events) == 4 and len({e["event_id"] for e in events}) == 4,
                 "worker event count")
         original, edit, reaction, reply = events
-        require(original["event_id"] == hello and original["content"]["msgtype"] == "m.text",
+        require(original["event_id"] == hello and original["content"]["msgtype"] == "m.text"
+                and original["content"]["m.mentions"] == {},
                 "original message")
         content = edit["content"]
-        require(edit["type"] == MESSAGE and content["body"] == "* worker revised"
-                and content["m.new_content"]["body"] == "worker revised"
+        require(edit["type"] == MESSAGE and content["body"] == f"* worker revised {BOB}"
+                and content["m.new_content"]["body"] == f"worker revised {BOB}"
+                and content["m.mentions"] == {"user_ids": [BOB]}
+                and content["m.new_content"]["m.mentions"] == {"user_ids": [BOB]}
                 and content["m.new_content"]["msgtype"] == "m.text"
                 and content["m.relates_to"] == {"rel_type": "m.replace", "event_id": hello},
                 "edit")
@@ -107,9 +113,10 @@ class Peer:
             "rel_type": "m.annotation", "event_id": self.root, "key": "👍",
         }, "reaction")
         require(reply["type"] == MESSAGE and reply["content"]["body"] == "worker reply"
+                and reply["content"]["m.mentions"] == {"user_ids": [BOB]}
                 and reply["content"]["m.relates_to"] == {
-                    "rel_type": "m.thread", "event_id": self.root, "is_falling_back": True,
-                    "m.in_reply_to": {"event_id": self.root},
+                    "rel_type": "m.thread", "event_id": self.root, "is_falling_back": False,
+                    "m.in_reply_to": {"event_id": self.reply},
                 }, "thread reply")
 
 
@@ -127,7 +134,7 @@ def fail_client(output):
     stage = "startup"
     for marker in output.splitlines():
         if marker in (b"login", b"unlock", b"commit", b"invite", b"join",
-                      b"exchange", b"relations", b"restore", b"logout"):
+                      b"exchange", b"relations", b"thread", b"restore", b"logout"):
             stage = marker.decode()
     sys.exit(f"Interop worker failed during {stage}.")
 
@@ -165,6 +172,12 @@ def exchange(directory, binary, port, homeserver, register, device):
                             hello = event["event_id"]
                             peer.respond(hello)
                             break
+                # The root must already be visible before the thread reply arrives.
+                if hello and not peer.reply and any(
+                    e["content"].get("m.relates_to", {}).get("rel_type") == "m.replace"
+                    for e in peer.events
+                ):
+                    peer.respond_to_edit()
             peer.sync()
             peer.verify(hello)
 
