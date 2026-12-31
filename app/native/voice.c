@@ -57,6 +57,7 @@ static GMutex lock;
 static Voice *slots[2];
 static uint64_t serial;
 static unsigned workers;
+static gboolean note_busy;
 static GCond drained;
 
 static void discard(gpointer data) {
@@ -469,7 +470,7 @@ uint64_t atrium_voice_open(uint32_t synthetic) {
     if (!available(synthetic)) return 0;
     uint64_t id = 0;
     g_mutex_lock(&lock);
-    for (unsigned i = 0; workers < G_N_ELEMENTS(slots) && i < G_N_ELEMENTS(slots); ++i) {
+    for (unsigned i = 0; !note_busy && workers < G_N_ELEMENTS(slots) && i < G_N_ELEMENTS(slots); ++i) {
         if (slots[i]) continue;
         Voice *v = g_atomic_rc_box_new0(Voice);
         slots[i] = v;
@@ -598,3 +599,4 @@ int32_t atrium_voice_test_wait(uint64_t id) {
     return frames;
 }
 #endif
+#include "voice_note.h"

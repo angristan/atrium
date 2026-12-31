@@ -1,0 +1,220 @@
+// Included by voice.c to share its plugin gate, device checks and lock.
+// No paths, URIs or pipeline descriptions come from Matrix.
+#ifndef ATRIUM_WEBRTC
+int32_t atrium_voice_note_supported(void) { return 0; }
+uint64_t atrium_voice_note_open(uint32_t mode, const uint8_t *bytes, size_t len) { return 0; }
+int32_t atrium_voice_note_poll(uint64_t id, uint64_t *ms, uint64_t *size) { return -1; }
+int32_t atrium_voice_note_copy(uint64_t id, uint8_t *out, size_t len, uint8_t *peaks, size_t count) { return 0; }
+void atrium_voice_note_stop(uint64_t id, uint32_t cancel) {}
+#else
+int32_t atrium_voice_note_supported(void) { return 1; }
+#define NOTE_BYTES (4 * 1024 * 1024)
+#define NOTE_SECONDS 120
+#define NOTE_RATE 48000
+#define NOTE_BUCKETS (NOTE_SECONDS * 50)
+
+typedef struct {
+    uint64_t id;
+    gboolean playing, synthetic;
+    gint cancel, stop, failed, samples;
+    gint status;
+    GByteArray *data;
+    guint8 peaks[NOTE_BUCKETS]; // one peak per 20 ms, reduced after EOS
+} VoiceNote;
+
+static VoiceNote *current_note;
+
+static void note_free(gpointer data) {
+    VoiceNote *n = data;
+    g_byte_array_unref(n->data);
+}
+
+// Raw mono S16LE on both pipelines. Enforce the decoded limit independently
+// of the sender's size, timestamps and duration. No PCM leaves this callback.
+static GstPadProbeReturn note_pcm(GstPad *pad, GstPadProbeInfo *info, gpointer user) {
+    VoiceNote *n = user;
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstMapInfo m;
+    if (!gst_buffer_map(buf, &m, GST_MAP_READ)) {
+        g_atomic_int_set(&n->failed, 1);
+        return GST_PAD_PROBE_DROP;
+    }
+    guint offset = g_atomic_int_get(&n->samples);
+    guint remaining = NOTE_RATE * NOTE_SECONDS - offset;
+    gboolean full = m.size / 2 > remaining;
+    if (full) {
+        if (n->playing) g_atomic_int_set(&n->failed, 1);
+        else g_atomic_int_set(&n->stop, 1);
+    } else {
+        if (!n->playing) {
+            for (gsize i = 0; i + 1 < m.size; i += 2) {
+                gint sample = (gint16)GST_READ_UINT16_LE(m.data + i);
+                guint bucket = (offset + i / 2) / (NOTE_RATE / 50);
+                n->peaks[bucket] = MAX(n->peaks[bucket], MIN(255, ABS(sample) / 128));
+            }
+        }
+        g_atomic_int_set(&n->samples, offset + m.size / 2);
+    }
+    gst_buffer_unmap(buf, &m);
+    return full ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
+}
+
+static void note_ogg(GstElement *sink, GstBuffer *buf, GstPad *pad, gpointer user) {
+    VoiceNote *n = user;
+    GstMapInfo m;
+    if (!gst_buffer_map(buf, &m, GST_MAP_READ)) {
+        g_atomic_int_set(&n->failed, 1);
+        return;
+    }
+    if (m.size > NOTE_BYTES - n->data->len) g_atomic_int_set(&n->failed, 1);
+    else g_byte_array_append(n->data, m.data, m.size);
+    gst_buffer_unmap(buf, &m);
+}
+
+static gpointer note_run(gpointer user) {
+    VoiceNote *n = user;
+    gboolean success = FALSE, finishing = FALSE;
+    const char *device = n->playing
+        ? (n->synthetic ? "fakesink sync=false" : "autoaudiosink")
+        : (n->synthetic ? "audiotestsrc is-live=true" : "autoaudiosrc");
+    char *desc = n->playing
+        ? g_strdup_printf("appsrc name=input caps=application/ogg ! oggdemux ! opusdec ! "
+            "audioconvert ! audioresample ! audio/x-raw,format=S16LE,channels=1,rate=48000 ! "
+            "identity name=pcm ! audioconvert ! audioresample ! %s name=device", device)
+        : g_strdup_printf("%s name=device ! audioconvert ! audioresample ! "
+            "audio/x-raw,format=S16LE,channels=1,rate=48000 ! identity name=pcm ! "
+            "opusenc bitrate=32000 ! oggmux ! fakesink name=output signal-handoffs=true sync=false", device);
+    GError *err = NULL;
+    GstElement *pipe = gst_parse_launch(desc, &err);
+    g_free(desc);
+    GstBus *bus = NULL;
+    if (err || !pipe || g_atomic_int_get(&n->cancel)) goto done;
+    bus = gst_element_get_bus(pipe);
+    GstElement *pcm = gst_bin_get_by_name(GST_BIN(pipe), "pcm");
+    GstPad *pad = gst_element_get_static_pad(pcm, "src");
+    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, note_pcm, n, NULL);
+    gst_object_unref(pad);
+    gst_object_unref(pcm);
+    if (!n->playing) {
+        GstElement *sink = gst_bin_get_by_name(GST_BIN(pipe), "output");
+        g_signal_connect(sink, "handoff", G_CALLBACK(note_ogg), n);
+        gst_object_unref(sink);
+    }
+    if (gst_element_set_state(pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) goto done;
+    if (!n->synthetic) {
+        GstElement *dev = gst_bin_get_by_name(GST_BIN(pipe), "device");
+        gboolean real = real_device(dev);
+        gst_object_unref(dev);
+        if (!real) goto done;
+    }
+    if (n->playing) {
+        GstElement *src = gst_bin_get_by_name(GST_BIN(pipe), "input");
+        GstBuffer *buf = gst_buffer_new_memdup(n->data->data, n->data->len);
+        GstFlowReturn flow;
+        g_signal_emit_by_name(src, "push-buffer", buf, &flow);
+        gst_buffer_unref(buf);
+        if (flow == GST_FLOW_OK) g_signal_emit_by_name(src, "end-of-stream", &flow);
+        gst_object_unref(src);
+        if (flow != GST_FLOW_OK) goto done;
+    }
+    gint64 start = g_get_monotonic_time();
+    gint64 deadline = start + (NOTE_SECONDS + 5) * G_TIME_SPAN_SECOND;
+    while (!g_atomic_int_get(&n->cancel) && !g_atomic_int_get(&n->failed)) {
+        gint64 now = g_get_monotonic_time();
+        if (now >= deadline || (!g_atomic_int_get(&n->samples) && now - start > 8 * G_TIME_SPAN_SECOND)) break;
+        if (!n->playing && !finishing && (g_atomic_int_get(&n->stop) || now - start >= NOTE_SECONDS * G_TIME_SPAN_SECOND)) {
+            finishing = TRUE;
+            deadline = now + 3 * G_TIME_SPAN_SECOND;
+            if (!gst_element_send_event(pipe, gst_event_new_eos())) break;
+        }
+        GstMessage *msg = gst_bus_timed_pop_filtered(bus, 20 * GST_MSECOND, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
+        if (msg) {
+            success = GST_MESSAGE_TYPE(msg) == GST_MESSAGE_EOS && (n->playing || finishing);
+            gst_message_unref(msg);
+            break;
+        }
+    }
+done:
+    g_clear_error(&err);
+    if (pipe) {
+        gst_element_set_state(pipe, GST_STATE_NULL);
+        gst_object_unref(pipe);
+    }
+    if (bus) gst_object_unref(bus);
+    g_mutex_lock(&lock);
+    note_busy = FALSE;
+    n->status = success && !g_atomic_int_get(&n->failed) && n->data->len &&
+        g_atomic_int_get(&n->samples) >= (n->playing ? 1 : NOTE_RATE / 2) ? 1 : -1;
+    g_mutex_unlock(&lock);
+    g_atomic_rc_box_release_full(n, note_free);
+    return NULL;
+}
+
+// Bit 0 selects playback; bit 1 selects synthetic devices (tests only).
+uint64_t atrium_voice_note_open(uint32_t mode, const uint8_t *bytes, size_t len) {
+    if (mode > 3 || len > NOTE_BYTES || !gst_init_check(NULL, NULL, NULL)) return 0;
+    if ((mode & 1) ? (len < 4 || memcmp(bytes, "OggS", 4)) : len != 0) return 0;
+    g_mutex_lock(&lock);
+    uint64_t id = 0;
+    if (!note_busy && !current_note && !workers) {
+        VoiceNote *n = g_atomic_rc_box_new0(VoiceNote);
+        n->id = ++serial;
+        n->playing = mode & 1;
+        n->synthetic = mode & 2;
+        n->data = g_byte_array_new();
+        if (len) g_byte_array_append(n->data, bytes, len);
+        GThread *thread = g_thread_try_new("voice-note", note_run, n, NULL);
+        if (thread) {
+            note_busy = TRUE;
+            current_note = g_atomic_rc_box_acquire(n);
+            id = n->id;
+            g_thread_unref(thread);
+        } else g_atomic_rc_box_release_full(n, note_free);
+    }
+    g_mutex_unlock(&lock);
+    return id;
+}
+
+int32_t atrium_voice_note_poll(uint64_t id, uint64_t *ms, uint64_t *size) {
+    g_mutex_lock(&lock);
+    VoiceNote *n = current_note;
+    gint status = -1;
+    if (n && n->id == id) {
+        status = n->status;
+        *ms = g_atomic_int_get(&n->samples) / (NOTE_RATE / 1000);
+        *size = status == 1 ? n->data->len : 0;
+    }
+    g_mutex_unlock(&lock);
+    return status;
+}
+
+int32_t atrium_voice_note_copy(uint64_t id, uint8_t *out, size_t len, uint8_t *peaks, size_t count) {
+    g_mutex_lock(&lock);
+    VoiceNote *n = current_note;
+    gboolean ok = n && n->id == id && n->status == 1 && !n->playing && len == n->data->len && count == 64;
+    if (ok) {
+        memcpy(out, n->data->data, len);
+        guint buckets = (g_atomic_int_get(&n->samples) + 959) / 960;
+        memset(peaks, 0, count);
+        for (guint i = 0; i < buckets; ++i) {
+            guint j = i * count / buckets;
+            peaks[j] = MAX(peaks[j], n->peaks[i]);
+        }
+    }
+    g_mutex_unlock(&lock);
+    return ok;
+}
+
+void atrium_voice_note_stop(uint64_t id, uint32_t cancel) {
+    g_mutex_lock(&lock);
+    VoiceNote *n = current_note;
+    if (n && n->id == id) {
+        if (cancel) {
+            current_note = NULL;
+            g_atomic_int_set(&n->cancel, 1);
+            g_atomic_rc_box_release_full(n, note_free);
+        } else g_atomic_int_set(&n->stop, 1);
+    }
+    g_mutex_unlock(&lock);
+}
+#endif
