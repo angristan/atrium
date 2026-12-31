@@ -1,0 +1,107 @@
+namespace atrium
+
+priv fn edit_fixture(kind: matrix.types.MsgType, thread: bool) -> matrix.types.TimelineEvent {
+    let locked = kind == .Encrypted
+    matrix.types.TimelineEvent {
+        event_id: "$$target", room_id: "!a:srv", sender: "@me:srv"
+        event_type: if locked { "m.room.encrypted" } else { "m.room.message" }
+        msgtype: kind.clone(), is_encrypted: true, decrypted_ok: !locked
+        body: if locked { "Waiting for room key" } else { "original" }
+        relation: if thread { matrix.types.EventRelation { kind: .Thread, event_id: "$$root" } }
+            else { matrix.types.EventRelation {} }
+    }
+}
+
+test "room and thread edits reject locked, unknown and nontext messages but allow decrypted text" {
+    let kinds: Vec<matrix.types.MsgType> = [
+        .Encrypted, .Location, .File, .Image, .Audio, .Video, .Sticker, .State, .Redacted,
+        .Other { raw: "org.example.custom" }, .Text, .Emote, .Notice
+    ]
+    for thread in [false, true] {
+        for kind in kinds {
+            let s = live_room()
+            let ev = edit_fixture(kind, thread)
+            let _ = s.store.merge_room_events("!a:srv", [ev.clone()])
+            s.draft = "prior"
+            let _ = handle_msg(mut s, .StartEdit { event_id: ev.event_id.clone(), body: ev.body.clone() }, ui.Cmds.new<Msg>())
+            if kind is .Text | .Emote | .Notice {
+                assert s.composer_mode is .Edit { prior_draft: "prior", .. }
+            } else {
+                assert s.composer_mode is .Normal && s.draft == "prior"
+            }
+        }
+    }
+}
+
+test "a saved edit of a locked thread reply cannot replace a location after key recovery" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        // Legacy thread toolbar allowed editing the encrypted placeholder.
+        s.composer_mode = .Edit { event_id: "$$target", original_body: "Waiting for room key", prior_draft: "ordinary" }
+        reset_draft(mut s, "private changes")
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        let _ = restored.store.merge_room_events("!a:srv", [edit_fixture(.Encrypted, true)])
+        let location = edit_fixture(.Location, true)
+        location.raw_content = r#"{"msgtype":"m.location","geo_uri":"geo:1,2","body":"Location: 1, 2"}"#
+        receive(mut restored, .KeysRecovered {
+            room_events: [("!a:srv", [location])], imported_keys: 1, decrypted_events: 1, session_gen: 7
+        })
+        assert restored.store.thread_timeline("!a:srv", "$$root")[0].event.msgtype == .Location
+        let _ = handle_msg(mut restored, .SendDraft, ui.Cmds.new<Msg>())
+        assert restored.outgoing.is_empty()
+        assert restored.composer_mode is .Normal && restored.draft == "ordinary"
+        assert restored.interrupted_edits.get("!a:srv")? == "private changes"
+        save_test_journal(mut restored)?
+        let reopened = open_test_journal()?
+        assert reopened.draft == "ordinary" && reopened.interrupted_edits.get("!a:srv")? == "private changes"
+        assert reopened.outgoing.is_empty()
+    }
+}
+
+test "restart separates an invalid saved edit from its prior draft even before unlocking the target" {
+    for joined in [true, false] {
+        provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+            let s = open_test_journal()?
+            s.composer_mode = .Edit { event_id: "$$target", original_body: "locked", prior_draft: "ordinary" }
+            reset_draft(mut s, "private changes")
+            save_test_journal(mut s)?
+            let .Some(account) = s.journal.account else { assert false; return }
+            let restored = live_room()
+            let _ = restored.store.merge_room_events("!a:srv", [edit_fixture(.Encrypted, false)])
+            if !joined {
+                let rooms = restored.store.rooms.values_view_mut()
+                rooms[0].membership = "leave"
+                restored.active_room_id = ""
+            }
+            restore_journal(mut restored, account.clone(), load_journal(account, "@me:srv")?)
+            assert restored.composer_mode is .Normal && restored.outgoing.is_empty()
+            assert restored.interrupted_edits.get("!a:srv")? == "private changes"
+            if joined { assert restored.draft == "ordinary" }
+            else { assert restored.draft.is_empty() && restored.room_drafts.get("!a:srv")? == "ordinary" }
+        }
+    }
+}
+
+test "a queued replacement of a newly known file stays available for copy or discard only" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        let _ = handle_msg(mut s, .StartEdit { event_id: "$$target", body: "before" }, ui.Cmds.new<Msg>())
+        reset_draft(mut s, "my revision")
+        let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+        let txn = s.outgoing.keys_view()[0].clone()
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        let _ = restored.store.merge_room_events("!a:srv", [edit_fixture(.File, false)])
+        online(mut restored)
+        recover_send(mut restored, txn, .Retry, 1)
+        recover_send(mut restored, txn, .Edit, 2)
+        assert restored.pending_worker_cmds.is_empty() && restored.composer_mode is .Normal && restored.draft.is_empty()
+        assert restored.outgoing.get(txn)?.phase == .Failed
+        recover_send(mut restored, txn, .Copy, 3)
+        assert restored.pending_host_actions[0] == .WriteClipboard { text: "my revision", effect: .Copy("message") }
+        recover_send(mut restored, txn, .Discard, 4)
+        assert restored.outgoing.is_empty()
+    }
+}

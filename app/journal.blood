@@ -322,7 +322,18 @@ pub fn dispatch_saved(mut s: AppState) {
     let ready = matrix.outbox.dispatch(mut s.outgoing) { room =>
         held.contains_str(room) || leaving.contains_str(room) || upgrading.contains_str(room) || syncing.contains_str(room)
     }
-    for i in ready { s.pending_worker_cmds.push(outgoing_command(s.outgoing.values_view()[i])) }
+    for i in ready {
+        let item = s.outgoing.values_view()[i]
+        if item.command.invalid_edit(s.store) {
+            s.store.mark_local_echo_failed(item.room_id, item.echo.txn_id)
+            let entries = s.outgoing.values_view_mut()
+            entries[i].phase = .Failed
+            s.journal.dirty = true
+            bump_store_rev(mut s)
+            continue
+        }
+        s.pending_worker_cmds.push(outgoing_command(item))
+    }
 }
 
 // Each room has one recovery slot. Reserve it before entering edit mode,
@@ -341,21 +352,27 @@ priv fn restore_prior_draft(mut s: AppState, move prior_draft: str) {
     s.draft_marks = s.saved_marks.lookup(s.active_room_id) ?? []
 }
 
+priv fn keep_interrupted_text(mut s: AppState, room: str, move text: str, original: str, move marks: Vec<MentionMark>) {
+    if text.is_empty() || (text == original && !s.draft_images.contains_str(EDIT_IMAGES)) { return }
+    s.interrupted_edits.insert(room.clone(), move text)
+    let key = interrupted_edit_key(room)
+    if marks.is_empty() { let _ = s.saved_marks.remove(key) }
+    else { s.saved_marks.insert(key.clone(), move marks) }
+    if s.draft_images.remove(EDIT_IMAGES) is .Some(images) {
+        s.draft_images.insert(move key, move images)
+    }
+}
+
 // Keep an interrupted edit separate from both the ordinary draft and the
 // outbox. Only an explicit Copy action can take this text out of the room.
-priv fn preserve_upgraded_edit(mut s: AppState) {
-    if !(s.composer_mode is .Edit { .. }) || !s.room_read_only() { return }
-    let .Edit { prior_draft, original_body, .. } = std.mem.replace(mut s.composer_mode, .Normal) else { return }
-    if !s.draft.is_empty() && (s.draft != original_body || s.draft_images.contains_str(EDIT_IMAGES)) {
-        s.interrupted_edits.insert(s.active_room_id.clone(), s.draft.clone())
-        let key = interrupted_edit_key(s.active_room_id)
-        save_marks(mut s, key, false)
-        if s.draft_images.remove(EDIT_IMAGES) is .Some(images) {
-            s.draft_images.insert(move key, move images)
-        }
-    }
+priv fn preserve_invalid_edit(mut s: AppState) -> bool {
+    let .Edit { event_id, .. } = s.composer_mode else { return false }
+    if !s.room_read_only() && edit_target_allowed(s.store, s.active_room_id, event_id) { return false }
+    let .Edit { prior_draft, original_body, .. } = std.mem.replace(mut s.composer_mode, .Normal) else { return false }
+    keep_interrupted_text(mut s, s.active_room_id.clone(), s.draft.clone(), original_body, s.draft_marks.clone())
     restore_prior_draft(mut s, move prior_draft)
     s.journal.dirty = true
+    true
 }
 
 priv fn restore_journal(mut s: AppState, move a: atrium.local.Account, move saved: RecoveredJournal) {
@@ -374,7 +391,7 @@ priv fn restore_journal(mut s: AppState, move a: atrium.local.Account, move save
         s.composer_mode = draft.mode.clone()
         reset_draft(mut s, draft.text.clone())
         s.draft_marks = draft.marks.clone()
-        preserve_upgraded_edit(mut s)
+        let _ = preserve_invalid_edit(mut s)
         if !draft.root.is_empty() {
             s.active_thread_root_id = draft.root.clone()
             s.thread_marks = draft.thread_marks.clone()
@@ -392,7 +409,13 @@ priv fn restore_journal(mut s: AppState, move a: atrium.local.Account, move save
         }
     } else {
         if !draft.room.is_empty() {
-            if !draft.text.is_empty() { s.room_drafts.insert(draft.room.clone(), draft.text.clone()) }
+            // An edit from a room missing at startup must never become ordinary text on rejoin.
+            if draft.mode is .Edit { prior_draft, original_body, .. } {
+                keep_interrupted_text(mut s, draft.room, draft.text.clone(), original_body, draft.marks.clone())
+                if prior_draft.is_empty() { let _ = s.room_drafts.remove(draft.room) }
+                else { s.room_drafts.insert(draft.room.clone(), prior_draft.clone()) }
+                s.journal.dirty = true
+            } else if !draft.text.is_empty() { s.room_drafts.insert(draft.room.clone(), draft.text.clone()) }
             if !draft.root.is_empty() && !draft.thread_text.is_empty() {
                 s.thread_drafts.insert(thread_draft_key(draft.room, draft.root), draft.thread_text.clone())
             }
