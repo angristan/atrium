@@ -1,16 +1,20 @@
 namespace atrium.worker
 
-// Separate entry point for scripts/test-synapse.py. The launcher supplies two
+// Separate entry point for the local and federated Synapse tests. The launcher supplies two
 // disposable passwords over stdin and runs this client in a private directory.
 pub fn main() -> u8 {
     provide { ui.desktop.CredentialHost.Memory, std.sys.Host, std.sys.Threads.Live } {
         let .Ok(input) = try std.sys.Stdio.read_all_bytes(256u64) else { return 1 }
         let .Ok(text) = try input.to_str() else { return 1 }
         let fields = text.split("\n")
-        if fields.len() != 3u64 { return 1 }
+        if fields.len() != 3u64 && fields.len() != 4u64 { return 1 }
         let parsed: Option<u64> = try std.num.parse_u64(fields[0])
         let .Some(port) = parsed else { return 1 }
         if port < 1024u64 || port > 65535u64 { return 1 }
+
+        let peer: Option<u64> = try std.num.parse_u64(if fields.len() == 4u64 { fields[3] } else { fields[0] })
+        let .Some(bob_port) = peer else { return 1 }
+        if bob_port < 1024u64 || bob_port > 65535u64 { return 1 }
 
         let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
         let wake = std.sync.Channel.unbounded<u8>()
@@ -27,7 +31,7 @@ pub fn main() -> u8 {
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         } {
-            let result = try synapse_scenario("http://127.0.0.1:${port}", fields[1], fields[2], tx, pulse)
+            let result = try synapse_scenario(port, bob_port, fields[1], fields[2], tx, pulse)
             if result.is_err() { return 1 }
             if (try std.sys.Stdio.write_out("passed\n")).is_err() { return 1 }
             0
@@ -127,6 +131,20 @@ priv fn synapse_received(st: WorkerState, room: str, msg: SynapseMessage) fails 
         }
     }
     synapse_check(matches == 1u64)?
+}
+
+// Federation can deliver a timeline event and its room key in different syncs.
+priv fn synapse_wait_event(
+    mut st: WorkerState, sess: matrix.types.Session, room: str, id: str,
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    for _ in 0u64..32u64 {
+        let _ = synapse_sync(mut st, sess, tx, pulse)?
+        for ev in st.store.timelines.lookup(room) ?? [] {
+            if ev.event_id == id && ev.decrypted_ok { return }
+        }
+    }
+    fail .Crypto { message: "Encrypted event not received" }
 }
 
 priv fn synapse_apply(mut app: atrium.AppState, move event: atrium.WorkerEvent) {
@@ -246,7 +264,7 @@ priv fn synapse_attachment(
     synapse_commit(mut app)?
     synapse_check(synapse_desktop(b, bob)?.outgoing.is_empty())?
 
-    let _ = synapse_sync(mut a, alice, tx, pulse)?
+    synapse_wait_event(mut a, alice, room, event_id, tx, pulse)?
     let copies = 0u64
     for ev in a.store.timelines.lookup(room) ?? [] {
         if ev.sender != bob.user_id || ev.body != "memo.txt" { continue }
@@ -262,15 +280,21 @@ priv fn synapse_attachment(
 }
 
 priv fn synapse_scenario(
-    base: str, alice_password: str, bob_password: str,
+    port: u64, bob_port: u64, alice_password: str, bob_password: str,
     tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
 ) needs { ui.desktop.CredentialHost, http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { matrix.types.MatrixError } {
     synapse_check((try std.sys.Stdio.write_out("login\n")).is_ok())?
+    let base = "http://127.0.0.1:${port}"
+    let peer = "http://127.0.0.1:${bob_port}"
     let login = matrix.api.LoginRequest { user: "alice", password: alice_password.clone() }
     let alice = matrix.api.login_password(base, login)?
     let tablet = matrix.api.login_password(base, login)?
-    let bob = matrix.api.login_password(base, matrix.api.LoginRequest { user: "bob", password: bob_password.clone() })?
+    let bob = matrix.api.login_password(peer, matrix.api.LoginRequest { user: "bob", password: bob_password.clone() })?
     synapse_check(alice.user_id == tablet.user_id && alice.device_id != tablet.device_id && alice.user_id != bob.user_id)?
+    if base != peer {
+        synapse_check(alice.user_id.starts_with("@alice:127.0.0.1:") && bob.user_id.starts_with("@bob:127.0.0.1:"))?
+        synapse_check(alice.user_id.replace("@alice:", "@bob:") != bob.user_id)?
+    }
     let a = synapse_device(alice)?
     let t = synapse_device(tablet)?
     let cache = matrix.store.ProtectedWriter.new()
@@ -284,7 +308,15 @@ priv fn synapse_scenario(
     })?
     let joined = matrix.api.join_room(make_client_cfg(bob), room)?
     synapse_check(joined == room)?
-    let _ = synapse_sync(mut a, alice, tx, pulse)?
+    let joined_on_origin = false
+    for _ in 0u64..32u64 {
+        let _ = synapse_sync(mut a, alice, tx, pulse)?
+        let .Some(members) = a.store.members.get_view_str(room) else { continue }
+        let .Some(member) = members.get_view_str(bob.user_id) else { continue }
+        joined_on_origin = member.membership == "join"
+        if joined_on_origin { break }
+    }
+    synapse_check(joined_on_origin)?
     let _ = synapse_sync(mut t, tablet, tx, pulse)?
     let _ = synapse_sync(mut b, bob, tx, pulse)?
     let .Some(summary) = b.store.rooms.lookup(room) else { fail .Crypto { message: "Room missing" } }
@@ -292,12 +324,12 @@ priv fn synapse_scenario(
 
     synapse_check((try std.sys.Stdio.write_out("exchange\n")).is_ok())?
     let first = synapse_send(mut a, alice, room, "hello from Alice", true)?
-    let _ = synapse_sync(mut b, bob, tx, pulse)?
+    synapse_wait_event(mut b, bob, room, first.event_id, tx, pulse)?
     synapse_received(b, room, first)?
-    let _ = synapse_sync(mut t, tablet, tx, pulse)?
+    synapse_wait_event(mut t, tablet, room, first.event_id, tx, pulse)?
     synapse_received(t, room, first)?
     let reply = synapse_send(mut b, bob, room, "hello from Bob")?
-    let _ = synapse_sync(mut a, alice, tx, pulse)?
+    synapse_wait_event(mut a, alice, room, reply.event_id, tx, pulse)?
     synapse_received(a, room, reply)?
 
     // Drop Bob's state before Alice sends again. The second message needs the
@@ -313,7 +345,7 @@ priv fn synapse_scenario(
     b = synapse_device(bob)?
     synapse_received(b, room, first)?
     synapse_check(b.store.next_batch == since)?
-    let _ = synapse_sync(mut b, bob, tx, pulse)?
+    synapse_wait_event(mut b, bob, room, third.event_id, tx, pulse)?
     synapse_received(b, room, second)?
     synapse_received(b, room, third)?
 
@@ -322,11 +354,14 @@ priv fn synapse_scenario(
     // The session has one message left before automatic rotation.
     synapse_check((try std.sys.Stdio.write_out("leave\n")).is_ok())?
     matrix.api.leave_room(make_client_cfg(bob), room)?
-    let _ = synapse_sync(mut a, alice, tx, pulse)?
+    for _ in 0u64..32u64 {
+        let _ = synapse_sync(mut a, alice, tx, pulse)?
+        if a.store.room_members(room).len() == 1u64 { break }
+    }
     synapse_check(a.store.room_members(room).len() == 1u64)?
     let fourth = synapse_send(mut a, alice, room, "only Alice remains")?
     synapse_check(fourth.session_id != third.session_id)?
-    let _ = synapse_sync(mut t, tablet, tx, pulse)?
+    synapse_wait_event(mut t, tablet, room, fourth.event_id, tx, pulse)?
     synapse_received(t, room, fourth)?
     // After leaving, Bob must receive no new encrypted key delivery, even
     // one his client fails to import.
@@ -334,6 +369,13 @@ priv fn synapse_scenario(
     synapse_check(after_leave.left_room_ids.contains(room))?
     for ev in after_leave.to_device_events {
         synapse_check(ev.sender != alice.user_id || ev.event_type != "m.room.encrypted")?
+    }
+    if base != peer {
+        // The leave response may predate a queued to-device transaction.
+        let later = matrix.sync(make_client_cfg(bob), after_leave.next_batch, 2000u64, "")?
+        for ev in later.to_device_events {
+            synapse_check(ev.sender != alice.user_id || ev.event_type != "m.room.encrypted")?
+        }
     }
 
     // Sign out the tablet through the same command as the desktop. Synapse
