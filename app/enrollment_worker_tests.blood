@@ -1,0 +1,141 @@
+namespace atrium.worker
+
+priv fn enrollment_fixture() -> WorkerState needs { std.sys.Fs } fails { matrix.types.MatrixError, std.sys.IoError } {
+    let st = signed_in_worker()
+    let .Some(sess) = st.session else { fail .Store { message: "Missing session" } }
+    let olm = matrix.crypto.OlmAccount.from_seeds(sess.user_id, sess.device_id, [1u8; 32], [2u8; 32])
+    st.crypto = .Some(matrix.crypto.CryptoMachine.new(move olm))
+    std.sys.Fs.make_dir_all("/account")?
+    st.account = .Some(atrium.local.Account {
+        id: atrium.local.account_id(sess), dir: "/account", key: matrix.vault.Key.from_bytes([3u8; 32])?
+        ready: true, allow_legacy: false
+    })
+    move st
+}
+
+test "enrollment refuses local evidence, stale work, blocked credentials and orphan setup files without writes" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
+        let st = enrollment_fixture()?
+        let lane = EnrollmentLane {}
+        defer close_enrollment(move lane)
+        assert enrollment_run(mut lane, st, 1, .Inspect) is .Idle
+        assert enrollment_run(mut lane, st, 2, .Prepare(true)) is .Failed(_)
+        st.store.account_data.insert("m.secret_storage.key.orphan", "{}")
+        assert enrollment_run(mut lane, st, 3, .Prepare(false)) is .Failed(_)
+        st.store.account_data.clear()
+        st.known_recovery = true
+        assert enrollment_run(mut lane, st, 4, .Prepare(false)) is .Failed(_)
+        st.known_recovery = false
+        st.refresh_required = true
+        assert enrollment_run(mut lane, st, 5, .Prepare(false)) is .Failed(_)
+        st.refresh_required = false
+        st.storage_blocked = true
+        assert enrollment_run(mut lane, st, 6, .Prepare(false)) is .Failed(_)
+        st.storage_blocked = false
+        assert enrollment_run(mut lane, st, 5, .Prepare(false)) is .Failed(_)
+        assert enrollment_run(mut lane, st, 7, .Retry) is .Failed(_)
+        std.sys.Fs.write("/account/${ENROLLMENT}.storage", [1u8])?
+        assert enrollment_run(mut lane, st, 8, .Prepare(false)) is .Failed(_)
+        std.sys.Fs.write("/account/${ENROLLMENT}", [2u8])?
+        assert enrollment_run(mut lane, st, 9, .Prepare(false)) is .Resume
+        assert enrollment_run(mut lane, st, 10, .Resume(matrix.recovery.format_recovery_key([7u8; 32]))) is .Failed(_)
+        assert std.sys.Fs.read("/account/${ENROLLMENT}")? == [2u8]
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "enrollment commands bypass bearer replay and cancellation clears queued secrets" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.refresh_required = true
+        let _ = dispatch_stubbed(mut st, .Enroll { session_gen: 6, serial: 1, request: .Next })
+        assert st.enrollment.is_none()
+        let _ = dispatch_stubbed(mut st, .Enroll { session_gen: 7, serial: 1, request: .Password(std.Redacted.new("fake")) })
+        assert st.after_refresh.is_empty()
+        let _ = dispatch_stubbed(mut st, .Enroll { session_gen: 7, serial: 2, request: .Cancel })
+        assert st.enrollment is .Some((7, 2, .Cancel))
+        clear_worker_session_state(mut st)
+        assert st.enrollment.is_none() && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn enrollment_pump_test(
+    mut lane: EnrollmentLane, mut st: WorkerState, serial: u64, move request: atrium.EnrollmentRequest,
+) -> atrium.EnrollmentReply needs { std.sys.Random, std.sys.Fs, http.Client, std.sys.Clock } {
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    st.enrollment = .Some((st.active_session_gen, serial, move request))
+    pump_enrollment(mut lane, mut st, tx, pulse)
+    tx.release()
+    pulse.release()
+    let out: Vec<atrium.WorkerEvent> = []
+    let pulses: Vec<u8> = []
+    assert events.drain(mut out) == 1 && wake.drain(mut pulses) == 1
+    events.release()
+    wake.release()
+    let .Enroll { session_gen, serial: received, reply } = out[0] else { assert false; return .Idle }
+    assert received == serial && session_gen == st.active_session_gen
+    reply.clone()
+}
+
+test "worker confirms explicit bearer rejection, never replays credentials" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
+        let st = enrollment_fixture()?
+        let lane = EnrollmentLane {}
+        defer close_enrollment(move lane)
+        let .Some(sess) = st.session.take() else { assert false; return }
+        sess.refresh_token = .Some("refresh")
+        st.session = .Some(move sess)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401, r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private-error"}"#)
+        let reply = enrollment_pump_test(mut lane, mut st, 1, .Prepare(false))
+        assert reply is .Failed(message) && !message.contains("private-error")
+        assert st.refresh_required && st.after_refresh.is_empty()
+        assert lane.draft.is_none() && lane.live.is_none()
+        let before = http.ClientStubCtrl.request_count()
+        assert enrollment_pump_test(mut lane, mut st, 2, .Password(std.Redacted.new("fake"))) is .Failed(_)
+        assert st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == before
+    }
+}
+
+test "worker checks readback before publishing, supports password UIA and resumes without a stored password" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs } {
+        let st = enrollment_fixture()?
+        let lane = EnrollmentLane {}
+        defer close_enrollment(move lane)
+        let .Some(cm) = st.crypto else { assert false; return }
+        let upload = cm.account.build_keys_upload_json()?
+        let raw = std.json.Cursor.new(std.bytes.of_str(upload)).field("device_keys")?.raw()?
+        let record = std.text.from_utf8_slice(raw)?
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:srv","device_id":"A"}"#)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200, "{\"device_keys\":{\"@alice:srv\":{\"A\":${record}}}}")
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200, r#"{"next_batch":"x","account_data":{"events":[]}}"#)
+        let missing = r#"{"errcode":"M_NOT_FOUND"}"#
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/room_keys/version", 404, missing)
+        for name in ["m.secret_storage.default_key", "m.megolm_backup.v1", "m.cross_signing.master",
+            "m.cross_signing.self_signing", "m.cross_signing.user_signing"] {
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/user/%40alice%3Asrv/account_data/$name", 404, missing)
+        }
+        let signing = "/_matrix/client/v3/keys/device_signing/upload"
+        http.ClientStubCtrl.on_post(signing, 401, r#"{"session":"challenge","flows":[{"stages":["m.login.password"]}]}"#)
+        assert enrollment_pump_test(mut lane, mut st, 1, .Prepare(false)) is .Prepared
+        let .Display(display) = enrollment_pump_test(mut lane, mut st, 2, .Reveal) else { assert false; return }
+        assert enrollment_pump_test(mut lane, mut st, 3, .Confirm(matrix.recovery.format_recovery_key([4u8; 32]))) is .Mismatch
+        assert !std.sys.Fs.exists("/account/${ENROLLMENT}")?
+        assert enrollment_pump_test(mut lane, mut st, 4, .Confirm(display.clone())) is .Progress(.PublishKeys)
+        assert lane.draft.is_none() && lane.live.is_some()
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get || req.url.ends_with("/keys/query") }
+        assert enrollment_pump_test(mut lane, mut st, 5, .Next) is .Password
+        assert enrollment_pump_test(mut lane, mut st, 6, .Password(std.Redacted.new("fake"))) is .Password
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[reqs.len() - 1].body is .Json { data } && data.contains("\"password\":\"fake\"") && data.contains("challenge")
+        assert enrollment_pump_test(mut lane, mut st, 7, .Cancel) is .Idle
+        assert lane.live.is_none() && lane.draft.is_none()
+        assert enrollment_pump_test(mut lane, mut st, 8, .Inspect) is .Resume
+        assert enrollment_pump_test(mut lane, mut st, 9, .Resume(display.clone())) is .Progress(.PublishKeys)
+        assert enrollment_pump_test(mut lane, mut st, 10, .Next) is .Password
+        let resumed = http.ClientStubCtrl.requests()
+        assert resumed[resumed.len() - 1].body is .Json { data } && !data.contains("\"auth\"")
+    }
+}

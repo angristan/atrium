@@ -1,0 +1,117 @@
+namespace atrium
+
+@derive(Copy, Eq, Show)
+pub enum EnrollmentAction { Check, Reveal, Hide, Confirm, Resume, Password, Next, Retry, Cancel }
+
+pub enum EnrollmentRequest {
+    Inspect
+    Prepare(bool)
+    Reveal
+    Confirm(std.Redacted<str>)
+    Resume(std.Redacted<str>)
+    Password(std.Redacted<str>)
+    Next
+    Retry
+    Cancel
+}
+
+pub enum EnrollmentReply {
+    Idle
+    Prepared
+    Mismatch
+    Display(std.Redacted<str>)
+    Readback
+    Resume
+    Progress(matrix.api.EnrollmentPhase)
+    Password
+    Uncertain
+    Complete
+    Failed(str)
+}
+
+pub struct EnrollmentPanel {
+    pub serial: u64 = 0
+    pub busy: bool = false
+    pub running: bool = false
+    pub state: EnrollmentReply = .Idle
+    pub input: SecretEdit = SecretEdit { value: std.Redacted.new("") }
+    pub message: str = ""
+}
+
+priv fn request_enrollment(mut s: AppState, move request: EnrollmentRequest) {
+    s.enrollment.running = request is .Next | .Retry | .Password(_)
+    s.enrollment.serial += 1
+    s.enrollment.busy = true
+    s.enrollment.message = ""
+    s.enrollment.input = SecretEdit { value: std.Redacted.new("") }
+    s.pending_worker_cmds.push(.Enroll { session_gen: s.session_gen, serial: s.enrollment.serial, request })
+}
+
+priv fn enrollment_visibility(mut s: AppState) {
+    if in_devices(s) { return }
+    if s.enrollment.busy || !(s.enrollment.state is .Idle) {
+        enrollment_cancel(mut s)
+    }
+}
+
+priv fn enrollment_rotating(mut s: AppState, generation: u64, previous: matrix.types.Session) {
+    if generation != s.session_gen || s.session != .Some(previous.clone()) || !in_devices(s) { return }
+    if !s.enrollment.busy && (s.enrollment.state is .Idle | .Complete | .Failed(_)) { return }
+    enrollment_cancel(mut s)
+    s.enrollment.message = "Session refreshed. Check setup again."
+}
+
+priv fn enrollment_cancel(mut s: AppState) {
+    let serial = s.enrollment.serial + 1
+    let paused = s.enrollment.state is .Progress(_) | .Password | .Uncertain | .Resume
+    s.pending_worker_cmds.retain { cmd => !(cmd is .Enroll { .. }) }
+    s.enrollment = EnrollmentPanel { serial }
+    if paused && in_devices(s) { s.enrollment.message = "Paused. Check setup to resume." }
+    s.pending_worker_cmds.push(.Enroll { session_gen: s.session_gen, serial, request: .Cancel })
+}
+
+priv fn enrollment_action(mut s: AppState, action: EnrollmentAction) {
+    if !in_devices(s) { return }
+    if action == .Cancel { enrollment_cancel(mut s); return }
+    if s.enrollment.busy { return }
+    let panel = s.enrollment
+    if (action == .Password || action == .Resume || action == .Confirm) && panel.input.value.expose().is_empty() {
+        s.enrollment.message = if action == .Password { "Enter your password." } else { "Enter your saved key." }
+        return
+    }
+    match action {
+        .Check if panel.state is .Idle | .Failed(_) => {
+            let known = s.backup_probe.is_available() || s.device_verification.has_cross_signing()
+            request_enrollment(mut s, .Prepare(known))
+        }
+        .Reveal if panel.state is .Prepared => request_enrollment(mut s, .Reveal)
+        .Hide if panel.state is .Display(_) => {
+            s.enrollment.state = .Readback
+            s.enrollment.input = SecretEdit { value: std.Redacted.new("") }
+        }
+        .Confirm if panel.state is .Readback => request_enrollment(mut s, .Confirm(panel.input.value.clone()))
+        .Resume if panel.state is .Resume => request_enrollment(mut s, .Resume(panel.input.value.clone()))
+        .Password if panel.state is .Password => request_enrollment(mut s, .Password(panel.input.value.clone()))
+        .Next if panel.state is .Progress(_) | .Uncertain => request_enrollment(mut s, .Next)
+        .Retry if panel.state is .Uncertain => request_enrollment(mut s, .Retry)
+        _ => {}
+    }
+}
+
+priv fn enrollment_reply(mut s: AppState, generation: u64, serial: u64, move reply: EnrollmentReply) {
+    if !in_devices(s) || generation != s.session_gen || serial != s.enrollment.serial || !s.enrollment.busy { return }
+    s.enrollment.busy = false
+    s.enrollment.input = SecretEdit { value: std.Redacted.new("") }
+    if reply is .Mismatch {
+        s.enrollment.message = "Key did not match. Try your saved copy."
+        return
+    }
+    if reply is .Complete && s.enrollment.running {
+        s.fresh_login_pending_verify = false
+        s.pending_worker_cmds.push(.ProbeKeyBackup { session_gen: generation })
+    }
+    if !s.window_focused && reply is .Display(_) { reply = .Prepared }
+    s.enrollment.state = move reply
+    if s.enrollment.running && s.enrollment.state is .Progress(_) { request_enrollment(mut s, .Next) }
+    else { s.enrollment.running = false }
+}

@@ -156,6 +156,8 @@ priv struct WorkerState {
     // during this drain must also veto a job prepared just after the drain.
     priv backup_epoch: u64 = 0
     priv backup: AutoBackup = AutoBackup {}
+    priv known_recovery: bool = false
+    priv enrollment: Option<(u64, u64, atrium.EnrollmentRequest)> = .None
     pub sync_presence: matrix.types.Presence = .Offline
     priv reauthenticating: bool = false
     priv pending_refresh: Option<matrix.types.Session> = .None
@@ -1176,6 +1178,7 @@ priv fn probe_device_verification_http(
 ) needs { http.Client } {
     let .Some(sess) = st.session.clone() else { return }
     if query_own_cross_signing_probe_http(st, sess) is .Some(probe) {
+        if probe.has_cross_signing || probe.verified { st.known_recovery = true }
         if probe.server_key_mismatch && !st.identity_mismatch_warned {
             st.identity_mismatch_warned = true
             emit_event(ev_sink, wake_tx, .SessionError {
@@ -1202,11 +1205,15 @@ priv fn probe_key_backup_http(
     let ad = st.store.account_data.clone()
     ensure_ssss_account_data(sess, mut ad)
     let has_ssss = ad.lookup("m.megolm_backup.v1").is_some()
+    if has_ssss || ad.contains_str("m.secret_storage.default_key") || ad.contains_str("m.cross_signing.self_signing") {
+        st.known_recovery = true
+    }
     match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/version", 10_000u64, 512u64 * 1024u64) {
         .Ok((status, body)) => {
             if status >= 200u16 && status < 300u16 {
                 let bytes = std.bytes.of_str(body)
                 let cur = std.json.Cursor.new(bytes.view_of())
+                st.known_recovery = true
                 let ver = (try cur.str_or("version", "")).ok() ?? ""
                 let algo = (try cur.str_or("algorithm", "")).ok() ?? ""
                 let count = (try cur.u64_or("count", 0u64)).ok() ?? 0u64
@@ -3057,6 +3064,12 @@ priv fn handle_cmd_http(
             let result = presence_request(mut st, move update, requested_ms)
             emit_event(ev_sink, wake_tx, .PresenceResult { session_gen, result })
         }
+        .Enroll { session_gen, serial, request } => {
+            if session_gen == st.active_session_gen {
+                if st.enrollment is .Some((_, newer, _)) && newer >= serial { return }
+                st.enrollment = .Some((session_gen, serial, move request))
+            }
+        }
         .Devices { session_gen, serial, request } => {
             if session_gen != st.active_session_gen { return }
             let reading = request is .Read(_)
@@ -3907,6 +3920,8 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     revoke_uncommitted_login(mut st)
     st.backup = AutoBackup {}
     st.capture = .Allowed
+    st.known_recovery = false
+    st.enrollment = .None
     st.sync_presence = .Offline
     st.browser_login = .None
     st.comparisons = Comparisons {}
@@ -5163,6 +5178,8 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
 
     // The Matrix actor exclusively owns the SQLite writer until logout.
     let cache = matrix.store.ProtectedWriter.new()
+    let enrollment = EnrollmentLane {}
+    defer close_enrollment(move enrollment)
     let st = WorkerState {}
     if (try random_32()) is .Ok(nb) {
         st.txn_nonce = std.enc.hex_32(nb)[0u64..32u64].clone()
@@ -5192,6 +5209,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                 break
             }
 
+            pump_enrollment(mut enrollment, mut st, ev_sink, wake_tx)
             if move st.browser_login.take() is .Some(req) {
                 run_browser_login(login_gate, mut st, req, cmd_ch, mut batch, ev_sink, wake_tx)
                 continue
