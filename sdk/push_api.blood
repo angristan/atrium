@@ -1,0 +1,259 @@
+namespace matrix.api
+
+@derive(Copy, Eq, Show)
+pub enum PushKind {
+    Override
+    Content
+    Room
+    Sender
+    Underride
+}
+
+priv fn kind_name(kind: PushKind) -> str {
+    match kind {
+        .Override => "override"
+        .Content => "content"
+        .Room => "room"
+        .Sender => "sender"
+        .Underride => "underride"
+    }
+}
+
+/// Keep extension actions and conditions intact when reading or updating a rule.
+pub struct PushRule {
+    pub kind: PushKind
+    pub rule_id: str
+    pub enabled: bool = true
+    pub is_default: bool = false
+    pub pattern: str = ""
+    pub conditions_json: str = "[]"
+    pub actions_json: str = "[]"
+}
+
+priv fn push_raw(c: std.json.Cursor, kind: std.json.Kind) -> str fails { matrix.types.MatrixError } {
+    if (try c.kind()).ok() != .Some(kind) { fail .Parse { message: "Invalid push data type" } }
+    let bytes = c.raw() catch { e => fail map_json_err(e) }
+    std.text.from_utf8_slice(bytes) catch { _ => fail .Parse { message: "Invalid push data encoding" } }
+}
+
+priv fn push_str(c: std.json.Cursor, key: str) -> str fails { matrix.types.MatrixError } {
+    try { c.field(key)?.as_str()? } catch { e => fail map_json_err(e) }
+}
+
+priv fn push_bool(c: std.json.Cursor, key: str) -> bool fails { matrix.types.MatrixError } {
+    try { c.field(key)?.as_bool()? } catch { e => fail map_json_err(e) }
+}
+
+priv fn actions_field(c: std.json.Cursor) -> str fails { matrix.types.MatrixError } {
+    let a = c.field("actions") catch { e => fail map_json_err(e) }
+    push_raw(a, .Array)?
+}
+
+priv fn read_push_rule(kind: PushKind, c: std.json.Cursor) -> PushRule fails { matrix.types.MatrixError } {
+    let r = PushRule {
+        kind: kind
+        rule_id: push_str(c, "rule_id")?
+        enabled: push_bool(c, "enabled")?
+        is_default: push_bool(c, "default")?
+        actions_json: actions_field(c)?
+    }
+    if r.rule_id.is_empty() { fail .Parse { message: "Missing push rule ID" } }
+    if kind == .Content { r.pattern = push_str(c, "pattern")? }
+    let conditions = c.get_field("conditions") catch { e => fail map_json_err(e) }
+    if conditions is .Some(items) { r.conditions_json = push_raw(items, .Array)? }
+    move r
+}
+
+/// Flatten global rules in evaluation order. Preserve order within each priority.
+pub fn parse_push_rules(json: str, global_only: bool = false) -> Vec<PushRule> fails { matrix.types.MatrixError } {
+    let bytes = std.bytes.of_str(json)
+    let doc = std.json.Cursor.new(bytes)
+    let root = if global_only { doc } else { doc.field("global") catch { e => fail map_json_err(e) } }
+    if (try root.kind()).ok() != .Some(.Object) { fail .Parse { message: "Invalid push ruleset" } }
+    let rules: Vec<PushRule> = []
+    let kinds: Vec<PushKind> = [.Override, .Content, .Room, .Sender, .Underride]
+    for kind in kinds {
+        let field = root.get_field(kind_name(kind)) catch { e => fail map_json_err(e) }
+        let .Some(arr) = field else { continue }
+        let defaults: Vec<PushRule> = []
+        loop {
+            let item = arr.next_elem() catch { e => fail map_json_err(e) }
+            let .Some(c) = item else { break }
+            let rule = read_push_rule(kind, c)?
+            if kind == .Override && rule.rule_id == ".m.rule.master" {
+                rules.insert(0u64, move rule) catch { _ => fail .Parse { message: "Invalid master rule" } }
+            } else if rule.is_default {
+                defaults.push(move rule)
+            } else {
+                rules.push(move rule)
+            }
+        }
+        for r in move defaults { rules.push(move r) }
+    }
+    move rules
+}
+
+priv fn push_request(cfg: ClientConfig, method: http.Method, path: str, body: str = "") -> str
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let base = validated_base_url(cfg.homeserver)?
+    let req = build_request(method, "${base}/_matrix/client/v3/${path}", cfg.access_token, cfg.timeout_ms, 8_388_608u64)?
+    if !body.is_empty() { req = req.with_json_body(body) }
+    let resp = execute_checked(req)?
+    response_text(resp)?
+}
+
+priv fn rule_path(kind: PushKind, id: str) -> str fails { matrix.types.MatrixError } {
+    if id.is_empty() || id == "." || id == ".." || id.contains("/") || id.contains("\\") {
+        fail .Parse { message: "Invalid push rule ID" }
+    }
+    "pushrules/global/${kind_name(kind)}/${matrix.types.url_encode_component(id)}"
+}
+
+pub fn get_push_rules(cfg: ClientConfig, global_only: bool = false) -> Vec<PushRule>
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let path = if global_only { "pushrules/global/" } else { "pushrules/" }
+    parse_push_rules(push_request(cfg, .Get, path)?, global_only)?
+}
+
+pub fn get_push_rule(cfg: ClientConfig, kind: PushKind, id: str) -> PushRule
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let bytes = std.bytes.of_str(push_request(cfg, .Get, rule_path(kind, id)?)?)
+    read_push_rule(kind, std.json.Cursor.new(bytes))?
+}
+
+priv fn push_json_field(mut w: std.json.Writer, key: str, json: str, kind: std.json.Kind)
+    fails { matrix.types.MatrixError } {
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes)
+    if (try c.kind()).ok() != .Some(kind) { fail .Parse { message: "Invalid push field: ${key}" } }
+    w.field_raw(key, json) catch { e => fail map_json_err(e) }
+}
+
+/// Creating a rule enables it. Use set_push_rule_enabled to change that independently.
+pub fn put_push_rule(cfg: ClientConfig, rule: PushRule, before: str = "", after: str = "")
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    if rule.rule_id.starts_with(".") { fail .Parse { message: "Reserved push rule ID" } }
+    let path = rule_path(rule.kind, rule.rule_id)?
+    if !before.is_empty() { path.push("?before=${matrix.types.url_encode_component(before)}") }
+    if !after.is_empty() {
+        path.push(if before.is_empty() { "?" } else { "&" })
+        path.push("after=${matrix.types.url_encode_component(after)}")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    push_json_field(mut w, "actions", rule.actions_json, .Array)?
+    if rule.kind == .Content { w.field_str("pattern", rule.pattern) }
+    if rule.kind == .Override || rule.kind == .Underride {
+        push_json_field(mut w, "conditions", rule.conditions_json, .Array)?
+    }
+    w.end_object()
+    let _ = push_request(cfg, .Put, path, w.finish())?
+}
+
+pub fn delete_push_rule(cfg: ClientConfig, kind: PushKind, id: str)
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let _ = push_request(cfg, .Delete, rule_path(kind, id)?)?
+}
+
+pub fn get_push_rule_actions(cfg: ClientConfig, kind: PushKind, id: str) -> str
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let bytes = std.bytes.of_str(push_request(cfg, .Get, "${rule_path(kind, id)?}/actions")?)
+    actions_field(std.json.Cursor.new(bytes))?
+}
+
+pub fn set_push_rule_actions(cfg: ClientConfig, kind: PushKind, id: str, actions_json: str)
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    push_json_field(mut w, "actions", actions_json, .Array)?
+    w.end_object()
+    let _ = push_request(cfg, .Put, "${rule_path(kind, id)?}/actions", w.finish())?
+}
+
+pub fn get_push_rule_enabled(cfg: ClientConfig, kind: PushKind, id: str) -> bool
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let bytes = std.bytes.of_str(push_request(cfg, .Get, "${rule_path(kind, id)?}/enabled")?)
+    push_bool(std.json.Cursor.new(bytes), "enabled")?
+}
+
+pub fn set_push_rule_enabled(cfg: ClientConfig, kind: PushKind, id: str, enabled: bool)
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", enabled)
+    w.end_object()
+    let _ = push_request(cfg, .Put, "${rule_path(kind, id)?}/enabled", w.finish())?
+}
+
+/// Push keys and implementation data are sensitive. Never derive Show or log them.
+pub struct Pusher {
+    pub app_id: str
+    pub pushkey: str
+    pub kind: str
+    pub app_display_name: str
+    pub device_display_name: str
+    pub lang: str
+    pub profile_tag: str = ""
+    pub data_json: str
+}
+
+pub fn get_pushers(cfg: ClientConfig) -> Vec<Pusher> needs { http.Client } fails { matrix.types.MatrixError } {
+    let bytes = std.bytes.of_str(push_request(cfg, .Get, "pushers")?)
+    let arr = std.json.Cursor.new(bytes).field("pushers") catch { e => fail map_json_err(e) }
+    let out: Vec<Pusher> = []
+    loop {
+        let item = arr.next_elem() catch { e => fail map_json_err(e) }
+        let .Some(c) = item else { break }
+        let data = c.field("data") catch { e => fail map_json_err(e) }
+        out.push(Pusher {
+            app_id: push_str(c, "app_id")?
+            pushkey: push_str(c, "pushkey")?
+            kind: push_str(c, "kind")?
+            app_display_name: push_str(c, "app_display_name")?
+            device_display_name: push_str(c, "device_display_name")?
+            lang: push_str(c, "lang")?
+            profile_tag: field_str_or(c, "profile_tag", "")?
+            data_json: push_raw(data, .Object)?
+        })
+    }
+    move out
+}
+
+priv fn start_pusher(app_id: str, pushkey: str) -> std.json.Writer fails { matrix.types.MatrixError } {
+    if app_id.is_empty() || app_id.len() > 64u64 || pushkey.is_empty() || pushkey.len() > 512u64 {
+        fail .Parse { message: "Invalid pusher identifier length" }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("app_id", app_id)
+    w.field_str("pushkey", pushkey)
+    move w
+}
+
+pub fn set_pusher(cfg: ClientConfig, p: Pusher, append: bool = false)
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let w = start_pusher(p.app_id, p.pushkey)?
+    if p.kind == "http" {
+        let bytes = std.bytes.of_str(p.data_json)
+        let url = push_str(std.json.Cursor.new(bytes), "url")?
+        if url.is_empty() { fail .Parse { message: "Missing push gateway URL" } }
+    }
+    w.field_str("kind", p.kind)
+    w.field_str("app_display_name", p.app_display_name)
+    w.field_str("device_display_name", p.device_display_name)
+    w.field_str("lang", p.lang)
+    if !p.profile_tag.is_empty() { w.field_str("profile_tag", p.profile_tag) }
+    w.field_bool("append", append)
+    push_json_field(mut w, "data", p.data_json, .Object)?
+    w.end_object()
+    let _ = push_request(cfg, .Post, "pushers/set", w.finish())?
+}
+
+pub fn delete_pusher(cfg: ClientConfig, app_id: str, pushkey: str)
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let w = start_pusher(app_id, pushkey)?
+    w.key("kind")
+    w.null()
+    w.end_object()
+    let _ = push_request(cfg, .Post, "pushers/set", w.finish())?
+}
