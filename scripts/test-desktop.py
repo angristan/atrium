@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Exercise the native Linux client in an isolated loopback-only network.
+
+Run python3 -IB scripts/test-desktop.py /path/to/atrium with the dependencies
+of test-synapse.py, test-keyring.py and the X11 part of test-graphics.py.
+"""
+
+from contextlib import closing, contextmanager
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import secrets
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote
+
+SCRIPTS = Path(__file__).resolve().parent
+synapse = runpy.run_path(str(SCRIPTS / "test-synapse.py"))
+keyring = runpy.run_path(str(SCRIPTS / "test-keyring.py"))
+graphics = runpy.run_path(str(SCRIPTS / "test-graphics.py"))
+wait_for = graphics["wait_for"]
+run = graphics["run"]
+daemon = keyring["daemon"]
+
+
+@contextmanager
+def display(env):
+    # Keep xvfb-run alive until EOF. Some versions need an explicit -auth
+    # argument to Xvfb even when they generate a private cookie with xauth.
+    auth = Path.cwd() / "Xauthority"
+    auth.touch(mode=0o600)
+    with subprocess.Popen([
+        "xvfb-run", "-a", "-f", auth, "-s", "-screen 0 1280x900x24 -nolisten tcp -auth Xauthority",
+        "sh", "-c", 'echo "$DISPLAY"; cat >/dev/null',
+    ], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as xvfb:
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(xvfb.stdout, selectors.EVENT_READ)
+                if not sel.select(15):
+                    raise RuntimeError("Private X display timed out")
+            name = xvfb.stdout.readline().decode().strip()
+            if not re.fullmatch(r":\d+", name):
+                raise RuntimeError("Private X display failed to start")
+            private = dict(env, DISPLAY=name, XAUTHORITY=str(auth))
+            run("xdotool", "getdisplaygeometry", env=private)
+            probe = subprocess.run(["xdotool", "getdisplaygeometry"], timeout=3,
+                                   env=dict(private, XAUTHORITY=os.devnull), **synapse["QUIET"])
+            if probe.returncode == 0:
+                raise RuntimeError("Private X display accepted unauthenticated clients")
+            yield private
+        finally:
+            xvfb.stdin.close()
+            xvfb.wait(timeout=10)
+
+
+def configure(directory, env):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        config = {
+            "server_name": "atrium.test", "report_stats": False,
+            "trusted_key_servers": [], "federation_domain_whitelist": [],
+            "enable_registration": True, "enable_registration_without_verification": True,
+            "macaroon_secret_key": secrets.token_hex(32),
+            "signing_key_path": "server.signing.key",
+            "database": {"name": "sqlite3", "args": {"database": "server.db"}},
+            "listeners": [{"port": port, "bind_addresses": ["127.0.0.1"], "tls": False,
+                           "type": "http", "resources": [{"names": ["client"]}]}],
+        }
+        (directory / "homeserver.yaml").write_text(json.dumps(config))
+        subprocess.run(["synapse_homeserver", "-c", "homeserver.yaml", "--generate-keys"],
+                       cwd=directory, env=env, check=True, timeout=60, **synapse["QUIET"])
+        return port
+
+
+@contextmanager
+def server(directory, port, env):
+    with daemon(["synapse_homeserver", "-c", "homeserver.yaml"], cwd=directory, env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as child:
+        wait_for(child, lambda: synapse["listening"](child, port), "Synapse failed to start")
+        yield
+
+
+def request(port, method, path, body=None, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+        conn.request(method, "/_matrix/client/v3/" + path,
+                     None if body is None else json.dumps(body), headers)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"Local Matrix request failed (HTTP {response.status})")
+        return json.load(response)
+
+
+def account(port, name, password):
+    synapse["register"](port, name, password)
+    return request(port, "POST", "login", {
+        "type": "m.login.password", "identifier": {"type": "m.id.user", "user": name},
+        "password": password,
+    })
+
+
+def credentials(env, service):
+    # Search item paths only. Never retrieve or print secret values.
+    items = run("gdbus", "call", "--session", "--dest", "org.freedesktop.secrets",
+                "--object-path", "/org/freedesktop/secrets",
+                "--method", "org.freedesktop.Secret.Service.SearchItems",
+                "{'service': '" + service + "'}", env=env)
+    return items.count(b"/org/freedesktop/secrets/collection/")
+
+
+class Desktop:
+    def __init__(self, process, env):
+        self.process = process
+        self.env = env
+
+        def find():
+            return subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Atrium"],
+                                  env=env, stdout=subprocess.PIPE, timeout=3).stdout.splitlines()
+
+        self.window, = self.wait(find, "Atrium window missing")
+        self.x("windowfocus", "--sync", self.window)
+
+    def wait(self, condition, message):
+        return wait_for(self.process, condition, message)
+
+    def x(self, *args, **kwargs):
+        run("xdotool", *args, env=self.env, stderr=subprocess.DEVNULL, **kwargs)
+
+    def click(self, x, y):
+        self.x("mousemove", "--window", self.window, str(x), str(y), "click", "1")
+
+    def type(self, text):
+        self.x("type", "--delay", "45", "--file", "-", input=text.encode())
+
+    def region(self, geometry, mode="gray"):
+        return run("magick", "import", "-window", self.window, "-crop", geometry,
+                   "-depth", "8", mode + ":-", env=self.env)
+
+    def login(self, port, password):
+        self.wait(lambda: max(self.region("320x100+320+140")) > 130, "Login form missing")
+        self.click(480, 334)
+        self.x("key", "ctrl+a")
+        self.type(f"http://127.0.0.1:{port}")
+        self.click(480, 404)
+        self.type("alice")
+        self.click(480, 474)
+        self.type(password)
+        self.x("key", "Return")
+        self.wait(lambda: credentials(self.env, "dev.atrium.matrix") == 1, "Login failed")
+
+    def shows(self, pattern, dimmed=False):
+        # Bob sends groups of full-block glyphs. Match their relative widths
+        # on several scanlines of the timeline, excluding sidebar and composer.
+        # Nothing gets written to disk, and no OCR or reference font is needed.
+        pixels = self.region("540x540+400+90")
+        matches = 0
+        for off in range(0, len(pixels), 540):
+            runs = re.findall(b"[\x80-\xff]{12,}", pixels[off:off + 540])
+            if len(runs) == len(pattern) and (max(runs[0]) < 205) == dimmed:
+                unit = sum(map(len, runs)) / sum(pattern)
+                if all(abs(len(run) / unit - n) < 0.3 for run, n in zip(runs, pattern)):
+                    matches += 1
+        return matches >= 6
+
+    def sign_out(self):
+        def button():
+            pixels = self.region("150x26+126+619", "rgb")
+            return sum(r > 160 and r > g + 40 for r, g in zip(pixels[::3], pixels[1::3])) > 20
+
+        self.x("key", "ctrl+comma")
+        self.wait(button, "Sign Out button missing in Preferences")
+        self.click(200, 632)
+
+    def quit(self):
+        self.x("key", "ctrl+q")
+        if self.process.wait(timeout=15):
+            raise RuntimeError("Unclean exit")
+
+
+@contextmanager
+def launch(binary, env):
+    with daemon([binary, "--dark", "--width", "960", "--height", "720"],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as child:
+        yield Desktop(child, env)
+
+
+def scenario(binary, root, env):
+    directory = root / "synapse"
+    directory.mkdir()
+    port = configure(directory, env)
+    password = secrets.token_hex(16)
+    with server(directory, port, env):
+        alice = account(port, "alice", password)
+        bob = account(port, "bob", secrets.token_hex(16))
+
+        def post(path, txn, pattern):
+            body = "  ".join("█" * n for n in pattern)
+            request(port, "PUT", path + "send/m.room.message/" + txn,
+                    {"msgtype": "m.text", "body": body}, bob["access_token"])
+
+        rooms = {}
+        for name, marker in (("Observatory", (2, 4, 3, 5)), ("Garden", (5, 3, 4, 2))):
+            room = request(port, "POST", "createRoom", {
+                "name": name, "invite": [alice["user_id"]],
+            }, bob["access_token"])["room_id"]
+            path = "rooms/" + quote(room, safe="") + "/"
+            request(port, "POST", path + "join", {}, alice["access_token"])
+            post(path, name, marker)
+            rooms[marker] = name, path
+
+        def devices():
+            result = request(port, "GET", "devices", token=alice["access_token"])
+            return {d["device_id"] for d in result["devices"]}
+
+        state = Path(env["XDG_STATE_HOME"]) / "Atrium"
+
+        def stored(expected):
+            return all(credentials(env, name) == expected
+                       for name in ("dev.atrium.matrix", "dev.atrium.matrix.storage"))
+
+        if not stored(0) or state.exists():
+            raise RuntimeError("Profile was not empty")
+        with launch(binary, env) as app:
+            app.login(port, password)
+            if not stored(1) or len(devices() - {alice["device_id"]}) != 1:
+                raise RuntimeError("Missing desktop session or storage key")
+            if not list(state.glob("account-*/store/timeline.sqlite")):
+                raise RuntimeError("Missing protected timeline")
+
+            # Wait for the first-login verification dialog to dim the room,
+            # then dismiss it and wait for the full-brightness timeline.
+            def initial_room():
+                return next((marker for marker in rooms if app.shows(marker, dimmed=True)), None)
+
+            first = app.wait(initial_room, "Missing initial room or verification dialog")
+            target, = rooms.keys() - {first}
+            name, path = rooms[target]
+            app.x("key", "Escape")
+            app.wait(lambda: app.shows(first), "Verification dialog did not close")
+            app.x("key", "ctrl+k")
+            app.wait(lambda: sum(p > 100 for p in app.region("210x38+350+119")) > 75,
+                     "Quick switcher did not open")
+            app.type(name.lower())
+            app.x("key", "Return")
+            app.wait(lambda: app.shows(target), "Room switch failed")
+
+            app.click(560, 673)  # Composer
+            body = "hello " + secrets.token_hex(6)
+            app.type(body)
+            app.x("key", "Return")
+
+            def received():
+                events = request(port, "GET", path + "messages?dir=b", token=bob["access_token"])
+                return any(event["type"] == "m.room.message" and event["sender"] == alice["user_id"] and
+                           event["content"].get("body") == body for event in events["chunk"])
+
+            app.wait(received, "Bob did not receive the desktop message")
+            reply = (3, 5, 2, 4)
+            post(path, "reply", reply)
+            app.wait(lambda: app.shows(reply), "Bob's reply did not render")
+            app.quit()
+
+    # With the listener gone the only source of the reply is local storage.
+    with launch(binary, env) as app:
+        app.wait(lambda: app.shows(reply), "Offline timeline did not restore")
+        with server(directory, port, env):
+            app.sign_out()
+            app.wait(lambda: stored(0) and not list(state.glob("account-*")),
+                     "Local credentials or device files survived sign-out")
+            app.wait(lambda: devices() == {alice["device_id"]}, "Server device survived sign-out")
+            app.quit()
+
+
+def main():
+    if len(sys.argv) != 2 or [name for _, name in socket.if_nameindex()] != ["lo"]:
+        sys.exit("Requires an isolated loopback-only network and an Atrium binary.")
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    signal.signal(signal.SIGTERM, synapse["interrupted"])
+    signal.signal(signal.SIGHUP, synapse["interrupted"])
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="atrium-desktop-") as tmp:
+        root = Path(tmp).resolve()
+        os.chdir(root)
+        with keyring["private_keyring"](root) as env, display(env) as private:
+            scenario(binary, root, private)
+    print("Desktop scenario passed.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, http.client.HTTPException, subprocess.SubprocessError,
+            ValueError, KeyError, TypeError):
+        sys.exit("Desktop test setup, local Matrix request or child process failed.")
+    except RuntimeError as error:
+        sys.exit(str(error))
