@@ -1,0 +1,309 @@
+namespace atrium.worker
+
+// One comparison per signed-in device. The actor serializes sync events,
+// deadline checks, clicks and key lookups. No secret state crosses to the UI.
+priv struct Comparisons {
+    panel: atrium.ComparePanel = atrium.ComparePanel {}
+    live: Option<matrix.crypto.SasVerification> = .None
+    retired: Map<str, u64> = Map.new()
+}
+
+priv fn compare_now() -> u64 needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1000000
+    if ms > 0 { ms.to_u64() } else { 0 }
+}
+
+priv fn compare_records(
+    cfg: matrix.api.ClientConfig, account: matrix.crypto.OlmAccount
+) -> Map<str, matrix.crypto.SasTarget> needs { http.Client }
+    fails { matrix.types.MatrixError, std.json.Bad, std.Malformed } {
+    let user = account.user_id
+    let response = matrix.api.query_keys(cfg, "{\"device_keys\":{${std.json.encode(user)}:[]}}")?
+    if matrix.crypto.canonical_json(response.failures_json)? != "{}" {
+        fail matrix.types.MatrixError.Crypto { message: "Incomplete device list" }
+    }
+    let bytes = std.bytes.of_str(response.device_keys_json)
+    let devices = std.json.Cursor.new(bytes.view_of()).field(user)?
+    let records: Map<str, matrix.crypto.SasTarget> = Map.new()
+    let local = false
+    while devices.next_field()? is .Some(entry) {
+        let id = entry.key_str()?
+        if records.contains(id) { fail matrix.types.MatrixError.Crypto { message: "Duplicate device" } }
+        let target = matrix.crypto.SasTarget {
+            user_id: user.clone(), device_id: id.clone(), record: std.text.from_utf8_slice(entry.value.raw()?)?
+        }
+        let .Ok(keys) = try target.checked_device() else { continue }
+        if id == account.device_id {
+            local = keys.ed25519 == account.ed25519_key_b64() && keys.curve25519 == account.curve25519_key_b64()
+        }
+        records.insert(move id, move target)
+    }
+    if !local { fail matrix.types.MatrixError.Crypto { message: "Local device keys changed" } }
+    move records
+}
+
+priv fn checked_records(cfg: matrix.api.ClientConfig, account: matrix.crypto.OlmAccount)
+    -> Option<Map<str, matrix.crypto.SasTarget>> needs { http.Client } {
+    let records: Option<Map<str, matrix.crypto.SasTarget>> = try compare_records(cfg, account)
+    move records
+}
+
+priv fn compare_current(
+    cfg: matrix.api.ClientConfig, account: matrix.crypto.OlmAccount, device: matrix.crypto.SasDevice
+) -> Option<matrix.crypto.SasTarget> needs { http.Client } {
+    let .Some(records) = checked_records(cfg, account) else { return .None }
+    let .Some(target) = records.lookup(device.device_id) else { return .None }
+    let .Ok(current) = try target.checked_device() else { return .None }
+    if current != device { return .None }
+    .Some(move target)
+}
+
+priv fn Comparisons.retire(mut c: Comparisons) needs { std.sys.Clock } {
+    if !c.panel.txn.is_empty() { c.retired.insert(c.panel.txn.clone(), compare_now()) }
+    c.live = .None
+    c.panel.display = .None
+    c.panel.deadline_ms = 0
+}
+
+priv fn Comparisons.reset(mut c: Comparisons, notice: str) needs { std.sys.Clock } {
+    c.retire()
+    c.panel = atrium.ComparePanel { revision: c.panel.revision, notice: notice.clone() }
+}
+
+priv fn Comparisons.send(
+    mut c: Comparisons, cfg: matrix.api.ClientConfig, messages: [matrix.crypto.SasMessage]
+) -> bool needs { http.Client, std.sys.Random, std.sys.Clock } {
+    for m in messages {
+        let .Ok(id) = try random_32() else { c.reset("Cannot send comparison."); return false }
+        if (try matrix.api.send_to_device(cfg, m.event_type, std.enc.hex_32(id), m.payload())) is .Err(_) {
+            c.reset("Could not deliver the comparison. Start again.")
+            return false
+        }
+    }
+    true
+}
+
+priv fn Comparisons.advance(
+    mut c: Comparisons, cfg: matrix.api.ClientConfig, account: matrix.crypto.OlmAccount,
+    move action: matrix.crypto.SasAction
+) needs { http.Client, std.sys.Random, std.sys.Clock } {
+    let .Some(flow) = std.mem.replace(mut c.live, .None) else { return }
+    if !flow.uses_account(account) {
+        c.reset("This device changed. Start again.")
+        return
+    }
+    // Never release our MAC after a key change while the prompt was open.
+    // Recheck again after the peer's done event, before presenting success.
+    if action is .Confirm && flow.phase() is .Comparing && compare_now() < flow.deadline_ms() {
+        if c.panel.peer is .Some(peer) && compare_current(cfg, account, peer).is_none() {
+            let cancel = flow.step(.Cancel, compare_now())
+            let _ = c.send(cfg, cancel.view_of())
+            c.reset("Device keys changed or could not be checked. Start again.")
+            return
+        }
+    }
+    let deadline = flow.deadline_ms()
+    let messages = flow.step(move action, compare_now())
+    if !c.send(cfg, messages.view_of()) { return }
+    let phase = flow.phase()
+    c.panel.phase = .Some(phase.clone())
+    c.panel.display = flow.display()
+    c.panel.deadline_ms = flow.deadline_ms()
+    if phase is .Verified {
+        let .Some(device) = flow.verified_device() else { c.reset("No verified keys."); return }
+        if c.panel.peer != .Some(device.clone()) || compare_current(cfg, account, device).is_none() {
+            c.reset("Device keys changed or could not be checked. Start again.")
+            return
+        }
+        if compare_now() >= deadline { c.reset("Comparison expired."); return }
+        c.retire()
+    } else if phase is .Cancelled { .. } {
+        c.retire()
+    } else {
+        c.live = .Some(move flow)
+    }
+}
+
+priv fn Comparisons.start(
+    mut c: Comparisons, move flow: matrix.crypto.SasVerification, move device: matrix.crypto.SasDevice
+) {
+    c.panel = atrium.ComparePanel {
+        revision: c.panel.revision, peer: .Some(move device), txn: flow.transaction_id(),
+        phase: .Some(flow.phase()), deadline_ms: flow.deadline_ms()
+    }
+    c.live = .Some(move flow)
+}
+
+priv fn Comparisons.click(
+    mut c: Comparisons, cfg: matrix.api.ClientConfig, account: matrix.crypto.OlmAccount, action: atrium.CompareAction
+) needs { http.Client, std.sys.Random, std.sys.Clock } {
+    if c.live.is_some() {
+        let input: matrix.crypto.SasAction = match action {
+            .Approve => .Approve
+            .Start => .Start
+            .Confirm => .Confirm
+            .Mismatch => .Mismatch
+            .Cancel => .Cancel
+            _ => .Tick
+        }
+        c.advance(cfg, account, move input)
+        return
+    }
+    if action is .List {
+        c.reset("")
+        let .Some(records) = checked_records(cfg, account) else {
+            c.panel.notice = "Could not check signed device keys. Refresh to retry."
+            return
+        }
+        for id in records.keys_view() {
+            if id == account.device_id { continue }
+            if records.get_view(id) is .Some(target) && (try target.checked_device()) is .Ok(device) {
+                c.panel.choices.push(move device)
+            }
+        }
+        if c.panel.choices.is_empty() { c.panel.notice = "No other devices with signed keys found." }
+    } else if action is .Select(id) {
+        let choice: Option<matrix.crypto.SasDevice> = for d in c.panel.choices {
+            if d.device_id == id { break .Some(d.clone()) }
+        } else { .None }
+        let .Some(device) = choice else { return }
+        let .Some(target) = compare_current(cfg, account, device) else {
+            c.reset("Device keys changed or could not be checked. Refresh devices.")
+            return
+        }
+        let .Ok((flow, request)) = try matrix.crypto.SasVerification.request(account, target, compare_now()) else {
+            c.reset("Could not start comparison.")
+            return
+        }
+        c.start(move flow, move device)
+        let batch = [move request]
+        let _ = c.send(cfg, batch)
+    }
+}
+
+priv fn Comparisons.publish(
+    mut c: Comparisons, gen: u64, sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
+) {
+    c.panel.revision += 1
+    emit_event(sink, wake, .Comparison { session_gen: gen, panel: c.panel.clone() })
+}
+
+priv fn compare_command(
+    mut st: WorkerState, req: atrium.CompareRequest, sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
+) needs { http.Client, std.sys.Random, std.sys.Clock } {
+    if req.session_gen != st.active_session_gen || !st.comparisons.panel.current(req) { return }
+    let c = std.mem.replace(mut st.comparisons, Comparisons {})
+    if st.session is .Some(sess) && st.crypto is .Some(cm) &&
+        sess.user_id == cm.account.user_id && sess.device_id == cm.account.device_id {
+        c.click(make_client_cfg(sess, 8000), cm.account, req.action)
+    } else {
+        c.reset("Device keys unavailable.")
+    }
+    c.publish(st.active_session_gen, sink, wake)
+    st.comparisons = move c
+}
+
+// Unknown IDs can only be answered when we have a destination device.
+// Never reply to a cancellation or misroute an unknown ID to the live peer.
+priv fn compare_decline(
+    cfg: matrix.api.ClientConfig, event: matrix.types.ToDeviceEvent, device: str, txn: str, code: str
+) needs { http.Client, std.sys.Random } {
+    if device.is_empty() || device == "*" { return }
+    let .Ok(id) = try random_32() else { return }
+    let m = matrix.crypto.SasMessage {
+        user_id: event.sender.clone(), device_id: device.clone(), event_type: "m.key.verification.cancel",
+        content: "{\"code\":\"$code\",\"reason\":\"Comparison unavailable\",\"transaction_id\":${std.json.encode(txn)}}"
+    }
+    // Best effort: this transaction has no local session to update or retry.
+    if (try matrix.api.send_to_device(cfg, m.event_type, std.enc.hex_32(id), m.payload())) is .Err(_) { return }
+}
+
+priv fn Comparisons.receive(
+    mut c: Comparisons, cfg: matrix.api.ClientConfig, account: matrix.crypto.OlmAccount,
+    event: matrix.types.ToDeviceEvent
+) -> bool needs { http.Client, std.sys.Random, std.sys.Clock } {
+    if event.sender != account.user_id || !event.event_type.starts_with("m.key.verification.") { return false }
+    let .Ok(content) = try matrix.crypto.canonical_json(event.content_json) else { return false }
+    let bytes = std.bytes.of_str(content)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(txn) = try { cur.field("transaction_id")?.as_str()? } else { return false }
+    if txn.is_empty() { return false }
+    let now = compare_now()
+    // Cover the ten-minute request lifetime plus five minutes of allowed clock skew.
+    for id in c.retired.keys_view().to_vec() {
+        if c.retired.lookup(id) is .Some(at) && now >= at && now - at >= 900000 {
+            let _ = c.retired.remove(id)
+        }
+    }
+    if c.retired.contains(txn) { return false }
+    if c.live.is_some() && txn == c.panel.txn {
+        let prev = c.panel.phase.clone()
+        c.advance(cfg, account, .Receive(event.clone()))
+        return c.panel.phase != prev
+    }
+    let from = (try cur.str_or("from_device", "")).ok() ?? ""
+    if from.is_empty() || from == "*" || from == account.device_id { return false }
+    if event.event_type != "m.key.verification.request" {
+        if event.event_type != "m.key.verification.cancel" && event.event_type != "m.key.verification.start" {
+            compare_decline(cfg, event, from, txn, "m.unknown_transaction")
+        }
+        return false
+    }
+    let .Ok(ts) = try { cur.field("timestamp")?.as_u64()? } else { return false }
+    if (now >= ts && now - ts >= 600000) || (ts > now && ts - now > 300000) { return false }
+    if c.live.is_some() {
+        c.retired.insert(txn.clone(), now)
+        compare_decline(cfg, event, from, txn, "m.unexpected_message")
+        if c.panel.peer is .Some(peer) && peer.device_id == from {
+            c.advance(cfg, account, .Cancel)
+            return true
+        }
+        return false
+    }
+    let .Some(records) = checked_records(cfg, account) else { return false }
+    let .Some(target) = records.lookup(from) else { return false }
+    let .Ok(device) = try target.checked_device() else { return false }
+    let .Ok(.Some(flow)) = try matrix.crypto.SasVerification.incoming(account, target, event, now) else { return false }
+    c.start(move flow, move device)
+    true
+}
+
+priv fn compare_sync(
+    mut st: WorkerState, sess: matrix.types.Session, resp: matrix.types.SyncResponse,
+    sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
+) needs { http.Client, std.sys.Random, std.sys.Clock } {
+    if resp.to_device_events.is_empty() && st.comparisons.panel.revision == 0 { return }
+    let .Some(cm) = st.crypto else { return }
+    if cm.account.user_id != sess.user_id || cm.account.device_id != sess.device_id { return }
+    let c = std.mem.replace(mut st.comparisons, Comparisons {})
+    let cfg = make_client_cfg(sess, 8000)
+    let changed = false
+    if c.live.is_some() && compare_now() >= c.panel.deadline_ms {
+        c.advance(cfg, cm.account, .Tick)
+        changed = true
+    }
+    if resp.changed_device_lists.contains(sess.user_id) || resp.left_device_lists.contains(sess.user_id) {
+        if c.panel.peer is .Some(peer) && (c.live.is_some() || c.panel.phase is .Some(.Verified)) {
+            if compare_current(cfg, cm.account, peer).is_none() {
+                c.advance(cfg, cm.account, .Cancel)
+                c.reset("Device keys changed or could not be checked. Refresh devices.")
+                changed = true
+            }
+        } else if !c.panel.choices.is_empty() {
+            c.reset("Device list changed. Refresh devices.")
+            changed = true
+        }
+    }
+    for event in resp.to_device_events {
+        if c.receive(cfg, cm.account, event) { changed = true }
+    }
+    if changed { c.publish(st.active_session_gen, sink, wake) }
+    st.comparisons = move c
+}
+
+priv fn stop_comparison(mut st: WorkerState) needs { std.sys.Random, std.sys.Clock, http.Client } {
+    let c = std.mem.replace(mut st.comparisons, Comparisons {})
+    if c.live.is_some() && st.session is .Some(sess) && st.crypto is .Some(cm) {
+        c.advance(make_client_cfg(sess, 1500), cm.account, .Cancel)
+    }
+}

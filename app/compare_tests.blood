@@ -1,0 +1,184 @@
+namespace atrium.worker
+
+priv fn compare_account(id: str, seed: u8) -> matrix.crypto.OlmAccount {
+    matrix.crypto.OlmAccount.from_seeds("@alice:srv", id, [seed; 32], [seed + 1; 32])
+}
+
+priv fn compare_record(a: matrix.crypto.OlmAccount) -> str fails { matrix.types.MatrixError, std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(a.build_keys_upload_json()?)
+    std.text.from_utf8_slice(std.json.Cursor.new(bytes.view_of()).field("device_keys")?.raw()?)?
+}
+
+priv fn compare_query_fixture(a: str, b: str) -> str {
+    "{\"device_keys\":{\"@alice:srv\":{\"A\":$a,\"B\":$b}}}"
+}
+
+priv fn compare_worker_fixture() -> WorkerState {
+    let st = signed_in_worker()
+    st.crypto = .Some(matrix.crypto.CryptoMachine.new(compare_account("A", 10)))
+    st
+}
+
+test "device picker pins signed keys, refuses stale selection and rechecks local and peer before PUT" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = compare_worker_fixture()
+        let path = "/_matrix/client/v3/keys/query"
+        let a = compare_record(compare_account("A", 10))?
+        let b = compare_record(compare_account("B", 20))?
+        let other = compare_record(compare_account("B", 30))?
+        http.ClientStubCtrl.on(.Post, .Target { target: path.clone() }, 200, compare_query_fixture(a, b))
+        let list = st.comparisons.panel.request(7, .List)
+        let result = dispatch_stubbed(mut st, .Compare(list.clone()))
+        assert result[0] is .Comparison { panel, .. } && panel.choices.len() == 1 && panel.choices[0].device_id == "B"
+        assert dispatch_stubbed(mut st, .Compare(move list)).is_empty()
+        let stale = st.comparisons.panel.request(6, .Select("B"))
+        assert dispatch_stubbed(mut st, .Compare(move stale)).is_empty()
+        assert http.ClientStubCtrl.requests().len() == 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Target { target: path.clone() }, 200, compare_query_fixture(a, other))
+        let choose = st.comparisons.panel.request(7, .Select("B"))
+        let changed = dispatch_stubbed(mut st, .Compare(move choose))
+        assert changed[0] is .Comparison { panel, .. } && panel.phase.is_none() && !panel.notice.is_empty()
+        assert http.ClientStubCtrl.requests().len() == 2
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Target { target: path.clone() }, 200, compare_query_fixture(b, b))
+        let refresh = st.comparisons.panel.request(7, .List)
+        let local = dispatch_stubbed(mut st, .Compare(move refresh))
+        assert local[0] is .Comparison { panel, .. } && panel.choices.is_empty() && !panel.notice.is_empty()
+    }
+}
+
+priv fn compare_inbound(txn: str, now: u64) -> matrix.types.ToDeviceEvent {
+    matrix.types.ToDeviceEvent {
+        sender: "@alice:srv", event_type: "m.key.verification.request",
+        content_json: "{\"from_device\":\"B\",\"timestamp\":$now,\"transaction_id\":\"$txn\",\"methods\":[\"m.sas.v1\"]}"
+    }
+}
+
+priv fn compare_deliver(mut st: WorkerState, move event: matrix.types.ToDeviceEvent) -> bool
+    needs { http.Client, std.sys.Random, std.sys.Clock } {
+    let .Some(sess) = st.session.clone() else { return false }
+    let ch = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = ch.sink()
+    let pulse = wake.sink()
+    defer {
+        tx.release()
+        pulse.release()
+        ch.release()
+        wake.release()
+    }
+    let resp = matrix.types.SyncResponse { next_batch: "batch", to_device_events: [move event] }
+    compare_sync(mut st, sess, resp, tx, pulse)
+    ch.try_recv().is_ok()
+}
+
+test "incoming comparison ignores replays, cancels concurrent attempts and expires without a click" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let a = compare_account("A", 10)
+        let b = compare_account("B", 20)
+        http.ClientStubCtrl.on(.Post, .Target { target: "/_matrix/client/v3/keys/query" }, 200,
+            compare_query_fixture(compare_record(a)?, compare_record(b)?))
+        http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/_matrix/client/v3/sendToDevice/" }, 200, "{}")
+        let st = compare_worker_fixture()
+        let first = compare_inbound("first", compare_now())
+        assert compare_deliver(mut st, first.clone())
+        assert !compare_deliver(mut st, first.clone())
+        assert st.comparisons.panel.phase is .Some(.Invited)
+        assert compare_deliver(mut st, compare_inbound("second", compare_now()))
+        assert st.comparisons.live.is_none() && st.comparisons.panel.display.is_none()
+        assert !compare_deliver(mut st, first.clone())
+        assert !compare_deliver(mut st, compare_inbound("second", compare_now()))
+        assert http.ClientStubCtrl.requests().len() == 3
+        assert compare_deliver(mut st, compare_inbound("third", compare_now()))
+        std.sys.Clock.Test.advance(std.time.millis(120001))
+        let _ = compare_deliver(mut st, move first)
+        assert st.comparisons.panel.phase is .Some(.Cancelled { code: "m.timeout" })
+        assert st.comparisons.live.is_none() && st.comparisons.panel.deadline_ms == 0
+    }
+}
+
+test "desktop comparison refuses queued approvals and late worker snapshots after replacement or logout" {
+    let st = signed_in_worker()
+    let app = atrium.AppState { demo_mode: false, session_gen: 7, session: st.session.clone() }
+    let incoming = atrium.ComparePanel { revision: 1, txn: "one", phase: .Some(.Invited), deadline_ms: 100 }
+    synapse_apply(mut app, .Comparison { session_gen: 7, panel: incoming.clone() })
+    let request = app.compare.request(7, .Approve)
+    let _ = atrium.handle_msg(mut app, .Compare(request.clone()), ui.Cmds.new<atrium.Msg>())
+    assert app.compare_pending && app.pending_worker_cmds.len() == 1
+    let replacement = atrium.ComparePanel { revision: 2, txn: "two", phase: .Some(.Invited), deadline_ms: 110 }
+    synapse_apply(mut app, .Comparison { session_gen: 7, panel: replacement.clone() })
+    synapse_apply(mut app, .Comparison { session_gen: 7, panel: move incoming })
+    let _ = atrium.handle_msg(mut app, .Compare(move request), ui.Cmds.new<atrium.Msg>())
+    assert !app.compare_pending && app.compare.txn == "two" && app.pending_worker_cmds.len() == 1
+    let _ = atrium.handle_msg(mut app, .SignOut, ui.Cmds.new<atrium.Msg>())
+    synapse_apply(mut app, .Comparison { session_gen: 7, panel: move replacement })
+    assert app.compare.phase.is_none() && app.compare.txn.is_empty()
+}
+
+priv fn simulated_peer_event(m: matrix.crypto.SasMessage) -> matrix.types.ToDeviceEvent {
+    matrix.types.ToDeviceEvent { sender: "@alice:srv", event_type: m.event_type.clone(), content_json: m.content.clone() }
+}
+
+priv fn last_compare_event(kind: str) -> matrix.types.ToDeviceEvent needs { http.ClientStubCtrl } fails { std.json.Bad, std.Malformed, matrix.types.MatrixError } {
+    let requests = http.ClientStubCtrl.requests()
+    let last = requests[requests.len() - 1]
+    if !last.url.contains("/sendToDevice/m.key.verification.$kind/") {
+        fail matrix.types.MatrixError.Crypto { message: "Expected verification PUT" }
+    }
+    let .Json { data } = last.body else { fail matrix.types.MatrixError.Crypto { message: "Expected JSON" } }
+    let bytes = std.bytes.of_str(data)
+    let cur = std.json.Cursor.new(bytes.view_of()).field("messages")?.field("@alice:srv")?.field("B")?
+    matrix.types.ToDeviceEvent {
+        sender: "@alice:srv", event_type: "m.key.verification.$kind", content_json: std.text.from_utf8_slice(cur.raw()?)?
+    }
+}
+
+test "worker withholds success if peer keys change at confirmation or after MAC exchange" {
+    for before_mac in [true, false] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Live } {
+            let a = compare_account("A", 10)
+            let b = compare_account("B", 20)
+            let st = compare_worker_fixture()
+            let path = "/_matrix/client/v3/keys/query"
+            let sends = "/_matrix/client/v3/sendToDevice/"
+            let signed_a = compare_record(a)?
+            let signed_b = compare_record(b)?
+            http.ClientStubCtrl.on(.Post, .Target { target: path.clone() }, 200, compare_query_fixture(signed_a, signed_b))
+            http.ClientStubCtrl.on(.Put, .Prefix { prefix: sends.clone() }, 200, "{}")
+            let target = matrix.crypto.SasTarget { user_id: a.user_id.clone(), device_id: "A", record: signed_a.clone() }
+            let (peer, request) = matrix.crypto.SasVerification.request(b, target, compare_now())?
+            assert compare_deliver(mut st, simulated_peer_event(request))
+            let approve = st.comparisons.panel.request(7, .Approve)
+            let _ = dispatch_stubbed(mut st, .Compare(move approve))
+            let start = peer.step(.Receive(last_compare_event("ready")?), compare_now())
+            assert compare_deliver(mut st, simulated_peer_event(start[0]))
+            let key = peer.step(.Receive(last_compare_event("accept")?), compare_now())
+            assert compare_deliver(mut st, simulated_peer_event(key[0]))
+            let _ = peer.step(.Receive(last_compare_event("key")?), compare_now())
+            assert peer.display().is_some() && peer.display() == st.comparisons.panel.display
+            let confirm = st.comparisons.panel.request(7, .Confirm)
+            let done: Vec<matrix.crypto.SasMessage> = []
+            if !before_mac {
+                let _ = dispatch_stubbed(mut st, .Compare(confirm.clone()))
+                let mac = peer.step(.Confirm, compare_now())
+                done = peer.step(.Receive(last_compare_event("mac")?), compare_now())
+                assert compare_deliver(mut st, simulated_peer_event(mac[0]))
+                assert st.comparisons.panel.phase is .Some(.WaitingDone)
+            }
+            http.ClientStubCtrl.clear_routes()
+            let changed = compare_record(compare_account("B", 42))?
+            http.ClientStubCtrl.on(.Post, .Target { target: path.clone() }, 200, compare_query_fixture(signed_a, changed))
+            http.ClientStubCtrl.on(.Put, .Prefix { prefix: sends.clone() }, 200, "{}")
+            if before_mac {
+                let _ = dispatch_stubbed(mut st, .Compare(move confirm))
+                let _ = last_compare_event("cancel")?
+            } else {
+                assert compare_deliver(mut st, simulated_peer_event(done[0]))
+            }
+            assert st.comparisons.live.is_none()
+            assert st.comparisons.panel.phase.is_none() && st.comparisons.panel.display.is_none()
+            assert !st.comparisons.panel.notice.is_empty()
+        }
+    }
+}
