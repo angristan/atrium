@@ -1,0 +1,166 @@
+namespace atrium.worker
+
+priv fn ready_thread_write(mut st: WorkerState, mut app: atrium.AppState, subscribed: bool, status: u16 = 200)
+    -> atrium.WorkerCmd needs { http.Client, http.ClientStubCtrl } fails { std.NotFound } {
+    follow_stub(subscribed, true, status)
+    deliver_follow(mut st, mut app)?
+    app.pending_worker_cmds.clear()
+    press_follow(mut app, if subscribed { .Unfollow } else { .Follow })
+    let checked = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+    assert checked[0] is .ThreadFollowReady(_)
+    synapse_apply(mut app, checked.pop()?)
+    let cmd = app.pending_worker_cmds.pop()?
+    assert cmd is .CommitThreadFollow(_)
+    move cmd
+}
+
+priv fn close_follow_drawer(mut st: WorkerState, mut app: atrium.AppState) needs { http.Client } fails { std.NotFound } {
+    let _ = atrium.handle_msg(mut app, .CloseDrawer, ui.Cmds.new<atrium.Msg>())
+    let cancel = app.pending_worker_cmds.pop()?
+    assert cancel is .CancelThreadFollow { .. }
+    assert dispatch_stubbed(mut st, move cancel).is_empty()
+}
+
+priv fn check_returned_write(subscribed: bool) needs { http.Client, http.ClientStubCtrl } fails { std.NotFound } {
+    let st = signed_in_worker()
+    let app = follow_fixture(mut st)
+    app.window_focused = false
+    let cmd = ready_thread_write(mut st, mut app, subscribed)?
+    let sent = dispatch_stubbed(mut st, move cmd)
+    assert http.ClientStubCtrl.request_count() == 8
+    close_follow_drawer(mut st, mut app)?
+    synapse_apply(mut app, sent.pop()?)
+    assert app.follow_panel.is_none()
+    let reply = matrix.types.TimelineEvent {
+        room_id: "!r:s", event_id: "$$next", event_type: "m.room.message", body: "next reply",
+        sender: "@b:s", relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" },
+    }
+    let sync = matrix.types.SyncResponse {
+        next_batch: "after",
+        account_data: [matrix.types.AccountDataEvent {
+            event_type: "m.push_rules",
+            content_json: r#"{"global":{"postcontent":[{"rule_id":".io.element.msc4306.rule.subscribed_thread","default":true,"enabled":true,"conditions":[{"kind":"io.element.msc4306.thread_subscription","subscribed":true}],"actions":["notify"]},{"rule_id":".io.element.msc4306.rule.unsubscribed_thread","default":true,"enabled":true,"conditions":[{"kind":"io.element.msc4306.thread_subscription","subscribed":false}],"actions":[]}]}}"#,
+        }],
+        joined_rooms: [matrix.types.JoinedRoomSync { room_id: "!r:s", timeline_events: [reply.clone()] }],
+    }
+    st.store.apply_sync(sync)
+    let retries: Map<str, u8> = Map.new()
+    let effects = atrium.apply_worker_event(mut app, .SyncOk { sync, session_gen: 7, is_initial: false }, 10, mut retries)
+    assert effects.notifications.is_empty() == subscribed
+    assert st.store.push_decision(reply).notify == !subscribed
+    let expected: matrix.api.ThreadSubscriptionStatus = if subscribed { .Unsubscribed } else { .Manual }
+    assert app.store.thread_subscription("!r:s", "$$root") is .Some(entry) && entry.status == expected
+    assert st.store.thread_subscription("!r:s", "$$root") == app.store.thread_subscription("!r:s", "$$root")
+    assert st.store.thread_subscription_revision() == 2 && app.store.thread_subscription_revision() == 2
+}
+
+test "thread follow after drawer close notifies on the next synced reply" {
+    provide { http.Client.Stub(.empty()) } { check_returned_write(false)? }
+}
+
+test "thread unfollow after drawer close silences the next synced reply" {
+    provide { http.Client.Stub(.empty()) } { check_returned_write(true)? }
+}
+
+test "thread write cancelled on the desktop before dispatch preserves the last confirmed state" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        let cmd = ready_thread_write(mut st, mut app, true)?
+        app.pending_worker_cmds.push(cmd.clone())
+        close_follow_drawer(mut st, mut app)?
+        assert app.pending_worker_cmds.is_empty()
+        assert dispatch_stubbed(mut st, move cmd).is_empty()
+        assert http.ClientStubCtrl.request_count() == 7
+        assert app.store.thread_subscription("!r:s", "$$root") is .Some(entry) && entry.status == .Manual
+        assert st.store.thread_subscription_revision() == 1 && app.store.thread_subscription_revision() == 1
+    }
+}
+
+test "thread write with an uncertain response invalidates both caches after navigation without retrying" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        let cmd = ready_thread_write(mut st, mut app, true)?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Delete, .Any, .Timeout { phase: .Total })
+        let events = dispatch_stubbed(mut st, move cmd)
+        assert events[0] is .ThreadFollowWriteResult { result: .Failed, .. }
+        assert st.store.thread_subscription("!r:s", "$$root").is_none()
+        close_follow_drawer(mut st, mut app)?
+        synapse_apply(mut app, events.pop()?)
+        assert app.store.thread_subscription("!r:s", "$$root").is_none()
+        assert app.follow_panel.is_none() && app.pending_worker_cmds.is_empty()
+        assert st.store.thread_subscription_revision() == 2 && app.store.thread_subscription_revision() == 2
+        assert http.ClientStubCtrl.request_count() == 8
+    }
+}
+
+test "thread write returns only to the same account and joined room at the original revision" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        let cmd = ready_thread_write(mut st, mut app, false)?
+        let events = dispatch_stubbed(mut st, move cmd)
+        let written = events.pop()?
+        assert st.store.thread_subscription("!r:s", "$$root") is .Some(entry) && entry.status == .Manual
+        close_follow_drawer(mut st, mut app)?
+        for variant in 0..5 {
+            let other = app.clone()
+            match variant {
+                0 => other.session_gen += 1
+                1 => {
+                    let session = renewable()
+                    session.device_id = "B"
+                    other.session = .Some(move session)
+                }
+                2 => {
+                    other.store.remove_room("!r:s")
+                    other.store.rooms.insert("!r:s", matrix.types.RoomSummary { room_id: "!r:s", membership: "join" })
+                }
+                3 => {
+                    let members: Map<str, matrix.types.RoomMember> = Map.new()
+                    members.insert("@alice:srv", matrix.types.RoomMember { user_id: "@alice:srv", membership: "leave" })
+                    other.store.members.insert("!r:s", move members)
+                }
+                _ => { assert other.store.invalidate_thread_subscription("!r:s", "$$root", 1) }
+            }
+            let revision = other.store.thread_subscription_revision()
+            let prior = other.store.thread_subscription("!r:s", "$$root")
+            synapse_apply(mut other, written.clone())
+            assert other.store.thread_subscription_revision() == revision
+            assert other.store.thread_subscription("!r:s", "$$root") == prior
+        }
+        let _ = atrium.handle_msg(mut app, .OpenThread("$$other"), ui.Cmds.new<atrium.Msg>())
+        synapse_apply(mut app, move written)
+        assert app.store.thread_subscription("!r:s", "$$root") is .Some(entry) && entry.status == .Manual
+        assert app.store.thread_subscription("!r:s", "$$other").is_none()
+        assert app.follow_panel is .Some(p) && p.request.target.root == "$$other" && p.result.is_none()
+    }
+}
+
+test "a cancelled read and a duplicate earlier write cannot undo a later unfollow" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        follow_stub(true)
+        let reads = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+        close_follow_drawer(mut st, mut app)?
+        let _ = atrium.handle_msg(mut app, .OpenThread("$$root"), ui.Cmds.new<atrium.Msg>())
+        let cmd = ready_thread_write(mut st, mut app, false)?
+        let writes = dispatch_stubbed(mut st, move cmd)
+        close_follow_drawer(mut st, mut app)?
+        synapse_apply(mut app, writes[0].clone())
+        let _ = atrium.handle_msg(mut app, .OpenThread("$$root"), ui.Cmds.new<atrium.Msg>())
+        let next = ready_thread_write(mut st, mut app, true)?
+        let later = dispatch_stubbed(mut st, move next)
+        synapse_apply(mut app, later.pop()?)
+        synapse_apply(mut app, reads.pop()?)
+        synapse_apply(mut app, writes.pop()?)
+        assert app.follow_panel is .Some(p) && p.result is .Some(.Known(entry)) && entry.status == .Unsubscribed
+        assert app.store.thread_subscription("!r:s", "$$root") is .Some(entry) && entry.status == .Unsubscribed
+        assert st.store.thread_subscription("!r:s", "$$root") == app.store.thread_subscription("!r:s", "$$root")
+        assert app.store.thread_subscription_revision() == 4 && st.store.thread_subscription_revision() == 4
+        assert app.pending_worker_cmds.is_empty()
+    }
+}
