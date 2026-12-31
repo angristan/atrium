@@ -2,7 +2,8 @@
 """Exercise the native Linux client in an isolated loopback-only network.
 
 Run python3 -IB scripts/test-desktop.py /path/to/atrium with the dependencies
-of test-synapse.py, test-keyring.py and the X11 part of test-graphics.py.
+of test-synapse.py, test-keyring.py and the X11 parts of test-graphics.py
+and test-clipboard.py (xclip).
 """
 
 from contextlib import closing, contextmanager, suppress
@@ -17,6 +18,7 @@ import secrets
 import selectors
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -35,12 +37,12 @@ daemon = keyring["daemon"]
 def display(env):
     # Keep xvfb-run alive until EOF. Some versions need an explicit -auth
     # argument to Xvfb even when they generate a private cookie with xauth.
-    auth = Path.cwd() / "Xauthority"
+    auth = Path(env["HOME"]) / "Xauthority"
     auth.touch(mode=0o600)
     with subprocess.Popen([
         "xvfb-run", "-a", "-f", auth, "-s", "-screen 0 1280x900x24 -nolisten tcp -auth Xauthority",
         "sh", "-c", 'echo "$DISPLAY"; cat >/dev/null',
-    ], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True) as xvfb:
+    ], cwd=auth.parent, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True) as xvfb:
         try:
             with selectors.DefaultSelector() as sel:
                 sel.register(xvfb.stdout, selectors.EVENT_READ)
@@ -169,23 +171,23 @@ class Desktop:
         if len(tops) == 3 and all(60 <= b - a <= 80 for a, b in zip(tops, tops[1:])):
             return [200 + top + 19 for top in tops]
 
-    def login(self, port, password):
+    def login(self, port, password, user_name="alice"):
         server, user, secret = self.wait(self.login_fields, "Login form missing")
         self.click(480, server)
         self.x("key", "ctrl+a")
         self.type(f"http://127.0.0.1:{port}")
         self.click(480, user)
-        self.type("alice")
+        self.type(user_name)
         self.click(480, secret)
         self.type(password)
         self.x("key", "Return")
         self.wait(lambda: credentials(self.env, "dev.atrium.matrix") == 1, "Login failed")
 
-    def shows(self, pattern, dimmed=False):
-        # Bob sends groups of full-block glyphs. Match their relative widths
-        # on several scanlines of the timeline, excluding sidebar and composer.
+    def shows(self, pattern, dimmed=False, *, composer=False):
+        # Messages contain groups of full-block glyphs. Match their relative widths
+        # on several scanlines, excluding the composer unless explicitly requested.
         # Nothing gets written to disk, and no OCR or reference font is needed.
-        pixels = self.region("540x540+400+90")
+        pixels = self.region("540x70+330+640" if composer else "540x540+400+90")
         matches = 0
         for off in range(0, len(pixels), 540):
             runs = re.findall(b"[\x80-\xff]{12,}", pixels[off:off + 540])
@@ -217,6 +219,129 @@ def launch(binary, env):
         yield Desktop(child, env)
 
 
+def blocks(pattern):
+    return "  ".join("█" * n for n in pattern)
+
+
+@contextmanager
+def profile(directory):
+    directory.mkdir()
+    with keyring["private_keyring"](directory) as env, display(env) as private:
+        yield private
+
+
+def encrypted_login(app, port, user, password):
+    app.login(port, password, user)
+
+    def verify_button():
+        # Accent-colored submit button in the first-login verification dialog.
+        pixels = app.region("150x180+560+440", "rgb")
+        return sum(r > 140 and r > g + 80 for r, g in zip(pixels[::3], pixels[1::3])) > 1500
+
+    app.wait(verify_button, "Missing verification dialog")
+    app.x("key", "Escape")
+    app.wait(lambda: not verify_button(), "Verification dialog did not close")
+    if credentials(app.env, "dev.atrium.matrix.storage") != 1:
+        raise RuntimeError("Missing private storage key")
+
+
+def send_blocks(app, pattern):
+    # A private foreground clipboard owner supplies Unicode without depending
+    # on the keyboard layout. Wait for the composer itself before submitting.
+    data = blocks(pattern).encode()
+    with daemon(["xclip", "-quiet", "-selection", "clipboard", "-target", "UTF8_STRING"],
+                env=app.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as owner:
+        owner.stdin.write(data)
+        owner.stdin.close()
+
+        def ready():
+            result = subprocess.run(["xclip", "-selection", "clipboard", "-o", "-target", "UTF8_STRING"],
+                                    env=app.env, capture_output=True, timeout=3)
+            return result.returncode == 0 and result.stdout == data
+
+        wait_for(owner, ready, "Private clipboard unavailable")
+        app.click(560, 673)
+        app.x("key", "ctrl+v")
+        app.wait(lambda: app.shows(pattern, composer=True), "Composer paste failed")
+        app.x("key", "Return")
+
+
+def encrypted_scenario(binary, root, left, right):
+    directory = root / "encrypted"
+    directory.mkdir()
+    port = configure(directory, left)
+    question, answer = (2, 5, 3, 4), (4, 3, 5, 2)
+    algorithm = "m.megolm.v1.aes-sha2"
+    with server(directory, port, left):
+        passwords = secrets.token_hex(16), secrets.token_hex(16)
+        alice = account(port, "alice", passwords[0])
+        bob = account(port, "bob", passwords[1])
+        token = alice["access_token"]
+        room = request(port, "POST", "createRoom", {
+            "name": "Private", "invite": [bob["user_id"]],
+            "initial_state": [{"type": "m.room.encryption", "state_key": "",
+                               "content": {"algorithm": algorithm}}],
+        }, token)["room_id"]
+        path = "rooms/" + quote(room, safe="") + "/"
+        request(port, "POST", path + "join", {}, bob["access_token"])
+
+        def published():
+            users = {u["user_id"]: [] for u in (alice, bob)}
+            keys = request(port, "POST", "keys/query", {"device_keys": users}, token)["device_keys"]
+            return all(keys.get(user) for user in users)
+
+        def encrypted_events(expected):
+            # This fresh room has only setup state and the two desktop sends.
+            chunk = request(port, "GET", path + "messages?dir=b&limit=100", token=token)["chunk"]
+            senders = []
+            if len(chunk) >= 100:
+                raise RuntimeError("Encrypted test room history exceeded a single page")
+            for event in reversed(chunk):
+                content = event["content"]
+                if any(blocks(p) in json.dumps(content, ensure_ascii=False) for p in (question, answer)):
+                    raise RuntimeError("Message body visible to Synapse")
+                if "state_key" in event:
+                    continue
+                if (event["type"] != "m.room.encrypted" or content.get("algorithm") != algorithm
+                        or not content.get("ciphertext") or not content.get("session_id") or "body" in content):
+                    raise RuntimeError("Expected only Megolm messages")
+                senders.append(event["sender"])
+            return senders == [user["user_id"] for user in expected]
+
+        with launch(binary, left) as a, launch(binary, right) as b:
+            encrypted_login(a, port, "alice", passwords[0])
+            encrypted_login(b, port, "bob", passwords[1])
+            a.wait(published, "Desktop encryption keys unavailable")
+            send_blocks(a, question)
+            a.wait(lambda: encrypted_events([alice]), "Missing encrypted question")
+            b.wait(lambda: b.shows(question), "Bob did not decrypt the question")
+            send_blocks(b, answer)
+            b.wait(lambda: encrypted_events([alice, bob]), "Missing encrypted response")
+            a.wait(lambda: a.shows(answer), "Alice did not decrypt the response")
+            a.quit()
+            b.quit()
+        if not encrypted_events([alice, bob]):
+            raise RuntimeError("Unexpected final encrypted timeline")
+
+    for env in (left, right):
+        state = Path(env["XDG_STATE_HOME"]) / "Atrium"
+        stores = list(state.glob("account-*/store/timeline.sqlite"))
+        if len(stores) != 1:
+            raise RuntimeError("Expected one protected timeline per desktop")
+        with closing(sqlite3.connect(stores[0].as_uri() + "?mode=ro", uri=True)) as db:
+            if not db.execute("SELECT 1 FROM protected_cache WHERE slot > 0 AND pos >= 0").fetchone():
+                raise RuntimeError("Missing protected timeline records")
+        for item in state.rglob("*"):
+            if item.is_file():
+                data = item.read_bytes()
+                if any(blocks(p).encode() in data for p in (question, answer)):
+                    raise RuntimeError("Plaintext message in desktop state")
+        with launch(binary, env) as app:
+            app.wait(lambda: app.shows(question) and app.shows(answer),
+                     "Encrypted conversation did not restore offline")
+            app.quit()
+
+
 def scenario(binary, root, env):
     directory = root / "synapse"
     directory.mkdir()
@@ -227,7 +352,7 @@ def scenario(binary, root, env):
         bob = account(port, "bob", secrets.token_hex(16))
 
         def post(path, txn, pattern):
-            body = "  ".join("█" * n for n in pattern)
+            body = blocks(pattern)
             request(port, "PUT", path + "send/m.room.message/" + txn,
                     {"msgtype": "m.text", "body": body}, bob["access_token"])
 
@@ -378,6 +503,8 @@ def main():
         os.chdir(root)
         with keyring["private_keyring"](root) as env, display(env) as private:
             scenario(binary, root, private)
+        with profile(root / "a") as left, profile(root / "b") as right:
+            encrypted_scenario(binary, root, left, right)
     print("Desktop scenario passed.")
 
 
@@ -385,7 +512,7 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, http.client.HTTPException, subprocess.SubprocessError,
-            ValueError, KeyError, TypeError):
+            ValueError, KeyError, TypeError, sqlite3.Error):
         sys.exit("Desktop test setup, local Matrix request or child process failed.")
     except RuntimeError as error:
         sys.exit(str(error))
