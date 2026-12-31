@@ -1,0 +1,103 @@
+namespace matrix.api
+
+test "MSC4306 requires an explicit boolean feature on the same homeserver" {
+    for doc in [
+        r#"{"versions":["v1.20"]}"#,
+        r#"{"versions":["v1.20"],"unstable_features":{"org.matrix.msc4306":false}}"#,
+        r#"{"versions":["v1.20"],"unstable_features":{"org.matrix.msc4306":"true","io.element.msc4306":true}}"#,
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/_matrix/client/versions", 200, doc)
+            assert thread_subscriptions(test_config())?.is_none()
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "MSC4306 authenticates, reads extensions, manually upgrades and deletes without a body" {
+    provide { http.Client.Stub(.empty()) } {
+        let cfg = test_config()
+        http.ClientStubCtrl.on_get("/_matrix/client/versions", 200, r#"{"versions":["v1.20"],"unstable_features":{"org.matrix.msc4306":true}}"#)
+        let .Some(api) = thread_subscriptions(cfg)? else { fail matrix.types.MatrixError.Parse { message: "Expected support" } }
+        let path = "/_matrix/client/unstable/io.element.msc4306/rooms/%21r%3As/thread/%24a%2Fb%3As/subscription"
+        let json = r#"{"automatic":true,"x.extra":{"v":[1]}}"#
+        http.ClientStubCtrl.on_get(path, 200, json)
+        http.ClientStubCtrl.on(.Put, .Exact { path: path.clone() }, 200, "{}")
+        http.ClientStubCtrl.on(.Delete, .Exact { path: path.clone() }, 200, "{}")
+        let other = cfg.clone()
+        other.homeserver = "https://other.invalid"
+        assert (try api.subscribe_thread(other, "!r:s", "$$a/b:s")).is_err()
+        assert (try api.subscribe_thread(cfg, "!r:s", "bad")).is_err()
+        let current = api.get_thread_subscription(cfg, "!r:s", "$$a/b:s")?
+        assert current.status == .Automatic && current.raw_json == json
+        assert api.subscribe_thread(cfg, "!r:s", "$$a/b:s")?.status == .Manual
+        assert api.unsubscribe_thread(cfg, "!r:s", "$$a/b:s")?.status == .Unsubscribed
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4 && body_str(sent[2]) == "{}" && sent[3].body is .Empty
+        for req in sent { assert req.headers.get("Authorization") == .Some("Bearer syt_test_token_123") }
+    }
+}
+
+test "MSC4306 only GET M_NOT_FOUND means missing; malformed reads and failed writes stay errors" {
+    provide { http.Client.Stub(.empty()) } {
+        let api = ThreadSubscriptions { base: test_config().homeserver }
+        let path = "/_matrix/client/unstable/io.element.msc4306/rooms/%21r/thread/%24root/subscription"
+        let missing = r#"{"errcode":"M_NOT_FOUND","error":"Not subscribed."}"#
+        http.ClientStubCtrl.on_get(path, 404, missing)
+        http.ClientStubCtrl.on(.Delete, .Exact { path: path.clone() }, 404, missing)
+        http.ClientStubCtrl.on_get(path.replace("%24root", "%24bad"), 200, "{}")
+        http.ClientStubCtrl.on_get(path.replace("%24root", "%24unknown"), 404, r#"{"errcode":"M_UNRECOGNIZED"}"#)
+        assert api.get_thread_subscription(test_config(), "!r", "$$root")?.status == .Missing
+        assert (try api.unsubscribe_thread(test_config(), "!r", "$$root")) is .Err(.Http { status: 404, .. })
+        assert (try api.get_thread_subscription(test_config(), "!r", "$$bad")) is .Err(.Parse { .. })
+        assert (try api.get_thread_subscription(test_config(), "!r", "$$unknown")) is .Err(.Http { status: 404, .. })
+    }
+}
+
+test "MSC4308 deltas retain unknown fields, reject stale replies, handle gaps and clear on leave" {
+    let api = ThreadSubscriptions { base: test_config().homeserver }
+    let s = matrix.store.MatrixStore.new("@me:s")
+    let first = r#"{"extensions":{"io.element.msc4308.thread_subscriptions":{"subscribed":{"!r":{"$root":{"automatic":false,"bump_stamp":7,"x":1}}}}}}"#
+    let second = r#"{"extensions":{"io.element.msc4308.thread_subscriptions":{"unsubscribed":{"!r":{"$root":{"bump_stamp":8}}}}}}"#
+    assert s.thread_subscription("!r", "$$root").is_none()
+    s.apply_thread_subscriptions(api.parse_sliding_sync(first)?)
+    let old = s.thread_subscription_revision()
+    assert s.thread_subscription("!r", "$$root") is .Some(entry) && entry.status == .Manual && entry.raw_json.contains("\"x\":1")
+    s.apply_thread_subscriptions(api.parse_sliding_sync(second)?)
+    s.apply_thread_subscriptions(api.parse_sliding_sync(first)?)
+    s.apply_thread_subscriptions(api.parse_sliding_sync("{}")?)
+    assert !s.record_thread_subscription("!r", "$$root", old, ThreadSubscription { status: .Manual, raw_json: "{}" })
+    assert s.thread_subscription("!r", "$$root") is .Some(entry) && entry.status == .Unsubscribed
+    assert (try api.parse_sliding_sync(first.replace("false", "null"))).is_err()
+    assert !s.invalidate_thread_subscription("!r", "$$root", old)
+    let current = s.thread_subscription_revision()
+    assert s.invalidate_thread_subscription("!r", "$$root", current)
+    assert s.thread_subscription("!r", "$$root").is_none()
+    s.apply_thread_subscriptions(api.parse_sliding_sync(second)?)
+    let gap = api.parse_sliding_sync(r#"{"extensions":{"io.element.msc4308.thread_subscriptions":{"prev_batch":"a+b"}}}"#)?
+    assert gap.prev_batch == .Some("a+b")
+    s.apply_thread_subscriptions(gap)
+    assert s.thread_subscription("!r", "$$root").is_none()
+    s.apply_thread_subscriptions(api.parse_sliding_sync(second)?)
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "b", left_room_ids: ["!r"] })
+    assert s.thread_subscription("!r", "$$root").is_none()
+}
+
+test "synced postcontent thread conditions run after keywords and before room rules" {
+    let s = matrix.store.MatrixStore.new("@me:s")
+    s.apply_sync(matrix.types.parse_sync_response_json(r#"{"next_batch":"a","account_data":{"events":[{"type":"m.push_rules","content":{"global":{"content":[{"rule_id":"keyword","enabled":true,"default":false,"pattern":"tea","actions":["notify"]}],"postcontent":[{"rule_id":".io.element.msc4306.rule.unsubscribed_thread","enabled":true,"default":true,"conditions":[{"kind":"io.element.msc4306.thread_subscription","subscribed":false}],"actions":[]},{"rule_id":".io.element.msc4306.rule.subscribed_thread","enabled":true,"default":true,"conditions":[{"kind":"io.element.msc4306.thread_subscription","subscribed":true}],"actions":["notify",{"set_tweak":"sound","value":"default"}]}],"room":[{"rule_id":"!r","enabled":true,"default":false,"actions":[]}]}}}]}}"#)?)
+    let ev = matrix.types.TimelineEvent {
+        event_id: "$$reply", room_id: "!r", sender: "@a:s", event_type: "m.room.message", body: "hello",
+        relation: matrix.types.EventRelation { kind: .Thread, event_id: "$$root" },
+    }
+    assert s.push_decision(ev).rule_id == "!r"
+    assert s.record_thread_subscription("!r", "$$root", 0, ThreadSubscription { status: .Automatic, raw_json: "{}" })
+    assert s.push_decision(ev).notify && s.push_decision(ev).sound == "default"
+    assert s.record_thread_subscription("!r", "$$root", 1, ThreadSubscription { status: .Unsubscribed, raw_json: "{}" })
+    assert s.push_decision(ev).rule_id == ".io.element.msc4306.rule.unsubscribed_thread" && !s.push_decision(ev).notify
+    ev.body = "tea"
+    assert s.push_decision(ev).rule_id == "keyword"
+    ev.body = "hello"
+    ev.relation = matrix.types.EventRelation {}
+    assert s.push_decision(ev).rule_id == "!r"
+}

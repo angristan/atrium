@@ -1,0 +1,134 @@
+namespace matrix.api
+
+/// Session-scoped proof of the unstable feature. No stable version implies it.
+pub struct ThreadSubscriptions {
+    priv base: str
+}
+
+pub fn thread_subscriptions(cfg: ClientConfig) -> Option<ThreadSubscriptions>
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let base = validated_base_url(cfg.homeserver)?
+    let req = build_request(.Get, "${base}/_matrix/client/versions", cfg.access_token, cfg.timeout_ms, 1_048_576)?
+    let json = response_text(execute_checked(req)?)?
+    let doc = std.json.Doc.parse(json) catch { e => fail map_json_err(e) }
+    let c = std.json.Cursor.new(doc.raw())
+    let flag = try { c.field("unstable_features")?.field("org.matrix.msc4306")?.as_bool()? }
+    if flag is .Ok(true) { return .Some(ThreadSubscriptions { base }) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThreadSubscriptionStatus {
+    Manual
+    Automatic
+    Unsubscribed
+    /// GET M_NOT_FOUND also covers an unknown or inaccessible thread.
+    Missing
+}
+
+@derive(Eq, Show)
+pub struct ThreadSubscription {
+    pub status: ThreadSubscriptionStatus
+    pub raw_json: str
+    pub bump_stamp: Option<u64> = .None
+}
+
+priv fn subscription_status(c: std.json.Cursor) -> ThreadSubscriptionStatus fails { matrix.types.MatrixError } {
+    let automatic = try { c.field("automatic")?.as_bool()? } catch { e => fail map_json_err(e) }
+    if automatic { .Automatic } else { .Manual }
+}
+
+/// Manual PUT deliberately omits `automatic`; only automatic subscriptions
+/// supply a cause event ID. A failed write never implies a state change.
+priv fn ThreadSubscriptions.request(
+    support: ThreadSubscriptions, cfg: ClientConfig, room_id: str, root: str, method: http.Method,
+) -> ThreadSubscription needs { http.Client } fails { matrix.types.MatrixError } {
+    matrix.types.validate_room_id(room_id)?
+    matrix.types.validate_event_id(root)?
+    if validated_base_url(cfg.homeserver)? != support.base || cfg.access_token.is_empty() {
+        fail .Unsupported { what: "Thread subscriptions require the negotiated homeserver and a session" }
+    }
+    let room = matrix.types.url_encode_component(room_id)
+    let id = matrix.types.url_encode_component(root)
+    let url = "${support.base}/_matrix/client/unstable/io.element.msc4306/rooms/${room}/thread/${id}/subscription"
+    let req = build_request(method, url, cfg.access_token, cfg.timeout_ms, 1_048_576)?
+    if method == .Put { req = req.with_json_body("{}") }
+    let resp = execute_checked(req) catch {
+        matrix.types.MatrixError.Http { status: 404, errcode: "M_NOT_FOUND", .. } if method == .Get => {
+            return ThreadSubscription { status: .Missing, raw_json: "" }
+        }
+        e => fail e
+    }
+    if resp.status != 200 { fail .Parse { message: "Unexpected subscription response" } }
+    let json = response_text(resp)?
+    let doc = std.json.Doc.parse(json) catch { e => fail map_json_err(e) }
+    let c = std.json.Cursor.new(doc.raw())
+    if (try c.kind()).ok() != .Some(.Object) { fail .Parse { message: "Expected subscription object" } }
+    let status: ThreadSubscriptionStatus = if method == .Get { subscription_status(c)? }
+        else if method == .Put { .Manual } else { .Unsubscribed }
+    ThreadSubscription { status, raw_json: move json }
+}
+
+pub fn ThreadSubscriptions.get_thread_subscription(support: ThreadSubscriptions, cfg: ClientConfig, room_id: str, root: str)
+    -> ThreadSubscription needs { http.Client } fails { matrix.types.MatrixError } {
+    support.request(cfg, room_id, root, .Get)?
+}
+
+pub fn ThreadSubscriptions.subscribe_thread(support: ThreadSubscriptions, cfg: ClientConfig, room_id: str, root: str)
+    -> ThreadSubscription needs { http.Client } fails { matrix.types.MatrixError } {
+    support.request(cfg, room_id, root, .Put)?
+}
+
+pub fn ThreadSubscriptions.unsubscribe_thread(support: ThreadSubscriptions, cfg: ClientConfig, room_id: str, root: str)
+    -> ThreadSubscription needs { http.Client } fails { matrix.types.MatrixError } {
+    support.request(cfg, room_id, root, .Delete)?
+}
+
+pub struct ThreadSubscriptionChanges {
+    pub rooms: Map<str, Map<str, ThreadSubscription>> = Map.new()
+    pub prev_batch: Option<str> = .None
+}
+
+/// Decode the MSC4308 extension of a Sliding Sync response. Classic v3
+/// /sync carries push rules but has no thread subscription state.
+pub fn ThreadSubscriptions.parse_sliding_sync(_support: ThreadSubscriptions, json: str)
+    -> ThreadSubscriptionChanges fails { matrix.types.MatrixError } {
+    let doc = std.json.Doc.parse(json) catch { e => fail map_json_err(e) }
+    let c = std.json.Cursor.new(doc.raw())
+    let changes = ThreadSubscriptionChanges {}
+    let exts = c.get_field("extensions") catch { e => fail map_json_err(e) }
+    let .Some(ext) = exts else { return move changes }
+    let field = ext.get_field("io.element.msc4308.thread_subscriptions") catch { e => fail map_json_err(e) }
+    let .Some(delta) = field else { return move changes }
+    if (delta.get_field("prev_batch") catch { e => fail map_json_err(e) }) is .Some(token) {
+        changes.prev_batch = .Some(token.as_str() catch { e => fail map_json_err(e) })
+    }
+    for key in ["subscribed", "unsubscribed"] {
+        let group = delta.get_field(key) catch { e => fail map_json_err(e) }
+        let .Some(rooms) = group else { continue }
+        loop {
+            let item = rooms.next_field() catch { e => fail map_json_err(e) }
+            let .Some(room) = item else { break }
+            let rid = room.key_str() catch { e => fail map_json_err(e) }
+            matrix.types.validate_room_id(rid)?
+            let roots = room.value
+            let entries = changes.rooms.take_or(rid, Map.new())
+            loop {
+                let next = roots.next_field() catch { e => fail map_json_err(e) }
+                let .Some(thread) = next else { break }
+                let id = thread.key_str() catch { e => fail map_json_err(e) }
+                matrix.types.validate_event_id(id)?
+                if entries.contains_str(id) { fail .Parse { message: "Conflicting thread changes" } }
+                let status: ThreadSubscriptionStatus = if key == "subscribed" { subscription_status(thread.value)? } else { .Unsubscribed }
+                let stamp = try { thread.value.field("bump_stamp")?.as_u64()? } catch { e => fail map_json_err(e) }
+                let raw = thread.value.raw() catch { e => fail map_json_err(e) }
+                let raw_json = std.text.from_utf8_slice(raw) catch { _ => fail .Parse { message: "Invalid subscription encoding" } }
+                entries.insert(move id, ThreadSubscription {
+                    status, raw_json, bump_stamp: .Some(stamp),
+                })
+            }
+            changes.rooms.insert(move rid, move entries)
+        }
+    }
+    move changes
+}
