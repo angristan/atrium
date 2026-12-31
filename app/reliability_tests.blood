@@ -263,3 +263,112 @@ test "thread search preserves each draft and targets the actual reply row" {
     let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
     assert w.rect_of(thread_row_id(s, "$$reply")).is_some()
 }
+
+test "date jumps carry the current session and ignore old responses after cancellation" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .OpenJumpToDate, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .JumpDateInputChanged("2026-03-01"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SubmitJumpToDate, ui.Cmds.new<Msg>())
+    let first = s.jump_date_request_id
+    assert s.pending_worker_cmds[0] is .JumpToTimestamp { session_gen, request_id, .. }
+        && session_gen == 7u64 && request_id == first
+    let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .OpenJumpToDate, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .JumpToDatePresetDays(7u64), ui.Cmds.new<Msg>())
+    assert s.jump_date_request_id != first && s.jump_date_busy
+    receive(mut s, .JumpToTimestampOk {
+        room_id: "!a:srv", event_id: "$$old", session_gen: 7u64, request_id: first, events: []
+    })
+    assert s.jump_date_busy && s.highlighted_event_id.is_empty()
+    receive(mut s, .JumpToTimestampOk {
+        room_id: "!a:srv", event_id: "$$hit", session_gen: 7u64, request_id: s.jump_date_request_id
+        events: [matrix.types.TimelineEvent {
+            event_id: "$$hit", room_id: "!a:srv", sender: "@other:srv", event_type: "m.room.message", body: "Hit"
+        }]
+    })
+    assert !s.jump_date_busy && s.modal is .None
+    assert s.scroll_intent == .JumpToEvent { event_id: "$$hit" }
+}
+
+test "clearing a search invalidates the response already in flight" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .SetRoomSearchQuery("hello"), ui.Cmds.new<Msg>())
+    let req = s.search_request_id
+    assert s.search_busy
+    let _ = handle_msg(mut s, .SetRoomSearchQuery(""), ui.Cmds.new<Msg>())
+    receive(mut s, .SearchServerErr {
+        request_id: req, query: "hello", session_gen: 7u64, message: "old failure"
+    })
+    assert s.search_server_error.is_empty() && !s.search_busy
+}
+
+test "late history and member responses cannot recreate a departed room" {
+    let s = live_room()
+    let _ = s.loaded_members_rooms.insert("!a:srv")
+    let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+    receive(mut s, .SyncOk {
+        session_gen: 7u64, is_initial: false
+        sync: matrix.types.SyncResponse { next_batch: "b2", left_room_ids: ["!a:srv"] }
+    })
+    receive(mut s, .RoomMembersLoaded {
+        room_id: "!a:srv", session_gen: 7u64
+        member_events: [matrix.types.TimelineEvent {
+            event_id: "$$member", room_id: "!a:srv", event_type: "m.room.member", state_key: .Some("@other:srv")
+            sender: "@other:srv", raw_content: r#"{"membership":"join"}"#
+        }]
+    })
+    receive(mut s, .HistoryPage {
+        room_id: "!a:srv", session_gen: 7u64
+        page: matrix.types.MessagesPage { start: "old", end: "older" }
+    })
+    assert !s.loaded_members_rooms.contains("!a:srv") && s.thread_pages.is_empty()
+    assert !s.store.members.contains("!a:srv") && !s.store.timelines.contains("!a:srv")
+}
+
+test "active modal blocks automatic receipts and sign-out clears search results" {
+    let s = live_room()
+    s.modal = .JumpToDate
+    receive_messages(mut s)
+    assert receipt_count(s, "main") == 0u64
+    let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    assert receipt_count(s, "main") == 1u64
+    let _ = handle_msg(mut s, .SetRoomSearchQuery("deploy"), ui.Cmds.new<Msg>())
+    s.search_server_count = 1u64
+    s.search_server_hits.push(matrix.api.ServerSearchHit {
+        event: matrix.types.TimelineEvent { event_id: "$$found", room_id: "!a:srv", sender: "@other:srv", event_type: "m.room.message", body: "old contents" }, rank: 1.0
+    })
+    let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+    assert !s.search_busy && s.search_server_hits.is_empty() && s.search_server_count == 0u64
+}
+
+test "a limited sync supersedes a queued backfill without replacing its new cursor" {
+    let s = live_room()
+    let entries = s.store.rooms.values_view_mut()
+    entries[0].prev_batch = "old"
+    assert request_history(mut s)
+    assert !request_history(mut s)
+    assert s.pending_worker_cmds[0] is .LoadOlderMessages { session_gen: 7u64, from_token: "old", .. }
+    receive(mut s, .SyncOk {
+        session_gen: 7u64, is_initial: false
+        sync: matrix.types.SyncResponse { next_batch: "b2", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!a:srv", timeline_limited: true, prev_batch: "new"
+        }] }
+    })
+    receive(mut s, .HistoryPage {
+        room_id: "!a:srv", session_gen: 7u64
+        page: matrix.types.MessagesPage { start: "old", end: "" }
+    })
+    assert s.history_state is .Idle && history_cursor_matches(s.store, "!a:srv", "new")
+    assert request_history(mut s)
+    receive(mut s, .HistoryErr { room_id: "!a:srv", session_gen: 7u64, from_token: "old", message: "late" })
+    assert s.is_loading_history()
+    receive(mut s, .HistoryPage {
+        room_id: "!a:srv", session_gen: 7u64
+        page: matrix.types.MessagesPage { start: "new", end: "older" }
+    })
+    assert s.history_state is .Idle && history_cursor_matches(s.store, "!a:srv", "older")
+    assert request_history(mut s)
+    receive(mut s, .HistoryErr { room_id: "!a:srv", session_gen: 7u64, from_token: "older", message: "retry" })
+    assert s.history_state is .Failed { message: "retry", .. }
+    assert request_history(mut s)
+}

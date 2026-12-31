@@ -1,0 +1,163 @@
+namespace atrium
+
+priv fn fail_message(mut s: AppState) -> str {
+    let txn = s.outgoing.keys_view()[0].clone()
+    s.pending_worker_cmds.clear()
+    receive(mut s, .SendFailed { room_id: "!a:srv", txn_id: txn.clone(), error: "timeout", session_gen: 7u64 })
+    txn
+}
+
+test "retry resends one PUT with the original transaction and edit creates a new transaction" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .StartReply { event_id: "$$parent", sender: "Alice", preview: "Question" }, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SetDraft("**Answer**"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    let txn = fail_message(mut s)
+    assert s.store.aggregated_timeline("!a:srv")[0].event.send_failed
+    assert s.outgoing.values_view()[0].failed
+    s.refresh_derived_cache()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(2048u64, WIN_W, WIN_H)
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let bar = ui.Id.root().child("atrium-root").child("workspace").child("chat-pane").child("send-failure")
+    assert w.rect_of(bar.child("retry")).is_some()
+    assert w.rect_of(bar.child("edit")).is_some()
+    assert w.rect_of(bar.child("discard")).is_some()
+    recover_send(mut s, txn, .Retry, 100u64)
+    recover_send(mut s, txn, .Retry, 101u64)
+    assert s.pending_worker_cmds.len() == 1u64
+    assert s.pending_worker_cmds[0] is .SendComposed { txn_id, mode, .. }
+        && txn_id == txn && mode is .Reply { event_id: "$$parent", .. }
+    let timeline = s.store.aggregated_timeline("!a:srv")
+    assert timeline.len() == 1u64 && !timeline[0].event.send_failed && timeline[0].event.is_local_echo
+
+    assert fail_message(mut s) == txn
+    let _ = handle_msg(mut s, .SetDraft("another draft"), ui.Cmds.new<Msg>())
+    recover_send(mut s, txn, .Edit, 102u64)
+    assert s.draft == "another draft" && s.outgoing.len() == 1u64
+    let _ = handle_msg(mut s, .SetDraft(""), ui.Cmds.new<Msg>())
+    recover_send(mut s, txn, .Edit, 103u64)
+    assert s.draft == "**Answer**" && s.composer_mode is .Reply { event_id: "$$parent", .. }
+    assert s.store.aggregated_timeline("!a:srv").is_empty() && s.outgoing.is_empty()
+    let _ = handle_msg(mut s, .SetDraft("Corrected"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    assert s.outgoing.keys_view()[0] != txn
+    let second = fail_message(mut s)
+    recover_send(mut s, second, .Discard, 104u64)
+    assert s.outgoing.is_empty() && s.store.aggregated_timeline("!a:srv").is_empty()
+}
+
+test "failed thread replies restore their original composer and reply target" {
+    let s = live_room()
+    open_thread(mut s, "$$thread", 0u64, true)
+    let _ = handle_msg(mut s, .StartThreadReplyTo {
+        event_id: "$$reply", sender: "Sam", preview: "Question"
+    }, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SetThreadDraft("My answer"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SendThreadDraft, ui.Cmds.new<Msg>())
+    let txn = fail_message(mut s)
+    open_thread(mut s, "$$other", 1u64, true)
+    let _ = handle_msg(mut s, .SetThreadDraft("Other thread"), ui.Cmds.new<Msg>())
+    recover_send(mut s, txn, .Edit, 2u64)
+    assert s.active_thread_root_id == "$$thread" && s.thread_draft == "My answer"
+    assert s.thread_reply_to is .Some(target) && target.event_id == "$$reply"
+    assert s.thread_drafts.lookup(thread_draft_key("!a:srv", "$$other")) == .Some("Other thread")
+    assert s.outgoing.is_empty()
+}
+
+test "attachment retries keep the file and cannot cross room or encryption boundaries" {
+    let s = live_room()
+    dispatch_attachment(mut s, "note.txt", "text/plain", [1u8, 2u8, 3u8], false, 0u64)
+    let txn = fail_message(mut s)
+    s.active_room_id = "!b:srv"
+    recover_send(mut s, txn, .Retry, 1u64)
+    assert s.pending_worker_cmds.is_empty()
+    s.active_room_id = "!a:srv"
+    recover_send(mut s, txn, .Retry, 2u64)
+    assert s.pending_worker_cmds[0] is .UploadAndSendAttachment { txn_id, data, .. }
+        && txn_id == txn && data.len() == 3u64 && data[2] == 3u8
+    assert fail_message(mut s) == txn
+    let entries = s.store.rooms.values_view_mut()
+    entries[0].is_encrypted = true
+    recover_send(mut s, txn, .Retry, 3u64)
+    assert s.pending_worker_cmds.is_empty()
+    let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+    assert s.outgoing.is_empty()
+}
+
+test "a sync echo wins a race against a late send failure" {
+    let s = live_room()
+    let _ = handle_msg(mut s, .SetDraft("Delivered"), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+    let txn = s.outgoing.keys_view()[0].clone()
+    receive(mut s, .SyncOk {
+        session_gen: 7u64, is_initial: false
+        sync: matrix.types.SyncResponse {
+            next_batch: "b2"
+            joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv"
+                timeline_events: [matrix.types.TimelineEvent {
+                    event_id: "$$received", txn_id: txn.clone(), room_id: "!a:srv"
+                    event_type: "m.room.message", sender: "@me:srv", body: "Delivered"
+                }]
+            }]
+        }
+    })
+    receive(mut s, .SendFailed {
+        room_id: "!a:srv", txn_id: txn.clone(), error: "timeout", session_gen: 7u64
+    })
+    assert s.outgoing.is_empty()
+    let events = s.store.aggregated_timeline("!a:srv")
+    assert events.len() == 1u64 && events[0].event.event_id == "$$received"
+    assert !events[0].event.is_local_echo && !events[0].event.send_failed
+}
+
+test "retry after a successful media POST only sends the event and keeps its transaction" {
+    let s = live_room()
+    dispatch_attachment(mut s, "note.txt", "text/plain", [1u8, 2u8, 3u8], false, 0u64)
+    let id = s.outgoing.keys_view()[0].clone()
+    let content = r#"{"url":"mxc://srv/123","msgtype":"m.file","body":"note.txt"}"#
+    receive(mut s, .AttachmentUploaded {
+        room_id: "!a:srv", txn_id: id.clone(), content_json: content.clone(), session_gen: 6u64
+    })
+    assert s.outgoing.values_view()[0].command is .UploadAndSendAttachment { .. }
+    receive(mut s, .AttachmentUploaded {
+        room_id: "!a:srv", txn_id: id.clone(), content_json: content.clone(), session_gen: 7u64
+    })
+    assert fail_message(mut s) == id
+    recover_send(mut s, id, .Retry, 1u64)
+    assert s.pending_worker_cmds.len() == 1u64
+    assert s.pending_worker_cmds[0] is .SendUploadedAttachment { txn_id, content_json, encrypted, .. }
+        && txn_id == id && content_json == content && !encrypted
+    receive(mut s, .SendConfirmed {
+        room_id: "!a:srv", txn_id: id, event_id: "$$file", session_gen: 7u64
+    })
+    assert s.outgoing.is_empty()
+}
+
+test "the outbox budgets uploads across rooms and releases space on discard or media acknowledgement" {
+    let s = live_room()
+    dispatch_attachment(mut s, "file.txt", "text/plain", [1u8, 2u8], false, 0u64)
+    let txn = fail_message(mut s)
+    assert upload_space(s) == UPLOAD_BUDGET - 2u64
+    s.active_room_id = "!b:srv"
+    assert upload_space(s) == UPLOAD_BUDGET - 2u64
+    s.active_room_id = "!a:srv"
+    recover_send(mut s, txn, .Discard, 10u64)
+    assert upload_space(s) == UPLOAD_BUDGET
+    dispatch_attachment(mut s, "file.txt", "text/plain", [3u8], false, 0u64)
+    let id = s.outgoing.keys_view()[0].clone()
+    receive(mut s, .AttachmentUploaded {
+        room_id: "!a:srv", txn_id: id, content_json: "{}", session_gen: 7u64
+    })
+    assert upload_space(s) == UPLOAD_BUDGET
+}
+
+test "attachment reads enforce the available outbox space" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("note.txt", [1u8, 2u8, 3u8])?
+        assert read_attachment("note.txt", 2u64)?.is_none()
+        let .Some(contents) = read_attachment("note.txt", 3u64)? else { assert false; return }
+        assert contents.len() == 3u64 && contents[2] == 3u8
+    }
+}

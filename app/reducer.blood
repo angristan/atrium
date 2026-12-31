@@ -379,6 +379,7 @@ priv fn dispatch_server_search_if_needed(mut s: AppState) {
     s.search_server_count = 0u64
     s.search_server_error = ""
     if s.demo_mode || q.len() < 2u64 {
+        if s.search_busy { s.search_request_id += 1u64 }
         s.search_busy = false
         return
     }
@@ -848,11 +849,24 @@ priv fn select_replacement_room(mut s: AppState, now: u64) {
     activate_room_impl(mut s, next, now, .Replace)
 }
 
+/// A room can be left by the current device or another client. Late results
+/// must not repopulate member or thread caches after either kind of leave.
+priv fn detach_room(mut s: AppState, room_id: str) {
+    forget_room_sends(mut s, room_id)
+    let _ = s.loaded_members_rooms.remove(room_id)
+    let prefix = thread_draft_key(room_id, "")
+    let keys: Vec<str> = []
+    for key in s.thread_pages.keys_view() {
+        if key.starts_with(prefix) { keys.push(key.clone()) }
+    }
+    for key in keys { let _ = s.thread_pages.remove(key) }
+}
+
 priv fn acknowledge_leave(mut s: AppState, room_id: str, now: u64) {
+    detach_room(mut s, room_id)
     let name = matrix.store.room_display_name(s.store, room_id)
     let present = s.store.rooms.contains(room_id)
     s.store.remove_room(room_id)
-    let _ = s.loaded_members_rooms.remove(room_id)
     bump_store_rev(mut s)
     if s.active_room_id == room_id { select_replacement_room(mut s, now) }
     if present { s.push_toast("Left ${name}", false, now) }
@@ -872,7 +886,7 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
         seed_nav_history_if_empty(mut s)
     }
     if !(mode is .Replace) {
-        if s.window_focused && (s.main_pane is .AllThreads) {
+        if s.window_focused && (s.modal is .None) && (s.main_pane is .AllThreads) {
             mark_all_followed_threads_read(mut s)
         }
         s.main_pane = .Room
@@ -920,6 +934,7 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
     s.pending_thread_scroll_bottom = false
     s.thread_reply_to = .None
     s.room_search_query = ""
+    dispatch_server_search_if_needed(mut s)
     if !s.is_loading_history_for(room_id) {
         s.history_state = .Idle
     }
@@ -948,18 +963,8 @@ priv fn activate_room_impl(mut s: AppState, room_id: str, now: u64, mode: RoomAc
 
     // Kick off backward history backfill immediately on channel open when the cached window
     // has fewer than 40 visible main-timeline messages, instead of waiting for a layout pass.
-    if !s.demo_mode && s.sync_phase.has_initial_sync() && !s.is_loading_history() && msgs.len() < 40u64 {
-        if s.store.rooms.get_view_str(s.active_room_id) is .Some(r) {
-            if !r.prev_batch.is_empty() {
-                let tok = r.prev_batch.clone()
-                let rid = s.active_room_id.clone()
-                s.history_state = .Loading { room_id: rid.clone() }
-                s.pending_worker_cmds.push(.LoadOlderMessages {
-                    room_id: move rid
-                    from_token: move tok
-                })
-            }
-        }
+    if s.sync_phase.has_initial_sync() && msgs.len() < 40u64 {
+        let _ = request_history(mut s)
     }
 
     if s.drawer_tab is .Thread {
@@ -1777,6 +1782,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .SignOut => {
+            s.outgoing.clear()
+            s.pending_worker_cmds.clear()
             s.session_gen += 1u64
             s.session = .None
             s.demo_mode = false
@@ -1825,6 +1832,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.thread_draft = ""
             s.thread_drafts = Map.new()
             s.room_search_query = ""
+            dispatch_server_search_if_needed(mut s)
+            s.jump_date_busy = false
+            s.jump_date_error = ""
             s.picker_open = false
             s.picker_query = ""
             s.picker_target = .Composer
@@ -1906,18 +1916,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             read_visible_timeline(mut s)
         }
         .LoadOlderMessages => {
-            if !s.active_room_id.is_empty() && !s.is_loading_history() {
-                if s.demo_mode {
-                    s.push_toast("Beginning of demo history", false, now)
-                } else if s.store.rooms.lookup(s.active_room_id) is .Some(r) {
-                    if !r.prev_batch.is_empty() {
-                        s.history_state = .Loading { room_id: s.active_room_id.clone() }
-                        s.pending_worker_cmds.push(.LoadOlderMessages {
-                            room_id: s.active_room_id.clone()
-                            from_token: r.prev_batch.clone()
-                        })
-                    }
-                }
+            if s.demo_mode {
+                s.push_toast("Beginning of demo history", false, now)
+            } else {
+                let _ = request_history(mut s)
             }
         }
         .AcceptInvite(room_id) => {
@@ -2085,6 +2087,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.pending_focus = .Composer
             refresh_shortcode_autocomplete(mut s)
         }
+        .RecoverSend { txn_id, action } => recover_send(mut s, txn_id, action, now)
         .SendDraft => {
             let raw = s.draft.trim().clone()
             if !raw.is_empty() && !s.active_room_id.is_empty() {
@@ -2120,9 +2123,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     is_local_echo: !s.demo_mode
                 }
                 if !s.demo_mode {
-                    s.pending_worker_cmds.push(.SendComposed {
+                    queue_message(mut s, rid, txn_id, raw, .SendComposed {
                         room_id: rid.clone()
-                        txn_id: move txn_id
+                        txn_id: txn_id.clone()
                         composed: move composed
                         mode: move send_mode
                         encrypted: is_enc
@@ -2246,9 +2249,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 }
                 s.store.emotes.record_recent(emote.shortcode)
                 if !s.demo_mode {
-                    s.pending_worker_cmds.push(.SendSticker {
+                    queue_message(mut s, rid, txn_id, ev.body, .SendSticker {
                         room_id: rid.clone()
-                        txn_id: move txn_id
+                        txn_id: txn_id.clone()
                         emote: move emote
                         encrypted: is_enc
                         thread_root_id: move th_root
@@ -2331,6 +2334,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
 
         // --- Threads & Right Drawer ---
         .OpenDrawer(tab) => {
+            cancel_context_jump(mut s)
             if tab is .None {
                 s.drawer_tab = .None
                 s.pending_focus = .Composer
@@ -2355,6 +2359,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .ShowDrawer(tab) => {
+            cancel_context_jump(mut s)
             if tab is .None {
                 s.drawer_tab = .None
                 s.pending_focus = .Composer
@@ -2425,8 +2430,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 let txn_id = s.alloc_txn_id()
                 let rid = s.active_room_id.clone()
                 let root_id = s.active_thread_root_id.clone()
-                let reply_target = match std.mem.replace(mut s.thread_reply_to, .None) {
-                    .Some(t) => move t.event_id
+                let reply = std.mem.replace(mut s.thread_reply_to, .None)
+                let reply_target = match reply {
+                    .Some(t) => t.event_id.clone()
                     .None => ""
                 }
                 let is_fallback = reply_target.is_empty()
@@ -2452,15 +2458,15 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     is_local_echo: !s.demo_mode
                 }
                 if !s.demo_mode {
-                    s.pending_worker_cmds.push(.SendThreadReply {
+                    queue_message(mut s, rid, txn_id, raw, .SendThreadReply {
                         room_id: rid.clone()
-                        txn_id: move txn_id
+                        txn_id: txn_id.clone()
                         root_event_id: root_id.clone()
                         reply_to_event_id: move reply_target
                         body: composed.body
                         formatted_body: move html
                         encrypted: is_enc
-                    })
+                    }, move reply)
                 }
                 append_local_event(mut s, rid.clone(), move ev)
                 s.thread_draft = ""
@@ -2688,6 +2694,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     s.lightbox_full_requested = ""
                 }
                 s.modal = .None
+                read_visible_timeline(mut s)
                 s.jump_date_busy = false
                 s.jump_date_error = ""
                 s.pending_focus = .Composer
@@ -3016,17 +3023,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.highlighted_event_id = move eid
                 s.highlight_until_ns = now + 2_200_000_000u64
                 s.timeline_stick_bottom = false
-                if !in_timeline && !s.demo_mode && !s.active_room_id.is_empty() && !s.is_loading_history() {
-                    if s.store.rooms.lookup(s.active_room_id) is .Some(r) {
-                        if !r.prev_batch.is_empty() {
-                            s.history_state = .Loading { room_id: s.active_room_id.clone() }
-                            s.pending_worker_cmds.push(.LoadOlderMessages {
-                                room_id: s.active_room_id.clone()
-                                from_token: r.prev_batch.clone()
-                            })
-                        }
-                    }
-                }
+                if !in_timeline { let _ = request_history(mut s) }
             }
         }
         .OpenLightbox { title, mxc_url, w, h, is_sticker } => {
@@ -3232,6 +3229,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             s.context_menu = .None
             s.picker_open = false
             s.picker_anchor = .None
+            cancel_context_jump(mut s)
             s.modal = .JumpToDate
             s.jump_date_error = ""
             s.jump_date_busy = false
@@ -3257,11 +3255,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.modal = .None
                 s.pending_focus = .Composer
             } else {
-                s.jump_date_busy = true
-                s.pending_worker_cmds.push(.JumpToTimestamp {
-                    room_id: s.active_room_id.clone()
-                    ts_ms: exact_ms
-                })
+                request_date_jump(mut s, exact_ms)
             }
         }
         .SubmitJumpToDate => {
@@ -3278,11 +3272,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.modal = .None
                 s.pending_focus = .Composer
             } else {
-                s.jump_date_busy = true
-                s.pending_worker_cmds.push(.JumpToTimestamp {
-                    room_id: s.active_room_id.clone()
-                    ts_ms: target_ms
-                })
+                request_date_jump(mut s, target_ms)
             }
         }
 
@@ -3487,8 +3477,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         }
         .CloseAllThreads => {
             if s.main_pane is .AllThreads {
-                mark_all_followed_threads_read(mut s)
+                if s.window_focused && (s.modal is .None) { mark_all_followed_threads_read(mut s) }
                 s.main_pane = .Room
+                read_visible_timeline(mut s)
                 if !s.active_room_id.is_empty() {
                     record_nav_visit(mut s, .Room(s.active_room_id.clone()))
                 }
@@ -3754,6 +3745,7 @@ fn apply_worker_event(
             s.typing_sent_room = ""
             s.last_typing_sent_ns = 0u64
             s.sync_phase = .InitialSyncing
+            s.outgoing.clear()
             s.loaded_members_rooms = Set.new()
             s.thread_pages = Map.new()
             cancel_context_jump(mut s)
@@ -3776,6 +3768,9 @@ fn apply_worker_event(
             s.thread_draft = ""
             s.thread_drafts = Map.new()
             s.room_search_query = ""
+            dispatch_server_search_if_needed(mut s)
+            s.jump_date_busy = false
+            s.jump_date_error = ""
             s.history_state = .Idle
             s.drawer_tab = .None
             s.last_drawer_tab = .None
@@ -3827,9 +3822,13 @@ fn apply_worker_event(
             // AND clear senders who just posted a message from stale `typing_users`.
             let notif_candidates: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []
             let msg_senders_by_room: Vec<(str, Set<str>)> = []
+            for room_id in sync.left_room_ids { detach_room(mut s, room_id) }
             for jr in sync.joined_rooms {
                 let senders: Set<str> = Set.new()
                 for tev in jr.timeline_events {
+                    if !tev.txn_id.is_empty() && tev.sender == s.store.me_user_id {
+                        settle_send(mut s, jr.room_id, tev.txn_id)
+                    }
                     if tev.event_type == "m.room.message" || tev.event_type == "m.sticker" {
                         let _ = senders.insert(tev.sender.clone())
                     }
@@ -3939,6 +3938,7 @@ fn apply_worker_event(
         }
         .RoomMembersLoaded { room_id, member_events, session_gen } => {
             if session_gen != s.session_gen { return move eff }
+            if !s.store.rooms.contains(room_id) { return move eff }
             s.store.apply_member_events(room_id, member_events.view_of())
             bump_store_rev(mut s)
             eff.queue_media = true
@@ -3996,8 +3996,9 @@ fn apply_worker_event(
             let _ = filename
             s.push_host_action(.OpenVideoPlayer(move path))
         }
-        .JumpToTimestampOk { room_id, event_id, events, session_gen } => {
-            if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
+        .JumpToTimestampOk { room_id, event_id, events, session_gen, request_id } => {
+            if session_gen != s.session_gen || request_id != s.jump_date_request_id
+                || room_id != s.active_room_id || !s.jump_date_busy || !(s.modal is .JumpToDate) { return move eff }
             s.jump_date_busy = false
             s.jump_date_error = ""
             if s.modal is .JumpToDate {
@@ -4009,18 +4010,11 @@ fn apply_worker_event(
                 bump_store_rev(mut s)
                 eff.queue_media = true
             }
-            if s.active_room_id != room_id {
-                activate_room(mut s, room_id, now_ns)
-            }
-            if !event_id.is_empty() {
-                s.timeline_stick_bottom = false
-                s.scroll_intent = .JumpToEvent { event_id: event_id.clone() }
-                s.highlighted_event_id = move event_id
-                s.highlight_until_ns = now_ns + 2_400_000_000u64
-            }
+            position_search_hit(mut s, event_id, false, now_ns)
         }
-        .JumpToTimestampErr { room_id, message, session_gen } => {
-            if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
+        .JumpToTimestampErr { room_id, message, session_gen, request_id } => {
+            if session_gen != s.session_gen || request_id != s.jump_date_request_id
+                || room_id != s.active_room_id || !s.jump_date_busy || !(s.modal is .JumpToDate) { return move eff }
             s.jump_date_busy = false
             // Fall back cleanly to local timeline binary scan when the homeserver lacks timestamp_to_event.
             if parse_ymd_to_utc_ms(s.jump_date_input, s.local_tz_offset_secs) is .Some(target_ms) {
@@ -4039,7 +4033,7 @@ fn apply_worker_event(
         .SearchServerResults { query, room_id_filter, request_id, hits, count, session_gen } => {
             if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
             let _ = (query, room_id_filter)
-            if request_id == s.search_request_id {
+            if request_id == s.search_request_id && s.search_busy {
                 s.search_busy = false
                 s.search_server_hits = move hits
                 s.search_server_count = count
@@ -4049,7 +4043,7 @@ fn apply_worker_event(
         .SearchServerErr { query, request_id, message, session_gen } => {
             if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
             let _ = query
-            if request_id == s.search_request_id {
+            if request_id == s.search_request_id && s.search_busy {
                 s.search_busy = false
                 s.search_server_error = move message
             }
@@ -4089,13 +4083,10 @@ fn apply_worker_event(
             s.push_toast("Rotated room key (${short})", false, now_ns)
         }
         .HistoryPage { room_id, page, session_gen } => {
-            if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
+            if session_gen != s.session_gen { return move eff }
+            let _ = finish_history(mut s, room_id, page.start)
+            if !history_cursor_matches(s.store, room_id, page.start) { return move eff }
             let is_active = room_id == s.active_room_id
-            if s.history_state is .Loading { room_id: lr } && (lr == room_id || lr.is_empty()) {
-                s.history_state = .Idle
-            } else if is_active && (s.history_state is .Failed { .. }) {
-                s.history_state = .Idle
-            }
             s.store.prepend_history(room_id, move page)
             if is_active && !(s.scroll_intent is .JumpToEvent { .. }) {
                 s.scroll_intent = .AnchorHistoryPrepend
@@ -4103,16 +4094,26 @@ fn apply_worker_event(
             bump_store_rev(mut s)
             queue_unseen_media_downloads(mut s)
         }
-        .HistoryErr { room_id, message, session_gen } => {
-            if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
-            if room_id == s.active_room_id {
+        .HistoryErr { room_id, from_token, message, session_gen } => {
+            if session_gen == s.session_gen && finish_history(mut s, room_id, from_token)
+                && room_id == s.active_room_id && history_cursor_matches(s.store, room_id, from_token) {
                 s.history_state = .Failed { room_id: move room_id, message: move message }
-            } else if s.history_state is .Loading { room_id: lr } && lr == room_id {
-                s.history_state = .Idle
+            }
+        }
+        .AttachmentUploaded { room_id, txn_id, content_json, session_gen } => {
+            if session_gen != s.session_gen { return move eff }
+            let .Some(slot) = s.outgoing.index_of_str_opt(txn_id) else { return move eff }
+            if s.outgoing.values_view()[slot].room_id != room_id { return move eff }
+            let .UploadAndSendAttachment { encrypted, .. } = s.outgoing.values_view()[slot].command else { return move eff }
+            // Drop the raw bytes as soon as the media server accepts them.
+            let entries = s.outgoing.values_view_mut()
+            entries[slot].command = .SendUploadedAttachment {
+                room_id: move room_id, txn_id: move txn_id, content_json: move content_json, encrypted
             }
         }
         .SendConfirmed { room_id, txn_id, event_id, session_gen } => {
             if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
+            settle_send(mut s, room_id, txn_id)
             let _ = s.store.confirm_local_echo(room_id, txn_id, event_id)
             bump_store_rev(mut s)
         }
@@ -4134,8 +4135,15 @@ fn apply_worker_event(
         .SendFailed { room_id, txn_id, error, remove_echo, session_gen } => {
             if session_gen != 0u64 && session_gen != s.session_gen { return move eff }
             if remove_echo {
+                settle_send(mut s, room_id, txn_id)
                 let _ = s.store.remove_local_echo(room_id, txn_id)
+                s.push_toast(error, true, now_ns)
             } else {
+                // A sync echo may already have confirmed an ambiguous PUT.
+                let .Some(slot) = s.outgoing.index_of_str_opt(txn_id) else { return move eff }
+                if s.outgoing.values_view()[slot].room_id != room_id { return move eff }
+                let entries = s.outgoing.values_view_mut()
+                entries[slot].failed = true
                 s.store.mark_local_echo_failed(room_id, txn_id)
                 s.push_toast("Send failed: ${error}", true, now_ns)
             }
@@ -4324,7 +4332,10 @@ fn dispatch_attachment(
     now_ns: u64,
 ) {
     if app.active_room_id.is_empty() { return }
-    let _ = now_ns
+    if raw_bytes.len() > upload_space(app) {
+        upload_too_large(mut app, now_ns)
+        return
+    }
     let rid = app.active_room_id.clone()
     let is_enc = room_is_encrypted(app, rid)
     let is_video = !is_image && atrium.overlays.is_video_mime_or_ext(mime_type, filename)
@@ -4377,9 +4388,9 @@ fn dispatch_attachment(
             app.scroll_intent = .SnapToBottom
         }
     } else {
-        app.pending_worker_cmds.push(.UploadAndSendAttachment {
-            room_id: move rid
-            txn_id: move txn_id
+        queue_message(mut app, rid, txn_id, filename, .UploadAndSendAttachment {
+            room_id: rid.clone()
+            txn_id: txn_id.clone()
             filename: filename.clone()
             mime_type: mime_type.clone()
             data: move raw_bytes

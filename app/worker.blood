@@ -124,6 +124,7 @@ priv struct WorkerState {
     pub force_sync_now: bool = false
     pub last_sync_errored: bool = false
     pub sync_in_flight_gen: Option<u64> = .None
+    pub repeat_in_flight_sync: bool = false
     pub pending_cache_prune_dir: str = ""
     pub backoff: matrix.api.SyncBackoff = matrix.api.SyncBackoff {}
     pub next_sync_allowed_ns: u64 = 0u64
@@ -2385,6 +2386,48 @@ priv fn send_encrypted_room_event(
     }
 }
 
+/// Keep the uploaded content for a retry of the event PUT. A successful media
+/// POST has no transaction ID and repeating it would create another upload.
+priv fn send_uploaded_attachment(
+    mut st: WorkerState,
+    ev_sink: std.sync.Sink<atrium.WorkerEvent>,
+    wake_tx: std.sync.Sink<u8>,
+    move room_id: str,
+    move txn_id: str,
+    move content_json: str,
+    encrypted: bool,
+    just_uploaded: bool,
+) needs { http.Client, std.sys.Random, std.sys.Fs } {
+    let session_gen = st.active_session_gen
+    if just_uploaded {
+        emit_event(ev_sink, wake_tx, .AttachmentUploaded {
+            room_id: room_id.clone(), txn_id: txn_id.clone(), content_json: content_json.clone(), session_gen
+        })
+    }
+    let .Some(sess) = st.session.clone() else {
+        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in", session_gen })
+        return
+    }
+    if encrypted {
+        send_encrypted_room_event(mut st, ev_sink, wake_tx, sess, move EncryptedRoomPayload {
+            room_id: move room_id
+            txn_id: move txn_id
+            event_type: "m.room.message"
+            content_json: move content_json
+            err_prefix: "E2EE attachment failed"
+        })
+        return
+    }
+    let cfg = make_client_cfg(sess, 30_000u64)
+    match try matrix.api.send_event(cfg, room_id, "m.room.message", txn_id, content_json) {
+        .Ok(ev_id) => {
+            emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id, session_gen })
+            st.force_sync_now = true
+        }
+        .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "${err}", session_gen })
+    }
+}
+
 /// Replaces the leaf filename of `hint_db_path` with a sanitized slug derived from the
 /// authenticated `user_id` so two users or different login spellings never share a DB path.
 priv fn canonical_db_path_for_authenticated_user(hint_db_path: str, user_id: str) -> str {
@@ -2500,6 +2543,10 @@ priv fn handle_cmd_http(
     move cmd: atrium.WorkerCmd,
     use_local: bool,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+    if st.session.is_some() && check_outgoing(st, cmd) is .Some(rejection) {
+        emit_event(ev_sink, wake_tx, move rejection)
+        return
+    }
     match move cmd {
         .Shutdown => { st.should_stop = true }
 
@@ -2566,7 +2613,7 @@ priv fn handle_cmd_http(
 
         .SendComposed { room_id, txn_id, composed, mode, encrypted } => {
             let .Some(sess) = st.session.clone() else {
-                emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in" })
+                emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in", session_gen: st.active_session_gen })
                 return
             }
             let html = if composed.has_html { composed.formatted_body.clone() } else { "" }
@@ -2631,7 +2678,7 @@ priv fn handle_cmd_http(
             let sgen = st.active_session_gen
             let .Some(sess) = st.session.clone() else {
                 emit_event(ev_sink, wake_tx, .SendFailed {
-                    room_id, txn_id, error: "Not signed in", remove_echo: true, session_gen: sgen,
+                    room_id, txn_id, error: "Not signed in", session_gen: sgen,
                 })
                 return
             }
@@ -2807,7 +2854,7 @@ priv fn handle_cmd_http(
             match try matrix.api.join_room(cfg, room_id_or_alias) {
                 .Ok(rid) => {
                     emit_event(ev_sink, wake_tx, .RoomJoined { room_id: move rid, session_gen: sgen })
-                    st.force_sync_now = true
+                    membership_changed(mut st)
                 }
                 .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Join room failed: ${err}", is_error: true })
             }
@@ -2822,7 +2869,7 @@ priv fn handle_cmd_http(
                     let _ = st.loaded_member_rooms.remove(room_id)
                     save_store_wal(mut st, ev_sink, wake_tx)
                     emit_event(ev_sink, wake_tx, .RoomLeft { room_id, session_gen: st.active_session_gen })
-                    st.force_sync_now = true
+                    membership_changed(mut st)
                 }
                 .Err(err) => emit_event(ev_sink, wake_tx, .StatusToast { message: "Leave room failed: ${err}", is_error: true })
             }
@@ -2878,16 +2925,14 @@ priv fn handle_cmd_http(
             if encrypted {
                 if st.crypto is .None {
                     let msg = "E2EE crypto engine not initialized"
-                    emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: msg.clone(), session_gen: sgen })
-                    emit_event(ev_sink, wake_tx, .StatusToast { message: "E2EE attachment failed: ${msg}", is_error: true })
+                    emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: move msg, session_gen: sgen })
                     return
                 }
                 let att_key = match try random_32() {
                     .Ok(k) => k
                     .Err(err) => {
                         let msg = "${err}"
-                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: msg.clone(), session_gen: sgen })
-                        emit_event(ev_sink, wake_tx, .StatusToast { message: "E2EE attachment failed: ${msg}", is_error: true })
+                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: move msg, session_gen: sgen })
                         return
                     }
                 }
@@ -2895,8 +2940,7 @@ priv fn handle_cmd_http(
                     .Ok(iv) => iv
                     .Err(err) => {
                         let msg = "${err}"
-                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: msg.clone(), session_gen: sgen })
-                        emit_event(ev_sink, wake_tx, .StatusToast { message: "E2EE attachment failed: ${msg}", is_error: true })
+                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: move msg, session_gen: sgen })
                         return
                     }
                 }
@@ -2905,21 +2949,14 @@ priv fn handle_cmd_http(
                     .Ok(u) => move u.content_uri
                     .Err(err) => {
                         let msg = "${err}"
-                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: msg.clone(), session_gen: sgen })
-                        emit_event(ev_sink, wake_tx, .StatusToast { message: "Upload failed: ${msg}", is_error: true })
+                        emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: move msg, session_gen: sgen })
                         return
                     }
                 }
                 let content_json = build_attachment_content_json(
                     filename, mime_type, size_bytes, width, height, is_image, is_video, mxc_uri, .Some(move enc_file), thread_root_id,
                 )
-                send_encrypted_room_event(mut st, ev_sink, wake_tx, sess, move EncryptedRoomPayload {
-                    room_id: move room_id
-                    txn_id: move txn_id
-                    event_type: "m.room.message"
-                    content_json: move content_json
-                    err_prefix: "E2EE attachment failed"
-                })
+                send_uploaded_attachment(mut st, ev_sink, wake_tx, move room_id, move txn_id, move content_json, true, true)
                 return
             }
 
@@ -2927,21 +2964,17 @@ priv fn handle_cmd_http(
                 .Ok(u) => move u.content_uri
                 .Err(err) => {
                     let msg = "${err}"
-                    emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: msg.clone(), session_gen: sgen })
-                    emit_event(ev_sink, wake_tx, .StatusToast { message: "Upload failed: ${msg}", is_error: true })
+                    emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: move msg, session_gen: sgen })
                     return
                 }
             }
             let content_json = build_attachment_content_json(
                 filename, mime_type, size_bytes, width, height, is_image, is_video, mxc_uri, .None, thread_root_id,
             )
-            match try matrix.api.send_event(cfg, room_id, "m.room.message", txn_id, content_json) {
-                .Ok(ev_id) => {
-                    emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id, session_gen: sgen })
-                    st.force_sync_now = true
-                }
-                .Err(err) => emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "${err}", session_gen: sgen })
-            }
+            send_uploaded_attachment(mut st, ev_sink, wake_tx, move room_id, move txn_id, move content_json, false, true)
+        }
+        .SendUploadedAttachment { room_id, txn_id, content_json, encrypted } => {
+            send_uploaded_attachment(mut st, ev_sink, wake_tx, move room_id, move txn_id, move content_json, encrypted, false)
         }
 
         .SendReadReceipt { room_id, event_id, receipt_type, thread_id } => {
@@ -3124,19 +3157,20 @@ priv fn handle_cmd_http(
             }
         }
 
-        .LoadOlderMessages { room_id, from_token } => {
+        .LoadOlderMessages { room_id, from_token, session_gen } => {
+            if session_gen != st.active_session_gen { return }
             let sgen = st.active_session_gen
             let .Some(sess) = st.session.clone() else {
-                emit_event(ev_sink, wake_tx, .HistoryErr { room_id, message: "Not signed in", session_gen: sgen })
+                emit_event(ev_sink, wake_tx, .HistoryErr { room_id, from_token, message: "Not signed in", session_gen: sgen })
                 return
             }
-            if from_token.is_empty() {
-                emit_event(ev_sink, wake_tx, .HistoryErr { room_id, message: "No pagination token", session_gen: sgen })
+            if !atrium.history_cursor_matches(st.store, room_id, from_token) {
+                emit_event(ev_sink, wake_tx, .HistoryErr { room_id, from_token, message: "History changed, retry", session_gen: sgen })
                 return
             }
             let cfg = make_client_cfg(sess, 15_000u64)
             let merged_page = fetch_history(mut st, cfg, room_id, from_token) catch { err => {
-                emit_event(ev_sink, wake_tx, .HistoryErr { room_id, message: "${err}", session_gen: sgen })
+                emit_event(ev_sink, wake_tx, .HistoryErr { room_id, from_token, message: "${err}", session_gen: sgen })
                 return
             } }
             st.store.prepend_history(room_id, merged_page.clone())
@@ -3401,11 +3435,11 @@ priv fn handle_cmd_http(
             }
         }
 
-        .JumpToTimestamp { room_id, ts_ms, session_gen } => {
+        .JumpToTimestamp { room_id, ts_ms, session_gen, request_id } => {
             if session_gen != st.active_session_gen || room_id.is_empty() { return }
             let .Some(sess) = st.session.clone() else {
                 emit_event(ev_sink, wake_tx, .JumpToTimestampErr {
-                    room_id, message: "Not signed in", session_gen,
+                    room_id, message: "Not signed in", session_gen, request_id,
                 })
                 return
             }
@@ -3417,21 +3451,21 @@ priv fn handle_cmd_http(
                     .Ok(res) if !res.event_id.is_empty() => move res.event_id
                     .Err(err) => {
                         emit_event(ev_sink, wake_tx, .JumpToTimestampErr {
-                            room_id, message: "No message found near that date (${err})", session_gen,
+                            room_id, message: "No message found near that date (${err})", session_gen, request_id,
                         })
                         return
                     }
                     _ => {
                         emit_event(ev_sink, wake_tx, .JumpToTimestampErr {
-                            room_id, message: "No message found near that date", session_gen,
+                            room_id, message: "No message found near that date", session_gen, request_id,
                         })
                         return
                     }
                 }
             }
-            let dec_evs = fetch_event_context(mut st, cfg, room_id, target_eid) catch { _ => {
+            let dec_evs = fetch_event_context(mut st, cfg, room_id, target_eid) catch { err => {
                 emit_event(ev_sink, wake_tx, .JumpToTimestampErr {
-                    room_id, message: "Could not load messages near that date", session_gen,
+                    room_id, message: if err is .NotFound { .. } { "That message is no longer available" } else { "Could not load messages near that date" }, session_gen, request_id,
                 })
                 return
             } }
@@ -3440,7 +3474,7 @@ priv fn handle_cmd_http(
                 room_id: move room_id
                 event_id: move target_eid
                 events: move dec_evs
-                session_gen: session_gen
+                session_gen, request_id,
             })
         }
 
@@ -4000,6 +4034,7 @@ priv fn maybe_launch_sync(
     }
     if sync_req_sink.send(move req).is_ok() {
         st.sync_in_flight_gen = .Some(st.active_session_gen)
+        st.repeat_in_flight_sync = false
         // Clear force_sync_now right when dispatched so a subsequent interactive command can
         // re-arm it without being clobbered when this in-flight long-poll returns.
         st.force_sync_now = false
@@ -4012,11 +4047,7 @@ priv fn apply_sync_done_http(
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    if st.sync_in_flight_gen is .Some(g) && g == done.session_gen {
-        st.sync_in_flight_gen = .None
-    }
-    // Discard stale `/sync` responses from a previous session after SignOut/account switch.
-    if done.session_gen != st.active_session_gen { return }
+    if !finish_sync(mut st, done.session_gen) { return }
     let .Some(sess) = st.session.clone() else { return }
 
     if done.detected_auth_media is .Some(supported) {
@@ -4048,6 +4079,7 @@ priv fn apply_sync_done_http(
             }
 
             let (dec_resp, megolm_in, megolm_out, got_new_keys) = process_sync_e2ee(mut st, sess, move resp, is_initial, ev_sink, wake_tx)
+            for left in dec_resp.left_room_ids { let _ = st.loaded_member_rooms.remove(left) }
             st.store.apply_sync(dec_resp)
             let redec_count: u64 = 0u64
             let redec_room_evs: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []
