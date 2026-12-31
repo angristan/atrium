@@ -96,6 +96,7 @@ pub struct MatrixStore {
     pub presence: Map<str, matrix.types.PresenceEvent> = Map.new()
     /// Per-room receipts keyed by `receipt_key(user_id, thread_id, receipt_type)`.
     pub receipts: Map<str, Map<str, ReceiptEntry>> = Map.new()
+    priv search_index: SearchIndex = SearchIndex {}
     priv event_indices: Map<str, Map<str, u64>> = Map.new()
     priv edit_targets: Map<str, Set<str>> = Map.new()
     // A redaction can precede its target in /sync, /context or a history
@@ -142,6 +143,7 @@ pub fn MatrixStore.is_user_ignored(s: MatrixStore, user_id: str) -> bool {
 /// Replace the ignored user set, mark `ignored_users` dirty for SQLite persistence,
 /// and refresh room previews and typing filters.
 pub fn MatrixStore.set_ignored_users(mut s: MatrixStore, move users: Set<str>) {
+    s.clear_search_index()
     s.ignored_users = move users
     s.dirty_ignored = true
     let rids: Vec<str> = []
@@ -493,6 +495,7 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
 
 /// Apply an acknowledged leave or a /sync departure, including persisted rows.
 pub fn MatrixStore.remove_room(mut s: MatrixStore, rid: str) {
+    drop_search_room(mut s.search_index, rid)
     let _ = s.rooms.remove(rid)
     let _ = s.timelines.remove(rid)
     let _ = s.members.remove(rid)
@@ -617,7 +620,7 @@ priv fn append_provisional(mut s: MatrixStore, move item: matrix.types.TimelineE
     index_event_id(mut s, room_id, ev_id, inserted_idx)
     index_txn_id(mut s, room_id, txn_id, inserted_idx)
     mark_room_dirty(mut s, room_id)
-    mark_event_dirty(mut s, room_id, ev_id)
+    mark_event_dirty(mut s, room_id, ev_id, true)
 
     if is_last_msg {
         update_last_message(mut s, room_id, sender, body, ts)
@@ -679,6 +682,8 @@ pub fn MatrixStore.retry_local_echo(mut s: MatrixStore, room_id: str, txn_id: st
     if !lists[slot][idx].send_failed { return }
     let .Some(echo) = lists[slot].try_remove(idx) else { return }
     let shifted = idx < lists[slot].len()
+    // A tail retry replaces a failed row without changing the window length.
+    if !shifted { drop_search_room(mut s.search_index, room_id) }
     echo.origin_server_ts = now_ms
     s.add_local_echo(move echo)
     if shifted {
@@ -1386,20 +1391,28 @@ pub fn MatrixStore.search_local_events(
     room_id_filter: Option<str>,
     limit: u64,
 ) -> Vec<LocalSearchHit> {
+    if std.text.trim_view(query).is_empty() { return [] }
+    s.search_filtered(query, LocalSearchFilter { room_id: room_id_filter.clone() }, limit)
+}
+
+/// An empty term permits filter-only queries.
+pub fn MatrixStore.search_filtered(
+    s: MatrixStore, query: str, filter: LocalSearchFilter, limit: u64,
+) -> Vec<LocalSearchHit> {
     let q = std.text.trim_view(query)
-    if q.is_empty() { return [] }
+    let bits = if s.search_index.count == 0 { 0u64 } else { search_bits(q) }
     let hits: Vec<LocalSearchHit> = []
     // Keep small UI result sets in order while scanning. For a large limit
     // or a full export, sort once to avoid quadratic insertion costs.
     let top = if limit <= 64u64 { limit } else { 0u64 }
-    if room_id_filter is .Some(rid) {
-        if !rid.is_empty() { search_room(s, rid, q, top, mut hits) }
+    if filter.room_id is .Some(rid) {
+        if !rid.is_empty() { search_room(s, rid, q, bits, filter, top, mut hits) }
     } else {
         let keys = s.rooms.keys_view()
         let rooms = s.rooms.values_view()
         for i in 0u64..keys.len() {
             if rooms[i].membership == "join" && rooms[i].kind != .Space {
-                search_room(s, keys[i], q, top, mut hits)
+                search_room(s, keys[i], q, bits, filter, top, mut hits)
             }
         }
     }
@@ -1416,14 +1429,18 @@ priv fn compare_hits(a: LocalSearchHit, b: LocalSearchHit) -> Ordering {
     std.text.cmp(b.event_id, a.event_id)
 }
 
-priv fn search_room(s: MatrixStore, rid: str, q: str, top: u64, mut hits: Vec<LocalSearchHit>) {
+priv fn search_room(s: MatrixStore, rid: str, q: str, bits: u64, filter: LocalSearchFilter, top: u64, mut hits: Vec<LocalSearchHit>) {
     let .Some(events) = s.timelines.get_view_str(rid) else { return }
+    if s.search_index.windows.get_view_str(rid) is .Some(window) && window.count == events.len() {
+        indexed_room(s, rid, events.view_of(), window, q, bits, filter, top, mut hits)
+        return
+    }
     // A reaction, thread reply or receipt cannot change another message's
     // searchable text. Reuse the timeline's validation for edits and redactions.
     let edits: Map<str, EditRecord> = Map.new()
     let redacted: Set<str> = Set.new()
     for ev in events.view_of() {
-        if ev.relation.kind == .Replace || ev.event_type == "m.room.redaction" || ev.msgtype == .Redacted {
+        if changes_text(ev) {
             let agg = build_aggregation_state(s, rid, events.view_of())
             edits = move agg.edits
             redacted = move agg.redacted_ids
@@ -1433,11 +1450,12 @@ priv fn search_room(s: MatrixStore, rid: str, q: str, top: u64, mut hits: Vec<Lo
     let room_name = ""
     for ev in events.view_of() {
         if top > 0u64 && hits.len() == top && ev.origin_server_ts < hits[top - 1u64].origin_server_ts { continue }
-        if ev.send_failed || s.ignored_users.contains(ev.sender) { continue }
-        if ev.event_type != "m.room.message" && ev.event_type != "m.sticker" { continue }
-        if ev.relation.kind == .Replace || ev.relation.kind == .Annotation { continue }
-        if ev.msgtype == .Redacted || redacted.contains(ev.event_id) { continue }
-        if ev.is_encrypted && !ev.decrypted_ok { continue }
+        if !searchable_event(s, ev, redacted) || !accepts(filter, ev) { continue }
+        if !(filter.has is .Any) {
+            if edits.get_view_str(ev.event_id) is .Some(ed) && ed.msgtype is .Some(mt) {
+                if !matches_attachment(filter.has, ev, mt) { continue }
+            } else if !matches_attachment(filter.has, ev, ev.msgtype) { continue }
+        }
 
         let body: view str = match edits.get_view_str(ev.event_id) {
             .Some(edit) => edit.body
@@ -1447,22 +1465,29 @@ priv fn search_room(s: MatrixStore, rid: str, q: str, top: u64, mut hits: Vec<Lo
         let sender_name = resolve_member_name(s, rid, ev.sender)
         if (try std.text.find_fold_from(body, q, 0u64)).is_err()
             && (try std.text.find_fold_from(sender_name, q, 0u64)).is_err() { continue }
-        if room_name.is_empty() { room_name = room_display_name(s, rid) }
-        let hit = LocalSearchHit {
-            room_id: rid.clone()
-            room_name: room_name.clone()
-            event_id: ev.event_id.clone()
-            sender: ev.sender.clone()
-            sender_name: move sender_name
-            body: body.to_owned()
-            origin_server_ts: ev.origin_server_ts
-            thread_root_id: if ev.relation.kind == .Thread { ev.relation.event_id.clone() } else { "" }
-        }
-        if top > 0u64 {
-            hits.insert_top_k(move hit, top) { a, b => compare_hits(a, b) == .Less }
-        } else {
-            hits.push(move hit)
-        }
+        push_search_hit(s, rid, ev, body.to_owned(), move sender_name, mut room_name, top, mut hits)
+    }
+}
+
+priv fn push_search_hit(
+    s: MatrixStore, rid: str, ev: matrix.types.TimelineEvent, move body: str, move sender_name: str,
+    mut room_name: str, top: u64, mut hits: Vec<LocalSearchHit>,
+) {
+    if room_name.is_empty() { room_name = room_display_name(s, rid) }
+    let hit = LocalSearchHit {
+        room_id: rid.clone()
+        room_name: room_name.clone()
+        event_id: ev.event_id.clone()
+        sender: ev.sender.clone()
+        sender_name: move sender_name
+        body: move body
+        origin_server_ts: ev.origin_server_ts
+        thread_root_id: if ev.relation.kind == .Thread { ev.relation.event_id.clone() } else { "" }
+    }
+    if top > 0u64 {
+        hits.insert_top_k(move hit, top) { a, b => compare_hits(a, b) == .Less }
+    } else {
+        hits.push(move hit)
     }
 }
 
@@ -2639,7 +2664,8 @@ priv fn mark_room_dirty(mut s: MatrixStore, room_id: str) {
     }
 }
 
-priv fn mark_event_dirty(mut s: MatrixStore, room_id: str, event_id: str) {
+priv fn mark_event_dirty(mut s: MatrixStore, room_id: str, event_id: str, appended: bool = false) {
+    if !appended { drop_search_room(mut s.search_index, room_id) }
     if room_id.is_empty() { return }
     if event_id.is_empty() {
         s.dirty_timeline_replaced.insert(room_id.clone())
@@ -2697,6 +2723,7 @@ priv fn index_edit_target(mut s: MatrixStore, room_id: str, target: str) {
 }
 
 priv fn rebuild_room_event_index(mut s: MatrixStore, room_id: str) {
+    drop_search_room(mut s.search_index, room_id)
     let eidx: Map<str, u64> = Map.new()
     let tidx: Map<str, u64> = Map.new()
     let edits: Set<str> = Set.new()
@@ -2827,6 +2854,7 @@ priv fn apply_global_account_data(mut s: MatrixStore, event_type: str, content_j
             mark_room_dirty(mut s, rid)
         }
     } else if event_type == "m.ignored_user_list" {
+        s.clear_search_index()
         s.ignored_users = parse_ignored_user_list_json(content_json)
         s.dirty_ignored = true
         let rids: Vec<str> = []
@@ -3465,7 +3493,7 @@ priv fn merge_timeline_event(
     }
 
     index_event_id(mut s, room_id, ev_id, final_idx)
-    mark_event_dirty(mut s, room_id, ev_id)
+    mark_event_dirty(mut s, room_id, ev_id, replace_idx.is_none())
 
     if is_redaction || ev.msgtype == .Redacted {
         if is_redaction {

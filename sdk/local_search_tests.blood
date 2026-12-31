@@ -1,0 +1,147 @@
+namespace matrix.store
+
+priv fn search_sync(mut s: MatrixStore, move events: Vec<matrix.types.TimelineEvent>, limited: bool = false) {
+    s.apply_sync(matrix.types.SyncResponse {
+        next_batch: "batch"
+        joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!one:s", timeline_events: move events, timeline_limited: limited
+        }]
+    })
+}
+
+test "indexed search agrees with scan across edits, late targets, redactions and limited windows" {
+    let store = MatrixStore.new("@me:s")
+    let rid = "!one:s"
+    let edit = make_msg_ev("$$replace", rid, "@a:s", 3, "fallback")
+    edit.raw_content = "{\"m.new_content\":{\"body\":\"Edited 🚀\",\"msgtype\":\"m.image\"}}"
+    edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "$$first" }
+    search_sync(mut store, [move edit, make_msg_ev("$$other", rid, "@b:s", 2, "Hello")])
+    store.prepare_local_search(.None)
+    search_sync(mut store, [make_msg_ev("$$first", rid, "@a:s", 1, "Original")])
+    let scan = store.search_local_events("eDiTed", .None, 0)
+    let media = LocalSearchFilter { has: .Media }
+    assert store.search_filtered("", media, 0) == scan
+    assert scan.len() == 1 && scan[0].body == "Edited 🚀"
+    store.prepare_local_search(.None)
+    assert store.search_filtered("", media, 0) == scan
+    assert store.search_local_events("🚀", .None, 0) == scan
+    assert store.search_local_events("Original", .None, 0).is_empty()
+    search_sync(mut store, [make_msg_ev("$$extra", rid, "@a:s", 4, "Third")])
+    assert store.search_index.count == 3
+    store.prepare_local_search(.None)
+    assert store.search_index.count == 4
+    assert store.search_local_events("th", .None, 1)[0].event_id == "$$extra"
+    let redaction = make_msg_ev("$$del", rid, "@a:s", 5, "")
+    redaction.event_type = "m.room.redaction"
+    redaction.redacts = "$$replace"
+    search_sync(mut store, [move redaction])
+    store.prepare_local_search(.None)
+    assert store.search_local_events("Edited", .None, 1).is_empty()
+    assert store.search_local_events("Original", .None, 1).len() == 1
+    search_sync(mut store, [make_msg_ev("$$latest", rid, "@b:s", 6, "Fresh")], true)
+    store.prepare_local_search(.None)
+    assert store.search_index.count == 1
+    assert store.search_local_events("Original", .None, 1).is_empty()
+    assert store.search_local_events("fresh", .None, 1).len() == 1
+    store.remove_room(rid)
+    assert store.search_index.count == 0
+    assert store.search_local_events("fresh", .Some(rid.clone()), 1).is_empty()
+}
+
+test "indexed decryption, ignored senders, renamed members and failed echoes" {
+    let store = MatrixStore.new("@me:s")
+    let rid = "!one:s"
+    let encrypted = make_msg_ev("$$enc", rid, "@a:s", 3, "Placeholder")
+    encrypted.event_type = "m.room.encrypted"
+    encrypted.is_encrypted = true
+    encrypted.decrypted_ok = false
+    search_sync(mut store, [move encrypted])
+    store.prepare_local_search(.None)
+    assert store.search_local_events("placeholder", .None, 1).is_empty()
+    let clear = make_msg_ev("$$enc", rid, "@a:s", 3, "Plain")
+    clear.is_encrypted = true
+    clear.decrypted_ok = true
+    assert store.apply_decrypted_events(rid, [move clear]).len() == 1
+    store.prepare_local_search(.None)
+    assert store.search_local_events("plain", .None, 1).len() == 1
+    let members: Map<str, matrix.types.RoomMember> = Map.new()
+    members.insert("@a:s", matrix.types.RoomMember { user_id: "@a:s", display_name: "Alice" })
+    store.members.insert(rid.clone(), move members)
+    assert store.search_local_events("lice", .None, 1).len() == 1
+    let ignored: Set<str> = Set.new()
+    let _ = ignored.insert("@a:s")
+    store.set_ignored_users(move ignored)
+    store.prepare_local_search(.None)
+    assert store.search_local_events("plain", .None, 1).is_empty()
+    store.set_ignored_users(Set.new())
+    let echo = make_msg_ev("~echo", rid, "@me:s", 4, "Pending")
+    echo.txn_id = "txn"
+    store.add_local_echo(move echo)
+    store.prepare_local_search(.None)
+    assert store.search_local_events("pending", .None, 1).len() == 1
+    store.mark_local_echo_failed(rid, "txn")
+    store.prepare_local_search(.None)
+    assert store.search_local_events("pending", .None, 1).is_empty()
+    store.retry_local_echo(rid, "txn", 10)
+    store.prepare_local_search(.None)
+    assert store.search_local_events("pending", .None, 1).len() == 1
+    assert store.search_local_events("plain", .None, 1).len() == 1
+}
+
+test "indexed filters run before top k and preserve ties, substrings and Unicode" {
+    let store = MatrixStore.new("@me:s")
+    let rows: Vec<matrix.types.TimelineEvent> = []
+    for i in 0u64..160u64 {
+        let row = make_msg_ev("$$row$i", "!one:s", "@a:s", (i % 23).to_i64(), "Café ROADmap")
+        if i % 2 == 0 { row.msgtype = .File }
+        if i % 3 == 0 {
+            row.msgtype = .Image
+            row.relation = matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+        }
+        rows.push(move row)
+    }
+    search_sync(mut store, move rows)
+    let all = store.search_local_events("Café", .None, 0)
+    let filter = LocalSearchFilter {
+        room_id: .Some("!one:s"), sender: .Some("@a:s"), since: .Some(3), before: .Some(6)
+        has: .Media, thread: .Root("$$root")
+    }
+    let matches = store.search_filtered("", filter, 0)
+    assert matches.len() == 7
+    store.prepare_local_search(.None)
+    assert store.search_filtered("road", filter, 3) == matches.slice(0, 3)
+    assert store.search_filtered("", filter, 0) == matches
+    assert store.search_filtered("", LocalSearchFilter { has: .File }, 0).len() == 53
+    assert store.search_filtered("", LocalSearchFilter { has: .Attachment }, 0).len() == 107
+    assert store.search_filtered("", LocalSearchFilter { sender: .Some("@b:s") }, 0).is_empty()
+    assert store.search_filtered("", LocalSearchFilter { thread: .Main }, 0).len() == 106
+    for limit in [1u64, 30u64, 60u64, 64u64, 65u64, 120u64, 160u64] {
+        assert store.search_local_events(" fé roAd ", .None, limit) == all.slice(0, limit)
+    }
+    assert store.search_local_events("CAFÉ", .None, 0).is_empty()
+    assert store.search_local_events("", .None, 0).is_empty()
+    store.clear_search_index()
+    assert store.search_index.count == 0
+    assert store.search_filtered("", filter, 0) == matches
+}
+
+test "repeated sync refreshes bundled text and oversized room keys fall back to scan" {
+    let store = MatrixStore.new("@me:s")
+    let rid = "!one:s"
+    let original = make_msg_ev("$$a", rid, "@a:s", 5, "old text")
+    search_sync(mut store, [original.clone()])
+    store.prepare_local_search(.None)
+    original.bundled_edit_id = "$$edit"
+    original.bundled_edit_body = "revised"
+    search_sync(mut store, [move original])
+    assert store.search_local_events("old text", .None, 1).is_empty()
+    store.prepare_local_search(.None)
+    assert store.search_local_events("revised", .None, 1).len() == 1
+    let long = "!"
+    for _ in 0u64..256u64 { long.push("x") }
+    store.rooms.insert(long.clone(), matrix.types.RoomSummary { room_id: long.clone() })
+    store.timelines.insert(long.clone(), [make_msg_ev("$$long", long, "@a:s", 6, "revised")])
+    store.prepare_local_search(.None)
+    assert store.search_index.count == 1
+    assert store.search_local_events("revised", .None, 1)[0].event_id == "$$long"
+}

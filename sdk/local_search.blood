@@ -1,0 +1,256 @@
+namespace matrix.store
+
+@derive(Copy)
+pub enum AttachmentFilter {
+    Any
+    Media
+    File
+    Attachment
+}
+
+pub enum ThreadFilter {
+    Any
+    Main
+    Replies
+    Root(str)
+}
+
+/// Exact Matrix IDs, inclusive start and exclusive end (epoch milliseconds).
+pub struct LocalSearchFilter {
+    pub room_id: Option<str> = .None
+    pub sender: Option<str> = .None
+    pub since: Option<i64> = .None
+    pub before: Option<i64> = .None
+    pub has: AttachmentFilter = .Any
+    pub thread: ThreadFilter = .Any
+}
+
+priv fn accepts(f: LocalSearchFilter, ev: matrix.types.TimelineEvent) -> bool {
+    if f.sender is .Some(id) && ev.sender != id { return false }
+    if f.since is .Some(start) && ev.origin_server_ts < start { return false }
+    if f.before is .Some(end) && ev.origin_server_ts >= end { return false }
+    let reply = ev.relation.kind == .Thread
+    match f.thread {
+        .Any => {}
+        .Main => if reply { return false }
+        .Replies => if !reply { return false }
+        .Root(id) => if !reply || ev.relation.event_id != id { return false }
+    }
+    true
+}
+
+priv fn matches_attachment(
+    has: AttachmentFilter, ev: matrix.types.TimelineEvent, kind: matrix.types.MsgType,
+) -> bool {
+    let media = kind is .Image || kind is .Audio || kind is .Video
+        || kind is .Sticker || ev.event_type == "m.sticker"
+    match has {
+        .Any => true
+        .Media => media
+        .File => kind is .File
+        .Attachment => media || kind is .File || !ev.media_url.is_empty() || ev.encrypted_file.is_some()
+    }
+}
+
+// One compact record per searchable message. No copies of bodies, display
+// names or raw JSON. Positions are valid only within this timeline window.
+@derive(Copy)
+priv enum BodySource {
+    Original
+    Bundle
+    Edit(u64)
+}
+
+priv struct SearchRow {
+    index: u64
+    sender_slot: u64
+    stamp: i64
+    bits: u64
+    source: BodySource
+}
+
+priv struct SearchWindow {
+    count: u64 = 0
+    senders: u64 = 0
+    rows: Vec<SearchRow> = []
+    pending: Set<u64> = Set.new()
+}
+
+priv struct SearchIndex {
+    windows: Map<str, SearchWindow> = Map.new()
+    count: u64 = 0
+}
+
+priv fn drop_search_room(mut index: SearchIndex, rid: str) {
+    if move index.windows.remove(rid) is .Some(old) { index.count -= old.count }
+}
+
+/// Release all search metadata. Also call before modifying public timeline
+/// maps directly; normal store operations maintain validity automatically.
+pub fn MatrixStore.clear_search_index(mut s: MatrixStore) {
+    s.search_index = SearchIndex {}
+}
+
+// ASCII case folding matches find_fold_from. A missing byte trigram rules
+// out a substring; collisions and short queries always get verified.
+priv fn search_bits(text: str) -> u64 {
+    let mask = 0u64
+    let a = 0u64
+    let b = 0u64
+    for i in 0u64..text.len() {
+        let c = text.byte(i).to_u64()
+        if c >= 65 && c <= 90 { c += 32 }
+        if i >= 2 {
+            let hash = (a * 961 + b * 31 + c) & 63
+            mask = mask | (1u64 << hash)
+        }
+        a = b
+        b = c
+    }
+    mask
+}
+
+priv fn changes_text(ev: matrix.types.TimelineEvent) -> bool {
+    ev.relation.kind == .Replace || ev.event_type == "m.room.redaction" || ev.msgtype == .Redacted
+}
+
+priv fn searchable_event(s: MatrixStore, ev: matrix.types.TimelineEvent, redacted: Set<str>) -> bool {
+    !ev.send_failed && !s.ignored_users.contains(ev.sender)
+        && (ev.event_type == "m.room.message" || ev.event_type == "m.sticker")
+        && ev.relation.kind != .Replace && ev.relation.kind != .Annotation
+        && ev.msgtype != .Redacted && !redacted.contains(ev.event_id)
+        && (!ev.is_encrypted || ev.decrypted_ok)
+}
+
+// A collision only forces an unnecessary rebuild.
+priv fn search_target(id: str) -> u64 {
+    std.hash.fnv1a(std.bytes.of_str(id).view_of())
+}
+
+priv fn extend_window(
+    s: MatrixStore, rid: str, events: [matrix.types.TimelineEvent], mut window: SearchWindow,
+) {
+    let edits: Map<str, EditRecord> = Map.new()
+    let redacted: Set<str> = Set.new()
+    for i in window.count..events.len() {
+        let ev = events[i]
+        // A newly arrived target may have a replacement or redaction
+        // earlier in the window. Ordinary appends only visit the suffix.
+        if changes_text(ev) || (!window.pending.is_empty() && (
+            window.pending.contains(search_target(ev.event_id))
+            || (!ev.bundled_edit_id.is_empty() && window.pending.contains(search_target(ev.bundled_edit_id))))) {
+            let agg = build_aggregation_state(s, rid, events)
+            edits = move agg.edits
+            redacted = move agg.redacted_ids
+            window = SearchWindow {}
+            for id in redacted.items_view() { let _ = window.pending.insert(search_target(id)) }
+            for item in events {
+                if item.relation.kind == .Replace && !agg.by_id.contains_str(item.relation.event_id) {
+                    let _ = window.pending.insert(search_target(item.relation.event_id))
+                }
+            }
+            break
+        }
+    }
+    let slots: Map<str, u64> = Map.new()
+    for i in window.count..events.len() {
+        let ev = events[i]
+        if !searchable_event(s, ev, redacted) { continue }
+        let source: BodySource = .Original
+        let body: view str = if edits.get_view_str(ev.event_id) is .Some(edit) {
+            source = .Edit(edit.index)
+            edit.body
+        } else if !ev.bundled_edit_body.is_empty() && !redacted.contains(ev.bundled_edit_id) {
+            source = .Bundle
+            ev.bundled_edit_body
+        } else { ev.body }
+        if body.is_empty() { continue }
+        let slot = slots.lookup_str(ev.sender) ?? window.senders
+        if slot == window.senders {
+            slots.insert(ev.sender.clone(), slot)
+            window.senders += 1
+        }
+        window.rows.push(SearchRow {
+            index: i, sender_slot: slot, stamp: ev.origin_server_ts, bits: search_bits(body), source: move source
+        })
+    }
+    window.count = events.len()
+}
+
+priv fn prepare_room(mut s: MatrixStore, rid: str) {
+    if rid.len() > 255 || rid.is_empty() { return }
+    let .Some(events) = s.timelines.get_view_str(rid) else { return }
+    let n = events.len()
+    if n == 0 { return }
+    let previous = match s.search_index.windows.get_view_str(rid) {
+        .Some(old) => old.count
+        .None => 0u64
+    }
+    if previous == n { return }
+    if n > 131072 || s.search_index.count - previous + n > 131072
+        || (previous == 0 && s.search_index.windows.len() >= 16384) {
+        drop_search_room(mut s.search_index, rid)
+        return
+    }
+    let window = s.search_index.windows.take_or(rid, SearchWindow {})
+    if window.count > n { window = SearchWindow {} }
+    extend_window(s, rid, events.view_of(), mut window)
+    s.search_index.count = s.search_index.count - previous + n
+    s.search_index.windows.insert(rid.clone(), move window)
+}
+
+/// Opt in before repeated searches. Unprepared, changed and over-budget
+/// rooms transparently use the exact scan. This never marks SQLite dirty.
+pub fn MatrixStore.prepare_local_search(mut s: MatrixStore, room_id: Option<str>) {
+    if room_id is .Some(rid) {
+        prepare_room(mut s, rid)
+        return
+    }
+    for i in 0u64..s.rooms.len() {
+        let room = s.rooms.values_view()[i]
+        if room.membership == "join" && room.kind != .Space {
+            let rid = s.rooms.keys_view()[i].clone()
+            prepare_room(mut s, rid)
+        }
+    }
+}
+
+priv fn indexed_room(
+    s: MatrixStore, rid: str, events: [matrix.types.TimelineEvent], window: SearchWindow,
+    q: str, bits: u64, filter: LocalSearchFilter, top: u64, mut hits: Vec<LocalSearchHit>,
+) {
+    let names = Vec.filled<u8>(window.senders, 0)
+    let room_name = ""
+    for row in window.rows {
+        if top > 0 && hits.len() == top && row.stamp < hits[top - 1].origin_server_ts { continue }
+        let ev = events[row.index]
+        if !accepts(filter, ev) || s.ignored_users.contains(ev.sender) { continue }
+        let sender_name = ""
+        if names[row.sender_slot] == 0 {
+            sender_name = resolve_member_name(s, rid, ev.sender)
+            names[row.sender_slot] = if (try std.text.find_fold_from(sender_name, q, 0)).is_ok() { 1 } else { 2 }
+        }
+        let by_name = names[row.sender_slot] == 1
+        if !by_name && (row.bits & bits) != bits { continue }
+        let edited = ""
+        let replacement: Option<matrix.types.MsgType> = .None
+        let body: view str = match row.source {
+            .Original => ev.body
+            .Bundle => ev.bundled_edit_body
+            .Edit(idx) => {
+                let (text, _, mt) = extract_edit_content(events[idx])
+                replacement = move mt
+                edited = move text
+                edited
+            }
+        }
+        if !(filter.has is .Any) {
+            if replacement is .Some(mt) {
+                if !matches_attachment(filter.has, ev, mt) { continue }
+            } else if !matches_attachment(filter.has, ev, ev.msgtype) { continue }
+        }
+        if !by_name && (try std.text.find_fold_from(body, q, 0)).is_err() { continue }
+        if sender_name.is_empty() { sender_name = resolve_member_name(s, rid, ev.sender) }
+        push_search_hit(s, rid, ev, body.to_owned(), move sender_name, mut room_name, top, mut hits)
+    }
+}
