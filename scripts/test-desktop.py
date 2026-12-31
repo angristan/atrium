@@ -477,6 +477,14 @@ def scenario(binary, root, env):
             app.wait(lambda: app.shows(first, dimmed=True), "Startup link was not confirmed")
             app.click(686, 416)
             app.wait(lambda: app.shows(reply), "Startup link did not reach the saved workspace")
+            second("matrix:u/bob:atrium.test", 0)
+            app.wait(lambda: app.shows(reply, dimmed=True), "Restored DM confirmation missing")
+            app.click(686, 438)
+            app.wait(lambda: app.shows(first), "Restored DM did not open the mapped room")
+            second(links[target], 0)
+            app.wait(lambda: app.shows(first, dimmed=True), "Return link confirmation missing")
+            app.click(686, 416)
+            app.wait(lambda: app.shows(reply), "Return link did not reach the saved room")
             app.quit()
 
     # With the listener gone the only source of the reply is local storage.
