@@ -2,16 +2,41 @@ namespace atrium.worker
 
 // Keep received audio out of the desktop file-open cache. Check the current
 // event again after dispatch (including after a bearer refresh).
-priv fn download_note(st: WorkerState, room: str, source: atrium.NoteSource) -> Vec<u8>
+priv fn download_note(st: WorkerState, room: str, source: atrium.NoteSource) -> atrium.NoteDownload
     needs { http.Client } fails { matrix.types.MatrixError } {
-    let .Some(sess) = st.session else { return [] }
-    if !joined_thread_room(st, room) || st.call.is_some() ||
-        atrium.note_source(st.store, room, source.event) != .Some(source.clone()) { return [] }
+    let .Some(sess) = st.session else { return .Cancelled }
+    if !joined_thread_room(st, room) || st.call.is_some() || st.storage_blocked ||
+        atrium.note_source(st.store, room, source.event) != .Some(source.clone()) { return .Cancelled }
     let mxc = matrix.types.parse_mxc(source.url)?
     let cfg = make_client_cfg(sess, 15000, st.authenticated_media)
     cfg.max_media_bytes = atrium.voice.NOTE_LIMIT
     let bytes = matrix.api.download_media(cfg, mxc.server, mxc.media_id)?
-    if bytes.len() > atrium.voice.NOTE_LIMIT { return [] }
-    if source.file is .Some(file) { return matrix.crypto.decrypt_attachment(bytes.view_of(), file)? }
-    move bytes
+    if bytes.is_empty() || bytes.len() > atrium.voice.NOTE_LIMIT { return .Invalid }
+    if source.file is .Some(file) {
+        let .Ok(plain) = try matrix.crypto.decrypt_attachment(bytes.view_of(), file) else { return .Integrity }
+        return .Audio(move plain)
+    }
+    .Audio(move bytes)
+}
+
+priv fn load_note(mut st: WorkerState, session_gen: u64, room: str, ticket: u64,
+    source: atrium.NoteSource, retried: bool) -> Option<atrium.WorkerEvent> needs { http.Client } {
+    if session_gen != st.active_session_gen { return .None }
+    let result = download_note(st, room, source) catch {
+        matrix.types.MatrixError.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. }
+            if !retried && st.session is .Some(sess) && sess.refresh_token.is_some() => {
+                st.refresh_required = true
+                st.after_refresh.push(HeldCommand { cmd: .DownloadNote {
+                    session_gen, room: room.clone(), ticket, source: source.clone(), retried: true
+                } })
+                return .None
+            }
+        matrix.types.MatrixError.Http { status, .. } if status == 401 || status == 403 => .Permission
+        matrix.types.MatrixError.Http { status: 404, .. } => .Missing
+        matrix.types.MatrixError.Transport { .. } | matrix.types.MatrixError.Http { .. } => .Network
+        matrix.types.MatrixError.InvalidId { .. } | matrix.types.MatrixError.Parse { .. } |
+        matrix.types.MatrixError.Unsupported { .. } | matrix.types.MatrixError.Store { .. } |
+        matrix.types.MatrixError.Crypto { .. } | matrix.types.MatrixError.NotFound { .. } => .Invalid
+    }
+    .Some(.NoteLoaded { session_gen, ticket, result: move result })
 }

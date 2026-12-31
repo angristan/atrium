@@ -22,15 +22,15 @@ test "voice playback checks the current event and verifies encrypted media befor
         assert dispatch_stubbed(mut st, move stale).is_empty()
         src.url = "mxc://srv/other"
         let wrong = dispatch_stubbed(mut st, .DownloadNote { session_gen: 7, ticket: 4, room: "room", source: move src })
-        assert wrong[0] is .NoteLoaded { data, .. } && data.is_empty()
+        assert wrong[0] is .NoteLoaded { result: .Cancelled, .. }
         assert http.ClientStubCtrl.request_count() == 0
         http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/_matrix/client/v1/media/download/srv/audio" }, 200, cipher.clone())
         let loaded = dispatch_stubbed(mut st, cmd.clone())
-        assert loaded[0] is .NoteLoaded { session_gen: 7, ticket: 4, data } && data == plain
+        assert loaded[0] is .NoteLoaded { session_gen: 7, ticket: 4, result: .Audio(data) } && data == plain
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/_matrix/client/v1/media/download/srv/audio" }, 200, [0u8])
         let broken = dispatch_stubbed(mut st, move cmd)
-        assert broken[0] is .NoteLoaded { data, .. } && data.is_empty()
+        assert broken[0] is .NoteLoaded { result: .Integrity, .. }
     }
 }
 
@@ -61,5 +61,88 @@ test "voice upload in an encrypted room sends opaque bytes and retains metadata 
         assert requests[1].headers.get("Content-Type") == .Some("application/octet-stream")
         let .Bytes { data } = requests[1].body else { fail NotFound {} }
         assert data != plain && matrix.crypto.decrypt_attachment(data, file)? == plain
+    }
+}
+
+priv fn playback_command(mut st: WorkerState) -> atrium.WorkerCmd fails { NotFound } {
+    st.session = .Some(renewable())
+    st.authenticated_media = true
+    let ev = matrix.types.TimelineEvent {
+        room_id: "room", event_id: "note", sender: "@b:srv", event_type: "m.room.message"
+        msgtype: .Audio, media_url: "mxc://srv/audio"
+        media_info: matrix.types.MediaInfo { voice: .Some(matrix.types.VoiceNote { duration: 1000 }) }
+    }
+    st.store.apply_sync(matrix.types.SyncResponse { next_batch: "n", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [ev] }
+    ] })
+    let .Some(source) = atrium.note_source(st.store, "room", "note") else { fail NotFound {} }
+    .DownloadNote { session_gen: 7, ticket: 4, room: "room", source }
+}
+
+test "voice playback waits for durable refresh on bearer rejection" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let cmd = playback_command(mut st)?
+        let path = "/_matrix/client/v1/media/download/srv/audio"
+        http.ClientStubCtrl.on_get(path, 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        assert dispatch_stubbed(mut st, move cmd).is_empty()
+        assert st.refresh_required && st.after_refresh.len() == 1
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"second"}"#)
+        let .Some(due) = begin_refresh(mut st, 0) else { fail NotFound {} }
+        let events = finish_poll(mut st, move due.outcome)
+        let .RefreshReady { serial, .. } = events[0] else { fail NotFound {} }
+        assert http.ClientStubCtrl.request_count() == 2
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200, "OggS fixture")
+        let out = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial })
+        assert out[0] is .NoteLoaded { ticket: 4, result: .Audio(data), .. } && data == std.bytes.of_str("OggS fixture")
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[2].headers.get("Authorization") == .Some("Bearer second")
+    }
+}
+
+test "voice retry stops on cancellation, redaction, departure or a second rejection" {
+    for reason in 0..4 {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let cmd = playback_command(mut st)?
+            http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/audio", 401,
+                r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private"}"#)
+            assert dispatch_stubbed(mut st, move cmd).is_empty()
+            let replacement = renewable()
+            replacement.access_token = "second"
+            st.pending_refresh = .Some(move replacement)
+            st.refresh_serial = 1
+            if reason == 0 {
+                assert dispatch_stubbed(mut st, .CancelNoteDownload { session_gen: 6, ticket: 4 }).is_empty()
+                assert dispatch_stubbed(mut st, .CancelNoteDownload { session_gen: 7, ticket: 3 }).is_empty()
+                assert st.after_refresh.len() == 1
+                assert dispatch_stubbed(mut st, .CancelNoteDownload { session_gen: 7, ticket: 4 }).is_empty()
+                assert st.after_refresh.is_empty()
+            }
+            if reason == 1 { st.store.record_redaction("room", "note", "removal") }
+            if reason == 2 { let rooms = st.store.rooms.values_view_mut(); rooms[0].membership = "leave" }
+            let out = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 1 })
+            assert st.after_refresh.is_empty() && !st.refresh_required
+            if reason == 0 { assert out.is_empty() }
+            else if reason == 3 { assert out[0] is .NoteLoaded { result: .Permission, .. } }
+            else { assert out[0] is .NoteLoaded { result: .Cancelled, .. } }
+            assert http.ClientStubCtrl.request_count() == (if reason == 3 { 2u64 } else { 1u64 })
+        }
+    }
+}
+
+test "voice playback separates permission and network failures without forwarding server text" {
+    for status in [403u16, 503u16] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let cmd = playback_command(mut st)?
+            http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/audio", status,
+                r#"{"errcode":"M_FORBIDDEN","error":"private"}"#)
+            let out = dispatch_stubbed(mut st, move cmd)
+            if status == 403 { assert out[0] is .NoteLoaded { result: .Permission, .. } }
+            else { assert out[0] is .NoteLoaded { result: .Network, .. } }
+            assert !st.refresh_required && st.after_refresh.is_empty()
+        }
     }
 }
