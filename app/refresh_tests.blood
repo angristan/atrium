@@ -134,3 +134,62 @@ test "a rejected sign-out refreshes once and retries only logout without committ
         assert st.session.is_none() && st.pending_refresh.is_none()
     }
 }
+
+priv fn held_send(id: str) -> atrium.WorkerCmd {
+    .SendComposed {
+        room_id: "room", txn_id: id.clone(), encrypted: false, mode: .Normal,
+        composed: matrix.format.ComposedMessage { body: "queued", formatted_body: "" }
+    }
+}
+
+test "renewal holds queued sends through backoff and durable acknowledgement with original transaction IDs" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.session = .Some(renewable())
+        st.sync_in_flight_gen = .Some(7)
+        http.ClientStubCtrl.on_error(.Post, .Exact { path: "/_matrix/client/v3/refresh" }, .Timeout { phase: .Total })
+        assert finish_poll(mut st, .UnknownToken { soft_logout: true })[0] is .SyncErr { .. }
+        assert dispatch_stubbed(mut st, held_send("first")).is_empty()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"replacement"}"#)
+        st.sync_in_flight_gen = .Some(7)
+        let events = finish_poll(mut st, .RefreshDue)
+        let .RefreshReady { serial, .. } = events[0] else { assert false; return }
+        assert dispatch_stubbed(mut st, held_send("second")).is_empty()
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: serial + 1 }).is_empty()
+        assert http.ClientStubCtrl.request_count() == 2 && st.after_refresh.len() == 2
+        for id in ["first", "second"] {
+            http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/rooms/room/send/m.room.message/${id}" },
+                200, r#"{"event_id":"$sent"}"#)
+        }
+        let sent = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial })
+        assert sent.len() == 2 && sent[0] is .SendConfirmed { txn_id: "first", .. }
+        assert sent[1] is .SendConfirmed { txn_id: "second", .. } && st.after_refresh.is_empty()
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial }).is_empty()
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4 && reqs[2].url.ends_with("/first") && reqs[3].url.ends_with("/second")
+        for i in 2..4 { assert reqs[i].headers.get("Authorization") == .Some("Bearer replacement") }
+    }
+}
+
+test "logout and session replacement discard queued sends even if the old acknowledgement arrives" {
+    for logout in [true, false] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            st.session = .Some(renewable())
+            st.sync_in_flight_gen = .Some(7)
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"replacement"}"#)
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/logout", 200, "{}")
+            let events = finish_poll(mut st, .RefreshDue)
+            let .RefreshReady { serial, .. } = events[0] else { assert false; return }
+            assert dispatch_stubbed(mut st, held_send("held")).is_empty()
+            let stop: atrium.WorkerCmd = if logout { .SignOut { session_gen: 8 } } else { .StopSession { session_gen: 7 } }
+            let _ = dispatch_stubbed(mut st, move stop)
+            assert st.after_refresh.is_empty() && !st.refresh_required
+            st.active_session_gen = 9
+            st.session = .Some(renewable())
+            assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial }).is_empty()
+            assert http.ClientStubCtrl.request_count() == (if logout { 2 } else { 1 })
+        }
+    }
+}

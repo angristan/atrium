@@ -138,6 +138,8 @@ priv struct WorkerState {
     pub sync_presence: matrix.types.Presence = .Offline
     priv reauthenticating: bool = false
     priv pending_refresh: Option<matrix.types.Session> = .None
+    priv refresh_required: bool = false
+    priv after_refresh: Vec<atrium.WorkerCmd> = []
     priv refresh_serial: u64 = 0
     priv refreshed_since_sync: bool = false
     priv uncommitted_login: Option<matrix.types.Session> = .None
@@ -2303,6 +2305,15 @@ priv fn handle_cmd_http(
     use_local: bool,
     now_ms: i64 = 0,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs } {
+    // Login, logout and shutdown must always be able to cancel the queue.
+    // Preserve each command intact, including transaction IDs and uploads.
+    if requires_bearer(cmd) && (st.pending_refresh.is_some() || st.refresh_required
+        || (!st.refreshed_since_sync && !is_sync_in_flight_for_current(st)
+            && st.session is .Some(sess) && refresh_due(sess, now_ms))) {
+        st.refresh_required = true
+        st.after_refresh.push(move cmd)
+        return
+    }
     let watch = st.uncommitted_login.is_some() || (cmd is .Login { tab: .Password, .. })
     defer { if watch && st.uncommitted_login.is_none() { finish_login_gate(login_gate) } }
     if (st.keys_dirty || st.storage_blocked) && !(cmd is .SignOut { .. }) && !(cmd is .StopSession { .. }) {
@@ -2393,8 +2404,13 @@ priv fn handle_cmd_http(
             if st.active_session_gen != session_gen || serial != st.refresh_serial { return }
             let .Some(next) = move st.pending_refresh.take() else { return }
             st.session = .Some(move next)
+            st.refresh_required = false
             st.refreshed_since_sync = true
             st.force_sync_now = true
+            let held = std.mem.replace(mut st.after_refresh, [])
+            for queued in move held {
+                handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move queued, use_local, now_ms)
+            }
         }
         .SessionCommitted { session_gen } => {
             if session_gen != st.active_session_gen { return }
@@ -3680,6 +3696,8 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     st.session = .None
     st.pending_session = .None
     st.pending_refresh = .None
+    st.refresh_required = false
+    st.after_refresh.clear()
     st.refreshed_since_sync = false
     st.profile = .AfterSync(0u64)
     st.retry_keys_at_ns = .None
@@ -3957,6 +3975,8 @@ priv fn apply_sync_done_http(
 
     let outcome = if (done.outcome is .RefreshDue)
         || ((done.outcome is .UnknownToken { .. }) && sess.refresh_token.is_some()) {
+        st.refresh_required = true
+        st.force_sync_now = false
         if st.refreshed_since_sync {
             // Throttle servers repeatedly issuing unusable credentials.
             st.refreshed_since_sync = false
@@ -4154,7 +4174,15 @@ priv fn drain_priority_inputs(
                 }
             }
             .RetryProfile { session_gen, retry_at_ns } => retry_profile(mut st, session_gen, retry_at_ns)
-            .SyncDone(done) => syncs.push(move done)
+            .SyncDone(done) => {
+                // A failed poll may be in the same drain as an outbox send.
+                // Gate that send without delaying logout behind a refresh.
+                if done.outcome is .UnknownToken { .. } && done.session_gen == st.active_session_gen
+                    && is_sync_in_flight_for_current(st) && st.session is .Some(sess) && sess.refresh_token.is_some() {
+                    st.refresh_required = true
+                }
+                syncs.push(move done)
+            }
         }
     }
     for cmd in move urgent {
@@ -4714,7 +4742,9 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             // 2. Hand off interactive media to `atrium-media` and background disk warming/pruning to `atrium-bg-cache`.
-            if ((st.profile is .Queued) || !st.deferred_media.is_empty() || !st.pending_cache_prune_dir.is_empty()) && st.session is .Some {
+            if !st.refresh_required && st.pending_refresh.is_none()
+                && ((st.profile is .Queued) || !st.deferred_media.is_empty() || !st.pending_cache_prune_dir.is_empty())
+                && st.session is .Some {
                 dispatch_deferred_media_to_pool(
                     mut st,
                     media_sinks.view_of(),
@@ -4733,7 +4763,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                     std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
                     continue
                 }
-                if !st.refreshed_since_sync && refresh_due(sess, atrium.overlays.wall_time_ms()) {
+                if st.refresh_required || (!st.refreshed_since_sync && refresh_due(sess, atrium.overlays.wall_time_ms())) {
                     st.sync_in_flight_gen = .Some(st.active_session_gen)
                     st.force_sync_now = false
                     let due = SyncDone {
