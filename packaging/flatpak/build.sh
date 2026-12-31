@@ -19,7 +19,6 @@ mkdir -p "$files"/{bin,lib,share/applications}
 read -ra bins <<< "$helpers"
 read -ra libs <<< "$libraries"
 install -m755 "$atrium/libexec/atrium" "${bins[@]}" "$files/bin/"
-install -m755 "$wlCopy" "$files/bin/wl-copy"
 install -m755 "${libs[@]}" "$files/lib/"
 install -Dm644 "$emoji" "$files/share/atrium/unifont_upper.otf"
 install -Dm644 "$license" "$files/share/licenses/$id/LICENSE"

@@ -35,7 +35,7 @@ runCommand "atrium-${atrium.version}.flatpak"
     packaging = ../packaging/flatpak;
     license = ../LICENSE;
     emoji = "${unifont}/share/fonts/opentype/unifont/unifont_upper.otf";
-    wlCopy = "${wl-clipboard}/bin/.wl-copy-wrapped";
+    # Blood owns the clipboard selection directly. Only reads need helpers.
     helpers = [
       "${wl-clipboard}/bin/wl-paste"
       "${xclip}/bin/xclip"

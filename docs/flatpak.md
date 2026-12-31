@@ -13,7 +13,7 @@ sha256sum dev.atrium.matrix.flatpak
 Check the plan before building offline. If it lists missing sources or
 bootstrap tools, populate the build cache first. The build uses the same
 generic CPU target as `default.nix`. It replaces the Nix interpreter and
-library search paths, bundles the clipboard tools, WebGPU, libportal,
+library search paths, bundles `wl-paste`, `xclip`, WebGPU, libportal,
 libsecret, libXmu and the emoji font, and uses the Freedesktop runtime
 for system libraries and graphics drivers. End users need no Nix store.
 
@@ -44,6 +44,7 @@ flatpak run --command=sh dev.atrium.matrix -ec '
   for elf in /app/bin/* /app/lib/*.so*; do
     ldd -r "$elf"
   done
+  command -v cat  # wl-paste uses cat to forward the selection
   command -v xdg-open
 '
 flatpak run dev.atrium.matrix
