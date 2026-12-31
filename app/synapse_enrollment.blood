@@ -1,0 +1,73 @@
+namespace atrium.worker
+
+// Reopen both protected files between steps on an independent loopback account.
+priv fn synapse_enrollment(base: str) needs { std.sys.Fs, http.Client, std.sys.Random } fails { matrix.types.MatrixError } {
+    let failure = matrix.types.MatrixError.Crypto { message: "Recovery enrollment failed" }
+    let reg = matrix.api.Registration {
+        username: "enrollment", password: std.Redacted.new(std.enc.hex_32(random_32()?))
+    }
+    synapse_check(run_registration(base, reg, std.Redacted.new("")) is .Ok("@enrollment:atrium.test"))?
+    let login = matrix.api.LoginRequest { user: "enrollment", password: reg.password.expose().to_owned() }
+    let sess = matrix.api.login_password(base, login)?
+    let olm = matrix.crypto.OlmAccount.create(sess.user_id, sess.device_id)?
+    let _ = matrix.api.upload_keys(make_client_cfg(sess), olm.build_keys_upload_json()?)?
+    let vault = matrix.vault.Key.from_bytes(random_32()?)?
+    defer vault.clear()
+    let path = "./enrollment"
+    let display = synapse_enrollment_draft(sess, olm, vault, path)?
+    let saved = matrix.recovery.decode_recovery_key(display.expose()) catch { _ => fail failure }
+    defer std.mem.volatile_zero(mut saved)
+    for _ in 0..15 {
+        let live = matrix.api.RecoveryEnrollment.resume(sess, olm, vault, path, saved) catch { _ => fail failure }
+        defer live.wipe()
+        let result = live.advance(sess, olm, vault) catch { _ => fail failure }
+        if result is .PasswordRequired {
+            result = live.advance(sess, olm, vault, .Some(reg.password.clone())) catch { _ => fail failure }
+        }
+        if result is .Continue { .. } { continue }
+        let .Verified { identity, backup } = result else { fail failure }
+        synapse_check(live.phase() == .Complete)?
+        let other = matrix.api.login_password(base, login)?
+        synapse_check(other.device_id != sess.device_id)?
+        let device = matrix.crypto.SasDevice {
+            user_id: sess.user_id.clone(), device_id: sess.device_id.clone()
+            ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
+        }
+        matrix.api.check_own_device(other, identity, device) catch { _ => fail failure }
+        let cfg = make_client_cfg(other)
+        let data = Map.new<str, str>()
+        let default_key = matrix.api.get_account_data(cfg, other.user_id, "m.secret_storage.default_key")?
+        let id = try { std.json.Cursor.new(std.bytes.of_str(default_key)).field("key")?.as_str()? } catch { _ => fail failure }
+        data.insert("m.secret_storage.default_key", move default_key)
+        for name in ["m.secret_storage.key.${id}", "m.megolm_backup.v1", "m.cross_signing.self_signing"] {
+            data.insert(name.clone(), matrix.api.get_account_data(cfg, other.user_id, name)?)
+        }
+        let public = std.enc.base64_str(backup.public_key(), .StandardNoPad)
+        let restored = matrix.recovery.resolve_backup_private_key(display.expose(), public, data) catch { _ => fail failure }
+        defer std.mem.volatile_zero(mut restored)
+        let found = matrix.api.lookup_backup(other, restored) catch { _ => fail failure }
+        synapse_check(found.id() == backup.id())?
+        let seed = matrix.recovery.resolve_self_signing_seed(display.expose(), identity.self_signing, data) catch { _ => fail failure }
+        defer std.mem.volatile_zero(mut seed)
+        synapse_check(std.enc.base64_str(std.crypto.ed25519_public(seed), .StandardNoPad) == identity.self_signing)?
+        live.cleanup() catch { _ => fail failure }
+        matrix.api.logout(cfg)?
+        matrix.api.logout(make_client_cfg(sess))?
+        return
+    }
+    fail failure
+}
+
+priv fn synapse_enrollment_draft(
+    sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key, path: str,
+) -> std.Redacted<str> needs { std.sys.Fs, http.Client, std.sys.Random } fails { matrix.types.MatrixError } {
+    let failure = matrix.types.MatrixError.Crypto { message: "Recovery preparation failed" }
+    let draft = matrix.api.RecoveryDraft.prepare(sess, olm, path, false) catch { _ => fail failure }
+    defer draft.wipe()
+    let display = draft.display()
+    let saved = matrix.recovery.decode_recovery_key(display.expose()) catch { _ => fail failure }
+    defer std.mem.volatile_zero(mut saved)
+    let live = draft.confirm(sess, olm, vault, saved) catch { _ => fail failure }
+    live.wipe()
+    display
+}
