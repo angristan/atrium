@@ -1,5 +1,64 @@
 namespace matrix.store
 
+priv fn matches_poll_target(c: std.json.Cursor, id: str) -> bool fails { std.json.Bad } {
+    let rel = c
+    let reference = false
+    let target = false
+    loop {
+        let .Some(field) = rel.next_field()? else { break }
+        if field.key_eq("rel_type") {
+            if reference || field.value.as_str()? != "m.reference" { return false }
+            reference = true
+        } else if field.key_eq("event_id") {
+            if target || field.value.as_str()? != id { return false }
+            target = true
+        }
+    }
+    reference && target
+}
+
+// Older clients retained the target but did not recognize m.reference.
+// A decrypted event keeps only the inner content, so an outer-only relation
+// has no raw rel_type left. Require the deployed poll payload in that case.
+priv fn cached_poll_reference(ev: matrix.types.TimelineEvent) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(ev.raw_content))
+    let payload = false
+    let reference = false
+    loop {
+        let .Some(field) = c.next_field()? else { break }
+        if field.key_eq("m.relates_to") {
+            if reference || !matches_poll_target(field.value, ev.relation.event_id)? { return false }
+            reference = true
+        } else if field.key_eq(ev.event_type) {
+            if payload || field.value.kind()? != .Object { return false }
+            if ev.event_type == matrix.poll.RESPONSE {
+                let answers = field.value.field("answers")?
+                loop {
+                    let .Some(answer) = answers.next_elem()? else { break }
+                    if answer.kind()? != .Str { return false }
+                }
+            }
+            payload = true
+        }
+    }
+    c.at_end() && payload && (reference || ev.is_encrypted)
+}
+
+priv fn restore_poll_reference(mut ev: matrix.types.TimelineEvent) {
+    if ev.relation.kind != .None || (ev.event_type != matrix.poll.RESPONSE && ev.event_type != matrix.poll.END)
+        || ev.state_key.is_some() || ev.msgtype == .Redacted || ev.is_local_echo || ev.send_failed
+        || (ev.is_encrypted && !ev.decrypted_ok) || !ev.relation.key.is_empty()
+        || ev.relation.is_falling_back || !ev.relation.reply_to_event_id.is_empty()
+        || (try matrix.types.validate_event_id(ev.relation.event_id)).is_err() { return }
+    if (cached_poll_reference(ev) ?? false) { ev.relation.kind = .Reference }
+}
+
+// Both legacy SQLite columns and missing protected JSON fields decode to
+// this pair. Invalid live power events instead deny both actions with MAX.
+priv fn needs_poll_power(pl: RoomPowerLevels) -> bool {
+    pl.redact == std.i64.MAX && pl.events_default == 0 && pl.events.is_empty()
+}
+
 pub fn MatrixStore.poll(s: MatrixStore, room_id: str, id: str) -> Option<matrix.poll.Poll> {
     let .Some(rows) = s.timelines.get_view_str(room_id) else { return .None }
     for ev in rows {
@@ -24,6 +83,7 @@ pub fn MatrixStore.may_send_poll(s: MatrixStore, room_id: str, event_type: str) 
     if r.membership != "join" || r.kind == .Space || r.upgraded() || s.me_user_id.is_empty() { return false }
     if r.policy.version_checked && !matrix.power.supported_version(r.policy.version) { return false }
     let .Some(pl) = s.power_levels.get_view_str(room_id) else { return true }
+    if needs_poll_power(pl) { return false }
     if pl.creators_v12.contains(s.me_user_id) { return true }
     let mine = pl.users.lookup_str(s.me_user_id) ?? pl.users_default
     let required = pl.events.lookup_str(event_type) ?? pl.events_default

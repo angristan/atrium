@@ -1,0 +1,96 @@
+namespace matrix.store
+
+priv fn old_poll_event(id: str, kind: str, raw: str, encrypted: bool) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: id.clone(), room_id: "!r:s", sender: "@mod:s", event_type: kind.clone()
+        is_encrypted: encrypted, decrypted_ok: true, raw_content: raw.clone()
+        relation: matrix.types.EventRelation { event_id: "$$poll" }
+    }
+}
+
+test "pre-poll caches recover references without a timeline replay and refresh missing power thresholds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("poll-upgrade-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([8u8; 32])?
+        let create = make_state_ev("!r:s", "@a:s", "m.room.create", "", r#"{"room_version":"11"}"#)
+        for secure in [true, false] {
+            let path = std.path.join(dir.path(), "old-$secure.sqlite")
+            let s = MatrixStore.new("@mod:s")
+            let root = matrix.types.TimelineEvent {
+                event_id: "$$poll", room_id: "!r:s", sender: "@a:s", event_type: matrix.poll.START
+                raw_content: matrix.poll.start("Question", ["Yes", "No"], true) ?? ""
+            }
+            let vote = old_poll_event("$$v", matrix.poll.RESPONSE,
+                r#"{"org.matrix.msc3381.poll.response":{"answers":["2"]}}"#, true)
+            let end = old_poll_event("$$e", matrix.poll.END, matrix.poll.end("$$poll"), false)
+            s.apply_sync(matrix.types.SyncResponse { next_batch: "old", joined_rooms: [
+                matrix.types.JoinedRoomSync {
+                    room_id: "!r:s", state_events: [create.clone(), make_state_ev("!r:s", "@a:s", "m.room.encryption", "", r#"{"algorithm":"m.megolm.v1.aes-sha2"}"#)]
+                    timeline_events: [root, vote, end]
+                }
+            ] })
+            s.power_levels.insert("!r:s", std.json.decode<RoomPowerLevels>(r#"{"users":{"@mod:s":40},"users_default":0,"notify_room":50,"creators_v12":[],"notifications":{}}"#)?)
+            if secure {
+                save_protected_sqlite(mut s, path, key)?
+            } else {
+                save_to_sqlite(s, path)?
+                for col in ["redact", "events_default", "events_json"] {
+                    let _ = cache_probe(path, "ALTER TABLE power_levels DROP COLUMN $col")?
+                }
+            }
+            let loaded = if secure { load_protected_sqlite(path, "@mod:s", key)? } else { load_from_sqlite(path, "@mod:s")? }
+            loaded.apply_sync(matrix.types.SyncResponse { next_batch: "empty" })
+            assert loaded.needs_room_state() && !loaded.may_send_poll("!r:s", matrix.poll.START)
+            assert loaded.poll("!r:s", "$$poll") is .Some(p) && !p.closed && p.mine == ["2"]
+            let powers = make_state_ev("!r:s", "@a:s", "m.room.power_levels", "",
+                r#"{"users":{"@mod:s":40},"redact":35,"events_default":60,"events":{"org.matrix.msc3381.poll.response":20,"m.room.encrypted":45}}"#)
+            loaded.apply_sync(matrix.types.SyncResponse { next_batch: "new", full_state: true, joined_rooms: [
+                matrix.types.JoinedRoomSync { room_id: "!r:s", state_events: [powers, create.clone()] }
+            ] })
+            assert !loaded.needs_room_state() && loaded.may_end_poll("!r:s", "@a:s")
+            assert loaded.poll("!r:s", "$$poll") is .Some(p) && p.closed && p.answers[1].count == 1
+            assert !loaded.may_send_poll("!r:s", matrix.poll.START) && !loaded.may_send_poll("!r:s", matrix.poll.RESPONSE)
+            if secure { save_protected_sqlite(mut loaded, path, key)? } else { save_to_sqlite(loaded, path)? }
+            let again = if secure { load_protected_sqlite(path, "@mod:s", key)? } else { load_from_sqlite(path, "@mod:s")? }
+            assert !again.needs_room_state() && !again.may_send_poll("!r:s", matrix.poll.RESPONSE)
+            assert again.poll("!r:s", "$$poll") is .Some(p) && p.closed && p.voters == 1
+            let rooms = again.rooms.values_view_mut()
+            rooms[0].is_encrypted = false
+            assert again.may_send_poll("!r:s", matrix.poll.RESPONSE) && !again.may_send_poll("!r:s", matrix.poll.START)
+        }
+    }
+}
+
+test "poll cache repair requires a matching reference or a decrypted outer target and valid content" {
+    let end = matrix.poll.end("$$poll")
+    let rows: Vec<matrix.types.TimelineEvent> = [
+        old_poll_event("$$a", "m.room.message", end, true),
+        old_poll_event("$$b", matrix.poll.END, end.replace("m.reference", "unknown"), true),
+        old_poll_event("$$c", matrix.poll.END, matrix.poll.end("$$other"), false),
+        old_poll_event("$$d", matrix.poll.END, r#"{"org.matrix.msc3381.poll.end":{}}"#, false),
+        old_poll_event("$$e", matrix.poll.RESPONSE, r#"{"org.matrix.msc3381.poll.response":{"answers":[1]}}"#, true),
+        old_poll_event("$$f", matrix.poll.END, "{}", true),
+        old_poll_event("$$h", matrix.poll.END, end.replace(r#""m.reference""#, r#""m.reference","rel_type":"other""#), false),
+    ]
+    for ev in mut rows {
+        restore_poll_reference(mut ev)
+        assert ev.relation.kind == .None
+    }
+    let close = old_poll_event("$$g", matrix.poll.END, r#"{"org.matrix.msc3381.poll.end":{}}"#, true)
+    restore_poll_reference(mut close)
+    assert close.relation.kind == .Reference
+}
+
+test "only complete room state can replace pre-poll powers with protocol defaults" {
+    let s = MatrixStore.new("@mod:s")
+    s.rooms.insert("!r:s", matrix.types.RoomSummary { room_id: "!r:s" })
+    s.power_levels.insert("!r:s", RoomPowerLevels { users_default: 80 })
+    let create = make_state_ev("!r:s", "@a:s", "m.room.create", "", r#"{"room_version":"12"}"#)
+    let room = matrix.types.JoinedRoomSync { room_id: "!r:s", state_events: [create] }
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "partial", joined_rooms: [room.clone()] })
+    assert s.needs_room_state() && !s.may_send_poll("!r:s", matrix.poll.START)
+    s.apply_sync(matrix.types.SyncResponse { next_batch: "full", full_state: true, joined_rooms: [room] })
+    assert !s.needs_room_state() && s.may_send_poll("!r:s", matrix.poll.START)
+    assert !s.may_end_poll("!r:s", "@a:s") && s.can_notify_room("!r:s", "@a:s")
+}
