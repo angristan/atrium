@@ -1,0 +1,154 @@
+namespace atrium
+
+priv fn location_action(mut s: AppState, action: LocationAction) {
+    let _ = handle_msg(mut s, s.location_msg(action), ui.Cmds.new<Msg>())
+}
+
+priv fn preview_location(mut s: AppState) {
+    location_action(mut s, .Begin)
+    let _ = handle_msg(mut s, .LocationInput("geo:51.50,-0.12"), ui.Cmds.new<Msg>())
+    location_action(mut s, .Preview)
+    assert s.location.preview is .Some(point) && point.body() == "Location: 51.50, -0.12"
+}
+
+test "location confirmation gates journal, dispatch and recovery with the original room, txn and encryption" {
+    for encrypted in [false, true] {
+        provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+            let s = open_test_journal()?
+            online(mut s)
+            let rooms = s.store.rooms.values_view_mut()
+            rooms[0].is_encrypted = encrypted
+            preview_location(mut s)
+            let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+            schedule_action(mut s, .Toggle)
+            assert !s.schedule.open && s.draft.is_empty() && s.outgoing.is_empty() && s.pending_worker_cmds.is_empty()
+            let confirm = s.location_msg(.Confirm)
+            let _ = handle_msg(mut s, confirm.clone(), ui.Cmds.new<Msg>())
+            let _ = handle_msg(mut s, move confirm, ui.Cmds.new<Msg>())
+            assert s.outgoing.len() == 1 && s.location.room.is_empty()
+            let echo = s.outgoing.values_view()[0].echo.clone()
+            assert echo.msgtype == .Location && echo.body == "Location: 51.50, -0.12" && echo.is_encrypted == encrypted
+            assert echo.raw_content.contains("geo:51.50,-0.12") && echo.room_id == "!a:srv"
+            dispatch_saved(mut s)
+            assert s.pending_worker_cmds.is_empty()
+            save_test_journal(mut s)?
+            dispatch_saved(mut s)
+            assert s.pending_worker_cmds[0] is .SendComposed { content_json, encrypted: enc, session_gen: .Some(7), .. }
+                && content_json == echo.raw_content && enc == encrypted
+            let recovered = open_test_journal()?
+            let restored = recovered.store.rooms.values_view_mut()
+            restored[0].is_encrypted = encrypted
+            online(mut recovered)
+            assert recovered.pending_worker_cmds[0] is .SendComposed {
+                txn_id, content_json, encrypted: enc, session_gen: .Some(7), recheck: true, ..
+            } && content_json == echo.raw_content && enc == encrypted && txn_id == echo.txn_id
+            receive(mut recovered, .SendFailed {
+                room_id: "!a:srv", txn_id: echo.txn_id.clone(), error: "timeout", session_gen: 7
+            })
+            recover_send(mut recovered, echo.txn_id, .Edit, 0)
+            assert recovered.draft.is_empty() && recovered.outgoing.len() == 1
+            let retry_rooms = recovered.store.rooms.values_view_mut()
+            retry_rooms[0].is_encrypted = true
+            recover_send(mut recovered, echo.txn_id, .Retry, 0)
+            if encrypted {
+                assert recovered.outgoing.values_view()[0].phase is .Pending
+                save_test_journal(mut recovered)?
+                dispatch_saved(mut recovered)
+                assert recovered.pending_worker_cmds[1] is .SendComposed {
+                    txn_id, content_json, encrypted: true, session_gen: .Some(7), recheck: true, ..
+                } && txn_id == echo.txn_id && content_json == echo.raw_content
+                receive(mut recovered, .SendFailed {
+                    room_id: "!a:srv", txn_id: echo.txn_id.clone(), error: "timeout", session_gen: 7
+                })
+            } else {
+                assert recovered.outgoing.values_view()[0].phase is .Failed
+            }
+            recover_send(mut recovered, echo.txn_id, .Discard, 0)
+            assert recovered.outgoing.is_empty()
+        }
+    }
+}
+
+test "invalid input, editing a preview, Escape and room changes invalidate location confirmation" {
+    let s = live_room()
+    s.demo_mode = true
+    location_action(mut s, .Begin)
+    let _ = handle_msg(mut s, .LocationInput("geo:1,2;u=3"), ui.Cmds.new<Msg>())
+    location_action(mut s, .Preview)
+    assert s.location.preview.is_none()
+    location_action(mut s, .Confirm)
+    let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    assert s.location.room.is_empty() && s.location.input.is_empty()
+    preview_location(mut s)
+    let stale = s.location_msg(.Confirm)
+    location_action(mut s, .Back)
+    let _ = handle_msg(mut s, .LocationInput("1,2"), ui.Cmds.new<Msg>())
+    location_action(mut s, .Preview)
+    let _ = handle_msg(mut s, move stale, ui.Cmds.new<Msg>())
+    assert s.location.preview.is_some()
+    let old = s.location_msg(.Confirm)
+    s.store.rooms.insert("!b:srv", matrix.types.RoomSummary { room_id: "!b:srv" })
+    let _ = handle_msg(mut s, .SelectRoom("!b:srv"), ui.Cmds.new<Msg>())
+    assert s.location.room.is_empty() && s.location.input.is_empty()
+    let _ = handle_msg(mut s, move old, ui.Cmds.new<Msg>())
+    assert s.store.aggregated_timeline("!a:srv").is_empty() && s.store.aggregated_timeline("!b:srv").is_empty()
+    preview_location(mut s)
+    let _ = handle_msg(mut s, .StartEdit { event_id: "old", body: "message" }, ui.Cmds.new<Msg>())
+    assert s.location.room.is_empty() && s.draft == "message" && !s.location_available()
+}
+
+test "location confirmation fails closed on changed auth, permissions and encryption" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        preview_location(mut s)
+        let stale = s.location_msg(.Confirm)
+        s.session_gen += 1
+        let _ = handle_msg(mut s, move stale, ui.Cmds.new<Msg>())
+        assert s.outgoing.is_empty()
+        location_action(mut s, .Cancel)
+        preview_location(mut s)
+        let rooms = s.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        location_action(mut s, .Confirm)
+        assert s.outgoing.is_empty()
+        preview_location(mut s)
+        s.store.power_levels.insert("!a:srv", matrix.store.RoomPowerLevels { events_default: 50 })
+        location_action(mut s, .Confirm)
+        assert s.outgoing.is_empty() && s.draft.is_empty() && s.pending_worker_cmds.is_empty()
+    }
+}
+
+test "the location field is distinct from the ordinary editor and Enter cannot send coordinates" {
+    let s = live_room()
+    s.demo_mode = true
+    s.refresh_derived_cache()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(2048, 960.0, 640.0)
+    w.prefer(.Instant)
+    let text = ui.OutlineText { advance: 7.5 }
+    let _ = w.step_with(s, mut sh, text, draw)
+    let dock = ui.Id.root().child("atrium-root").child("workspace").child("chat-pane").child("composer-z").child("composer-col")
+    let .Some(begin) = w.rect_of(dock.child("composer-status").child("location")) else { assert false; return }
+    w.input_with(mut s, .Down { x: begin.x + 10.0, y: begin.y + 10.0 }, draw, handle_msg)
+    w.input_with(mut s, .Up { x: begin.x + 10.0, y: begin.y + 10.0 }, draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, draw)
+    let field = focus_target_id(.LocationInput)
+    assert w.control(field).is_some() && w.control(focus_target_id(.Composer)).is_none()
+    w.input_with(mut s, .Focus { id: field }, draw, handle_msg)
+    w.input_with(mut s, .Commit { text: "12,34" }, draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert s.location.input == "12,34" && s.draft.is_empty()
+    w.input_with(mut s, .Key { key: .Enter }, draw, handle_msg)
+    let buttons = dock.child("static-location").child("actions")
+    assert w.rect_of(buttons.child("preview")).is_some() && w.rect_of(buttons.child("confirm")).is_none()
+    let .Some(preview) = w.rect_of(buttons.child("preview")) else { assert false; return }
+    w.input_with(mut s, .Down { x: preview.x + 10.0, y: preview.y + 10.0 }, draw, handle_msg)
+    w.input_with(mut s, .Up { x: preview.x + 10.0, y: preview.y + 10.0 }, draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert s.store.aggregated_timeline("!a:srv").is_empty()
+    let .Some(confirm) = w.rect_of(buttons.child("confirm")) else { assert false; return }
+    w.input_with(mut s, .Down { x: confirm.x + 10.0, y: confirm.y + 10.0 }, draw, handle_msg)
+    w.input_with(mut s, .Up { x: confirm.x + 10.0, y: confirm.y + 10.0 }, draw, handle_msg)
+    assert s.store.aggregated_timeline("!a:srv")[0].event.msgtype == .Location
+}
