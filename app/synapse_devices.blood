@@ -1,0 +1,59 @@
+namespace atrium.worker
+
+/// Same-account pair from the loopback scenario. Exercise device management
+/// from the surviving desktop, then reopen the tablet cache before /sync.
+priv fn synapse_remote_signout(
+    mut desktop: WorkerState, mut tablet: WorkerState, session: matrix.types.Session, password: str,
+    mut cache: matrix.store.ProtectedWriter,
+) needs { ui.desktop.CredentialHost, http.Client, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock }
+    fails { matrix.types.MatrixError } {
+    let id = session.device_id.clone()
+    let gen = desktop.active_session_gen
+    let list = synapse_dispatch(mut desktop, .Devices { session_gen: gen, serial: 1, request: .List })?
+    synapse_check(list is .Devices { reply: .Listed(items), .. } && items.len() == 2)?
+    let name = synapse_dispatch(mut desktop, .Devices {
+        session_gen: gen, serial: 2, request: .Rename { id: id.clone(), name: "Tablet" }
+    })?
+    synapse_check(name is .Devices { reply: .Renamed("Tablet"), .. })?
+    let details = synapse_dispatch(mut desktop, .Devices { session_gen: gen, serial: 3, request: .Read(id.clone()) })?
+    synapse_check(details is .Devices { reply: .Details(d), .. } && d.device_id == id && d.display_name == "Tablet")?
+    persist_cache(mut tablet, mut cache)?
+    cache.reset()
+    let since = tablet.store.next_batch.clone()
+    let path = "./${atrium.platform.account_slug(session.user_id)}.sqlite"
+    clear_worker_session_state(mut tablet)
+    let deletion = synapse_dispatch(mut desktop, .Devices {
+        session_gen: gen, serial: 4, request: .Delete { id: id.clone(), auth: .None }
+    })?
+    if deletion is .Devices { reply: .Challenge { session: token, .. }, .. } {
+        let auth = matrix.api.DevicePassword { session: token.clone(), password: std.Redacted.new(password.clone()) }
+        let reply = synapse_dispatch(mut desktop, .Devices {
+            session_gen: gen, serial: 5, request: .Delete { id, auth: .Some(move auth) }
+        })?
+        synapse_check(reply is .Devices { reply: .Deleted, .. })?
+    } else {
+        synapse_check(deletion is .Devices { reply: .Deleted, .. })?
+    }
+    let account = atrium.local.unlock(session, path)?
+    let _ = open_device(mut tablet, session, path, .Some(move account))?
+    synapse_check(!since.is_empty() && tablet.store.next_batch == since)?
+    tablet.session = .Some(session.clone())
+    tablet.sync_in_flight_gen = .Some(tablet.active_session_gen)
+    let app = synapse_desktop(tablet, session)?
+    let done = exec_sync_req_http(SyncReq {
+        session_gen: tablet.active_session_gen, sess: session.clone(), allow_local_http: true,
+        since, timeout_ms: 0, filter_id: "", need_filter: false, is_initial: true, was_manual: false
+    })
+    synapse_check(done.outcome is .UnknownToken { soft_logout: false })?
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    defer { tx.release(); pulse.release(); events.release(); wake.release() }
+    apply_sync_done_http(mut tablet, mut cache, move done, tx, pulse)
+    let out: Vec<atrium.WorkerEvent> = []
+    synapse_check(events.drain(mut out) == 1)?
+    for ev in move out { synapse_apply(mut app, move ev) }
+    synapse_check(app.session.is_none() && app.screen == .Login && app.store.rooms.is_empty())?
+    synapse_check(tablet.session.is_none() && tablet.account.is_none() && tablet.crypto.is_none())?
+}

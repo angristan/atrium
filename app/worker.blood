@@ -63,6 +63,7 @@ priv struct SyncReq {
 }
 
 priv enum SyncOutcome {
+    UnknownToken { soft_logout: bool }
     Ok { resp: matrix.types.SyncResponse, filter_id: str }
     Err { message: str, retry_after_ms: u64 }
 }
@@ -3788,6 +3789,14 @@ priv fn is_empty_incremental_sync(resp: matrix.types.SyncResponse) -> bool {
         && resp.left_device_lists.is_empty()
 }
 
+priv fn sync_failure(err: matrix.types.MatrixError) -> SyncOutcome {
+    match err {
+        .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", soft_logout, .. } => .UnknownToken { soft_logout }
+        .Http { retry_after_ms, .. } => .Err { message: "${err}", retry_after_ms }
+        _ => .Err { message: "${err}", retry_after_ms: 0 }
+    }
+}
+
 /// Executes a single stateless `/sync` HTTP long-poll on the dedicated `atrium-sync` thread.
 priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client } {
     let detected_auth_media: Option<bool> = .None
@@ -3809,13 +3818,7 @@ priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client } {
     let cfg = make_client_cfg(req.sess, req.timeout_ms + 15_000u64)
     let outcome: SyncOutcome = match try matrix.sync(cfg, req.since, req.timeout_ms, fid, req.full_state, .Some(req.sync_presence)) {
         .Ok(resp) => .Ok { resp: move resp, filter_id: move fid }
-        .Err(err) => {
-            let retry_after_ms = match err {
-                .Http { retry_after_ms, .. } => retry_after_ms
-                _ => 0u64
-            }
-            .Err { message: "${err}", retry_after_ms: retry_after_ms }
-        }
+        .Err(err) => sync_failure(err)
     }
     SyncDone {
         session_gen: req.session_gen
@@ -3923,6 +3926,9 @@ priv fn apply_sync_done_http(
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    // A membership refresh supersedes a stale timeline, never a revoked token.
+    if done.outcome is .UnknownToken { .. } && st.sync_in_flight_gen == .Some(done.session_gen)
+        && st.active_session_gen == done.session_gen { st.repeat_in_flight_sync = false }
     if !finish_sync(mut st, done.session_gen) { return }
     let .Some(sess) = st.session.clone() else { return }
 
@@ -3936,6 +3942,11 @@ priv fn apply_sync_done_http(
     let was_errored = st.last_sync_errored
 
     match move done.outcome {
+        .UnknownToken { soft_logout } => {
+            cache.reset()
+            clear_worker_session_state(mut st)
+            emit_event(ev_sink, wake_tx, .SessionExpired { session_gen: done.session_gen, soft_logout })
+        }
         .Ok { resp, filter_id } => {
             if resp.full_state { st.refresh_visibility = false }
             st.filter_attempted = true

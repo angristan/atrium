@@ -1,0 +1,69 @@
+namespace atrium
+
+test "expiration discards the workspace only for a matching signed-in generation" {
+    let s = device_panel_fixture()
+    s.store.rooms.insert("r", matrix.types.RoomSummary { room_id: "r" })
+    receive(mut s, .SessionExpired { session_gen: 6, soft_logout: false })
+    assert s.session.is_some() && s.store.rooms.len() == 1
+    receive(mut s, .SessionExpired { session_gen: 7, soft_logout: true })
+    assert s.session.is_none() && s.session_gen == 8 && s.store.rooms.is_empty() && s.screen == .Login
+    assert s.login_op is .Failed(msg) && msg.contains("kept")
+    assert s.login_user == "@alice:srv" && s.login_password.is_empty() && s.login_token.is_empty()
+    let startup = init_startup_state(LaunchOptions {}, .Some(journal_session()))
+    receive(mut startup, .SessionExpired { session_gen: startup.session_gen, soft_logout: false })
+    assert startup.login_op is .Restoring
+}
+
+test "expired credentials never clear a replacement token or another service's session" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        let sess = journal_session()
+        let replacement = sess.clone()
+        replacement.access_token = "new"
+        assert atrium.overlays.save_session_keychain(replacement)
+        assert !atrium.overlays.forget_expired_session(sess)
+        assert atrium.overlays.load_session_keychain()? == .Some(replacement.clone())
+        let legacy = sess.clone()
+        legacy.user_id = "@someone:srv"
+        ui.desktop.CredentialHost.set("dev.crimson.matrix", atrium.overlays.KEYCHAIN_ACCOUNT, std.json.encode(legacy))?
+        assert atrium.overlays.forget_expired_session(replacement)
+        assert atrium.overlays.load_session_keychain()? == .Some(legacy.clone())
+    }
+}
+
+test "hard expiry retires only the revoked device while soft expiry keeps encrypted files and drafts recoverable" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-expiry-")?
+        defer tmp.close_quiet()
+        let path = tmp.join("alias.sqlite")?
+        let sess = journal_session()
+        let other = sess.clone()
+        other.device_id = "B"
+        let untouched = atrium.local.unlock(other, path)?
+        untouched.commit()?
+        let a = atrium.local.unlock(sess, path)?
+        let initial = load_journal(a, sess.user_id)?
+        a.commit()?
+        let s = live_room()
+        s.session = .Some(sess.clone())
+        restore_journal(mut s, a.clone(), move initial)
+        assert atrium.overlays.save_session_keychain(sess)
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { assert worker.shutdown() == 0 }
+        s.draft = "recover this"
+        assert retire_session(mut s, worker, true)
+        assert atrium.overlays.load_session_keychain()?.is_none()
+        let refreshed = sess.clone()
+        refreshed.access_token = "replacement"
+        let reopened = atrium.local.unlock(refreshed, path)?
+        assert reopened.ready && load_journal(reopened, sess.user_id)?.drafts.active.text == "recover this"
+        assert atrium.overlays.save_session_keychain(refreshed)
+        assert !retire_session(mut s, worker, false)
+        assert std.sys.Fs.exists(a.dir)?
+        s.session = .Some(refreshed.clone())
+        assert retire_session(mut s, worker, false)
+        assert worker.flush_storage()
+        assert atrium.overlays.load_session_keychain()?.is_none()
+        assert !std.sys.Fs.exists(a.dir)? && std.sys.Fs.exists(untouched.dir)?
+        assert atrium.local.unlock(other, path)?.ready && ui.desktop.MemoryCredentialCtrl.count() == 1
+    }
+}
