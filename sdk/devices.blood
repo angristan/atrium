@@ -1,0 +1,138 @@
+namespace matrix.api
+
+/// Account metadata only. Device IDs and names carry no key verification status.
+pub struct AccountDevice {
+    pub device_id: str
+    pub display_name: str = ""
+    pub last_seen_ip: str = ""
+    pub last_seen_ts: i64 = 0
+}
+
+pub struct DevicePassword {
+    pub session: str
+    pub password: std.Redacted<str>
+}
+
+pub enum DeviceDeletion {
+    Deleted
+    PasswordRequired { session: str }
+    UnsupportedAuth
+}
+
+priv fn check_device_id(id: str) fails { matrix.types.MatrixError } {
+    if id.is_empty() || id == "." || id == ".." {
+        fail .InvalidId { kind: "device", raw: id.clone() }
+    }
+}
+
+priv fn device_url(cfg: ClientConfig, id: str) -> str fails { matrix.types.MatrixError } {
+    check_device_id(id)?
+    let base = validated_base_url(cfg.homeserver)?
+    "${base}/_matrix/client/v3/devices/${matrix.types.url_encode_component(id)}"
+}
+
+priv fn parse_device(c: std.json.Cursor) -> AccountDevice fails { matrix.types.MatrixError } {
+    let id = field_str_or(c, "device_id", "")?
+    check_device_id(id)?
+    AccountDevice {
+        device_id: move id
+        display_name: field_str_or(c, "display_name", "")?
+        last_seen_ip: field_str_or(c, "last_seen_ip", "")?
+        last_seen_ts: field_i64_or(c, "last_seen_ts", 0)?
+    }
+}
+
+pub fn list_devices(cfg: ClientConfig) -> Vec<AccountDevice> needs { http.Client } fails { matrix.types.MatrixError } {
+    let base = validated_base_url(cfg.homeserver)?
+    let req = build_request(.Get, "${base}/_matrix/client/v3/devices", cfg.access_token, cfg.timeout_ms, 0)?
+    let resp = execute_checked(req)?
+    let c = std.json.Cursor.new(resp.bytes())
+    let arr = c.field("devices") catch { e => fail map_json_err(e) }
+    let devices: Vec<AccountDevice> = []
+    loop {
+        let next = arr.next_elem() catch { e => fail map_json_err(e) }
+        let .Some(item) = next else { break }
+        devices.push(parse_device(item)?)
+    }
+    move devices
+}
+
+pub fn get_device(cfg: ClientConfig, id: str) -> AccountDevice needs { http.Client } fails { matrix.types.MatrixError } {
+    let req = build_request(.Get, device_url(cfg, id)?, cfg.access_token, cfg.timeout_ms, 0)?
+    let resp = execute_checked(req)?
+    let device = parse_device(std.json.Cursor.new(resp.bytes()))?
+    if device.device_id != id { fail .Parse { message: "Device ID mismatch" } }
+    move device
+}
+
+pub fn rename_device(cfg: ClientConfig, id: str, name: str) needs { http.Client } fails { matrix.types.MatrixError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("display_name", name)
+    w.end_object()
+    let req = build_request(.Put, device_url(cfg, id)?, cfg.access_token, cfg.timeout_ms, 0)?.with_json_body(w.finish())
+    let _ = execute_checked(req)?
+}
+
+priv fn device_challenge(body: [u8]) -> DeviceDeletion fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let flows = c.field("flows")?
+    let session = c.str_or("session", "")?
+    loop {
+        let .Some(flow) = flows.next_elem()? else { break }
+        let stages = flow.field("stages")?
+        let .Some(first) = stages.next_elem()? else { continue }
+        if first.as_str()? == "m.login.password" && stages.next_elem()?.is_none() {
+            return .PasswordRequired { session: move session }
+        }
+    }
+    .UnsupportedAuth
+}
+
+priv fn deletion_error(status: u16, headers: http.ClientHeaders, body: [u8]) -> DeviceDeletion fails { matrix.types.MatrixError } {
+    if status == 401 {
+        if (try device_challenge(body)) is .Ok(challenge) { return move challenge }
+    }
+    // Never propagate an echoed authentication payload.
+    let err = decode_matrix_http_error(status, headers, body)
+    if err is .Http { retry_after_ms, .. } {
+        fail .Http { status, errcode: "", message: "Device removal failed", retry_after_ms }
+    }
+    fail .Transport { message: "Device removal failed" }
+}
+
+/// Matrix v1.20 legacy session UIA. Bind both bearer and password identity to the
+/// same session. Sign out of the current device with /logout instead.
+pub fn delete_other_device(
+    account: matrix.types.Session,
+    id: str,
+    auth: Option<DevicePassword>,
+) -> DeviceDeletion needs { http.Client } fails { matrix.types.MatrixError } {
+    if account.device_id.is_empty() || id == account.device_id || account.user_id.is_empty() || account.access_token.is_empty() {
+        fail .Unsupported { what: "A distinct signed-in device is required" }
+    }
+    let cfg = ClientConfig { homeserver: account.homeserver.clone(), access_token: account.access_token.clone(), timeout_ms: 12_000 }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if auth is .Some(stage) {
+        w.key("auth")
+        w.begin_object()
+        w.field_str("type", "m.login.password")
+        if !stage.session.is_empty() { w.field_str("session", stage.session) }
+        w.key("identifier")
+        w.begin_object()
+        w.field_str("type", "m.id.user")
+        w.field_str("user", account.user_id)
+        w.end_object()
+        w.field_str("password", stage.password.expose())
+        w.end_object()
+    }
+    w.end_object()
+    let req = build_request(.Delete, device_url(cfg, id)?, cfg.access_token, cfg.timeout_ms, 0)?.with_json_body(w.finish())
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Response { kind: .Status, status, headers, body, .. } => return deletion_error(status, headers, body)?
+        _ => fail .Transport { message: "Device removal failed" }
+    }
+    if resp.status != 200 { return deletion_error(resp.status, resp.headers, resp.bytes())? }
+    .Deleted
+}
