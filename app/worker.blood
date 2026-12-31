@@ -143,6 +143,8 @@ priv struct WorkerState {
     pub sync_presence: matrix.types.Presence = .Offline
     priv reauthenticating: bool = false
     priv pending_refresh: Option<matrix.types.Session> = .None
+    // Some blocks every bearer lane except the durable grant's identity check.
+    priv oauth_attempts: Option<u8> = .None
     priv refresh_required: bool = false
     priv rejected_put: Option<RoomPut> = .None
     priv after_refresh: Vec<HeldCommand> = []
@@ -2233,6 +2235,18 @@ priv fn activate_session_http(
         })
         return
     }
+    // A saved OAuth session may have crashed between rotation and whoami.
+    // Never bootstrap a missing device (which queries server keys) on restore.
+    if norm_sess.oauth.is_some() && !fresh_login {
+        if account is .Some(a) && !a.ready {
+            emit_event(ev_sink, wake_tx, .LoginErr {
+                message: "Restore the saved OAuth device files or sign in again.", session_gen: st.active_session_gen
+            })
+            return
+        }
+        st.oauth_attempts = .Some(0)
+        st.recheck_sends = true
+    }
     let (local_state, upload) = try {
         let restored = open_device(mut st, norm_sess, db_path, move account, fresh_login)?
         let keys = prepare_keys(mut st)?
@@ -2253,6 +2267,11 @@ priv fn activate_session_http(
     let in_count = c.inbound_sessions.len()
     let out_count = c.outbound_sessions.len()
     let cached_opt: Option<matrix.store.MatrixStore> = if local_state.is_some() { .Some(st.store.clone()) } else { .None }
+    if st.oauth_attempts.is_some() && upload.is_some() {
+        // The persisted unpublished batch will be retried after verified sync.
+        st.retry_keys_at_ns = .Some(0)
+        upload = .None
+    }
     if local_state.is_some() {
         st.session = .None
         st.pending_session = .Some(PendingSession { session: norm_sess.clone(), upload: move upload })
@@ -2426,12 +2445,8 @@ priv fn handle_cmd_http(
             st.session = .Some(move next)
             st.refresh_required = false
             st.refreshed_since_sync = true
-            st.force_sync_now = true
-            retry_rejected_put(mut st, ev_sink, wake_tx)
-            let held = std.mem.replace(mut st.after_refresh, [])
-            for queued in move held {
-                handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move queued.cmd, use_local, queued.retried_check)
-            }
+            if st.session is .Some(sess) && sess.oauth.is_some() { st.oauth_attempts = .Some(0) }
+            resume_bearer(login_gate, mut st, mut cache, ev_sink, wake_tx, use_local)
         }
         .SessionCommitted { session_gen } => {
             if session_gen != st.active_session_gen { return }
@@ -2445,6 +2460,7 @@ priv fn handle_cmd_http(
         }
 
         .ManualSync => {
+            if st.oauth_attempts.is_some() { st.oauth_attempts = .Some(0) }
             st.force_sync_now = true
             st.next_sync_allowed_ns = 0u64
         }
@@ -3729,6 +3745,7 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     st.session = .None
     st.pending_session = .None
     st.pending_refresh = .None
+    st.oauth_attempts = .None
     st.refresh_required = false
     st.rejected_put = .None
     st.after_refresh.clear()
@@ -3827,7 +3844,7 @@ priv fn dispatch_cmd(
     // Keep issuer requests out of the general Matrix connection pool,
     // including revocation on cancellation or storage failure.
     if (st.uncommitted_login is .Some(pending) && pending.oauth.is_some())
-        || ((cmd is .SignOut { .. }) && st.session is .Some(active) && active.oauth.is_some()) {
+        || (((cmd is .SignOut { .. }) || (cmd is .RefreshSaved { .. })) && st.session is .Some(active) && active.oauth.is_some()) {
         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
             handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, use_local)
         }
@@ -3959,7 +3976,7 @@ priv fn maybe_launch_sync(
     sync_req_sink: std.sync.Sink<SyncReq>,
 ) needs { std.sys.Clock } {
     let .Some(sess) = st.session.clone() else { return }
-    if st.storage_blocked || st.pending_refresh.is_some() || is_sync_in_flight_for_current(st) { return }
+    if st.storage_blocked || st.oauth_attempts.is_some() || st.pending_refresh.is_some() || is_sync_in_flight_for_current(st) { return }
     let now_ns = std.sys.Clock.now()
     if !st.force_sync_now && st.next_sync_allowed_ns > now_ns { return }
 
@@ -4824,12 +4841,19 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             // 3. When logged in and no `/sync` is in flight for the current session, dispatch one on `atrium-sync`.
-            if st.session.is_some() && st.pending_refresh.is_none() && !st.storage_blocked && !is_sync_in_flight_for_current(st) {
+            if st.session.is_some() && st.pending_refresh.is_none() && !st.storage_blocked && !is_sync_in_flight_for_current(st)
+                && (st.oauth_attempts ?? 0) < OAUTH_CHECK_LIMIT {
                 let now_ns = std.sys.Clock.now()
                 if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
                     let rem_ns = st.next_sync_allowed_ns - now_ns
                     let slice_ms = if rem_ns > 50_000_000u64 { 50u64 } else { (rem_ns / 1_000_000u64) + 1u64 }
                     std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
+                    continue
+                }
+                if st.oauth_attempts.is_some() {
+                    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
+                        resume_bearer(login_gate, mut st, mut cache, ev_sink, wake_tx, false)
+                    }
                     continue
                 }
                 if begin_refresh(mut st, atrium.overlays.wall_time_ms()) is .Some(due) {

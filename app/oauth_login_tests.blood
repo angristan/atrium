@@ -162,7 +162,8 @@ test "OAuth expiry during a poll holds presence and messages until the verified 
         let .RefreshReady { serial, previous, replacement, .. } = ready[0] else { assert false; return }
         assert previous.oauth == replacement.oauth && replacement.refresh_token == .Some("rotated")
         assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 6, serial }).is_empty()
-        assert st.sync_presence == .Offline && http.ClientStubCtrl.request_count() == 2
+        assert st.sync_presence == .Offline && http.ClientStubCtrl.request_count() == 1
+        stub_send_state()
         http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/presence/%40alice%3Asrv/status" }, 200, "{}")
         http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/rooms/room/send/m.room.message/pending" },
             200, r#"{"event_id":"$sent"}"#)
@@ -171,8 +172,10 @@ test "OAuth expiry during a poll holds presence and messages until the verified 
         assert sent[1] is .SendConfirmed { txn_id: "pending", .. } && st.after_refresh.is_empty()
         assert st.sync_presence == .Unavailable
         let calls = http.ClientStubCtrl.requests()
-        assert calls.len() == 4 && calls[0].url == "https://id.example/token"
-        for i in 1..4 { assert calls[i].headers.get("Authorization") == .Some("Bearer new") }
+        assert calls.len() == 5 && calls[0].url == "https://id.example/token"
+        assert calls[1].url.ends_with("/account/whoami")
+        assert calls[3].method == .Get && calls[3].url.ends_with("/rooms/room/state")
+        for i in 1..5 { assert calls[i].headers.get("Authorization") == .Some("Bearer new") }
     }
 }
 
@@ -187,5 +190,146 @@ test "abandoning a fresh expired OAuth device revokes only its grant once and sk
         assert st.uncommitted_login.is_none() && st.session.is_none()
         let calls = http.ClientStubCtrl.requests()
         assert calls.len() == 2 && calls[0].url == "https://id.example/revoke" && calls[1].url == calls[0].url
+    }
+}
+
+priv fn retry_oauth_check(mut st: WorkerState) -> Vec<atrium.WorkerEvent>
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    let gate = new_login_gate()
+    let cache = matrix.store.ProtectedWriter.new()
+    defer { cache.close(); release_login_gate(move gate); tx.release(); pulse.release(); events.release(); wake.release() }
+    resume_bearer(gate, mut st, mut cache, tx, pulse, false)
+    let out: Vec<atrium.WorkerEvent> = []
+    let _ = events.drain(mut out)
+    move out
+}
+
+test "OAuth retries only whoami after durable rotation, pausing until manual sync after three failures" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ui.desktop.CredentialHost.Memory } {
+        let st = expired_poll()
+        st.session = .Some(expiring_oauth())
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"new","expires_in":300,"token_type":"Bearer"}"#)
+        let path = "/_matrix/client/v3/account/whoami"
+        http.ClientStubCtrl.on_error(.Get, .Exact { path: path.clone() }, .Timeout { phase: .Total })
+        let ready = finish_poll(mut st, .RefreshDue)
+        let .RefreshReady { serial, replacement, .. } = ready[0] else { assert false; return }
+        assert http.ClientStubCtrl.request_count() == 1 && replacement.refresh_token == .Some("original")
+        assert atrium.overlays.save_session_keychain(replacement)
+        let out = dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial })
+        assert out[0] is .SyncErr { retry_after_ms: 1000, .. }
+        assert st.session == atrium.overlays.load_session_keychain()? && st.pending_refresh.is_none()
+        assert dispatch_with_storage(mut st, held_send("held")).is_empty()
+        assert begin_refresh(mut st, 1).is_none() && bearer_blocked(st, 1)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 503, "private")
+        assert retry_oauth_check(mut st)[0] is .SyncErr { retry_after_ms: 2000, .. }
+        let paused = retry_oauth_check(mut st)
+        let .SyncErr { message, retry_after_ms: 0, .. } = paused[0] else { assert false; return }
+        let phase = atrium.SyncPhase.Backoff { message: message.clone(), retry_after_ms: 0 }
+        assert phase.status_label(false) == message && message.contains("manually")
+        assert retry_oauth_check(mut st).is_empty() && st.after_refresh.len() == 1
+        assert http.ClientStubCtrl.request_count() == 4 && st.oauth_attempts == .Some(3)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 200, r#"{"user_id":"@alice:srv","device_id":"A"}"#)
+        stub_send_state()
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/_matrix/client/v3/rooms/room/send/m.room.message/held" },
+            200, r#"{"event_id":"$sent"}"#)
+        let _ = dispatch_with_storage(mut st, .ManualSync)
+        assert retry_oauth_check(mut st)[0] is .SendConfirmed { txn_id: "held", .. }
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 7 && st.after_refresh.is_empty() && !bearer_blocked(st, 1)
+        for i in 1..5 { assert calls[i].url.ends_with(path) }
+        for i in 1..7 { assert calls[i].headers.get("Authorization") == .Some("Bearer new") }
+    }
+}
+
+test "saved OAuth credentials cannot publish keys, sync or send before exact device verification" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-verify-")?
+        defer tmp.close_quiet()
+        let sess = expiring_oauth()
+        stamp_expiry(mut sess, atrium.overlays.wall_time_ms())
+        let path = tmp.join("_alice_srv.sqlite")?
+        let a = atrium.local.unlock(sess, path)?
+        std.sys.write_text("${path}.olmstate.json", export_olm_state_json(fixture_identity(sess)))?
+        let st = WorkerState {}
+        let _ = open_device(mut st, sess, path, .Some(a.clone()))?
+        a.commit()?
+        clear_worker_session_state(mut st)
+        assert atrium.overlays.save_session_keychain(sess)
+        let .Some(saved) = atrium.overlays.load_session_keychain()? else { assert false; return }
+        let _ = dispatch_with_storage(mut st, .StartSession {
+            session: saved.clone(), db_path: path.clone(), allow_local_http: false, session_gen: 7
+        })
+        let ready = dispatch_with_storage(mut st, .StartSession {
+            session: saved.clone(), db_path: path.clone(), allow_local_http: false, session_gen: 7
+            account: .Some(atrium.local.unlock(saved, path)?)
+        })
+        assert ready[0] is .LoginOk { .. }
+        let _ = dispatch_with_storage(mut st, .SessionCommitted { session_gen: 7 })
+        assert st.retry_keys_at_ns.is_some() && bearer_blocked(st, 1)
+        assert dispatch_with_storage(mut st, held_send("held")).is_empty()
+        let queue = std.sync.Channel.unbounded<SyncReq>()
+        let tx = queue.sink()
+        defer { tx.release(); queue.release() }
+        maybe_launch_sync(mut st, tx)
+        assert queue.try_recv().is_err() && http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:srv","device_id":"B"}"#)
+        http.ClientStubCtrl.on_post("/revoke", 200, "")
+        assert retry_oauth_check(mut st)[0] is .SessionExpired { soft_logout: true, .. }
+        assert st.session.is_none() && st.after_refresh.is_empty() && st.oauth_attempts.is_none()
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3 && calls[0].url.ends_with("/account/whoami")
+        assert calls[1].url.ends_with("/revoke") && calls[2].url == calls[1].url
+    }
+}
+
+test "sign-out revokes the durable OAuth pair during verification backoff and replacement drops held commands" {
+    for logout in [true, false] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = expired_poll()
+            st.session = .Some(expiring_oauth())
+            http.ClientStubCtrl.on_post("/token", 200,
+                r#"{"access_token":"new","refresh_token":"rotated","expires_in":300,"token_type":"Bearer"}"#)
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 503, "private")
+            http.ClientStubCtrl.on_post("/revoke", 200, "")
+            let ready = finish_poll(mut st, .RefreshDue)
+            let .RefreshReady { serial, .. } = ready[0] else { assert false; return }
+            let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial })
+            assert dispatch_stubbed(mut st, held_send("held")).is_empty()
+            let stop: atrium.WorkerCmd = if logout { .SignOut { session_gen: 8 } } else { .StopSession { session_gen: 8 } }
+            let _ = dispatch_stubbed(mut st, move stop)
+            assert st.session.is_none() && st.after_refresh.is_empty() && st.oauth_attempts.is_none()
+            st.session = .Some(renewable())
+            assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial }).is_empty()
+            let calls = http.ClientStubCtrl.requests()
+            if logout {
+                assert calls.len() == 4 && calls[2].url.ends_with("/revoke") && calls[3].url == calls[2].url
+                assert calls[2].body is .Bytes { data } && std.text.from_utf8_slice(data)?.contains("token=rotated&")
+                assert calls[3].body is .Bytes { data } && std.text.from_utf8_slice(data)?.contains("token=new&")
+            } else { assert calls.len() == 2 }
+        }
+    }
+}
+
+test "expired restored OAuth bearer can rotate only its saved refresh token after explicit rejection" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let saved = expiring_oauth()
+        saved.refresh_token = .Some("current")
+        let st = WorkerState { active_session_gen: 7, session: .Some(saved.clone()), oauth_attempts: .Some(0) }
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"new","expires_in":300,"token_type":"Bearer"}"#)
+        assert retry_oauth_check(mut st).is_empty()
+        assert dispatch_stubbed(mut st, held_send("waiting")).is_empty()
+        let .Some(due) = begin_refresh(mut st, 1) else { assert false; return }
+        let ready = finish_poll(mut st, due.outcome)
+        assert ready[0] is .RefreshReady { previous, replacement, .. } && previous == saved && replacement.access_token == "new"
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2 && calls[1].url == "https://id.example/token" && st.after_refresh.len() == 1
+        assert calls[1].body is .Bytes { data } && std.text.from_utf8_slice(data)?.contains("refresh_token=current&")
     }
 }

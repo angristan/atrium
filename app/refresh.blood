@@ -50,7 +50,11 @@ priv fn refresh_due(sess: matrix.types.Session, now_ms: i64) -> bool {
 /// rotates credentials. Never forward a refresh response body to the UI.
 priv fn renew(sess: matrix.types.Session) -> SyncOutcome needs { http.Client, std.sys.Clock } {
     let now = atrium.overlays.wall_time_ms()
-    let next = matrix.api.refresh_session(sess) catch {
+    let next = try {
+        if sess.oauth.is_some() { matrix.api.rotate_oauth(sess)? }
+        else { matrix.api.refresh_session(sess)? }
+    } catch {
+        matrix.types.MatrixError.Parse { .. } if sess.oauth.is_some() => return .UnknownToken { soft_logout: true }
         // Matrix v1.20 refresh token grant: every 4xx ends the grant.
         // Preserve the local device, but never offer password reauthentication.
         matrix.types.MatrixError.Http { status, .. } if sess.oauth.is_some() && status >= 400 && status < 500 =>
@@ -72,13 +76,13 @@ priv fn renew(sess: matrix.types.Session) -> SyncOutcome needs { http.Client, st
 /// A poll can outlive its bearer, even the first poll after rotation. Only
 /// the rotation itself must wait for that poll; new commands wait immediately.
 priv fn bearer_blocked(st: WorkerState, now_ms: i64) -> bool {
-    st.pending_refresh.is_some() || st.refresh_required
+    st.oauth_attempts.is_some() || st.pending_refresh.is_some() || st.refresh_required
         || (st.session is .Some(sess) && refresh_due(sess, now_ms))
 }
 
 /// Reserve the sync slot after the actor has honored storage and retry gates.
 priv fn begin_refresh(mut st: WorkerState, now_ms: i64) -> Option<SyncDone> {
-    if st.session.is_none() || st.pending_refresh.is_some() || is_sync_in_flight_for_current(st)
+    if st.oauth_attempts.is_some() || st.session.is_none() || st.pending_refresh.is_some() || is_sync_in_flight_for_current(st)
         || !bearer_blocked(st, now_ms) { return .None }
     st.sync_in_flight_gen = .Some(st.active_session_gen)
     st.force_sync_now = false
@@ -86,4 +90,58 @@ priv fn begin_refresh(mut st: WorkerState, now_ms: i64) -> Option<SyncDone> {
         session_gen: st.active_session_gen, is_initial: !st.has_initial_sync,
         was_manual: false, outcome: .RefreshDue
     })
+}
+
+priv const OAUTH_CHECK_LIMIT: u8 = 3
+
+/// Called only after desktop acknowledgement or for a saved session. Retry
+/// whoami itself, never the grant exchange, on an uncertain network result.
+priv fn resume_bearer(
+    login_gate: LoginGate, mut st: WorkerState, mut cache: matrix.store.ProtectedWriter,
+    ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>, use_local: bool,
+) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if st.oauth_attempts is .Some(attempts) {
+        if attempts >= OAUTH_CHECK_LIMIT { return }
+        let .Some(sess) = st.session.clone() else { return }
+        st.force_sync_now = false
+        let now_ms = atrium.overlays.wall_time_ms()
+        match try matrix.api.verify_oauth(sess) {
+            .Ok(_) => {}
+            .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. }) if refresh_due(sess, now_ms) => {
+                // A saved access token may have expired while offline. Exchange
+                // only its current refresh token and verify the replacement.
+                st.oauth_attempts = .None
+                st.refresh_required = true
+                return
+            }
+            .Err(err) => {
+                if (err is .Transport { .. }) || (err is .Http { status, .. } && (status == 408 || status == 429 || status >= 500)) {
+                    st.oauth_attempts = .Some(attempts + 1)
+                    let paused = attempts + 1 >= OAUTH_CHECK_LIMIT
+                    let retry = if err is .Http { retry_after_ms, .. } { retry_after_ms } else { 0u64 }
+                    let delay = if paused { 0u64 } else { std.num.min(300_000u64, std.num.max(retry, st.backoff.next_delay_ms())) }
+                    st.next_sync_allowed_ns = std.sys.Clock.now() + delay * 1_000_000u64
+                    st.last_sync_errored = true
+                    emit_event(ev_sink, wake_tx, .SyncErr {
+                        message: if paused { "OAuth check failed. Sync manually to retry." } else { "Cannot verify OAuth session" }
+                        retry_after_ms: delay, session_gen: st.active_session_gen
+                    })
+                    return
+                }
+                let _ = matrix.api.revoke_oauth(sess)
+                cache.reset()
+                clear_worker_session_state(mut st)
+                emit_event(ev_sink, wake_tx, .SessionExpired { session_gen: st.active_session_gen, soft_logout: true })
+                return
+            }
+        }
+        st.oauth_attempts = .None
+        st.refresh_required = false
+    }
+    st.force_sync_now = true
+    retry_rejected_put(mut st, ev_sink, wake_tx)
+    let held = std.mem.replace(mut st.after_refresh, [])
+    for queued in move held {
+        handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move queued.cmd, use_local, queued.retried_check)
+    }
 }
