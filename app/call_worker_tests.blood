@@ -695,3 +695,81 @@ test "only current sync rejection interrupts capture before session expiry witho
         assert events[1] is .SessionExpired { session_gen: 7, soft_logout: true }
     }
 }
+
+priv fn live_call_sync(move events: Vec<matrix.types.TimelineEvent>) -> SyncDone {
+    let resp = matrix.types.SyncResponse { next_batch: "live", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "!r:hs", timeline_events: move events }
+    ] }
+    SyncDone { session_gen: 7, is_initial: false, was_manual: false, outcome: .Ok { resp: move resp, filter_id: "" } }
+}
+
+test "presence replay cannot send an answer past a discarded hangup" {
+    for busy in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = call_fixture_worker()
+            stub_call_room("")
+            assert call_dispatch(mut st, watch())?.phase == .Idle
+            let invite = fixture("x", "caller", .Invite { invitee: .None, lifetime: 90000, sdp: "private" })?
+            let incoming = drain_voice_events_with_poll(mut st, live_call_sync([invite]))
+            let .CallUpdate { update, .. } = incoming[0] else { fail NotFound {} }
+            assert call_dispatch(mut st, .Accept { target: update.target.clone() })?.phase == .PreparingAnswer
+            let answer = atrium.WorkerCmd.Call { session_gen: 7, action: .Answer {
+                target: update.target.clone(), local_answer_sdp: "private"
+            } }
+            let done = live_call_sync([fixture("x", "caller", .Hangup { reason: "user_hangup" })?])
+            st.sync_in_flight_gen = .Some(7)
+            let out: Vec<atrium.WorkerEvent> = []
+            if busy {
+                // The long poll finishes while the worker is busy with the
+                // presence PUT. Its completion won't be drained until later.
+                out = drain_voice_events(mut st, [note_presence(), move answer])
+                drain_calls(mut st, [], .Some(move done))
+            } else {
+                out = drain_voice_events(mut st, [note_presence(), move answer], .Some(move done), true)
+            }
+            assert st.force_sync_now && st.store.next_batch == "live"
+            for req in http.ClientStubCtrl.requests() { assert !req.url.contains("/m.call.answer/") }
+            assert st.call.is_none() && st.after_refresh.is_empty()
+            let stopped = false
+            for event in out {
+                if event is .CallUpdate { update: u, .. } && u.phase == .Invalid { stopped = true }
+            }
+            assert stopped
+            let _ = drain_voice_events_with_poll(mut st, live_call_sync([]))
+            assert st.call.is_none()
+        }
+    }
+}
+
+priv fn drain_voice_events_with_poll(mut st: WorkerState, move done: SyncDone) -> Vec<atrium.WorkerEvent>
+    needs { http.Client, std.sys.TlsRoots, std.sys.Dns, std.sys.Poll, std.sys.Net } {
+    st.sync_in_flight_gen = .Some(7)
+    drain_voice_events(mut st, [], .Some(move done))
+}
+
+test "replay interrupts capture on a missed peer hangup but keeps release immediate" {
+    for release in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = offering_without_refresh()?
+            let .Some(c) = st.call else { fail NotFound {} }
+            let id = c.id.clone()
+            http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/%21r%3Ahs/send/m.call.select_answer/call_2",
+                200, r#"{"event_id":"$selection"}"#)
+            let answer = fixture(id, "peer", .Answer { sdp: "remote" })?
+            let _ = drain_voice_events_with_poll(mut st, live_call_sync([answer]))
+            assert st.call is .Some(active) && active.state == .Selected
+            st.sync_in_flight_gen = .Some(7)
+            let done = live_call_sync([fixture(id, "peer", .Hangup { reason: "user_hangup" })?])
+            let commands: Vec<atrium.WorkerCmd> = [note_presence()]
+            if release { commands.push(.Call { session_gen: 7, action: .Release }) }
+            let out = drain_voice_events(mut st, move commands, .Some(move done))
+            assert st.call.is_none()
+            if release {
+                let requests = http.ClientStubCtrl.requests()
+                assert requests[requests.len() - 1].url.ends_with("/m.call.hangup/call_3")
+            } else {
+                assert out[1] is .CallUpdate { update: CallUpdate { phase: .Invalid, .. }, .. }
+            }
+        }
+    }
+}
