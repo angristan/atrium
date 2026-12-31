@@ -1,0 +1,129 @@
+namespace matrix.api
+
+// https://spec.matrix.org/v1.20/client-server-api/#delayed-events
+// Never use MSC4140's legacy query parameter on /send: a server which
+// ignores it would publish the message immediately.
+@derive(std.Json, Eq, Show)
+pub struct DelayLimits {
+    pub max_delay_ms: u64
+    pub max_scheduled: u64
+}
+
+pub fn DelayLimits.allows(limits: DelayLimits, delay_ms: u64) -> bool {
+    limits.max_scheduled > 0u64 && delay_ms > 0u64 && delay_ms <= limits.max_delay_ms
+}
+
+pub fn delay_limits(cfg: ClientConfig) -> Option<DelayLimits> needs { http.Client } fails { matrix.types.MatrixError } {
+    let url = "${validated_base_url(cfg.homeserver)?}/_matrix/client/v3/capabilities"
+    let resp = execute_checked(build_request(.Get, url, cfg.access_token, cfg.timeout_ms, 0u64)?)?
+    let caps = std.json.Cursor.new(resp.bytes()).field("capabilities") catch { e => fail map_json_err(e) }
+    let entry = caps.opt_field("m.delayed_events") catch { e => fail map_json_err(e) }
+    let .Some(value) = entry else { return .None }
+    let raw = value.raw() catch { e => fail map_json_err(e) }
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail .Parse { message: "Invalid delayed event capability" } }
+    .Some(std.json.decode<DelayLimits>(text) catch { e => fail map_json_err(e) })
+}
+
+priv fn delay_segment(id: str) -> str fails { matrix.types.MatrixError } {
+    if id.trim().is_empty() || id == "." || id == ".." {
+        fail .InvalidId { kind: "delayed event path component", raw: id.clone() }
+    }
+    matrix.types.url_encode_component(id)
+}
+
+/// Plain messages only. The caller must verify room membership and encryption.
+pub fn delay_text(
+    cfg: ClientConfig, limits: DelayLimits, room_id: str, txn_id: str, delay_ms: u64,
+    body: str, html: str = "", mentions: matrix.types.Mentions = matrix.types.Mentions {},
+) -> str needs { http.Client } fails { matrix.types.MatrixError } {
+    matrix.types.validate_room_id(room_id)?
+    if !limits.allows(delay_ms) { fail .Unsupported { what: "Delay exceeds homeserver limits" } }
+    let url = "${validated_base_url(cfg.homeserver)?}/_matrix/client/v3/rooms/${matrix.types.url_encode_component(room_id)}/delayed_event/m.room.message/${delay_segment(txn_id)?}"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("delay_ms", delay_ms)
+    w.field_raw("content", message_content(body, html, matrix.types.EventRelation {}, mentions)) catch { e => fail map_json_err(e) }
+    w.end_object()
+    let resp = execute_checked(build_request(.Put, url, cfg.access_token, cfg.timeout_ms, 0u64)?.with_json_body(w.finish()))?
+    let id = parse_required_str_field(resp.bytes(), "delay_id")?
+    let _ = delay_segment(id)?
+    id
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DelayFailure {
+    pub errcode: str
+    pub error: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DelayFinalisation {
+    pub finalised_ts: u64
+    pub event_id: Option<str> = .None
+    pub error: Option<DelayFailure> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DelayedContent {
+    pub body: str
+    pub msgtype: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DelayedText {
+    pub delay_id: str
+    pub room_id: str
+    pub delay_ms: u64
+    pub delayed_since_ts: u64
+    pub content: DelayedContent
+    pub finalised: Option<DelayFinalisation> = .None
+}
+
+priv fn delay_url(cfg: ClientConfig, id: str) -> str fails { matrix.types.MatrixError } {
+    "${validated_base_url(cfg.homeserver)?}/_matrix/client/v1/delayed_events/${delay_segment(id)?}"
+}
+
+pub fn delayed_text(cfg: ClientConfig, room_id: str, id: str) -> DelayedText needs { http.Client } fails { matrix.types.MatrixError } {
+    let resp = execute_checked(build_request(.Get, delay_url(cfg, id)?, cfg.access_token, cfg.timeout_ms, 0u64)?)?
+    let text = response_text(resp)?
+    let info = std.json.decode<DelayedText>(text) catch { e => fail map_json_err(e) }
+    let state = std.json.Cursor.new(resp.bytes()).opt_field("state_key") catch { e => fail map_json_err(e) }
+    if info.room_id != room_id || info.delay_id != id || info.content.msgtype != "m.text"
+        || parse_required_str_field(resp.bytes(), "type")? != "m.room.message" || state.is_some()
+        || info.delay_ms == 0u64 || info.delay_ms > 253402300799999u64 || info.delayed_since_ts > 253402300799999u64 - info.delay_ms {
+        fail .Parse { message: "Unexpected scheduled message" }
+    }
+    info
+}
+
+@derive(Copy, Eq, Show)
+pub enum DelayAction { Cancel, Send }
+
+pub fn update_delay(cfg: ClientConfig, id: str, action: DelayAction) needs { http.Client } fails { matrix.types.MatrixError } {
+    let op = match action { .Cancel => "cancel", .Send => "send" }
+    let url = "${delay_url(cfg, id)?}/${op}"
+    let resp = execute_checked(build_request(.Post, url, cfg.access_token, cfg.timeout_ms, 0u64)?.with_json_body("{}"))?
+    let kind = std.json.Cursor.new(resp.bytes()).kind() catch { e => fail map_json_err(e) }
+    if kind != .Object { fail .Parse { message: "Invalid delayed event response" } }
+}
+
+/// Check live state before scheduling plaintext. Only explicit absence of
+/// both state events is safe; a transient error must block submission.
+pub fn check_delay_room(cfg: ClientConfig, room_id: str, user_id: str) needs { http.Client } fails { matrix.types.MatrixError } {
+    matrix.types.validate_room_id(room_id)?
+    matrix.types.validate_user_id(user_id)?
+    let base = "${validated_base_url(cfg.homeserver)?}/_matrix/client/v3/rooms/${matrix.types.url_encode_component(room_id)}/state"
+    let member = "${base}/m.room.member/${matrix.types.url_encode_component(user_id)}"
+    let resp = execute_checked(build_request(.Get, member, cfg.access_token, cfg.timeout_ms, 0u64)?)?
+    if parse_required_str_field(resp.bytes(), "membership")? != "join" {
+        fail .Unsupported { what: "No longer joined" }
+    }
+    for kind in ["m.room.tombstone", "m.room.encryption"] {
+        let req = build_request(.Get, "${base}/${kind}", cfg.access_token, cfg.timeout_ms, 0u64)?
+        match try execute_checked(req) {
+            .Err(.Http { status: 404, errcode: "M_NOT_FOUND", .. }) => {}
+            .Err(e) => fail e
+            .Ok(_) => fail .Unsupported { what: "Encrypted or upgraded room" }
+        }
+    }
+}
