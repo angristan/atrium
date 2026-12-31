@@ -1,0 +1,112 @@
+namespace atrium.worker
+
+priv fn stub_backup_version() needs { http.ClientStubCtrl } {
+    let pubkey = std.enc.base64_str(std.crypto.x25519_public([77u8; 32]), .StandardNoPad)
+    let body = "{\"version\":\"1\",\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"auth_data\":{\"public_key\":\"${pubkey}\"},\"count\":0,\"etag\":\"tag\"}"
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/room_keys/version", 200, body)
+}
+
+test "automatic backup requires the recovery secret and a protected profile-bound approval" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-backup-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let a = atrium.local.unlock(sess, std.path.join(tmp.path(), "store"))?
+        std.sys.Fs.make_dir_all(a.dir)?
+        let m = fixture_identity(sess)
+        assert load_backup(a, sess, m)?.is_none()
+        stub_backup_version()
+        let public = std.enc.base64_str(std.crypto.x25519_public([77u8; 32]), .StandardNoPad)
+        assert (try verify_backup_key(sess, public, || -> bool { true })).is_err()
+        let target = verify_backup_key(sess, std.enc.hex_32([77u8; 32]), || -> bool { true })?
+        let st = WorkerState { account: .Some(a.clone()), session: .Some(sess.clone()), crypto: .Some(m.clone()) }
+        enable_verified_backup(mut st, target)?
+        assert load_backup(a, sess, m)?.is_some()
+        let other = a.clone()
+        other.dir = std.path.join(tmp.path(), "other")
+        std.sys.Fs.make_dir_all(other.dir)?
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(a.path(BACKUP_FILE), BACKUP_LIMIT)?
+        std.sys.Fs.write_durable(other.path(BACKUP_FILE), raw.view_of(), .Stable)?
+        assert (try load_backup(other, sess, m)) is .Err(.Checkpoint)
+        let changed = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(sess.user_id, sess.device_id, [9u8; 32], [8u8; 32]))
+        assert (try load_backup(a, sess, changed)) is .Err(.InvalidAccount)
+        std.sys.write_text(a.path(BACKUP_FILE), "broken")?
+        assert (try load_backup(a, sess, m)) is .Err(.Checkpoint)
+        assert disable_backup(a)
+        assert load_backup(a, sess, m)?.is_none()
+    }
+}
+
+test "automatic worker serializes jobs, backs off, notices new keys and discards late results after stop" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-backup-")?
+        defer tmp.close_quiet()
+        let sess = storage_session()
+        let a = atrium.local.unlock(sess, std.path.join(tmp.path(), "store"))?
+        std.sys.Fs.make_dir_all(a.dir)?
+        let m = fixture_identity(sess)
+        let st = WorkerState { account: .Some(a.clone()), active_session_gen: 7, session: .Some(sess.clone()), crypto: .Some(m.clone()) }
+        let g = new_login_gate()
+        let jobs = std.sync.Channel.unbounded<BackupJob>()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let replies = std.sync.Channel.unbounded<WorkerInput>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let reply = replies.sink()
+        let sink = jobs.sink()
+        defer {
+            release_login_gate(move g)
+            tx.release(); pulse.release(); reply.release(); sink.release()
+            events.release(); wake.release(); replies.release(); jobs.release()
+        }
+        drive_backup(g, mut st, sink, tx, pulse)
+        assert st.backup.status == .Off && jobs.try_recv().is_err() && worker_wait_ns(st).is_none()
+        stub_backup_version()
+        backup_command(mut st, 1, .Enable(std.Redacted.new(std.enc.hex_32([77u8; 32]))), tx, pulse)
+        drive_backup(g, mut st, sink, tx, pulse)
+        let .Ok(job) = move jobs.try_recv() else { assert false; return }
+        assert !a.exists(BACKUP_FILE)?
+        run_backup(g, move job, reply)
+        let .Ok(.BackupDone(done)) = move replies.try_recv() else { assert false; return }
+        finish_backup(g, mut st, move done, tx, pulse)
+        assert st.backup.status == .Checking && load_backup(a, sess, m)?.is_some()
+        st.backup = AutoBackup {}
+        drive_backup(g, mut st, sink, tx, pulse)
+        drive_backup(g, mut st, sink, tx, pulse)
+        let .Ok(page) = move jobs.try_recv() else { assert false; return }
+        assert jobs.try_recv().is_err() && worker_wait_ns(st).is_none()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 429, r#"{"errcode":"M_LIMIT_EXCEEDED","retry_after_ms":55000}"#)
+        run_backup(g, move page, reply)
+        let .Ok(.BackupDone(failed)) = move replies.try_recv() else { assert false; return }
+        finish_backup(g, mut st, move failed, tx, pulse)
+        assert st.backup.status == .Retrying && (worker_wait_ns(st) ?? 0) > 50_000_000_000
+        drive_backup(g, mut st, sink, tx, pulse)
+        assert jobs.try_recv().is_err()
+        assert backup_retry(.Transport, 10) == .Some(300_000)
+        assert backup_retry(.WrongKey, 0).is_none()
+        st.backup.current_count = .Some(0)
+        let updated = m.clone()
+        let _ = updated.ensure_outbound_session("!room:example.org")?
+        st.crypto = .Some(move updated)
+        drive_backup(g, mut st, sink, tx, pulse)
+        assert (worker_wait_ns(st) ?? 0) <= 2_000_000_000 && st.backup.current_count.is_none()
+        st.backup.due = 0
+        drive_backup(g, mut st, sink, tx, pulse)
+        let .Ok(late) = move jobs.try_recv() else { assert false; return }
+        let .Some(sync) = load_backup(a, sess, m)? else { assert false; return }
+        g.state.with_mutex { mut state => state.backup_epoch += 1 }
+        let requests = http.ClientStubCtrl.request_count()
+        run_backup(g, late.clone(), reply)
+        assert http.ClientStubCtrl.request_count() == requests && replies.try_recv().is_err()
+        backup_command(mut st, 1, .Stop, tx, pulse)
+        finish_backup(g, mut st, BackupReply { generation: 7, serial: late.serial, epoch: late.epoch,
+            count: 1, result: .Advanced(move sync, .Current) }, tx, pulse)
+        assert st.backup.status == .Off && load_backup(a, sess, m)?.is_none()
+        assert worker_wait_ns(st).is_none()
+        let target = matrix.api.lookup_backup(sess, [77u8; 32])?
+        enable_verified_backup(mut st, target)?
+        let _ = dispatch_with_storage(mut st, .SignOut { session_gen: 8 })
+        assert st.account.is_none() && load_backup(a, sess, m)?.is_none()
+    }
+}

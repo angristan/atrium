@@ -1,0 +1,346 @@
+namespace atrium.worker
+
+priv const BACKUP_FILE: str = "automatic-backup"
+priv const BACKUP_LIMIT: u64 = 66_000
+
+priv struct AutoBackup {
+    priv loaded: bool = false
+    priv sync: Option<matrix.api.BackupSync> = .None
+    priv pending: Option<BackupTask> = .None
+    priv running: bool = false
+    priv serial: u64 = 0
+    priv due: u64 = 0
+    priv failures: u64 = 0
+    priv current_count: Option<u64> = .None
+    priv status: atrium.BackupState = .Off
+}
+
+priv enum BackupTask {
+    Verify(std.Redacted<str>)
+    Upload(matrix.api.BackupTransfer)
+}
+
+priv struct BackupJob {
+    priv task: BackupTask
+    priv session: matrix.types.Session
+    priv local: bool
+    priv generation: u64
+    priv epoch: u64
+    priv serial: u64
+    priv count: u64
+}
+
+priv enum BackupOutcome {
+    Verified(matrix.api.BackupVersion)
+    Advanced(matrix.api.BackupSync, matrix.api.BackupProgress)
+    Failed(matrix.api.BackupError)
+}
+
+priv struct BackupReply {
+    priv generation: u64
+    priv epoch: u64
+    priv serial: u64
+    priv count: u64
+    priv result: BackupOutcome
+}
+
+// Account IDs can be identical in two profiles. Authenticate the profile
+// directory inside the record, even when both use the same OS credential.
+priv fn save_backup(a: atrium.local.Account, sync: matrix.api.BackupSync)
+    needs { std.sys.Random, std.sys.Fs } fails { matrix.api.BackupError } {
+    let sealed = sync.seal(a.key)?
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(std.crypto.sha256(std.bytes.of_str(a.dir)))
+    data.push_bytes(sealed.view_of())
+    a.write(BACKUP_FILE, data.view_of(), BACKUP_LIMIT) catch { _ => fail .Checkpoint }
+}
+
+priv fn load_backup(a: atrium.local.Account, sess: matrix.types.Session, machine: matrix.crypto.CryptoMachine)
+    -> Option<matrix.api.BackupSync> needs { std.sys.Fs } fails { matrix.api.BackupError } {
+    let exists = a.exists(BACKUP_FILE) catch { _ => fail .Checkpoint }
+    if !exists { return .None }
+    let data = a.read(BACKUP_FILE, BACKUP_LIMIT) catch { _ => fail .Checkpoint }
+    if data.is_empty() { return .None }
+    if data.len() <= 32 || !std.crypto.ct_eq(data.view_of()[0..32], std.crypto.sha256(std.bytes.of_str(a.dir))) {
+        fail .Checkpoint
+    }
+    .Some(matrix.api.BackupSync.resume(sess, machine, a.key, data.view_of()[32..])?)
+}
+
+priv fn disable_backup(a: atrium.local.Account) -> bool needs { std.sys.Random, std.sys.Fs } {
+    (try a.write(BACKUP_FILE, [], BACKUP_LIMIT)).is_ok()
+}
+
+// Accept a Matrix recovery key, not a passphrase. Only fetch the encrypted
+// backup secret; do not request signing seeds or run server-selected KDFs.
+priv fn verify_backup_key(sess: matrix.types.Session, input: str, allowed: () -> bool)
+    -> matrix.api.BackupVersion needs { http.Client } fails { matrix.api.BackupError } {
+    if input.is_empty() || input.len() > 256 { fail .WrongKey }
+    let key = matrix.recovery.decode_recovery_key(input) catch { _ => fail .WrongKey }
+    defer std.mem.volatile_zero(mut key)
+    match move (try matrix.api.lookup_backup(sess, key)) {
+        .Ok(target) => return target.clone()
+        .Err(.WrongKey) => {}
+        .Err(e) => fail e
+    }
+    if !allowed() { fail .InvalidAccount }
+    let cfg = make_client_cfg(sess, 10_000)
+    let encrypted = matrix.api.get_account_data(cfg, sess.user_id, "m.megolm_backup.v1") catch { _ => fail .WrongKey }
+    if encrypted.len() > 8192 { fail .Malformed }
+    if !allowed() { fail .InvalidAccount }
+    let (status, body) = matrix_get_json(sess, "/_matrix/client/v3/room_keys/version", 10_000, 524_288) catch { _ => fail .Transport }
+    if status != 200 { fail .WrongKey }
+    let public = try { std.json.Cursor.new(std.bytes.of_str(body)).field("auth_data")?.field("public_key")?.as_str()? }
+        catch { _ => fail .Malformed }
+    let data = Map.new<str, str>()
+    data.insert("m.megolm_backup.v1", move encrypted)
+    let secret = matrix.recovery.resolve_backup_private_key(input, public, data) catch { _ => fail .WrongKey }
+    defer std.mem.volatile_zero(mut secret)
+    if !allowed() { fail .InvalidAccount }
+    matrix.api.lookup_backup(sess, secret)?
+}
+
+priv fn cancels_backup(cmd: atrium.WorkerCmd) -> bool {
+    cmd is .AutomaticBackup { request: .Stop, .. } || cmd is .SignOut { .. } || cmd is .StopSession { .. }
+        || cmd is .StartSession { .. } || cmd is .Shutdown || cmd is .Login { .. } || cmd is .BrowserLogin { .. }
+}
+
+priv fn backup_allowed(g: LoginGate, epoch: u64) -> bool {
+    g.state.with_mutex { mut s => !s.closing && s.backup_epoch == epoch }
+}
+
+priv fn run_backup(g: LoginGate, move job: BackupJob, replies: std.sync.Sink<WorkerInput>) needs { http.Client } {
+    let BackupJob { task, session, generation, epoch, serial, count, local: _ } = move job
+    if !backup_allowed(g, epoch) { return }
+    let result: BackupOutcome = match move task {
+        .Verify(key) => match move (try verify_backup_key(session, key.expose(), || -> bool { backup_allowed(g, epoch) })) {
+            .Ok(target) => .Verified(move target)
+            .Err(e) => .Failed(e)
+        }
+        .Upload(page) => match move (try page.send(session, || -> bool { backup_allowed(g, epoch) })) {
+            .Ok((sync, progress)) => .Advanced(move sync, progress)
+            .Err(e) => .Failed(e)
+        }
+    }
+    let _ = replies.send(.BackupDone(BackupReply { generation, epoch, serial, count, result }))
+}
+
+priv fn report_backup(mut st: WorkerState, status: atrium.BackupState,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>) {
+    st.backup.status = status
+    emit_event(events, wake, .AutomaticBackup { session_gen: st.active_session_gen, serial: st.backup.serial, status })
+}
+
+priv fn restore_backup(mut st: WorkerState, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>)
+    needs { std.sys.Fs } {
+    if st.backup.loaded { return }
+    let .Some(sess) = st.session else { return }
+    let .Some(machine) = st.crypto else { return }
+    st.backup.loaded = true
+    let .Some(a) = st.account else { report_backup(mut st, .Unavailable, events, wake); return }
+    st.backup.sync = load_backup(a, sess, machine) catch { _ => {
+        report_backup(mut st, .Invalid, events, wake)
+        return
+    } }
+    let status = if st.backup.sync.is_some() { atrium.BackupState.Checking } else { atrium.BackupState.Off }
+    report_backup(mut st, status, events, wake)
+}
+
+// Shared with future setup. Only call after explicit approval and a successful
+// private-key lookup or creation. No networking until approval is durable.
+priv fn enable_verified_backup(mut st: WorkerState, target: matrix.api.BackupVersion)
+    needs { std.sys.Random, std.sys.Fs } fails { matrix.api.BackupError } {
+    let .Some(sess) = st.session else { fail .InvalidAccount }
+    let .Some(machine) = st.crypto else { fail .InvalidAccount }
+    let .Some(a) = st.account else { fail .Checkpoint }
+    if st.storage_blocked || st.backup.sync.is_some() || st.backup.running || st.backup.pending.is_some()
+        || st.backup.status == .StopFailed || st.backup.status == .Invalid { fail .Checkpoint }
+    if !st.backup.loaded && load_backup(a, sess, machine)?.is_some() { fail .Checkpoint }
+    let sync = matrix.api.BackupSync.start(sess, machine, target)?
+    save_backup(a, sync)?
+    st.backup.sync = .Some(move sync)
+    st.backup.loaded = true
+    st.backup.due = 0
+}
+
+priv fn backup_command(mut st: WorkerState, serial: u64, move request: atrium.BackupRequest,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>)
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    if serial <= st.backup.serial { return }
+    restore_backup(mut st, events, wake)
+    if request is .Enable(_) && (st.backup.running || st.backup.pending.is_some()) { return }
+    st.backup.serial = serial
+    let .Some(a) = st.account else { report_backup(mut st, .Unavailable, events, wake); return }
+    match move request {
+        .Stop => {
+            st.backup = AutoBackup { loaded: true, serial }
+            let status = if disable_backup(a) { atrium.BackupState.Off } else { atrium.BackupState.StopFailed }
+            report_backup(mut st, status, events, wake)
+        }
+        .Enable(key) => {
+            if st.backup.sync.is_some() {
+                let status = st.backup.status
+                report_backup(mut st, status, events, wake)
+                return
+            }
+            if st.storage_blocked || bearer_blocked(st, atrium.overlays.wall_time_ms()) || st.session.is_none()
+                || st.crypto.is_none() || st.backup.status == .StopFailed || st.backup.status == .Invalid {
+                report_backup(mut st, .Invalid, events, wake)
+                return
+            }
+            st.backup.due = 0
+            st.backup.pending = .Some(.Verify(move key))
+            report_backup(mut st, .Verifying, events, wake)
+        }
+    }
+}
+
+priv fn backup_retry(e: matrix.api.BackupError, failures: u64) -> Option<u64> {
+    let hint = match e {
+        .Transport | .BackupChanged => 0u64
+        .Http { status, retry_after_ms, .. } if status == 408 || status == 429 || status >= 500 => retry_after_ms
+        _ => return .None
+    }
+    let delay = 5_000u64
+    for i in 0..std.num.min(failures, 6u64) { delay *= 2 }
+    .Some(std.num.max(std.num.min(delay, 300_000), hint))
+}
+
+priv fn finish_backup(g: LoginGate, mut st: WorkerState, move reply: BackupReply,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !st.backup.running || reply.generation != st.active_session_gen || reply.serial != st.backup.serial
+        || reply.epoch != st.backup_epoch || !backup_allowed(g, reply.epoch) { return }
+    st.backup.running = false
+    let .Some(a) = st.account else { return }
+    let now = std.sys.Clock.now()
+    let status: atrium.BackupState = match move reply.result {
+        .Verified(target) => {
+            if bearer_blocked(st, atrium.overlays.wall_time_ms()) { .Rejected }
+            else if (try enable_verified_backup(mut st, target)).is_err() { .Invalid }
+            else { .Checking }
+        }
+        .Advanced(sync, progress) => {
+            if (try save_backup(a, sync)).is_err() {
+                st.backup.sync = .None
+                .Invalid
+            } else {
+                st.backup.sync = .Some(move sync)
+                st.backup.failures = 0
+                if progress == .Current {
+                    st.backup.current_count = .Some(reply.count)
+                    st.backup.due = now + 300_000_000_000
+                    .Current
+                } else {
+                    st.backup.due = now + 2_000_000_000
+                    .Uploading
+                }
+            }
+        }
+        .Failed(e) => {
+            if st.backup.sync.is_none() {
+                if e == .Missing { .Missing } else { .Rejected }
+            } else if backup_retry(e, st.backup.failures) is .Some(ms) {
+                st.backup.failures += 1
+                st.backup.due = now + std.num.min(ms, (18446744073709551615u64 - now) / 1_000_000) * 1_000_000
+                .Retrying
+            } else {
+                st.backup.sync = .None
+                if disable_backup(a) { .Changed } else { .StopFailed }
+            }
+        }
+    }
+    report_backup(mut st, status, events, wake)
+}
+
+priv fn drive_backup(g: LoginGate, mut st: WorkerState, sink: std.sync.Sink<BackupJob>,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if !backup_allowed(g, st.backup_epoch) { return }
+    restore_backup(mut st, events, wake)
+    if st.backup.running || (st.backup.sync.is_none() && st.backup.pending.is_none()) { return }
+    let .Some(sess) = st.session else { return }
+    let .Some(machine) = st.crypto else { return }
+    let count = machine.inbound_sessions.len()
+    let now = std.sys.Clock.now()
+    if st.backup.current_count is .Some(previous) && previous != count {
+        st.backup.current_count = .None
+        st.backup.due = now + 2_000_000_000
+        report_backup(mut st, .Uploading, events, wake)
+    }
+    if now < st.backup.due { return }
+    if st.storage_blocked || bearer_blocked(st, atrium.overlays.wall_time_ms()) {
+        st.backup.due = now + 30_000_000_000
+        if st.backup.pending.take().is_some() { report_backup(mut st, .Rejected, events, wake) }
+        else if st.backup.status != .Paused { report_backup(mut st, .Paused, events, wake) }
+        return
+    }
+    st.backup.current_count = .None
+    let task: BackupTask = if move st.backup.pending.take() is .Some(task) { move task } else {
+        let .Some(sync) = st.backup.sync else { return }
+        let .Some(m) = move st.crypto.take() else { return }
+        let prepared = try sync.prepare_transfer(sess, mut m, 4)
+        st.crypto = .Some(move m)
+        match move prepared {
+            .Ok(.Some(page)) => .Upload(move page)
+            .Ok(.None) => { st.backup.due = now + 100_000_000; return }
+            .Err(_) => {
+                st.backup.sync = .None
+                report_backup(mut st, .Invalid, events, wake)
+                return
+            }
+        }
+    }
+    // The transfer thread never needs refresh credentials or the account vault.
+    let session = matrix.types.Session {
+        homeserver: sess.homeserver.clone(), user_id: sess.user_id.clone(), device_id: sess.device_id.clone(),
+        access_token: sess.access_token.clone()
+    }
+    let epoch = st.backup_epoch
+    let job = BackupJob { task, session: move session, local: st.allow_local_http, generation: st.active_session_gen,
+        epoch, serial: st.backup.serial, count }
+    if sink.send(move job).is_err() {
+        st.backup.sync = .None
+        report_backup(mut st, .Invalid, events, wake)
+        return
+    }
+    st.backup.running = true
+    if st.backup.sync.is_some() && st.backup.status != .Uploading {
+        report_backup(mut st, .Checking, events, wake)
+    }
+}
+
+priv fn worker_wait_ns(st: WorkerState) -> Option<u64> needs { std.sys.Clock } {
+    let call = call_wait_ns(st)
+    if st.backup.running || st.backup.sync.is_none() || st.session.is_none() || st.crypto.is_none() { return call }
+    let now = std.sys.Clock.now()
+    let wait = if now >= st.backup.due { 0u64 } else { st.backup.due - now }
+    .Some(std.num.min(wait, call ?? wait))
+}
+
+priv linear struct BackupLaunch {
+    gate: LoginGate
+    jobs: std.sync.Channel<BackupJob>
+    replies: std.sync.Sink<WorkerInput>
+}
+
+priv fn backup_main(move launch: BackupLaunch) needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+} {
+    let BackupLaunch { gate, jobs, replies } = move launch
+    defer {
+        release_login_gate(move gate)
+        jobs.release()
+        replies.release()
+    }
+    provide { tls.Unaudited, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig {}) } {
+        while (try jobs.recv()) is .Ok(job) {
+            if jobs.is_closed() { break }
+            if job.local {
+                provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    run_backup(gate, move job, replies)
+                }
+            } else { run_backup(gate, move job, replies) }
+        }
+    }
+}

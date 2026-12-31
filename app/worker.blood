@@ -85,6 +85,7 @@ priv struct SyncDone {
 
 /// Unified input message for the single-owner `atrium-matrix` actor loop.
 priv enum WorkerInput {
+    BackupDone(BackupReply)
     Cmd(atrium.WorkerCmd)
     SyncDone(SyncDone)
     RetryLightbox { session_gen: u64, refresh_serial: u64, cmd: atrium.WorkerCmd }
@@ -141,6 +142,10 @@ priv enum ProfileLookup {
 
 /// Internal worker-thread state owned exclusively by the background OS thread.
 priv struct WorkerState {
+    // Number of cancellation commands consumed. A cancellation published
+    // during this drain must also veto a job prepared just after the drain.
+    priv backup_epoch: u64 = 0
+    priv backup: AutoBackup = AutoBackup {}
     pub sync_presence: matrix.types.Presence = .Offline
     priv reauthenticating: bool = false
     priv pending_refresh: Option<matrix.types.Session> = .None
@@ -455,6 +460,9 @@ pub fn MatrixWorker.send(w: MatrixWorker, move cmd: atrium.WorkerCmd) -> bool {
 
 priv fn enqueue_worker_cmd(gate: LoginGate, commands: std.sync.Sink<WorkerInput>, move cmd: atrium.WorkerCmd) -> bool {
     // Publish cancellation even if the actor is blocked in HTTP.
+    if cancels_backup(cmd) {
+        gate.state.with_mutex { mut s => s.backup_epoch += 1 }
+    }
     record_call_release(gate, cmd)
     record_note_cancel(gate, cmd)
     commands.send(.Cmd(move cmd)).is_ok()
@@ -3350,6 +3358,9 @@ priv fn handle_cmd_http(
             })
         }
 
+        .AutomaticBackup { session_gen, serial, request } => {
+            if session_gen == st.active_session_gen { backup_command(mut st, serial, move request, ev_sink, wake_tx) }
+        }
         .ProbeKeyBackup { session_gen } => {
             if session_gen != st.active_session_gen { return }
             probe_key_backup_http(mut st, ev_sink, wake_tx)
@@ -3881,6 +3892,7 @@ priv fn handle_cmd_http(
             stop_comparison(mut st)
             cache.reset()
             st.active_session_gen = session_gen
+            if st.account is .Some(a) && (a.exists(BACKUP_FILE) ?? false) { let _ = disable_backup(a) }
             if st.pending_refresh.is_some() { st.session = st.pending_refresh.take() }
             let confirmed = if st.session is .Some(sess) {
                 logout_session(sess)
@@ -3893,6 +3905,7 @@ priv fn handle_cmd_http(
 
 priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     revoke_uncommitted_login(mut st)
+    st.backup = AutoBackup {}
     st.sync_presence = .Offline
     st.browser_login = .None
     st.comparisons = Comparisons {}
@@ -4426,6 +4439,7 @@ priv fn drain_priority_inputs(
     for item in move drained {
         match move item {
             .Cmd(cmd) => {
+                if cancels_backup(cmd) { st.backup_epoch += 1 }
                 if cmd is .DownloadMedia { .. } { st.deferred_media.push(move cmd) }
                 else if cmd is .CancelNoteDownload { session_gen, ticket } {
                     // RefreshSaved can replay held work immediately. Withdraw
@@ -4442,6 +4456,7 @@ priv fn drain_priority_inputs(
             .RetryLightbox { session_gen, refresh_serial, cmd } => {
                 retry_lightbox(mut st, session_gen, refresh_serial, move cmd)
             }
+            .BackupDone(reply) => finish_backup(login_gate, mut st, move reply, ev_sink, wake_tx)
             .RetryProfile { session_gen, retry_at_ns } => retry_profile(mut st, session_gen, retry_at_ns)
             .SyncDone(done) => {
                 // A failed poll may be in the same drain as an outbox send.
@@ -5010,6 +5025,24 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     defer urgent_sink.release()
     defer release_login_gate(move login_gate)
 
+    let jobs = std.sync.Channel.unbounded<BackupJob>()
+    let backup_sink = jobs.sink()
+    let backup_launch = BackupLaunch { gate: share_login_gate(login_gate), jobs: move jobs, replies: cmd_self_sink.share() }
+    let backup_opts = std.sys.Thread.Options { name: .Some("atrium-backup") }
+    let backup_thread: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move backup_launch, backup_opts, { move arg =>
+        backup_main(move arg)
+    }) {
+        .Ok(t) => .Some(move t)
+        .Err(err) => {
+            let BackupLaunch { gate, jobs: ch, replies } = move err.arg
+            release_login_gate(move gate)
+            ch.release()
+            replies.release()
+            backup_sink.close()
+            .None
+        }
+    }
+
     // Spawn dedicated `/sync` long-poll thread so blocking `/sync` calls never stall
     // interactive commands (send, react, history, thread load, verification, sign out).
     let sync_req_ch = std.sync.Channel.unbounded<SyncReq>()
@@ -5101,6 +5134,8 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                 continue
             }
 
+            drive_backup(login_gate, mut st, backup_sink, ev_sink, wake_tx)
+
             // 3. When logged in and no `/sync` is in flight for the current session, dispatch one on `atrium-sync`.
             if st.session.is_some() && st.pending_refresh.is_none() && !st.storage_blocked && !is_sync_in_flight_for_current(st)
                 && (st.oauth_attempts ?? 0) < OAUTH_CHECK_LIMIT {
@@ -5126,7 +5161,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
 
             // 4. Block at 0% CPU until either the UI sends an interactive command or `atrium-sync`
             //    posts a completed `/sync` response.
-            if call_wait_ns(st) is .Some(wait_ns) {
+            if worker_wait_ns(st) is .Some(wait_ns) {
                 if wait_ns > 0 && cmd_ch.recv_timeout(wait_ns) is .Ok(item) {
                     batch.push(move item)
                 }
@@ -5150,6 +5185,9 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     cache.close()
 
     // Tear down `/sync` worker and parallel media pools cleanly before releasing wake_tx.
+    backup_sink.close()
+    backup_sink.release()
+    if move backup_thread is .Some(t) { let _ = std.sys.Thread.join(move t) }
     sync_req_sink.close()
     sync_req_sink.release()
     if move sync_thread_opt is .Some(st_thr) {
