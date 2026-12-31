@@ -18,65 +18,45 @@ priv fn poll_author(st: WorkerState, room: str, event_type: str, target: str, en
     .Some(root.sender.clone())
 }
 
-priv fn send_poll(
-    mut st: WorkerState, sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
-    move payload: EncryptedRoomPayload, target: str, encrypted: bool,
-) needs { http.Client, std.sys.Random, std.sys.Fs } {
-    let session_gen = st.active_session_gen
-    // /sync can acknowledge an ambiguous PUT while its retry is queued.
-    if !payload.txn_id.is_empty() && st.store.timelines.get_view_str(payload.room_id) is .Some(rows) {
+priv struct PollCheck {
+    priv kind: str
+    priv target: str
+}
+
+// /sync can acknowledge an ambiguous PUT while its retry is queued.
+priv fn poll_receipt(st: WorkerState, room: str, txn: str, kind: str) -> Option<atrium.WorkerEvent> {
+    if !txn.is_empty() && st.store.timelines.get_view_str(room) is .Some(rows) {
         for ev in rows {
-            if !ev.is_local_echo && ev.txn_id == payload.txn_id && ev.sender == st.store.me_user_id
-                && !ev.event_id.is_empty() && ev.event_type == payload.event_type {
-                emit_event(sink, wake, .SendConfirmed {
-                    room_id: payload.room_id.clone(), txn_id: payload.txn_id.clone(), session_gen
+            if !ev.is_local_echo && ev.txn_id == txn && ev.sender == st.store.me_user_id
+                && !ev.event_id.is_empty() && ev.event_type == kind {
+                return .Some(.SendConfirmed {
+                    room_id: room.clone(), txn_id: txn.clone(), session_gen: st.active_session_gen
                     event_id: ev.event_id.clone()
                 })
-                return
             }
         }
     }
-    let .Some(author) = poll_author(st, payload.room_id, payload.event_type, target, encrypted) else {
-        emit_event(sink, wake, .SendFailed {
-            room_id: payload.room_id.clone(), txn_id: payload.txn_id.clone(), session_gen
-            error: "Poll unavailable or permission changed. Sync and try again."
-        })
-        return
-    }
+    .None
+}
+
+priv fn send_poll(
+    mut st: WorkerState, sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+    move payload: EncryptedRoomPayload, move target: str, encrypted: bool,
+) needs { http.Client, std.sys.Random, std.sys.Fs } {
     let .Some(sess) = st.session.clone() else {
         emit_event(sink, wake, .SendFailed {
-            room_id: payload.room_id.clone(), txn_id: payload.txn_id.clone(), session_gen, error: "Not signed in"
+            room_id: payload.room_id.clone(), txn_id: payload.txn_id.clone(), session_gen: st.active_session_gen
+            error: "Not signed in"
         })
         return
     }
-    // Refresh replay, journal recovery and manual retries can all precede
-    // /sync. Never change the event type of an ambiguous transaction.
-    let cfg = make_client_cfg(sess, 15_000u64)
-    let room_id = payload.room_id
-    let allowed = !payload.txn_id.is_empty() && sess.user_id == st.store.me_user_id
-        && st.store.rooms.get_view_str(room_id) is .Some(room)
-        && (try matrix.api.poll_room_state(cfg, room_id)) is .Ok(state)
-        && matrix.poll_send_allowed(state.view_of(), room, sess.user_id, payload.event_type, encrypted, author)
-    if !allowed {
-        st.force_sync_now = true
-        emit_event(sink, wake, .SendFailed {
-            room_id: room_id.clone(), txn_id: payload.txn_id.clone(), session_gen
-            error: "Could not verify poll permissions or encryption. Sync before retrying."
-        })
-        return
-    }
+    let action = PollCheck { kind: payload.event_type.clone(), target }
     if encrypted {
-        send_encrypted_room_event(mut st, sink, wake, sess, move payload)
+        send_encrypted_room_event(mut st, sink, wake, sess, move payload, .Some(move action))
         return
     }
     let EncryptedRoomPayload { room_id, txn_id, event_type, content_json, .. } = move payload
-    match try matrix.api.send_event(cfg, room_id, event_type, txn_id, content_json) {
-        .Ok(event_id) => {
-            emit_event(sink, wake, .SendConfirmed { room_id, txn_id, event_id, session_gen })
-            st.force_sync_now = true
-        }
-        .Err(err) => emit_event(sink, wake, .SendFailed {
-            room_id, txn_id, session_gen, error: "Poll could not be sent.", transient: err is .Transport { .. }
-        })
-    }
+    put_room_event(mut st, sink, wake, sess, RoomPut {
+        room_id, txn_id, event_type, content_json, poll: .Some(move action)
+    })
 }

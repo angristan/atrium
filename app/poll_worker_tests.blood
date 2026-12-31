@@ -150,3 +150,91 @@ test "a timed out poll rechecks encryption and a sync receipt cancels the queued
         assert requests[1].url.ends_with("/send/org.matrix.msc3381.poll.start/txn")
     }
 }
+
+test "queued encrypted polls retire a session shared with a departed member before sending" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let st = signed_in_worker()
+        let rooms = st.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        st.store.apply_member_events("room", [historical_join()])
+        let _ = st.loaded_member_rooms.insert("room")
+        st.peer_keys.insert("@alice:srv", [])
+        st.peer_keys.insert("@former:srv", [])
+        let crypto = fixture_identity(storage_session())
+        let _ = crypto.ensure_outbound_session("room")?
+        st.crypto = .Some(move crypto)
+        stub_send_state(true)
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/m.room.encrypted/txn", 200, r#"{"event_id":"$sent"}"#)
+        let rejected = dispatch_stubbed(mut st, start_poll_cmd(true))
+        assert rejected.len() == 1 && rejected[0] is .SendFailed { txn_id: "txn", transient: false, .. }
+        assert st.crypto is .Some(c) && !c.outbound_sessions.contains_str("room")
+        assert st.recheck_sends && http.ClientStubCtrl.request_count() == 1
+        let sent = dispatch_stubbed(mut st, start_poll_cmd(true))
+        assert sent[0] is .SendConfirmed { txn_id: "txn", .. }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[1].url.ends_with("/state")
+        assert requests[2].body is .Json { data } && data.contains("ciphertext") && !data.contains("Question")
+    }
+}
+
+test "a rejected poll PUT rechecks power before replay with the same transaction" {
+    for encrypted in [false, true] {
+        for revoked in [true, false] {
+            provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+                let st = signed_in_worker()
+                let sess = renewable()
+                st.session = .Some(sess.clone())
+                if encrypted {
+                    let rooms = st.store.rooms.values_view_mut()
+                    rooms[0].is_encrypted = true
+                    st.peer_keys.insert(sess.user_id.clone(), [])
+                    let _ = st.loaded_member_rooms.insert("room")
+                    st.crypto = .Some(fixture_identity(sess))
+                }
+                let kind = if encrypted { "m.room.encrypted" } else { matrix.poll.START }
+                let path = "/_matrix/client/v3/rooms/room/send/${kind}/txn"
+                stub_send_state(encrypted)
+                reject_put(path)
+                assert dispatch_stubbed(mut st, start_poll_cmd(encrypted)).is_empty()
+                assert st.rejected_put.is_some() && st.refresh_required
+                assert http.ClientStubCtrl.request_count() == 2
+                st.pending_refresh = .Some(move sess)
+                http.ClientStubCtrl.clear_routes()
+                let state = send_state(encrypted)
+                if revoked { state = state.replace(r#""users":"#, r#""events_default":80,"users":"#) }
+                http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/room/state", 200, state)
+                http.ClientStubCtrl.on_put(path, 200, r#"{"event_id":"$sent"}"#)
+                let result = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+                let requests = http.ClientStubCtrl.requests()
+                assert requests[2].url.ends_with("/state") && result.len() == 1
+                if revoked {
+                    assert requests.len() == 3 && result[0] is .SendFailed { txn_id: "txn", .. }
+                } else {
+                    assert requests.len() == 4 && result[0] is .SendConfirmed { txn_id: "txn", .. }
+                    assert requests[1].url == requests[3].url
+                    assert requests[1].body is .Json { data: before } && requests[3].body is .Json { data: after } && before == after
+                }
+            }
+        }
+    }
+}
+
+test "poll state checks preserve the bearer retry limit and report transport errors as transient" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.session = .Some(renewable())
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/room/state", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        assert dispatch_stubbed(mut st, start_poll_cmd(false)).is_empty()
+        assert st.refresh_required && st.after_refresh.len() == 1
+        st.pending_refresh = st.session.clone()
+        let result = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        assert result[0] is .SendFailed { txn_id: "txn", transient: false, .. }
+        assert st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == 2
+    }
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        http.ClientStubCtrl.on_error(.Get, .Exact { path: "/_matrix/client/v3/rooms/room/state" }, .Timeout { phase: .Total })
+        assert dispatch_stubbed(mut st, start_poll_cmd(false))[0] is .SendFailed { transient: true, .. }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
