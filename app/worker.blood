@@ -166,7 +166,7 @@ priv enum CaptureGate { Allowed, Blocked, Rotated, Confirming }
 // A delayed successful poll may still contain membership changes. Only
 // a discarded poll invalidates key sharing and needs a replacement.
 @derive(Copy, Eq)
-priv enum SyncBarrier { Ready, Held, Replay }
+priv enum SyncBarrier { Ready, Queued, Held, Replay }
 
 /// Internal worker-thread state owned exclusively by the background OS thread.
 priv struct WorkerState {
@@ -2818,7 +2818,10 @@ priv fn handle_cmd_http(
         && (st.rejected_put.is_some() || !st.after_refresh.is_empty()
             || cmd is .SendComposed { mode: .Edit { .. }, .. } | .SetPinnedEvents(_)
             || (cmd is .SendPoll { target, .. } && !target.is_empty()))
-    if wait_after_refresh || waits_for_poll_sync(st, cmd) {
+    // A live /state can show the same membership and pins after a leave
+    // and rejoin. Wait for the timeline before checking the join stamp.
+    let wait_for_pin = st.sync_barrier != .Ready && cmd is .SetPinnedEvents(_)
+    if wait_for_pin || wait_after_refresh || waits_for_poll_sync(st, cmd) {
         st.after_refresh.push(HeldCommand { cmd: move cmd, retried_check })
         return
     }
@@ -2887,7 +2890,9 @@ priv fn handle_cmd_http(
             if call_setup(mut st, sess, ticket, action, ev_sink, wake_tx) { return }
             // The same discarded poll that blocks voice notes can contain
             // a hangup. Never queue consent or local media for replay.
-            if !terminal && st.sync_barrier != .Ready {
+            // Watches ordered before this drain's live poll can observe it.
+            let preceding_watch = st.sync_barrier == .Queued && action is .Watch { .. }
+            if !terminal && !preceding_watch && st.sync_barrier != .Ready {
                 interrupt_call(mut st, ev_sink, wake_tx)
                 return
             }
@@ -4817,10 +4822,12 @@ priv fn apply_sync_and_resume_http(
     login_gate: LoginGate, mut st: WorkerState, mut cache: matrix.store.ProtectedWriter,
     move done: SyncDone, ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let pending_pins = st.sync_barrier != .Ready && (st.after_refresh.any { held => held.cmd is .SetPinnedEvents(_) })
     let catching_up = (st.refreshed_since_sync || st.capture == .Confirming || !st.poll_sync_rooms.is_empty())
         && (done.outcome is .Ok { .. })
     apply_sync_done_gated(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
-    if catching_up && !st.refreshed_since_sync && st.poll_sync_rooms.is_empty() && !st.refresh_required && !bearer_rejected(st)
+    if (catching_up || (pending_pins && st.sync_barrier == .Ready))
+        && !st.refreshed_since_sync && st.poll_sync_rooms.is_empty() && !st.refresh_required && !bearer_rejected(st)
         && (st.rejected_put.is_some() || !st.after_refresh.is_empty()) {
         let local = st.allow_local_http
         resume_after_refresh(login_gate, mut st, mut cache, ev_sink, wake_tx, local)
@@ -4959,6 +4966,9 @@ priv fn drain_priority_inputs(
                 // even if another command later causes the poll to be replayed.
                 if done.session_gen == st.active_session_gen && is_sync_in_flight_for_current(st) {
                     st.recheck_sends = true
+                    if st.sync_barrier != .Replay && sharing.held.is_none() && done.outcome is .Ok { .. } {
+                        st.sync_barrier = .Queued
+                    }
                 }
                 // A failed poll may be in the same drain as an outbox send.
                 // Gate that send without delaying logout behind a refresh.
@@ -5051,7 +5061,7 @@ priv fn drain_priority_inputs(
     }
     // A held result still owns the poll slot. Wait until it is applied
     // (or a successful replacement arrives) before trusting attachment history.
-    if sharing.held.is_some() && st.sync_barrier == .Ready { st.sync_barrier = .Held }
+    if sharing.held.is_some() && st.sync_barrier != .Replay { st.sync_barrier = .Held }
     // Membership, edits and redactions already in this drain take priority.
     for cmd in move links {
         if (links_blocked || sharing.held.is_some()) && cmd is .LoadLink(request) {

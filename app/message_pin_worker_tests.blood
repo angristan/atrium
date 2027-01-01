@@ -81,7 +81,7 @@ test "unsynced pin or authority changes prevent a room state PUT" {
 }
 
 test "successive pin writes use the accepted list and discard the earlier poll" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
         let st = pin_worker()
         st.sync_in_flight_gen = .Some(7)
         let path = "/_matrix/client/v3/rooms/%21r/state/m.room.pinned_events"
@@ -92,7 +92,14 @@ test "successive pin writes use the accepted list and discard the earlier poll" 
         assert http.ClientStubCtrl.requests()[2].body is .Json { data } && data == r#"{"pinned":["$m"]}"#
         upgrade_routes(pinned_state())
         http.ClientStubCtrl.on_error(.Put, .Exact { path }, .Timeout { phase: .Header })
-        let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", false, ["$$m"], 2))
+        assert dispatch_stubbed(mut st, pin_request("!r", "$$m", false, ["$$m"], 2)).is_empty()
+        assert http.ClientStubCtrl.request_count() == 3 && st.after_refresh.len() == 1
+        st.sync_in_flight_gen = .Some(7)
+        let ok = SyncOutcome.Ok { resp: matrix.types.SyncResponse { next_batch: "fresh" }, filter_id: "" }
+        assert finish_poll(mut st, ok.clone(), 6).is_empty()
+        assert http.ClientStubCtrl.request_count() == 3 && st.after_refresh.len() == 1
+        let events = finish_poll(mut st, move ok)
+        assert st.after_refresh.is_empty()
         assert events[0] is .PinsRejected { current, .. } && current == ["$$m"]
         assert http.ClientStubCtrl.requests()[4].body is .Json { data } && data == r#"{"pinned":[]}"#
         assert http.ClientStubCtrl.request_count() == 5 && st.force_sync_now
@@ -287,4 +294,53 @@ test "unpin removes just the reviewed ID without reading a possibly redacted rem
         assert reqs.len() == 2 && reqs[0].url.ends_with("/state")
         assert reqs[1].body is .Json { data } && data == r#"{"pinned":["$keep"]}"#
     }
+}
+
+priv fn pin_rejoin() -> SyncDone {
+    let resp = atrium.call_departure(true)
+    resp.joined_rooms[0].room_id = "!r"
+    for ev in mut resp.joined_rooms[0].timeline_events {
+        ev.room_id = "!r"
+        ev.sender = "@alice:srv"
+        ev.state_key = .Some("@alice:srv")
+    }
+    SyncDone { session_gen: 7, is_initial: false, was_manual: false, outcome: .Ok { resp: move resp, filter_id: "" } }
+}
+
+priv fn check_pin_rejoin(timing: str)
+    needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    provide { http.Client.Stub(.empty()) } {
+        let st = pin_worker()
+        st.store.next_batch = "before"
+        st.sync_in_flight_gen = .Some(7)
+        pin_routes(upgrade_state())
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/%21r/state/m.room.pinned_events", 200, r#"{"event_id":"$pins"}"#)
+        let pin = pin_request("!r", "$$m", true, [])
+        let probe = pin_rejoin()
+        let .Ok { resp, .. } = probe.outcome else { assert false; return }
+        assert st.store.timeline_rejoin(resp, resp.joined_rooms[0]).is_some()
+        let events = if timing == "held" {
+            st.sync_barrier = .Held
+            let _ = dispatch_stubbed(mut st, move pin)
+            finish_sync_reply(mut st, pin_rejoin())
+        } else if timing == "late" {
+            http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/m.room.message/first", 200, r#"{"event_id":"$first"}"#)
+            drain_during_put(mut st, .Some(pin_rejoin()), [move pin])
+        } else { drain_voice_events(mut st, [move pin], .Some(pin_rejoin())) }
+        assert !http.ClientStubCtrl.requests().any { req => req.url.ends_with("/state/m.room.pinned_events") }
+        assert st.store.next_batch == "roundtrip"
+        assert events.any { ev => ev is .PinsRejected { serial: 1, .. } }
+    }
+}
+
+test "pins cannot cross a queued rejoin even when live pins are unchanged" {
+    provide { std.sys.Host } { check_pin_rejoin("queued") }
+}
+
+test "pins cannot cross a held rejoin even when live pins are unchanged" {
+    provide { std.sys.Host } { check_pin_rejoin("held") }
+}
+
+test "pins cannot cross a late rejoin even when live pins are unchanged" {
+    provide { std.sys.Host } { check_pin_rejoin("late") }
 }
