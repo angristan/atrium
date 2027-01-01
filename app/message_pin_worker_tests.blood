@@ -1,9 +1,9 @@
 namespace atrium.worker
 
-priv fn pin_request(room: str, id: str, pinned: bool, move before: Vec<str>) -> atrium.WorkerCmd {
+priv fn pin_request(room: str, id: str, pinned: bool, move before: Vec<str>, serial: u64 = 1) -> atrium.WorkerCmd {
     .SetPinnedEvents(atrium.MessagePin {
         source: atrium.RowSource { room: room.clone(), gen: 7, user: "@alice:srv", device: "A", root: "" }
-        id: id.clone(), sender: "@bob:srv", pinned, before
+        serial, kind: "m.room.message", id: id.clone(), sender: "@bob:srv", pinned, before
     })
 }
 
@@ -19,7 +19,7 @@ priv fn pin_worker() -> WorkerState {
 
 test "queued pin rechecks session, sender, redactions and the entire local pin list before HTTP" {
     provide { http.Client.Stub(.empty()) } {
-        for change in ["device", "session", "ignored", "redacted", "pins", "left"] {
+        for change in ["device", "session", "ignored", "redacted", "pins", "rejoin", "left"] {
             let st = pin_worker()
             match change {
                 "device" => {
@@ -30,6 +30,9 @@ test "queued pin rechecks session, sender, redactions and the entire local pin l
                 "session" => st.active_session_gen += 1
                 "ignored" => { let _ = st.store.ignored_users.insert("@bob:srv") }
                 "redacted" => st.store.record_redaction("!r", "$$m", "$$redaction")
+                "rejoin" => st.store.rooms.insert("!r", matrix.types.RoomSummary {
+                    room_id: "!r", membership: "join", join_stamp: .Some("new")
+                })
                 "pins" => st.store.rooms.insert("!r", matrix.types.RoomSummary {
                     room_id: "!r", membership: "join", pinned_event_ids: ["$$new"]
                 })
@@ -89,7 +92,7 @@ test "successive pin writes use the accepted list and discard the earlier poll" 
         assert http.ClientStubCtrl.requests()[2].body is .Json { data } && data == r#"{"pinned":["$m"]}"#
         upgrade_routes(pinned_state())
         http.ClientStubCtrl.on_error(.Put, .Exact { path }, .Timeout { phase: .Header })
-        let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", false, ["$$m"]))
+        let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", false, ["$$m"], 2))
         assert events[0] is .PinsRejected { current, .. } && current == ["$$m"]
         assert http.ClientStubCtrl.requests()[4].body is .Json { data } && data == r#"{"pinned":[]}"#
         assert http.ClientStubCtrl.request_count() == 5 && st.force_sync_now
@@ -106,5 +109,182 @@ test "an old unpin cannot overwrite a second remote pin" {
         let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", false, ["$$m"]))
         assert events.len() == 1 && events[0] is .PinsRejected { .. }
         assert http.ClientStubCtrl.request_count() == 1 && st.force_sync_now
+    }
+}
+
+test "pin rejects stripped envelopes without redacted_because for every supported message type" {
+    provide { http.Client.Stub(.empty()) } {
+        for kind in ["m.room.message", "m.sticker", "m.room.encrypted", matrix.poll.START] {
+            for suffix in ["", r#","content":null"#, r#","content":{}"#] {
+                let st = pin_worker()
+                http.ClientStubCtrl.clear_routes()
+                let path = "/_matrix/client/v3/rooms/%21r/event/%24m"
+                http.ClientStubCtrl.on_get(path, 200, "{\"type\":\"$kind\",\"sender\":\"@bob:srv\",\"event_id\":\"$$m\"$suffix}")
+                let count = http.ClientStubCtrl.request_count()
+                let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", true, []))
+                assert events.len() == 1 && events[0] is .PinsRejected { .. }
+                assert http.ClientStubCtrl.request_count() == count + 1
+            }
+        }
+    }
+}
+
+test "worker accepts only its own recent confirmed echo before sync" {
+    for change in ["none", "txn", "redacted", "rejoin"] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            st.store.rooms.insert("!r", matrix.types.RoomSummary { room_id: "!r", membership: "join" })
+            http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/%21r/send/m.room.message/confirmed", 200, r#"{"event_id":"$m"}"#)
+            let sent = dispatch_stubbed(mut st, .SendComposed {
+                room_id: "!r", txn_id: "confirmed", encrypted: false, mode: .Normal,
+                content_json: matrix.api.message_content("queued")
+                composed: matrix.format.ComposedMessage { body: "queued", formatted_body: "" }
+            })
+            assert sent.len() == 1 && sent[0] is .SendConfirmed { event_id: "$$m", .. }
+            assert st.store.find_event_index("!r", "$$m").is_none()
+            let .SetPinnedEvents(pin) = pin_request("!r", "$$m", true, []) else { assert false; return }
+            pin.sender = "@alice:srv"
+            pin.echo_txn = if change == "txn" { "wrong" } else { "confirmed" }
+            if change == "redacted" { st.store.record_redaction("!r", "$$m", "$$redaction") }
+            if change == "rejoin" {
+                st.store.rooms.insert("!r", matrix.types.RoomSummary { room_id: "!r", membership: "join", join_stamp: .Some("new") })
+            }
+            upgrade_routes(upgrade_state())
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/event/%24m", 200,
+                r#"{"type":"m.room.message","sender":"@alice:srv","event_id":"$m","content":{"body":"queued","msgtype":"m.text"}}"#)
+            http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/%21r/state/m.room.pinned_events", 200, r#"{"event_id":"$pins"}"#)
+            let events = dispatch_stubbed(mut st, .SetPinnedEvents(move pin))
+            if change == "none" {
+                assert events.is_empty() && st.store.rooms.get("!r")?.pinned_event_ids == ["$$m"]
+                assert http.ClientStubCtrl.request_count() == 4
+            } else {
+                assert events.len() == 1 && events[0] is .PinsRejected { .. }
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+        }
+    }
+}
+
+test "worker rejects stale serials and preserves the third pin after the first two fail" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = pin_worker()
+        let path = "/_matrix/client/v3/rooms/%21r/state/m.room.pinned_events"
+        pin_routes(upgrade_state())
+        http.ClientStubCtrl.on_put(path, 403, "{}")
+        let first = pin_request("!r", "$$m", true, [])
+        let second = pin_request("!r", "$$m", false, ["$$m"], 2)
+        assert dispatch_stubbed(mut st, move first)[0] is .PinsRejected { serial: 1, .. }
+        assert dispatch_stubbed(mut st, second.clone())[0] is .PinsRejected { serial: 2, .. }
+        pin_routes(upgrade_state())
+        http.ClientStubCtrl.on_put(path, 200, r#"{"event_id":"$pins"}"#)
+        assert dispatch_stubbed(mut st, pin_request("!r", "$$m", true, [], 3)).is_empty()
+        assert dispatch_stubbed(mut st, move second).is_empty()
+        assert st.store.rooms.get("!r")?.pinned_event_ids == ["$$m"] && http.ClientStubCtrl.request_count() == 6
+    }
+}
+
+priv fn reject_pin_request(stage: str) needs { http.ClientStubCtrl } {
+    let bad = r#"{"errcode":"M_UNKNOWN_TOKEN"}"#
+    if stage == "event" {
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/event/%24m", 401, bad)
+    } else {
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/event/%24m", 200,
+            r#"{"type":"m.room.message","sender":"@bob:srv","event_id":"$m","content":{"body":"message","msgtype":"m.text"}}"#)
+        if stage == "state" {
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/state", 401, bad)
+        } else {
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/state", 200, upgrade_state())
+            reject_put("/_matrix/client/v3/rooms/%21r/state/m.room.pinned_events")
+        }
+    }
+}
+
+test "all pin request stages close the rejected bearer gate and roll back without a grant" {
+    for stage in ["event", "state", "put"] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = pin_worker()
+            reject_pin_request(stage)
+            let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", true, []))
+            assert events.any { ev => ev is .CaptureInterrupted { .. } }
+            assert events.any { ev => ev is .PinsRejected { serial: 1, current, .. } && current.is_empty() }
+            assert bearer_rejected(st) && st.force_sync_now && st.after_refresh.is_empty()
+        }
+    }
+}
+
+test "explicit pin rejection rechecks after saved refresh and sync and retries at most once" {
+    for stage in ["event", "state", "put"] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = pin_worker()
+            st.session = .Some(renewable())
+            reject_pin_request(stage)
+            let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", true, []))
+            assert events.any { ev => ev is .CaptureInterrupted { .. } }
+            assert !events.any { ev => ev is .PinsRejected { .. } }
+            assert st.refresh_required && st.after_refresh.len() == 1
+            let count = http.ClientStubCtrl.request_count()
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"second"}"#)
+            let .Some(due) = begin_refresh(mut st, 1) else { assert false; return }
+            let ready = finish_poll(mut st, due.outcome)
+            let .RefreshReady { serial, .. } = ready[0] else { assert false; return }
+            let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial })
+            assert st.after_refresh.len() == 1 && http.ClientStubCtrl.request_count() == count + 1
+            if stage != "put" {
+                pin_routes(upgrade_state())
+                http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/%21r/state/m.room.pinned_events", 200, r#"{"event_id":"$pins"}"#)
+            }
+            st.sync_in_flight_gen = .Some(7)
+            let result = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "n" } })
+            assert st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == count + 4
+            if stage == "put" {
+                assert result.any { ev => ev is .PinsRejected { serial: 1, .. } }
+                assert bearer_rejected(st) && st.store.rooms.get("!r")?.pinned_event_ids.is_empty()
+            } else {
+                assert !result.any { ev => ev is .PinsRejected { .. } }
+                assert st.store.rooms.get("!r")?.pinned_event_ids == ["$$m"]
+            }
+        }
+    }
+}
+
+test "pin content checks distinguish usable messages, stickers, polls and encrypted envelopes" {
+    let ev = matrix.types.TimelineEvent { room_id: "!r", sender: "@bob:srv", event_id: "$$m", event_type: "m.room.message" }
+    for kind in ["m.room.message", "m.sticker", matrix.poll.START, "m.room.encrypted"] {
+        ev.event_type = kind.clone()
+        for content in ["", "null", "{}", r#"{"body":"no type or URL"}"#] {
+            ev.raw_content = content.clone()
+            assert !usable_pin_event(ev, kind)
+        }
+    }
+    ev.event_type = "m.room.message"
+    ev.raw_content = matrix.api.message_content("hi")
+    assert usable_pin_event(ev, ev.event_type)
+    ev.event_type = "m.sticker"
+    ev.raw_content = r#"{"body":"cat","url":"mxc://s/cat"}"#
+    ev.media_url = "mxc://s/cat"
+    assert usable_pin_event(ev, ev.event_type)
+    ev.event_type = matrix.poll.START
+    ev.raw_content = matrix.poll.start("choose", ["a", "b"], false) ?? ""
+    assert usable_pin_event(ev, ev.event_type)
+    ev.event_type = "m.room.encrypted"
+    ev.raw_content = r#"{"algorithm":"m.megolm.v1.aes-sha2","session_id":"abc","ciphertext":"xyz"}"#
+    assert usable_pin_event(ev, "m.room.message")
+    ev.raw_content = r#"{"algorithm":"m.megolm.v1.aes-sha2","session_id":"abc"}"#
+    assert !usable_pin_event(ev, "m.room.message")
+}
+
+test "unpin removes just the reviewed ID without reading a possibly redacted remote message" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = pin_worker()
+        st.store.rooms.insert("!r", matrix.types.RoomSummary {
+            room_id: "!r", membership: "join", pinned_event_ids: ["$$m", "$$keep"]
+        })
+        upgrade_routes(pinned_state().replace(r#"["$m"]"#, r#"["$m","$keep"]"#))
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/%21r/state/m.room.pinned_events", 200, r#"{"event_id":"$new"}"#)
+        let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", false, ["$$m", "$$keep"]))
+        assert events.is_empty() && st.store.rooms.get("!r")?.pinned_event_ids == ["$$keep"]
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2 && reqs[0].url.ends_with("/state")
+        assert reqs[1].body is .Json { data } && data == r#"{"pinned":["$keep"]}"#
     }
 }

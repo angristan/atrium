@@ -221,6 +221,8 @@ priv struct WorkerState {
     pub authenticated_media: bool = true
     pub auth_media_probed: bool = false
     pub has_initial_sync: bool = false
+    priv pin_receipts: Vec<PinReceipt> = []
+    priv pin_serials: Map<str, u64> = Map.new()
     pub pending_upgrades: Map<str, atrium.PendingUpgrade> = Map.new()
     pub refresh_visibility: bool = false
     pub force_sync_now: bool = false
@@ -2739,7 +2741,7 @@ priv fn handle_cmd_http(
     let qr_action = cmd is .Compare(req) && (st.comparisons.qr.is_some() || req.action is .ShowQr(_))
     let wait_after_refresh = st.refreshed_since_sync && requires_bearer(cmd) && !(cmd is .Call { .. }) && !qr_action
         && (st.rejected_put.is_some() || !st.after_refresh.is_empty()
-            || cmd is .SendComposed { mode: .Edit { .. }, .. }
+            || cmd is .SendComposed { mode: .Edit { .. }, .. } | .SetPinnedEvents(_)
             || (cmd is .SendPoll { target, .. } && !target.is_empty()))
     if wait_after_refresh || waits_for_poll_sync(st, cmd) {
         st.after_refresh.push(HeldCommand { cmd: move cmd, retried_check })
@@ -2759,7 +2761,12 @@ priv fn handle_cmd_http(
         })
         return
     }
-    if cmd is .SetPinnedEvents(pin) && pin.source.gen != st.active_session_gen { return }
+    if cmd is .SetPinnedEvents(pin) {
+        if pin.source.gen != st.active_session_gen { return }
+        let last = st.pin_serials.lookup_str(pin.source.room) ?? 0u64
+        if pin.serial < last || (pin.serial == last && !retried_check) { return }
+        st.pin_serials.insert(pin.source.room.clone(), pin.serial)
+    }
     if cmd is .SendPoll { session_gen, .. } && session_gen != st.active_session_gen { return }
     if cmd is .SendComposed { session_gen: .Some(gen), .. } && gen != st.active_session_gen { return }
     if st.session.is_some() && check_outgoing(st, cmd) is .Some(rejection) {
@@ -4010,13 +4017,23 @@ priv fn handle_cmd_http(
                         rooms[slot].pinned_event_ids = move pinned_ids
                     }
                 }
-                .Err(_) => {
+                .Err(err) => {
+                    // Only an explicit bearer rejection proves this state PUT
+                    // did not commit. Recheck the whole action once after sync.
+                    if err is .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } {
+                        reject_capture_bearer(mut st, ev_sink, wake_tx)
+                        if st.refresh_required && !retried_check {
+                            st.after_refresh.push(HeldCommand { cmd: .SetPinnedEvents(move pin), retried_check: true })
+                            return
+                        }
+                    }
                     let current = match st.store.rooms.get_view_str(room_id) {
                         .Some(r) => r.pinned_event_ids.clone()
                         .None => []
                     }
                     emit_event(ev_sink, wake_tx, .PinsRejected {
                         room_id, attempted: pinned_ids, current, session_gen: st.active_session_gen
+                        serial: pin.serial, joined: pin.source.joined.clone()
                     })
                 }
             }
@@ -4164,6 +4181,8 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     st.auth_media_probed = false
     st.has_initial_sync = false
     st.force_sync_now = false
+    st.pin_receipts.clear()
+    st.pin_serials = Map.new()
     st.pending_upgrades = Map.new()
     st.refresh_visibility = false
     st.backoff.reset()
@@ -4503,6 +4522,8 @@ priv fn maybe_launch_sync(
 }
 
 priv fn retire_join(mut st: WorkerState, room_id: str) {
+    st.pin_receipts.retain { sent => sent.room != room_id }
+    let _ = st.pin_serials.remove(room_id)
     follow_departure(mut st, room_id)
     invalidate_thread_window(mut st, room_id)
     retire_room_key(mut st, room_id)
@@ -4657,6 +4678,8 @@ priv fn apply_sync_done_gated(
                 if jr.replaces_timeline() { invalidate_thread_window(mut st, jr.room_id) }
             }
             st.store.apply_sync(dec_resp, done.received_wall_ms)
+            st.pin_receipts.retain { sent => st.store.find_event_index(sent.room, sent.id).is_none()
+                && st.store.join_stamp(sent.room) == .Some(sent.joined.clone()) }
             atrium.reconcile_upgrades(mut st.pending_upgrades, st.store, dec_resp)
             let redec_count: u64 = 0u64
             let redec_room_evs: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []

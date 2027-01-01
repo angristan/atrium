@@ -44,13 +44,14 @@ priv fn check_outgoing(st: WorkerState, cmd: atrium.WorkerCmd) -> Option<atrium.
         .SetPinnedEvents(pin) => {
             let room_id = pin.source.room
             if st.session is .Some(sess) && sess.user_id == pin.source.user && sess.device_id == pin.source.device
-                && !st.pending_upgrades.contains_str(room_id) && pin.current(st.store) { return .None }
+                && !st.pending_upgrades.contains_str(room_id) && pin.current(st.store, confirmed_pin_echo(st, pin)) { return .None }
             let current = match st.store.rooms.get_view_str(room_id) {
                 .Some(r) => r.pinned_event_ids.clone()
                 .None => []
             }
             .Some(.PinsRejected {
                 room_id: room_id.clone(), attempted: pin.after(), current, session_gen: pin.source.gen
+                serial: pin.serial, joined: pin.source.joined.clone()
             })
         }
         .SendComposed { room_id, txn_id, encrypted, .. }
@@ -98,18 +99,63 @@ priv fn check_room_put(
     })
 }
 
+/// Keep only identifiers from successful sends, until the worker sees the
+/// event in sync. A missing historical row cannot take this path.
+priv struct PinReceipt {
+    room: str
+    joined: str
+    id: str
+    txn: str
+    kind: str
+}
+
+priv fn remember_pin_receipt(mut st: WorkerState, put: RoomPut, id: str) {
+    if put.txn_id.is_empty() || put.edit_target.is_some() || st.store.find_event_index(put.room_id, id).is_some() { return }
+    let .Some(joined) = st.store.join_stamp(put.room_id) else { return }
+    if st.pin_receipts.len() >= 64 { let _ = st.pin_receipts.remove(0) ?? return }
+    st.pin_receipts.push(PinReceipt {
+        room: put.room_id.clone(), joined, id: id.clone(), txn: put.txn_id.clone(), kind: put.event_type.clone()
+    })
+}
+
+priv fn confirmed_pin_echo(st: WorkerState, pin: atrium.MessagePin) -> bool {
+    if pin.sender != pin.source.user || pin.echo_txn.is_empty() { return false }
+    for sent in st.pin_receipts {
+        if sent.id == pin.id && sent.room == pin.source.room && sent.txn == pin.echo_txn
+            && pin.source.joined == .Some(sent.joined.clone()) && sent.kind == pin.wire_kind() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn usable_pin_event(ev: matrix.types.TimelineEvent, kind: str) -> bool {
+    if ev.event_type == "m.room.encrypted" {
+        let .Some((_, session, ciphertext)) = parse_megolm_envelope(ev.raw_content) else { return false }
+        return !session.trim().is_empty() && !ciphertext.trim().is_empty()
+    }
+    if ev.event_type != kind { return false }
+    if kind == matrix.poll.START { return matrix.poll.decode(ev.raw_content).is_some() }
+    let c = std.json.Cursor.new(std.bytes.of_str(ev.raw_content))
+    if (c.str_or("body", "") ?? "").trim().is_empty() { return false }
+    if kind == "m.sticker" { return (try matrix.types.parse_mxc(ev.media_url)).is_ok() }
+    kind == "m.room.message" && !(c.str_or("msgtype", "") ?? "").trim().is_empty()
+}
+
 /// A replayed poll may contain a redaction we have not applied yet.
 /// Check the original envelope; in encrypted rooms only the local store
 /// has the decrypted message type.
 priv fn submit_pin(cfg: matrix.api.ClientConfig, pin: atrium.MessagePin, ids: Vec<str>) -> str
     needs { http.Client } fails { matrix.types.MatrixError } {
     let room = pin.source.room
+    // A redacted row cannot open or activate the menu. If the server
+    // redacts it later, removing that exact existing ID is still safe:
+    // unpin never adds an ID and requires the unchanged live list.
     if pin.pinned {
         let ev = matrix.api.get_event(cfg, room, pin.id)?
         if ev.event_id != pin.id || ev.room_id != room || ev.sender != pin.sender || ev.msgtype == .Redacted
             || ev.state_key.is_some() || ev.relation.kind is .Replace | .Annotation | .Thread
-            || !(ev.event_type == "m.room.message" || ev.event_type == "m.room.encrypted"
-                || ev.event_type == "m.sticker" || ev.event_type == matrix.poll.START) {
+            || ev.event_type != pin.wire_kind() || !usable_pin_event(ev, pin.kind) {
             fail .Unsupported { what: "Message unavailable" }
         }
     }
