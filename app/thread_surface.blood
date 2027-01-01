@@ -423,6 +423,8 @@ priv fn write_focused_clipboard(s: AppState, mut slot: Option<ThreadSurface>, pr
 pub struct ThreadClip {
     owner: ThreadWindowTarget
     op: ThreadClipboard
+    revision: u64
+    paste_back: bool = false
     selection: DraftSel
     draft: str
 }
@@ -430,8 +432,44 @@ pub struct ThreadClip {
 priv fn thread_clip_current(s: AppState, clip: ThreadClip) -> bool {
     s.thread_window.target is .Some(owner) && owner == clip.owner && thread_window_current(s)
         && !thread_window_covered(s) && !s.room_read_only() && s.thread_composer_focused
-        && s.thread_editor.preedit.is_empty() && s.thread_draft == clip.draft
+        && s.thread_editor.preedit.is_empty() && s.thread_draft_revision == clip.revision && s.thread_draft == clip.draft
         && thread_draft_sel_clamped(s) == clip.selection
+}
+
+// A Cut followed immediately by Paste in the same selection has no net
+// text change. Publish once, preserving marks and the original selection
+// until the host confirms the write. Never fold across a clipboard effect.
+priv fn pair_thread_paste(mut actions: Vec<HostAction>, paste: ThreadClip) -> bool {
+    let i = actions.len()
+    while i > 0 {
+        i -= 1
+        if !clipboard_effect(actions[i]) { continue }
+        let .DetachedClipboard(cut) = actions[i] else { return false }
+        if cut.op != .Cut || cut.paste_back || cut.owner != paste.owner || cut.revision != paste.revision
+            || cut.selection != paste.selection || cut.draft != paste.draft { return false }
+        let paired = cut.clone()
+        paired.paste_back = true
+        actions[i] = .DetachedClipboard(move paired)
+        return true
+    }
+    false
+}
+
+priv fn finish_thread_cut(mut s: AppState, selection: DraftSel, paste_back: bool, ok: bool) {
+    if !ok { return }
+    if paste_back {
+        s.thread_draft_sel = DraftSel.at(selection.hi())
+        s.thread_editor.coalesce = false
+        s.thread_editor.follow_caret = true
+    } else { thread_draft_replace(mut s, selection.lo(), selection.hi(), "") }
+}
+
+priv fn queued_thread_cut(actions: [HostAction], owner: ThreadWindowTarget, revision: u64) -> bool {
+    for action in actions {
+        if action is .DetachedClipboard(clip) && clip.op == .Cut && clip.owner == owner
+            && clip.revision == revision { return true }
+    }
+    false
 }
 
 // A delayed edit must still belong to the same visible native surface.
@@ -443,8 +481,9 @@ priv fn apply_thread_clip(mut s: AppState, mut slot: Option<ThreadSurface>, clip
     if clip.op == .Paste {
         if pasted is .Some(text) && !text.is_empty() { thread_draft_replace(mut s, lo, hi, text) }
     } else {
-        if lo == hi || !write_focused_clipboard(s, mut slot, primary, clip.draft[lo..hi]) { return }
-        if clip.op == .Cut { thread_draft_replace(mut s, lo, hi, "") }
+        if lo == hi { return }
+        let ok = write_focused_clipboard(s, mut slot, primary, clip.draft[lo..hi])
+        if clip.op == .Cut { finish_thread_cut(mut s, clip.selection, clip.paste_back, ok) }
     }
     if move slot.take() is .Some(t) {
         t.scene.invalidate()
@@ -461,6 +500,7 @@ priv fn thread_clipboard(mut s: AppState, mut t: ThreadSurface, primary: ui.Wind
     for pending in move std.mem.take(mut s.pending_host_actions) {
         if pending is .DetachedClipboard(_) || clipboard_read(pending) { defer_clipboard = true }
         if !defer_clipboard && pending is .WriteClipboard { text, effect } {
+            if !action_is_current(s, pending) { continue }
             let ok = write_thread_clipboard(mut t, primary, text)
             finish_clipboard_write(mut s, text, effect, ok, s.clock.now_ns())
         } else {
@@ -470,21 +510,34 @@ priv fn thread_clipboard(mut s: AppState, mut t: ThreadSurface, primary: ui.Wind
     let selection = thread_draft_sel_clamped(s)
     let lo = selection.lo()
     let hi = selection.hi()
+    if action == .Cut && lo != hi {
+        s.thread_window.cut_pending = true
+        s.thread_window.cut_press = true
+    }
     if defer_clipboard {
         if action == .Paste || lo != hi {
-            s.push_host_action(.DetachedClipboard(ThreadClip {
-                owner: t.owner.clone(), op: action, selection, draft: s.thread_draft.clone()
-            }))
+            let clip = ThreadClip {
+                owner: t.owner.clone(), op: action, selection, draft: s.thread_draft.clone(), revision: s.thread_draft_revision
+            }
+            if action == .Paste && s.thread_window.cut_pending {
+                if pair_thread_paste(mut s.pending_host_actions, clip) { return }
+                if !(s.pending_host_actions.any { a => clipboard_effect(a) })
+                    && pair_thread_paste(mut s.clipboard.waiting, clip) { return }
+            }
+            s.push_host_action(.DetachedClipboard(move clip))
         }
         return
     }
     if action == .Paste {
+        // A refused synchronous Cut leaves the selection intact. Do not
+        // overwrite it with the previous clipboard in the same batch.
+        if s.thread_window.cut_pending && lo != hi { return }
         if move t.sh.clipboard_read() is .Some(text) && !text.is_empty() {
             thread_draft_replace(mut s, lo, hi, text)
         }
     } else if lo != hi {
-        if !write_thread_clipboard(mut t, primary, s.thread_draft[lo..hi]) { return }
-        if action == .Cut { thread_draft_replace(mut s, lo, hi, "") }
+        let ok = write_thread_clipboard(mut t, primary, s.thread_draft[lo..hi])
+        if action == .Cut { finish_thread_cut(mut s, selection, false, ok) }
     }
 }
 
@@ -530,11 +583,21 @@ priv fn route_thread_event(mut t: ThreadSurface, mut s: AppState, e: ui.engine.H
     }
     let id = popout_scroll_id(s)
     let before = t.scene.scroll_of(id)
+    // A held click or a native key already queued before the result must
+    // not submit either the original draft or a partially cut one.
+    let stale = e.t_ns != 0 && e.t_ns < s.thread_window.cut_ready_ns
+    if e.kind == ui.engine.EV_DOWN { s.thread_window.cut_press = stale || s.thread_window.cut_pending }
+    s.thread_window.stale_send = stale || (e.kind == ui.engine.EV_UP && s.thread_window.cut_press)
+    defer { s.thread_window.stale_send = false }
+    let revision = s.thread_draft_revision
     let alive = t.sh.route_event_with(e, mut t.scene, mut s, draw_thread_popout, thread_window_msg)
     if t.scene.quit || !alive {
         t.scene.quit = false
         return false
     }
+    // A user edit retires the captured revision, even if undo later
+    // restores identical bytes. The new draft can be sent immediately.
+    if revision != s.thread_draft_revision { s.thread_window.cut_pending = false }
     if s.thread_window.clipboard != .None {
         thread_clipboard(mut s, mut t, primary)
         t.scene.invalidate()
@@ -589,6 +652,14 @@ priv fn route_thread_input(
 }
 
 priv fn step_thread_surface(mut t: ThreadSurface, mut s: AppState, now: u64) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    if s.thread_window.cut_pending && thread_window_covered(s) { s.thread_draft_revision += 1 }
+    // Require a new gesture after the Cut succeeds, fails or is discarded.
+    if s.thread_window.cut_pending
+        && !queued_thread_cut(s.pending_host_actions.view_of(), t.owner, s.thread_draft_revision)
+        && !queued_thread_cut(s.clipboard.waiting.view_of(), t.owner, s.thread_draft_revision) {
+        s.thread_window.cut_pending = false
+        s.thread_window.cut_ready_ns = std.num.max(now, ui.WindowHost.now_ns())
+    }
     let style = thread_style(s)
     let changed = !(t.style is .Some(previous) && previous == style)
     if t.style.is_some() && (changed || t.layout_width != t.scene.vp().w) {
