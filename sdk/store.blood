@@ -375,6 +375,41 @@ priv fn new_join_stamp(user: str, room: str, batch: str) -> str {
     std.enc.hex_32(std.crypto.sha256(std.json.encode(binding)))
 }
 
+// A continuous incremental timeline can contain the whole leave/rejoin
+// between polls. State snapshots describe the start of the window, not
+// transitions. Only count a complete pair beyond the last cached overlap.
+priv fn timeline_rejoin(s: MatrixStore, jr: matrix.types.JoinedRoomSync) -> bool {
+    if jr.timeline_limited || jr.timeline_events.len() < 2 || s.me_user_id.is_empty() { return false }
+    let departed = false
+    let returned = false
+    let seen: Set<str> = Set.new()
+    for ev in jr.timeline_events {
+        let own = ev.event_type == "m.room.member" && ev.state_key is .Some(uid) && uid == s.me_user_id
+        if !own && !departed { continue }
+        // Detached hits and optimistic sends do not anchor room order.
+        if s.find_event_index(jr.room_id, ev.event_id) is .Some(i)
+            && s.timelines.get_view_str(jr.room_id) is .Some(rows) && rows[i].position == .Ordered {
+            departed = false
+            returned = false
+            continue
+        }
+        if !own { continue }
+        if ev.room_id != jr.room_id || ev.position != .Ordered || ev.is_local_echo || ev.is_encrypted
+            || ev.msgtype == .Redacted || (try matrix.types.validate_event_id(ev.event_id)).is_err()
+            || (try matrix.types.validate_user_id(ev.sender)).is_err() || !seen.insert(ev.event_id.clone()) { return false }
+        match json_str_field(ev.raw_content, "membership", "") {
+            "leave" | "ban" => { departed = true; returned = false }
+            "join" => {
+                if ev.sender != s.me_user_id { return false }
+                returned = departed
+            }
+            "invite" | "knock" => returned = false
+            _ => return false
+        }
+    }
+    returned
+}
+
 /// An invite or knock can replace a join without an intervening leave.
 /// Read the previous membership before applying the batch so callers can
 /// retire pending work at the same boundary as the store.
@@ -416,6 +451,8 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
         }
         s.needs_notice_tags = false
     }
+    let incremental = !resp.full_state && !s.next_batch.is_empty()
+        && !resp.next_batch.is_empty() && resp.next_batch != s.next_batch
     if !resp.next_batch.is_empty() {
         s.next_batch = resp.next_batch.clone()
     }
@@ -435,7 +472,7 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
             && prior.membership == "join" && prior.join_stamp.is_some())
         let complete = resp.full_state || establishing
         ensure_room(mut s, jr.room_id, "join")
-        if establishing && s.rooms.index_of_str_opt(jr.room_id) is .Some(slot) {
+        if (establishing || (incremental && timeline_rejoin(s, jr))) && s.rooms.index_of_str_opt(jr.room_id) is .Some(slot) {
             let rooms = s.rooms.values_view_mut()
             rooms[slot].join_stamp = .Some(new_join_stamp(s.me_user_id, jr.room_id, resp.next_batch))
         }

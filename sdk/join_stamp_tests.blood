@@ -51,3 +51,78 @@ test "join stamps: summaries predating the field keep a legacy lifetime until de
     s.apply_sync(full)
     assert s.join_stamp("!old:s") is .Some(next) && !next.is_empty()
 }
+
+priv fn stamp_member(id: str, membership: str) -> matrix.types.TimelineEvent {
+    matrix.types.TimelineEvent {
+        event_id: id.clone(), room_id: "!a:s", state_key: .Some("@me:s"), sender: "@me:s",
+        event_type: "m.room.member", raw_content: "{\"membership\":\"$membership\"}",
+    }
+}
+
+test "join stamps: incremental sync can carry a complete transient departure in a joined timeline" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/sync?timeout=0&full_state=false&since=before&filter=f" }, 200,
+            r#"{"next_batch":"after","rooms":{"join":{"!a:s":{"timeline":{"limited":false,"events":[
+                {"event_id":"$leave","type":"m.room.member","state_key":"@me:s","sender":"@me:s","content":{"membership":"leave"}},
+                {"event_id":"$invite","type":"m.room.member","state_key":"@me:s","sender":"@other:s","content":{"membership":"invite"}},
+                {"event_id":"$join","type":"m.room.member","state_key":"@me:s","sender":"@me:s","content":{"membership":"join"}},
+                {"event_id":"$profile","type":"m.room.member","state_key":"@me:s","sender":"@me:s","content":{"membership":"join","displayname":"Updated"}}
+            ]}}}}}"#)
+        let cfg = matrix.api.ClientConfig { homeserver: "https://example.test", access_token: "unused" }
+        let batch = matrix.sync(cfg, "before", 0, "f")?
+        assert batch.joined_rooms[0].timeline_events.len() == 4 && batch.left_room_ids.is_empty()
+        let s = MatrixStore.new("@me:s")
+        s.apply_sync(matrix.types.SyncResponse { next_batch: "before", joined_rooms: [matrix.types.JoinedRoomSync { room_id: "!a:s" }] })
+        let first = s.join_stamp("!a:s")
+        s.apply_sync(batch)
+        let second = s.join_stamp("!a:s")
+        assert second.is_some() && second != first
+        s.apply_sync(batch)
+        batch.next_batch = "repeat"
+        s.apply_sync(batch)
+        assert s.join_stamp("!a:s") == second
+        batch.next_batch = "partial"
+        batch.joined_rooms[0].timeline_events = [stamp_member("$$leave", "leave"), stamp_member("$$profile2", "join")]
+        s.apply_sync(batch)
+        assert s.join_stamp("!a:s") == second
+        batch.next_batch = "fresh-suffix"
+        batch.joined_rooms[0].timeline_events.push(stamp_member("$$ban", "ban"))
+        batch.joined_rooms[0].timeline_events.push(stamp_member("$$back", "join"))
+        s.apply_sync(batch)
+        assert s.join_stamp("!a:s") != second
+    }
+}
+
+test "join stamps: snapshots, history, reversed pairs and redundant joins do not establish another join" {
+    for mode in ["full", "limited", "state", "rewound", "history", "same", "other", "reverse", "profile", "duplicate", "detached", "transient", "fake"] {
+        let s = MatrixStore.new("@me:s")
+        let anchor = stamp_member("$$current", "join")
+        s.apply_sync(matrix.types.SyncResponse { next_batch: "before", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!a:s", timeline_events: [anchor.clone()],
+        }] })
+        let first = s.join_stamp("!a:s")
+        let leave = stamp_member("$$old", "leave")
+        let join = stamp_member("$$join", "join")
+        if mode == "other" { leave.state_key = .Some("@other:s") }
+        if mode == "detached" { leave.position = .Detached }
+        if mode == "fake" { join.sender = "@other:s" }
+        let jr = matrix.types.JoinedRoomSync { room_id: "!a:s", timeline_limited: mode == "limited" }
+        match mode {
+            "state" => { jr.state_events = [leave]; jr.timeline_events = [join] }
+            "rewound" => jr.timeline_events = [leave, join, anchor]
+            "history" => {
+                s.prepend_history("!a:s", matrix.types.MessagesPage { start: "past", chunk: [join.clone(), leave.clone()] })
+                jr.timeline_events = [leave, join]
+            }
+            "transient" => jr.timeline_events = [leave, join, stamp_member("$$another-leave", "leave")]
+            "reverse" => jr.timeline_events = [join, leave]
+            "profile" => jr.timeline_events = [stamp_member("$$profile", "join"), join]
+            "duplicate" => jr.timeline_events = [join.clone(), leave, join]
+            _ => jr.timeline_events = [leave, join]
+        }
+        s.apply_sync(matrix.types.SyncResponse {
+            next_batch: if mode == "same" { "before" } else { "after" }, full_state: mode == "full", joined_rooms: [jr],
+        })
+        assert s.join_stamp("!a:s") == first
+    }
+}
