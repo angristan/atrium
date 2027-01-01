@@ -4,6 +4,7 @@
 Build atrium.main with -DATRIUM_TEST_CALL_X11 in the native compiler flags
 and a separate BLOOD_CACHE_DIR. Run python3 -IB scripts/test-desktop-calls.py
 /path/to/test-binary in the isolated test-desktop.py media environment.
+Negative control: ATRIUM_TEST_DROP_RESUMED=1 must fail at peer decoding.
 """
 
 from collections import Counter
@@ -21,6 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import quote
 
 desktop = runpy.run_path(str(Path(__file__).with_name("test-desktop.py")))
@@ -45,6 +47,8 @@ def client(binary, env):
             for line in lines:
                 if line.startswith(MARKER):
                     seen.append(line[len(MARKER):])
+            if b"failed" in seen:
+                raise RuntimeError("Native call worker failed before teardown")
             return seen
 
         yield desktop["Desktop"](child, env), events
@@ -90,6 +94,33 @@ def ready(app):
     return width, app.wait(lambda: primary(app), "Call and Listen missing")
 
 
+def history(app, *, enable=False):
+    # History is local to these disposable profiles. Only a Finished outcome
+    # matches "Ended"; Interrupted, Failed and still-active calls do not.
+    def selected():
+        return sum(49 <= p <= 56 for p in app.region("90x20+565+185")) > 1600
+
+    app.x("key", "ctrl+k")
+    app.wait(selected, "Quick switcher missing")
+    app.type(">call history")
+    app.x("key", "Return")
+    if enable:
+        app.x("key", "Return")
+        app.type("ended")
+        app.wait(lambda: not selected(), "Expected an empty call history")
+        app.x("key", "Escape")
+    else:
+        # Require a no-match transition first, so a stale selected row
+        # cannot pass while the filter is waiting for input.
+        app.type("endedx")
+        app.wait(lambda: not selected(), "Expected an unmatched history query")
+        app.x("key", "BackSpace")
+        app.wait(selected, "Missing completed call in history")
+        # A matching call opens its room. Empty results cannot dismiss the palette.
+        app.x("key", "Return")
+    app.wait(lambda: header(app), "History did not return to room")
+
+
 def envelopes(directory, room):
     # Read only persisted envelope metadata; never inspect SDP or candidates.
     with closing(sqlite3.connect((directory / "server.db").as_uri() + "?mode=ro", uri=True)) as db:
@@ -128,6 +159,8 @@ def exercise(binary, directory, port, left, right, encrypted):
         desktop["encrypted_login"](b, port, "bob", passwords[1])
         if encrypted:
             a.wait(keys_ready, "Desktop encryption keys missing")
+        history(a, enable=True)
+        history(b, enable=True)
         width, listen = ready(b)
         click(b, 390, listen)
         b.wait(lambda: (header(b) or (0,))[0] > width + 10, "Listening not armed")
@@ -157,21 +190,38 @@ def exercise(binary, directory, port, left, right, encrypted):
         click(a, 310, 135)
         a.wait(lambda: outgoing() == live + [b"muted"] and mute_width(a) > mute + 5,
                "Mute did not release capture")
+        if incoming() != live:
+            raise RuntimeError("Unexpected peer media before Unmute")
+        unmute = time.monotonic()
         click(a, 310, 135)
         resumed = live + [b"muted", b"start"]
         a.wait(lambda: outgoing() == resumed and mute_width(a) == mute, "Unmute did not restart capture")
+        heard = live + [b"resumed"]
+        b.wait(lambda: incoming() == heard, "Peer did not decode restarted source")
+        elapsed = time.monotonic() - unmute
         before = envelopes(directory, room)
-        if incoming() != live or before[caller, "m.call.hangup"]:
+        if outgoing() != resumed or incoming() != heard or before[caller, "m.call.hangup"]:
             raise RuntimeError("Call ended before Hang up")
+        hangup = time.monotonic()
         click(a, 380, 135)
         a.wait(lambda: outgoing() == resumed + [b"closed"], "Local hangup missing")
-        b.wait(lambda: incoming() == live + [b"closed"], "Remote hangup missing")
+        b.wait(lambda: incoming() == heard + [b"closed"], "Remote hangup missing")
+        closed = time.monotonic() - hangup
+        # Check before quitting: session teardown can send its own hangup.
+        verify_wire(envelopes(directory, room), before, caller, callee, encrypted)
+        history(a)
+        history(b)
+        if outgoing() != resumed + [b"closed"] or incoming() != heard + [b"closed"]:
+            raise RuntimeError("Unexpected call activity after hangup")
+        print(f"Desktop call: resumed tone in {elapsed:.2f}s, both workers closed in {closed:.2f}s.")
         a.quit()
         b.quit()
-    wire = envelopes(directory, room)
+
+
+def verify_wire(wire, before, caller, callee, encrypted):
     hangup = "m.room.encrypted" if encrypted else "m.call.hangup"
-    if wire[caller, hangup] <= before[caller, hangup]:
-        raise RuntimeError("Missing new caller envelope after Hang up")
+    if wire != before + Counter([(caller, hangup)]):
+        raise RuntimeError("Expected one new caller envelope after Hang up")
     if encrypted:
         if (any(kind != "m.room.encrypted" for _, kind in wire)
                 or wire[caller, "m.room.encrypted"] < 4 or wire[callee, "m.room.encrypted"] < 2):
@@ -195,7 +245,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="atrium-calls-x11-") as tmp:
         root = Path(tmp).resolve()
         image = Path(sys.argv[1]).read_bytes()
-        if MARKER + b"open\n\0" not in image:
+        if not all(MARKER + event + b"\n\0" in image for event in (b"open", b"resumed", b"failed")):
             sys.exit("Requires a dedicated ATRIUM_TEST_CALL_X11 build.")
         binary = root / "atrium"
         binary.write_bytes(image)

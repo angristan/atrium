@@ -60,6 +60,10 @@ typedef struct {
     GAsyncQueue *commands, *events;
     gint stopped, failed, devices, frames;
     gint applied, starts, pause, mic_state;
+#ifdef ATRIUM_TEST_CALL_X11
+    gint resumed_frames;
+    gboolean drop_resumed;
+#endif
     // Owned by the session thread. Signal handlers only touch atomic fields,
     // the event queue and the element passed to them.
     GstElement *pipe, *peer, *mic, *speaker, *receive;
@@ -171,6 +175,36 @@ static void incoming(GstElement *peer, GstPad *pad, Voice *v) {
 static void heard(GstElement *sink, GstBuffer *buf, GstPad *pad, Voice *v) {
     GstMapInfo info;
     if (!gst_buffer_map(buf, &info, GST_MAP_READ)) return;
+#ifdef ATRIUM_TEST_CALL_X11
+    // Only the restarted synthetic source sends 1600 Hz. Count full cycles
+    // across both amplitude thresholds on one decoded channel. The RTP
+    // receiver may negotiate stereo even though the source sends mono.
+    // Queued 440 Hz audio from before mute cannot satisfy this check.
+    GstCaps *caps = gst_pad_get_current_caps(pad);
+    gint channels = 0, rate = 0;
+    if (caps) {
+        const GstStructure *format = gst_caps_get_structure(caps, 0);
+        gst_structure_get_int(format, "channels", &channels);
+        gst_structure_get_int(format, "rate", &rate);
+        gst_caps_unref(caps);
+    }
+    if (channels < 1 || channels > 2 || rate != 48000) {
+        gst_buffer_unmap(buf, &info);
+        fail(v);
+        return;
+    }
+    guint cycles = 0;
+    gboolean low = FALSE;
+    for (gsize i = 0; i + 1 < info.size; i += 2 * channels) {
+        gint16 sample = GST_READ_UINT16_LE(info.data + i);
+        if (sample < -4096) low = TRUE;
+        if (low && sample > 4096) { cycles++; low = FALSE; }
+    }
+    gsize samples = info.size / (2 * channels);
+    if (samples >= 480 && cycles * rate >= 1400 * samples && cycles * rate <= 1800 * samples) {
+        if (g_atomic_int_add(&v->resumed_frames, 1) == 4) g_print("atrium-test-call-x11:resumed\n");
+    }
+#endif
     for (gsize i = 0; i + 1 < info.size; i += 2) {
         gint16 sample = GST_READ_UINT16_LE(info.data + i);
         if (sample > 512 || sample < -512) {
@@ -263,6 +297,9 @@ static gboolean requested_device(Voice *v, int bit) {
 static GstPadProbeReturn allow_audio(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
     Voice *v = data;
     int bit = GST_PAD_DIRECTION(pad) == GST_PAD_SRC ? CAPTURE : PLAYBACK;
+#ifdef ATRIUM_TEST_CALL_X11
+    if (bit == CAPTURE && v->drop_resumed && g_atomic_int_get(&v->starts) > 1) return GST_PAD_PROBE_DROP;
+#endif
     return endpoints_live(v) && requested_device(v, bit) ? GST_PAD_PROBE_OK : GST_PAD_PROBE_DROP;
 }
 
@@ -390,9 +427,13 @@ static gboolean reconcile_device(Voice *v, GstElement *element, Endpoint *e, int
         if (requested_device(v, bit)) {
             if (v->synthetic && bit == CAPTURE) g_atomic_int_inc(&v->starts);
 #ifdef ATRIUM_TEST_CALL_X11
-            if (bit == CAPTURE) g_print("atrium-test-call-x11:start\n");
+            if (bit == CAPTURE && g_atomic_int_get(&v->starts) > 1)
+                g_object_set(element, "freq", 1600.0, NULL);
 #endif
             if (gst_element_set_state(element, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) return FALSE;
+#ifdef ATRIUM_TEST_CALL_X11
+            if (bit == CAPTURE) g_print("atrium-test-call-x11:start\n");
+#endif
             *active |= bit;
         }
     }
@@ -477,6 +518,11 @@ static gpointer run(gpointer data) {
             gst_message_unref(notice);
         }
     }
+#ifdef ATRIUM_TEST_CALL_X11
+    // Setting the pipeline to NULL can itself signal CLOSED. Classify the
+    // reason for leaving the live loop before that teardown starts.
+    gboolean stopped = g_atomic_int_get(&v->stopped) && !g_atomic_int_get(&v->failed);
+#endif
     if (v->mic) gst_element_set_state(v->mic, GST_STATE_NULL);
     if (v->speaker) gst_element_set_state(v->speaker, GST_STATE_NULL);
     if (v->pipe) gst_element_set_state(v->pipe, GST_STATE_NULL);
@@ -487,7 +533,7 @@ static gpointer run(gpointer data) {
     gst_clear_object(&v->peer);
     gst_clear_object(&v->pipe);
 #ifdef ATRIUM_TEST_CALL_X11
-    g_print("atrium-test-call-x11:closed\n");
+    g_print(stopped ? "atrium-test-call-x11:closed\n" : "atrium-test-call-x11:failed\n");
 #endif
     release(v);
     g_mutex_lock(&lock);
@@ -579,6 +625,10 @@ uint64_t atrium_voice_open_selected(uint32_t synthetic, uint64_t token, uint32_t
         slots[i] = v;
         id = v->id = ++serial;
         v->synthetic = synthetic != 0;
+#ifdef ATRIUM_TEST_CALL_X11
+        // Negative control: restart successfully but suppress all new PCM.
+        v->drop_resumed = g_strcmp0(g_getenv("ATRIUM_TEST_DROP_RESUMED"), "1") == 0;
+#endif
         v->list = list;
         if (input) v->input = &list->rows[0][input - 1];
         if (output) v->output = &list->rows[1][output - 1];
