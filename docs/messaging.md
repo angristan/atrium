@@ -24,7 +24,11 @@ A fresh password or browser sign-in creates a new device and leaves the older de
 
 ## Writing a message
 
-The room and thread editors share formatting tools. Select text and use `⌘B` for bold or `⌘I` for italics. Toggle the Markdown preview with `⌘⇧Y`. On Linux, use `Ctrl` in place of `⌘`.
+Choose **Aa** in a room or thread. Select text to toggle bold (`⌘B`), italics (`⌘I`), or strikethrough (`⌘⇧X`). Use `⌘⇧C` for inline or block code and `⌘⇧K` to insert a link. On Linux, use `Ctrl` in place of `⌘`.
+
+Use **Quote** (`F9`), **Bullets** (`F8`) or **Numbers** (`F7`) on the current line or selected lines. Repeat the action to remove the formatting. Toggle **Preview** (`⌘⇧Y`) to see the Markdown as you type.
+
+When you edit a text reply, Atrium opens the latest cached version and removes the automatic quotation of the earlier message. Quotes you wrote yourself stay in the editor.
 
 To attach a local file, copy one file in your file manager, focus the room or thread and press `⌘⇧O` (**Paste file**). Check the destination and file name before confirming. Pasting a path as text leaves it in the editor. Linux file drag and drop is unavailable.
 
@@ -35,6 +39,12 @@ Choose **English** or **Français** at sign-in or under **Settings → Appearanc
 Press **F6** to cycle between the room list, timeline, open thread and composer, or **Shift+F6** to go back. In a list, use **↑**, **↓**, **Home** or **End** to move. Press **Enter** to open the focused room or reply to the focused message.
 
 Choose **Select Message** or press **Space** on a focused message. Click more rows or use **Space** to toggle up to 100 messages in one timeline or thread. With a message focused, `⌘C` copies the current text in display order, skipping removed messages. **Esc** clears the selection after dismissing active editor modes.
+
+### Preview a link
+
+Choose **Preview link…** from a message’s menu. Review the full URL and homeserver. Use **Next link →** if there’s more than one. This step stays on your device.
+
+**Load** sends the selected URL, including any private details in its query, to your homeserver. The server may visit the site. Atrium displays text only and asks again for each link. Previews require an eligible HTTPS link in an unedited plain-text message in an unencrypted room.
 
 ### Media and files
 
@@ -92,9 +102,12 @@ If a room is upgraded, Atrium stops sending to the old room. Check the proposed 
 
 ## Catching up
 
-Open **Inbox** in the sidebar. Use ↑ and ↓ to select an item and Enter to open it. Filter by **Mentions**, **Replies**, **Invites** or **Unread**. You can mark rooms read or unread here. Atrium syncs the unread flag with your other devices.
+Open **Inbox** in the sidebar. Use ↑ and ↓ to select an item and Enter to open it. Choose **Unread** to find unread rooms. Marking a room read or unread syncs the flag across your devices.
 
-The [Inbox](../app/inbox.blood) skips muted rooms and shows up to 100 items per filter. To find mentions and replies, it checks the [latest 96 cached events per room](../sdk/inbox_store.blood). Mentions need Matrix mention metadata. Replies need the original message in the cache. Use **Threads** for older conversations.
+- **Direct messages** shows incoming messages. Inbox hides message text for known DMs, including saved items. If the server fails to record a DM you created or accepted here, the encrypted journal keeps its room ID so previews stay hidden after restart.
+- **Followed Threads** shows cached replies to threads Atrium knows you follow in this session. After restarting, open a thread to refresh its subscription.
+
+The [Inbox](../app/inbox.blood) shows up to 100 items per filter. Recent activity skips muted rooms and checks the [latest 96 cached events per room](../sdk/inbox_store.blood). The **Mentions** filter requires Matrix mention metadata. The **Replies** filter requires the original message in the cache. Use **Threads** for older conversations.
 
 Use a message’s menu to **Save to Inbox** or set a reminder for one hour or 24 hours. Reminders appear in Atrium while it’s open. The encrypted journal on this device stores references to messages. If the sender edits or removes a message, the saved item follows the change.
 
@@ -102,9 +115,11 @@ To ignore someone, open the room’s member list and confirm **Ignore**. To undo
 
 In a thread, choose **Follow** or **Unfollow** to update your subscription on a server that advertises MSC4306. Atrium checks the subscription when you open the thread. After an uncertain response, reopen it to check the server’s decision.
 
+To silence alerts for replies, including mentions, choose **Mute** under **Alerts on this device** in the thread. Atrium must be able to identify the reply’s thread. **Unmute** restores alerts. These choices stay in the encrypted journal, leave your subscription unchanged and expire when you leave the room.
+
 ## Search this device
 
-In the search drawer, choose **New local search** or start with `/local`. Atrium searches cached messages, including decrypted history, without sending the query to your homeserver. For example:
+Typing in the search drawer searches cached messages, including decrypted history. Neither changing scope nor pressing Enter submits the query to your homeserver. Choose **New local search** or start with `/local` to use filters and keep server search disabled. For example:
 
 ```text
 /local from:@alex:example.org since:2026-03-01 before:2026-04-01 budget
@@ -112,6 +127,10 @@ In the search drawer, choose **New local search** or start with `/local`. Atrium
 ```
 
 Use `in:!room:example.org` in **All Rooms** to limit results to a joined room. `has:` accepts `media`, `file` and `attachment`. `thread:` accepts `yes`, `no` and a thread root event ID. **Save** keeps up to nine searches in this device’s encrypted journal.
+
+### Include homeserver results
+
+For a regular search, check the query and room scope before choosing **Search on homeserver**. Atrium sends the query and any room filter, then combines server matches with local results. Choose **More server results** for each additional page, up to four pages of 30 server results each. **Retry** keeps the results you already have. Refine the query if you reach the limit.
 
 ## Invitations and shared rooms
 

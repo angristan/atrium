@@ -20,9 +20,13 @@ If the worker and UI have separate stores, forward only the events returned by `
 
 Both SQLite formats retain the IDs of [redacted events](../sdk/redaction_history_tests.blood) when a limited sync replaces the timeline. This keeps older pages from restoring removed messages or edits. Reopening an older cache discards replacement text that has no event ID. The original remains visible until an identifiable edit arrives.
 
+Use `resolved_message(room_id, event_id)` to get one cached message with the same edits, redactions and mentions as the timeline. Check visibility before displaying it. An [explicitly empty replacement](../sdk/replacement_order_tests.blood) clears the previous text. Falling back to the original whenever the body is empty can expose text the sender removed.
+
 After a successful redaction request, call `record_redaction(room_id, target_id, redaction_id)` and save the store before waiting for sync. If the store has a matching optimistic redaction, `confirm_local_echo` does this for you. The [restart test](../app/dispatch_tests.blood) covers both messages and reactions.
 
 Track [receipts](../sdk/thread_store_tests.blood) by scope. An unthreaded receipt can cover the whole timeline, `main` covers the main timeline, and a thread root ID covers that thread. Older cache rows that cannot distinguish the first two count as `main`, so reopening a cache cannot silently mark thread replies read.
+
+For preferences that expire on departure, compare `join_stamp(room_id)` only within the same account and room. `None` gives no confirmed join; `Some("")` identifies a legacy joined cache. A [recorded leave and rejoin](../sdk/join_stamp_tests.blood) changes the stamp. Atrium uses it to reject [thread mutes](../app/thread_alerts.blood) from an earlier membership even if the journal lags behind the protected cache.
 
 ## Local echoes
 

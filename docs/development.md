@@ -33,6 +33,7 @@ Pass a linked file to `./scripts/test.sh`, for example `./scripts/test.sh app/sh
 - [QR controls](../app/qr_controls_tests.blood) cover expiry and clearing input. [Raster tests](../app/qr_raster_tests.blood) exercise screenshot limits and malformed images. [Comparison tests](../app/compare_tests.blood) cover QR requests before recovery setup.
 - [Sharing permissions](../app/sharing_trust_tests.blood), [approval controls](../app/sharing_panel_tests.blood) and [delivery](../app/sharing_approval_tests.blood) cover revocation, expired consent and retries. Separate tests check [protected receipt](../app/sharing_receive_tests.blood) and [explicit history import](../app/sharing_import_tests.blood).
 - [Gallery navigation](../app/gallery_tests.blood), [encrypted downloads](../app/gallery_worker_tests.blood), [visible media](../app/media_viewport_tests.blood) and [texture limits](../app/media_tests.blood) use fixtures. Check desktop file handlers separately.
+- [Sync backoff](../app/sync_wait_tests.blood) checks that an idle worker waits for input or the earliest deadline, including calls, backup and sharing session expiry. [Typing tests](../app/typing_idle_tests.blood) check that hidden indicators don’t schedule animation frames.
 - [Message selection](../app/message_selection_tests.blood), [mixed-direction text](../app/reading_tests.blood), [caret movement](../app/reading_editor_tests.blood), [language switching](../app/language_tests.blood) and [motion preferences](../app/motion_tests.blood) cover specific interactions. Check native text input and screen readers on each desktop.
 
 ### Local timings
@@ -54,7 +55,9 @@ These medians used four workers on the [Linux benchmark machine](benchmarks.md#r
 
 The [Synapse scenario](../app/synapse.blood) runs separately from the regular suite. Two disposable accounts and three devices exercise direct invitations and `m.direct`, encrypted messages and threads, transaction replay, key rotation, offline recovery, key delivery after a member leaves and single-device sign-out. The scenario also [compares device keys](../app/compare_synapse.blood) and [exchanges poll events](../app/poll_synapse.blood) between Atrium instances.
 
-The [receipt scenario](../app/synapse_receipts.blood) checks which read positions reach a second device and which reach another account. It exercises public and private reads in the room and thread, then verifies that a local-only thread read leaves both observers’ positions unchanged. It runs on one homeserver.
+The [receipt scenario](../app/synapse_receipts.blood) runs on one server and across federation. The reader’s second device and another account see public room and thread reads. Only the second device sees private reads. A local-only thread read advances neither observer. The second device marks the room unread and the first clears the flag.
+
+The single-server [search scenario](../app/synapse_search.blood) checks that typing queues no server request, then submits the query, requests a second page and opens an uncached hit through `/context`.
 
 The default run also exercises [interrupted enrollment](../app/synapse_enrollment.blood) and [cleanup after saving the verified identity](../app/synapse_enrollment_cleanup.blood). The [QR scenario](../app/synapse_qr.blood) uses a signed display and an unsigned reader. It converts the displayed modules to PNG in memory, bypassing the desktop file picker. The [sharing scenario](../app/synapse_sharing.blood) signs the second device separately, grants access on both sides, cancels and repeats a request, approves delivery, reopens the vault, restores history and forgets the key. It checks that replacement keys cannot inherit a grant.
 
