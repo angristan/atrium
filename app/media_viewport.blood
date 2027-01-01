@@ -1,0 +1,332 @@
+namespace atrium
+
+// Keep at most one round of automatic downloads in the existing 16-worker
+// pool. The queue behind it stays on the UI side and is replaced on scroll.
+priv const MEDIA_WINDOW: u64 = 16
+priv const MEDIA_LOOKAHEAD: u64 = 4
+
+@derive(Copy)
+priv struct MediaRow {
+    index: u64
+    top: f32
+    bottom: f32
+}
+
+@derive(Copy, Eq)
+priv struct MediaRange {
+    first: u64 = 0
+    end: u64 = 0
+}
+
+priv struct MediaStrip {
+    id: ui.Id = ui.NO_KEY
+    height: f32 = 0.0
+    rows: Vec<MediaRow> = []
+    range: MediaRange = MediaRange {}
+}
+
+// Use the same unscrolled row targets as list_window. Placeholder rows
+// have real heights too. Avoid a linear rect_of per message or member.
+priv fn media_strip(w: ui.Scene<Msg>, id: ui.Id, indices: Map<u64, u64>) -> MediaStrip {
+    let strip = MediaStrip { id }
+    if indices.is_empty() { return move strip }
+    let d = w.slab.v.decl
+    let .Some(node) = d.find(id) else { return move strip }
+    let parent = node.to_u64()
+    let target = w.slab.laid.target.view_of()
+    let end = d.end[parent].to_u64()
+    if end > target.len() { return move strip }
+    strip.height = target[parent].h
+    let i = parent + 1
+    while i < end {
+        if indices.lookup(d.id[i].bits) is .Some(index) {
+            let top = target[i].y - target[parent].y
+            strip.rows.push(MediaRow { index, top, bottom: top + target[i].h })
+            i = d.end[i].to_u64()
+        } else { i += 1 }
+    }
+    move strip
+}
+
+priv fn MediaStrip.update(mut strip: MediaStrip, w: ui.Scene<Msg>) -> bool {
+    if strip.rows.is_empty() { return false }
+    let y = w.eph.scroll_at(strip.id, w.now_ns).x
+    let low: u64 = 0
+    let high = strip.rows.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if strip.rows[mid].bottom <= y { low = mid + 1 } else { high = mid }
+    }
+    let end = low
+    while end < strip.rows.len() && strip.rows[end].top < y + strip.height { end += 1 }
+    let next = MediaRange { first: low, end }
+    if strip.range == next { return false }
+    strip.range = next
+    true
+}
+
+@derive(Eq)
+priv struct MediaLayout {
+    gen: u64
+    revision: u64
+    room: str
+    thread: str
+    pane: MainPaneMode
+    drawer: DrawerTab
+    space: Option<str>
+    filter: SidebarFilter
+    sections: [bool; 5]
+    width: f32
+    height: f32
+    chat: f32
+    zoom: u64
+    compact: bool
+    font: FontScale
+    auto_load: bool
+    receipts: bool
+    picker: Option<(PickerTab, str, str)>
+    ports: Vec<(u64, f32, f32)>
+}
+
+priv struct MediaRequest {
+    url: str
+    thumb: bool
+    size: u32
+    avatar: bool
+    file: Option<matrix.types.EncryptedFile>
+}
+
+priv struct MediaDemand {
+    visible: Set<str> = Set.new()
+    wanted: Set<str> = Set.new()
+    requests: Vec<MediaRequest> = []
+    next: u64 = 0
+    typing: bool = false
+    prefetch: u64 = 0
+}
+
+priv fn MediaDemand.add(mut plan: MediaDemand, url: str, size: u32, thumb: bool = true,
+    avatar: bool = false, file: Option<matrix.types.EncryptedFile> = .None) {
+    if !url.starts_with("mxc://") || matrix.store.provisional_attachment(url) || !plan.wanted.insert(url.clone()) { return }
+    plan.requests.push(MediaRequest { url: url.clone(), size, thumb, avatar, file: file.clone() })
+}
+
+priv fn MediaDemand.message(mut plan: MediaDemand, s: AppState, m: matrix.types.AggregatedMessage, thread: bool, near: bool) {
+    let ev = m.event
+    if m.redacted || s.store.is_user_ignored(ev.sender) || s.store.known_redaction(ev.room_id, ev.event_id) { return }
+    if s.auto_load_media {
+        if ev.msgtype is .Image | .Sticker {
+            plan.add(ev.media_url, 512, !(ev.msgtype is .Sticker), false, ev.encrypted_file)
+        } else if ev.msgtype is .Video {
+            plan.add(ev.media_info.thumbnail_url, 512)
+        }
+    }
+    if near { return }
+    // Manually loaded attachments can still animate with auto-load disabled.
+    if !ev.media_url.is_empty() { let _ = plan.visible.insert(ev.media_url.clone()) }
+    plan.add(m.sender_avatar, 64, true, true)
+    if ev.formatted_body.contains("mxc://") {
+        let doc = matrix.format.parse_matrix_html(ev.formatted_body, ev.body)
+        for blk in doc.blocks {
+            if blk is .Paragraph { inlines } | .Heading { inlines, .. } | .Quote { inlines } | .ListItem { inlines, .. } {
+                for inl in inlines {
+                    if inl is .CustomEmote { mxc_url, .. } { plan.add(mxc_url, 128, false) }
+                }
+            }
+        }
+    }
+    for r in m.reactions { if r.is_custom_mxc { plan.add(r.key, 64, false) } }
+    if s.show_read_receipts {
+        let receipts = if thread { s.cache.active_thread_receipts_by_event } else { s.cache.active_receipts_by_event }
+        if receipts.get_view_str(ev.event_id) is .Some(readers) {
+            for i in 0..std.num.min(5u64, readers.len()) {
+                let (_, avatar) = atrium.timeline.resolve_member_profile(s, ev.room_id, readers[i])
+                plan.add(avatar, 64, true, true)
+            }
+        }
+    }
+}
+
+pub struct MediaViewport {
+    pub attached: bool = false
+    priv layout: Option<MediaLayout> = .None
+    priv messages: MediaStrip = MediaStrip {}
+    priv replies: MediaStrip = MediaStrip {}
+    priv rooms: MediaStrip = MediaStrip {}
+    priv spaces: MediaStrip = MediaStrip {}
+    priv members: MediaStrip = MediaStrip {}
+    priv grid: MediaStrip = MediaStrip {}
+    priv rail: MediaStrip = MediaStrip {}
+    priv tiles: Vec<(ui.Id, str, u32, bool)> = []
+    priv plan: MediaDemand = MediaDemand {}
+    priv issued: Set<str> = Set.new()
+}
+
+pub fn MediaViewport.reset(mut viewport: MediaViewport) {
+    viewport = MediaViewport { attached: viewport.attached }
+}
+
+priv fn measure_media(mut s: AppState, w: ui.Scene<Msg>) {
+    let replies: Map<u64, u64> = Map.new()
+    for i in 0..s.cache.active_thread_timeline.len() {
+        let ev = s.cache.active_thread_timeline[i].event
+        replies.insert(thread_row_id(s, ev.event_id).bits, i)
+    }
+    let rooms: Map<u64, u64> = Map.new()
+    let spaces: Map<u64, u64> = Map.new()
+    let rail = space_rail_scroll_id().child("rail-scroll-inner").child("rail-spaces")
+    for i in 0..s.store.rooms.len() {
+        let room = s.store.rooms.values_view()[i]
+        if room.kind == .Space { spaces.insert(rail.child("sp-${room.room_id}").bits, i) }
+        else { rooms.insert(room_list_id().child(atrium.sidebar.room_row_key(room)).bits, i) }
+    }
+    let members: Map<u64, u64> = Map.new()
+    let panel = ui.Id.root().child("atrium-root").child("workspace").child("right-drawer")
+        .child("drawer-inner").child("members-scroll-${s.active_room_id}")
+    if s.drawer_tab == .Members {
+        for i in 0..s.cache.active_room_members.len() {
+            let m = s.cache.active_room_members[i]
+            let group = match m.presence { "online" => "grp-online", "unavailable" => "grp-idle", _ => "grp-offline" }
+            members.insert(panel.child("members-body").child(group).child("mem-${m.user_id}").bits, i)
+        }
+    }
+    let card = ui.Id.root().child("atrium-root").child("emoji-picker-overlay").child("picker-anchor").child("emoji-picker-card")
+    let split = card.child("picker-split")
+    let grid = if w.slab.v.decl.find(split).is_some() { split } else { card }.child("picker-grid-scroll")
+    let pack_rail = split.child("picker-pack-rail")
+    let tiles = if s.picker_open { atrium.overlays.picker_media_tiles(s, grid, pack_rail) } else { [] }
+    let indices: Map<u64, u64> = Map.new()
+    for i in 0..tiles.len() {
+        let (id, _, _, _) = tiles[i]
+        indices.insert(id.bits, i)
+    }
+    s.media_view.grid = media_strip(w, grid, indices)
+    s.media_view.rail = media_strip(w, pack_rail, indices)
+    s.media_view.tiles = move tiles
+    s.media_view.messages = media_strip(w, timeline_scroll_id(), s.cache.active_row_ids)
+    s.media_view.replies = media_strip(w, thread_scroll_id(s), replies)
+    s.media_view.rooms = media_strip(w, room_list_id(), rooms)
+    s.media_view.spaces = media_strip(w, space_rail_scroll_id(), spaces)
+    s.media_view.members = media_strip(w, panel, members)
+}
+
+priv fn collect_strip(s: AppState, strip: MediaStrip, thread: bool, near: bool, mut plan: MediaDemand) {
+    let rows = if thread { s.cache.active_thread_timeline.view_of() } else { s.cache.active_timeline.view_of() }
+    let r = strip.range
+    if r.end <= r.first { return }
+    let start = if near { r.first - std.num.min(r.first, 2u64) } else { r.first }
+    let end = if near { std.num.min(strip.rows.len(), r.end + 2) } else { r.end }
+    for i in start..end {
+        if near && i >= r.first && i < r.end { continue }
+        if near && plan.prefetch >= MEDIA_LOOKAHEAD { break }
+        let before = plan.requests.len()
+        plan.message(s, rows[strip.rows[i].index], thread, near)
+        if near { plan.prefetch += plan.requests.len() - before }
+    }
+}
+
+priv fn plan_media(s: AppState) -> MediaDemand {
+    let plan = MediaDemand {}
+    let viewport = s.media_view
+    if s.main_pane == .Room {
+        collect_strip(s, viewport.messages, false, false, mut plan)
+        collect_strip(s, viewport.replies, true, false, mut plan)
+        plan.add(matrix.store.room_avatar_url(s.store, s.active_room_id), 64, true, true)
+        if s.store.rooms.get_view_str(s.active_room_id) is .Some(r) { plan.typing = r.membership == "join" && !r.typing_users.is_empty() }
+    }
+    for pack in [false, true] {
+        let strip = if pack { viewport.rail } else { viewport.grid }
+        for i in strip.range.first..strip.range.end {
+            let (_, url, size, thumb) = viewport.tiles[strip.rows[i].index]
+            plan.add(url, size, thumb)
+        }
+    }
+    for rail in [false, true] {
+        let strip = if rail { viewport.spaces } else { viewport.rooms }
+        for i in strip.range.first..strip.range.end {
+            let r = s.store.rooms.values_view()[strip.rows[i].index]
+            plan.add(matrix.store.room_avatar_url(s.store, r.room_id), 64, true, true)
+            if r.membership == "join" && !r.typing_users.is_empty() { plan.typing = true }
+        }
+    }
+    for i in viewport.members.range.first..viewport.members.range.end {
+        let member = s.cache.active_room_members[viewport.members.rows[i].index]
+        plan.add(member.avatar_url, 64, true, true)
+    }
+    for url in plan.wanted.items_view() { let _ = plan.visible.insert(url.clone()) }
+    if s.main_pane == .Room {
+        collect_strip(s, viewport.messages, false, true, mut plan)
+        collect_strip(s, viewport.replies, true, true, mut plan)
+    }
+    move plan
+}
+
+priv fn pump_media(mut s: AppState) {
+    if !s.media_view.attached || !(s.screen is .Workspace) || s.demo_mode || s.session.is_none() || s.pending_final_save.is_some() || !(s.signout is .Idle) { return }
+    while s.media_view.issued.len() < MEDIA_WINDOW && s.media_view.plan.next < s.media_view.plan.requests.len() {
+        let i = s.media_view.plan.next
+        s.media_view.plan.next += 1
+        let req = s.media_view.plan.requests[i]
+        if s.gpu_images.contains(req.url) || s.requested_mxc.contains(req.url) || s.failed_mxc.contains(req.url) { continue }
+        let _ = s.media_view.issued.insert(req.url.clone())
+        let _ = s.requested_mxc.insert(req.url.clone())
+        s.pending_worker_cmds.push(.DownloadMedia {
+            session_gen: s.session_gen, mxc_url: req.url.clone(), width: req.size, height: req.size,
+            is_thumbnail: req.thumb && req.file.is_none(), crop_square: req.avatar, encrypted_file: req.file.clone()
+        })
+    }
+}
+
+// Read the presented scroll pose, not the destination or the virtual list's
+// larger overscan window. Reindex on layout changes, not on animation ticks.
+priv fn update_media_viewport(mut s: AppState, w: ui.Scene<Msg>) {
+    if !s.media_view.attached || !(s.screen is .Workspace) { return }
+    let ports: Vec<(u64, f32, f32)> = []
+    for port in w.routing.displayed.scrolls { ports.push((port.key, port.height, port.most)) }
+    let key = MediaLayout {
+        gen: s.session_gen, revision: s.store_revision, room: s.active_room_id.clone(),
+        thread: s.cache.active_thread_key.clone(), pane: s.main_pane, drawer: s.drawer_tab,
+        space: s.active_space_id.clone(), filter: s.sidebar_filter, width: w.vp().w, height: w.vp().h,
+        sections: [s.sec_invites_open, s.sec_favs_open, s.sec_dms_open, s.sec_rooms_open, s.sec_low_open],
+        chat: s.chat_pane_width, zoom: s.zoom_percent, compact: s.compact_mode, font: s.font_scale,
+        auto_load: s.auto_load_media, receipts: s.show_read_receipts, ports,
+        picker: if s.picker_open { .Some((effective_picker_tab(s), s.picker_query.clone(), s.picker_selected_pack_id.clone())) } else { .None },
+    }
+    let changed = !(s.media_view.layout is .Some(old) && old == key)
+    if changed {
+        measure_media(mut s, w)
+        s.media_view.layout = .Some(move key)
+    }
+    if s.media_view.messages.update(w) { changed = true }
+    if s.media_view.replies.update(w) { changed = true }
+    if s.media_view.rooms.update(w) { changed = true }
+    if s.media_view.spaces.update(w) { changed = true }
+    if s.media_view.grid.update(w) { changed = true }
+    if s.media_view.rail.update(w) { changed = true }
+    if s.media_view.members.update(w) { changed = true }
+    if changed {
+        s.media_view.plan = plan_media(s)
+        if !s.demo_mode && s.session.is_some() && s.main_pane == .Room {
+            for thread in [false, true] {
+                let strip = if thread { s.media_view.replies } else { s.media_view.messages }
+                for i in strip.range.first..strip.range.end {
+                    let ix = strip.rows[i].index
+                    let m = if thread { s.cache.active_thread_timeline[ix].clone() } else { s.cache.active_timeline[ix].clone() }
+                    queue_reply_preview(mut s, m)
+                }
+            }
+        }
+    }
+    pump_media(mut s)
+}
+
+// An already dispatched GET may finish after a scroll or room change.
+// Only discard automatic results; manual loads and lightboxes are independent.
+priv fn retire_media(mut s: AppState, url: str) -> bool {
+    if !s.media_view.issued.remove(url) { return false }
+    if s.screen is .Workspace && s.media_view.layout is .Some(layout)
+        && layout.gen == s.session_gen && layout.room == s.active_room_id && layout.auto_load == s.auto_load_media
+        && (s.media_view.plan.wanted.contains(url) || s.is_mxc_currently_visible(url)) { return false }
+    let _ = s.requested_mxc.remove(url)
+    true
+}

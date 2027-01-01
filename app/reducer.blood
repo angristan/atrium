@@ -1491,6 +1491,7 @@ priv fn request_avatar_if_unseen(
     let _ = s.requested_mxc.insert(mxc_url.clone())
     s.pending_worker_cmds.push(.DownloadMedia {
         mxc_url: mxc_url.clone()
+        session_gen: s.session_gen
         is_thumbnail: true
         width: size
         height: size
@@ -1537,6 +1538,7 @@ priv fn request_custom_emote_mxc(mut s: AppState, e: matrix.types.CustomEmote) {
 /// avoiding arbitrary 120-item cutoffs that left lower tiles stuck on placeholders.
 fn queue_picker_media_downloads(mut s: AppState) {
     if s.demo_mode || s.session is .None || !s.picker_open || s.picker_room_id().is_empty() { return }
+    if s.media_view.attached { return }
     s.refresh_picker_cache()
     let eff_tab = effective_picker_tab(s)
     let has_q = !s.picker_query.trim().is_empty()
@@ -1598,28 +1600,6 @@ fn queue_picker_media_downloads(mut s: AppState) {
         }
         .Unicode => {}
     }
-}
-
-/// Collect URLs before mutating the download queue, keeping room summaries
-/// and their member lists borrowed from the current sidebar snapshot.
-priv fn missing_sidebar_avatars(s: AppState, secs: matrix.store.SidebarSections) -> Vec<str> {
-    let urls: Vec<str> = []
-    for rooms in [secs.spaces.view_of(), secs.invites.view_of(), secs.favourites.view_of(),
-        secs.directs.view_of(), secs.rooms.view_of(), secs.low_priority.view_of()] {
-        for r in rooms {
-            if !r.avatar_url.is_empty() {
-                if !s.requested_mxc.contains(r.avatar_url) && !s.gpu_images.contains(r.avatar_url) {
-                    urls.push(r.avatar_url.clone())
-                }
-            } else if r.kind != .Space {
-                let url = matrix.store.room_avatar_url(s.store, r.room_id)
-                if !url.is_empty() && !s.requested_mxc.contains(url) && !s.gpu_images.contains(url) {
-                    urls.push(move url)
-                }
-            }
-        }
-    }
-    urls
 }
 
 /// Keep the stable identity even when a late response must discard its text.
@@ -1688,29 +1668,16 @@ priv fn queue_reply_preview(mut s: AppState, m: matrix.types.AggregatedMessage) 
     })
 }
 
-/// Queues background downloads for all visible room/space avatars, active room members,
-/// custom emotes, media messages, and custom reactions not yet cached on GPU.
+/// Queue non-layout requests. Native room, thread and picker demand is
+/// collected after layout; headless callers have no scene to measure.
 fn queue_unseen_media_downloads(mut s: AppState) {
     if s.demo_mode || s.session is .None { return }
     s.refresh_derived_cache()
     request_avatar_if_unseen(mut s, s.my_avatar_url, 96u32)
-    for url in missing_sidebar_avatars(s, s.cache.all_sidebar) {
-        request_avatar_if_unseen(mut s, url, 64u32)
-    }
     if s.active_room_id.is_empty() { return }
-    let member_avatars: Vec<str> = []
-    let loaded_member_count: u64 = 0u64
-    if s.store.members.get_view_str(s.active_room_id) is .Some(rmap) {
-        loaded_member_count = rmap.len()
-        for m in rmap.values_view() {
-            if !m.avatar_url.is_empty() {
-                member_avatars.push(m.avatar_url.clone())
-            }
-        }
-    }
-    for av in member_avatars {
-        request_avatar_if_unseen(mut s, av, 64u32)
-    }
+    let loaded_member_count = if s.store.members.get_view_str(s.active_room_id) is .Some(members) {
+        members.len()
+    } else { 0u64 }
     // Backfill full room member profiles when `/sync` lazy_load_members only returned a subset.
     let need_members = false
     if !s.loaded_members_rooms.contains(s.active_room_id) {
@@ -1741,106 +1708,28 @@ fn queue_unseen_media_downloads(mut s: AppState) {
         for e in collect_picker_stickers(s.store.emotes, s.active_room_id, "", 32u64) {
             request_mxc_if_unseen(mut s, e.url, false, 256u32, 256u32)
         }
-    } else {
-        // Background preload while chatting:
-        // Tier 1: keep Most Used + all 42 `All`-tab preview custom emotes decoded in GPU memory
-        //         so opening the picker renders custom artwork immediately on frame 1.
-        // Tier 2: quietly warm additional pack emotes onto local disk (`cache_only: true`, 0 VRAM)
-        //         via the dedicated low-priority background pool so browsing hits SSD in <2ms.
-        let top_used = export_top_emoji_usage(s, 16u64)
-        for u in top_used {
-            if u.key.starts_with("mxc://") {
-                request_mxc_if_unseen(mut s, u.key, false, 128u32, 128u32)
-            }
+    } else if !s.media_view.attached {
+        // Without a presented scene, bootstrap only a small recent slice.
+        for e in s.cache.picker_all_preview.view_of()[0..std.num.min(4u64, s.cache.picker_all_preview.len())] {
+            request_mxc_if_unseen(mut s, e.url, false, 128, 128)
         }
-        let preview_items = s.cache.picker_all_preview.clone()
-        for e in preview_items {
-            request_mxc_if_unseen(mut s, e.url, false, 128u32, 128u32)
-        }
-        if s.preloaded_emote_disk_mxc.len() < 240u64 {
-            let bg_urls: Vec<str> = []
-            let rem = 240u64 - s.preloaded_emote_disk_mxc.len()
-            s.store.emotes.for_each_priority_pack(s.active_room_id) { pack =>
-                for i in 0u64..pack.emotes.len() {
-                    let e = pack.emotes[i]
-                    if e.usage == .Sticker || e.usage == .None || !e.url.starts_with("mxc://") { continue }
-                    if !s.preloaded_emote_disk_mxc.contains(e.url)
-                        && !s.gpu_images.contains(e.url)
-                        && !s.requested_mxc.contains(e.url)
-                    {
-                        bg_urls.push(e.url.clone())
-                        if bg_urls.len() >= rem { return false }
-                    }
-                }
-                true
-            }
-            for url in move bg_urls {
-                if !s.preloaded_emote_disk_mxc.contains(url) {
-                    let _ = s.preloaded_emote_disk_mxc.insert(url.clone())
-                    s.pending_worker_cmds.push(.DownloadMedia {
-                        mxc_url: move url
-                        is_thumbnail: false
-                        width: 128u32
-                        height: 128u32
-                        encrypted_file: .None
-                        for_lightbox: false
-                        cache_only: true
-                    })
-                }
+    }
+    if !s.media_view.attached {
+        for thread in [false, true] {
+            let n = if thread { s.cache.active_thread_timeline.len() } else { s.cache.active_timeline.len() }
+            for i in n - std.num.min(n, 8u64)..n {
+                let m = if thread { s.cache.active_thread_timeline[i].clone() } else { s.cache.active_timeline[i].clone() }
+                queue_message_media(mut s, m)
+                queue_reply_preview(mut s, m)
             }
         }
     }
-    let active_timeline = s.cache.active_timeline.clone()
-    for m in active_timeline {
-        if !m.sender_avatar.is_empty() {
-            request_avatar_if_unseen(mut s, m.sender_avatar, 64u32)
-        }
-        if !need_members && !s.loaded_members_rooms.contains(s.active_room_id) {
-            let has_member = match s.store.members.get_view_str(s.active_room_id) {
-                .Some(rmap) => rmap.contains_str(m.event.sender)
-                .None => false
+    if !need_members && !s.loaded_members_rooms.contains(s.active_room_id) {
+        for m in s.cache.active_timeline {
+            if !(s.store.members.get_view_str(s.active_room_id) is .Some(members) && members.contains_str(m.event.sender)) {
+                need_members = true
+                break
             }
-            if !has_member { need_members = true }
-        }
-        if s.auto_load_media {
-            let is_img_or_stk = (m.event.msgtype is .Image) || (m.event.msgtype is .Sticker)
-            if is_img_or_stk && !m.event.media_url.is_empty() {
-                request_mxc_if_unseen(
-                    mut s,
-                    m.event.media_url,
-                    !(m.event.msgtype is .Sticker),
-                    512u32,
-                    512u32,
-                    m.event.encrypted_file,
-                )
-            } else if (m.event.msgtype is .Video) && !m.event.media_info.thumbnail_url.is_empty() {
-                request_mxc_if_unseen(
-                    mut s,
-                    m.event.media_info.thumbnail_url,
-                    true,
-                    512u32,
-                    512u32,
-                )
-            }
-        }
-        if !m.event.formatted_body.is_empty() && m.event.formatted_body.contains("mxc://") {
-            let doc = matrix.format.parse_matrix_html(m.event.formatted_body, m.event.body)
-            for blk in doc.blocks {
-                match blk {
-                    .Paragraph { inlines } | .Heading { inlines, .. } | .Quote { inlines } | .ListItem { inlines, .. } => {
-                        for inl in inlines {
-                            if inl is .CustomEmote { mxc_url, .. } {
-                                request_mxc_if_unseen(mut s, mxc_url, false, 128u32, 128u32)
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        queue_reply_preview(mut s, m)
-        for r in m.reactions {
-            if r.is_custom_mxc { request_mxc_if_unseen(mut s, r.key, false, 64u32, 64u32) }
         }
     }
     if need_members {
@@ -1849,25 +1738,6 @@ fn queue_unseen_media_downloads(mut s: AppState) {
             room_id: s.active_room_id.clone()
             session_gen: s.session_gen
         })
-    }
-    // Also queue avatars for any read-receipt readers resolved via cross-room member profiles.
-    if s.store.receipts.get_view_str(s.active_room_id) is .Some(rmap) {
-        for entry in rmap.values_view() {
-            for rmembers in s.store.members.values_view() {
-                if rmembers.get_view_str(entry.user_id) is .Some(rm) {
-                    if !rm.avatar_url.is_empty() {
-                        request_avatar_if_unseen(mut s, rm.avatar_url, 64u32)
-                        break
-                    }
-                }
-            }
-        }
-    }
-    if !s.active_thread_root_id.is_empty() {
-        for m in s.store.thread_timeline(s.active_room_id, s.active_thread_root_id) {
-            queue_message_media(mut s, m)
-            queue_reply_preview(mut s, m)
-        }
     }
     if s.main_pane is .AllThreads {
         s.refresh_derived_cache()
@@ -1956,6 +1826,7 @@ priv fn replace_workspace(mut s: AppState, move next: AppState) {
     next.clock = s.clock
     next.chat_pane_width = s.chat_pane_width
     next.window_focused = s.window_focused
+    next.media_view.attached = s.media_view.attached
     next.session_gen = s.session_gen + 1u64
     next.unconfirmed_backup_stops = std.mem.replace(mut s.unconfirmed_backup_stops, Set.new())
     next.signout = std.mem.replace(mut s.signout, .Idle)
@@ -2164,6 +2035,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                         s.lightbox_id += 1
                         s.lightbox_full_requested = mxc_url.clone()
                     } else {
+                        let _ = s.media_view.issued.remove(mxc_url)
                         let _ = s.requested_mxc.insert(mxc_url.clone())
                     }
                     s.pending_worker_cmds.push(.DownloadMedia {
@@ -4410,6 +4282,7 @@ fn apply_worker_event(
             s.picker_anchor = .None
             s.picker_selected_ix = 0u64
             s.active_resize = .None
+            s.media_view.reset()
             s.requested_mxc = Set.new()
             s.failed_mxc = Set.new()
             s.fetched_reply_previews = Map.new()
@@ -5027,6 +4900,7 @@ fn apply_worker_event(
                     s.pending_uploads.push(move asset)
                 }
             } else {
+                if retire_media(mut s, asset.mxc_url) { return move eff }
                 let _ = media_retries.remove(asset.mxc_url)
                 let _ = s.failed_mxc.remove(asset.mxc_url)
                 s.pending_uploads.push(move asset)
@@ -5041,10 +4915,12 @@ fn apply_worker_event(
                 }
                 return move eff
             }
+            if retire_media(mut s, mxc_url) { return move eff }
             let attempts = media_retries.lookup(mxc_url) ?? 0u8
             if attempts < MAX_MEDIA_RETRIES {
                 media_retries.insert(mxc_url.clone(), attempts + 1u8)
                 let _ = s.requested_mxc.remove(mxc_url)
+                if s.media_view.plan.wanted.contains(mxc_url) { s.media_view.plan.next = 0 }
             } else {
                 let _ = s.failed_mxc.insert(mxc_url)
             }
