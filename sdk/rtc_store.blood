@@ -1,7 +1,7 @@
 namespace matrix.store
 
 // Matrix v1.20 #matrixrtc-membership and #building-ephemeral-state-like-maps.
-// Only m.rtc.member message events participate. Older m.call.member state
+// Only m.rtc.member message events project into RTC sessions. Older m.call.member state
 // events and classic VoIP signals have different semantics.
 @derive(Eq, Show)
 pub struct RtcMember {
@@ -18,10 +18,20 @@ pub struct RtcSession {
     pub members: Vec<RtcMember> = []
 }
 
-priv struct RtcEntry {
-    member: RtcMember
+@derive(Eq, Show)
+pub struct StickyEvent {
+    pub sender: str
+    pub event_type: str
+    pub sticky_key: str
+    pub event_id: str
+    pub expires_ms: i64
+    pub raw_content: str
+    pub is_encrypted: bool
+}
+
+priv struct StickyEntry {
+    event: StickyEvent
     intended_end: i64
-    encrypted: bool
     slot_id: str
     application: str
 }
@@ -33,15 +43,16 @@ priv struct LockedSticky {
     times: StickyTimes
 }
 
+@derive(Copy)
 priv struct StickyTimes {
     intended_end: i64
     expires_ms: i64
 }
 
-priv struct RtcRoom {
+priv struct StickyRoom {
     locked: Map<str, LockedSticky> = Map.new()
-    redacted: Map<str, i64> = Map.new()
-    entries: Map<str, RtcEntry> = Map.new()
+    generic_count: u64 = 0
+    entries: Map<str, StickyEntry> = Map.new()
 }
 
 priv fn rtc_identifier(id: str) -> bool {
@@ -115,38 +126,68 @@ priv fn sticky_times(ev: matrix.types.TimelineEvent, now_ms: i64) -> Option<Stic
     .Some(StickyTimes { intended_end: ev.origin_server_ts + duration, expires_ms: now_ms + remaining })
 }
 
-priv fn rtc_update(mut room: RtcRoom, ev: matrix.types.TimelineEvent, times: StickyTimes) {
+priv fn update_sticky(mut room: StickyRoom, ev: matrix.types.TimelineEvent, times: StickyTimes) -> bool {
+    // Preserve the store's exclusion of classic call signalling (SDP/ICE).
+    if ev.event_type.is_empty() || ev.event_type.starts_with("m.call.") || ev.event_type == "m.room.encrypted"
+        || ev.raw_content.len() > 65536 { return false }
     let bytes = std.bytes.of_str(ev.raw_content)
     let c = std.json.Cursor.new(bytes)
-    let .Ok(field) = try c.field("sticky_key") else { return }
-    let .Ok(key) = try field.as_str() else { return }
-    // Length-prefix the sender so arbitrary sticky keys cannot collide.
-    let index = "${ev.sender.len()}:${ev.sender}${key}"
-    let intended = times.intended_end
+    let .Ok(field) = try c.field("sticky_key") else { return false }
+    let .Ok(key) = try field.as_str() else { return false }
+    // Length prefixes keep arbitrary type and key strings unambiguous.
+    let index = "${ev.sender.len()}:${ev.sender}${ev.event_type.len()}:${ev.event_type}${key}"
+    let rtc = ev.event_type == "m.rtc.member"
     if room.entries.get_view_str(index) is .Some(old) {
-        if old.member.event_id == ev.event_id || old.intended_end > intended
-            || (old.intended_end == intended && old.member.event_id >= ev.event_id) { return }
+        if old.event.event_id == ev.event_id || old.intended_end > times.intended_end
+            || (old.intended_end == times.intended_end && old.event.event_id >= ev.event_id) { return false }
+    } else if !rtc {
+        // Never evict another key or block RTC updates under generic traffic.
+        if room.generic_count >= 256 { return false }
+        room.generic_count += 1
     }
-    // A winning leave or invalid payload must still displace the old join.
-    // Only the server's remaining duration controls local expiry.
-    room.entries.insert(index, RtcEntry {
-        member: RtcMember {
-            sender: ev.sender.clone(), member_id: key.clone(), event_id: ev.event_id.clone()
-            expires_ms: times.expires_ms
+    // Keep a winning invalidation even if it cannot be projected as a join.
+    room.entries.insert(index, StickyEntry {
+        event: StickyEvent {
+            sender: ev.sender.clone(), event_type: ev.event_type.clone(), sticky_key: key.clone()
+            event_id: ev.event_id.clone(), expires_ms: times.expires_ms
+            raw_content: ev.raw_content.clone(), is_encrypted: ev.is_encrypted
         }
-        intended_end: intended, encrypted: ev.is_encrypted
-        slot_id: c.str_or("slot_id", "") ?? "", application: rtc_join(c, key) ?? ""
+        intended_end: times.intended_end
+        slot_id: if rtc { c.str_or("slot_id", "") ?? "" } else { "" }
+        application: if rtc { rtc_join(c, key) ?? "" } else { "" }
     })
+    true
+}
+
+/// Live keyed message events of this decrypted type. Pass the same clock as
+/// apply_sync. Key-only invalidations are returned for application handling.
+/// At most 256 non-RTC keys per room; new keys beyond that are ignored until
+/// expiry. Excludes classic call signalling. No history or SQLite hydration.
+/// Check is_encrypted and application-specific policy before trusting content.
+pub fn MatrixStore.sticky_events(s: MatrixStore, room_id: str, event_type: str, now_ms: i64) -> Vec<StickyEvent> {
+    let result: Vec<StickyEvent> = []
+    let .Some(room) = s.sticky.get_view_str(room_id) else { return result }
+    let .Some(summary) = s.rooms.get_view_str(room_id) else { return result }
+    if summary.membership != "join" || now_ms < 0 { return result }
+    for entry in room.entries.values_view() {
+        let ev = entry.event
+        if ev.event_type == event_type && ev.expires_ms > now_ms && !ev.raw_content.is_empty()
+            && !s.ignored_users.contains_str(ev.sender) && !redaction_known(s, room_id, ev.event_id) {
+            result.push(ev.clone())
+        }
+    }
+    result
 }
 
 /// Locked sticky events without a timeline row, for the key-recovery pass.
-/// Timeline rows are retried separately, exactly once per event.
+/// Retain up to 256 pending envelopes per room. Timeline rows are retried
+/// separately, exactly once per event.
 pub fn MatrixStore.locked_sticky_events(s: MatrixStore) -> Vec<matrix.types.TimelineEvent> {
     let events: Vec<matrix.types.TimelineEvent> = []
-    for room in s.rtc.values_view() {
+    for room in s.sticky.values_view() {
         for pending in room.locked.values_view() {
             let ev = pending.event
-            if !room.redacted.contains_str(ev.event_id) && !redaction_known(s, ev.room_id, ev.event_id)
+            if !redaction_known(s, ev.room_id, ev.event_id)
                 && s.find_event_index(ev.room_id, ev.event_id).is_none() {
                 events.push(ev.clone())
             }
@@ -157,23 +198,24 @@ pub fn MatrixStore.locked_sticky_events(s: MatrixStore) -> Vec<matrix.types.Time
 
 // Only the decrypted type and content come from the retry. In particular,
 // a history page can have a different remaining duration or none at all.
-priv fn unlock_sticky(mut room: RtcRoom, ev: matrix.types.TimelineEvent) -> bool {
+priv fn unlock_sticky(mut room: StickyRoom, ev: matrix.types.TimelineEvent) -> bool {
     let .Some(original) = room.locked.get_view_str(ev.event_id) else { return false }
     if ev.sender != original.event.sender || ev.room_id != original.event.room_id
         || !ev.is_encrypted || !ev.decrypted_ok || ev.event_type == "m.room.encrypted"
         || ev.is_local_echo || ev.send_failed || ev.state_key.is_some() || was_redacted(ev) { return false }
     let .Some(pending) = room.locked.remove(ev.event_id) else { return false }
-    if ev.event_type != "m.rtc.member" || room.redacted.contains_str(ev.event_id) { return false }
-    rtc_update(mut room, ev, pending.times)
-    true
+    // Forward even losing RTC decryptions so a second store can retire its
+    // own pending envelope and resolve membership against its own history.
+    let accepted = update_sticky(mut room, ev, pending.times)
+    accepted || ev.event_type == "m.rtc.member"
 }
 
 priv fn unlock_sticky_events(mut s: MatrixStore, rid: str, events: [matrix.types.TimelineEvent]) -> Vec<matrix.types.TimelineEvent> {
     let accepted: Vec<matrix.types.TimelineEvent> = []
-    let .Some(i) = s.rtc.index_of_str_opt(rid) else { return accepted }
+    let .Some(i) = s.sticky.index_of_str_opt(rid) else { return accepted }
     for ev in events {
         if ev.room_id != rid || redaction_known(s, rid, ev.event_id) { continue }
-        let rooms = s.rtc.values_view_mut()
+        let rooms = s.sticky.values_view_mut()
         if unlock_sticky(mut rooms[i], ev) && s.find_event_index(rid, ev.event_id).is_none() {
             accepted.push(ev.clone())
         }
@@ -181,21 +223,22 @@ priv fn unlock_sticky_events(mut s: MatrixStore, rid: str, events: [matrix.types
     accepted
 }
 
-priv fn observe_sticky(mut room: RtcRoom, ev: matrix.types.TimelineEvent, now_ms: i64) {
+priv fn observe_sticky(mut room: StickyRoom, ev: matrix.types.TimelineEvent, now_ms: i64) {
     if room.locked.contains_str(ev.event_id) {
         let _ = unlock_sticky(mut room, ev)
         return
     }
     let .Some(times) = sticky_times(ev, now_ms) else { return }
     if ev.event_type == "m.room.encrypted" && ev.is_encrypted && !ev.decrypted_ok {
+        if room.locked.len() >= 256 || ev.raw_content.len() > 65536 { return }
         room.locked.insert(ev.event_id.clone(), LockedSticky { event: ev.clone(), times: times })
-    } else if ev.event_type == "m.rtc.member" && ev.decrypted_ok {
-        rtc_update(mut room, ev, times)
+    } else if ev.decrypted_ok {
+        let _ = update_sticky(mut room, ev, times)
     }
 }
 
-priv fn apply_rtc(mut s: MatrixStore, jr: matrix.types.JoinedRoomSync, now_ms: i64) {
-    let room = s.rtc.take_or(jr.room_id, RtcRoom {})
+priv fn apply_sticky(mut s: MatrixStore, jr: matrix.types.JoinedRoomSync, now_ms: i64, redacted: Set<str>) {
+    let room = s.sticky.take_or(jr.room_id, StickyRoom {})
     let .Some(idx) = s.rooms.index_of_str_opt(jr.room_id) else { return }
     let summaries = s.rooms.values_view_mut()
     let expired: Vec<str> = []
@@ -205,16 +248,12 @@ priv fn apply_rtc(mut s: MatrixStore, jr: matrix.types.JoinedRoomSync, now_ms: i
     for key in expired { let _ = room.locked.remove(key) }
     expired.clear()
     for key in room.entries.keys_view() {
-        if room.entries.get_view_str(key) is .Some(entry) && entry.member.expires_ms <= now_ms {
+        if room.entries.get_view_str(key) is .Some(entry) && entry.event.expires_ms <= now_ms {
+            if entry.event.event_type != "m.rtc.member" { room.generic_count -= 1 }
             expired.push(key.clone())
         }
     }
     for key in expired { let _ = room.entries.remove(key) }
-    expired.clear()
-    for key in room.redacted.keys_view() {
-        if room.redacted.get_view_str(key) is .Some(end) && end <= now_ms { expired.push(key.clone()) }
-    }
-    for key in expired { let _ = room.redacted.remove(key) }
     for ev in jr.state_events {
         if ev.event_type == "m.rtc.slot" && ev.room_id == jr.room_id && !ev.is_local_echo && !ev.send_failed {
             rtc_slot(mut summaries[idx].policy, ev)
@@ -228,32 +267,28 @@ priv fn apply_rtc(mut s: MatrixStore, jr: matrix.types.JoinedRoomSync, now_ms: i
     for ev in jr.sticky_events {
         if ev.room_id != jr.room_id || ev.is_local_echo || ev.send_failed { continue }
         observe_sticky(mut room, ev, now_ms)
-        if ev.event_type == "m.room.redaction" {
-            let target = redaction_target(ev)
-            if ev.sticky_remaining_ms is .Some(ms) && ms > 0 && ms <= 3600000
-                && ev.sticky_duration_ms is .Some(duration) && duration >= ms
-                && now_ms <= std.i64.MAX - ms && (try matrix.types.validate_event_id(target)).is_ok() {
-                room.redacted.insert(target, now_ms + ms)
-            }
-        }
     }
     // The redaction itself can expire before its target. Never restore an
     // observed redacted slot or membership when that happens.
-    if !room.redacted.is_empty() {
+    if !redacted.is_empty() {
+        for id in redacted.items_view() { let _ = room.locked.remove(id) }
         expired.clear()
         for key in summaries[idx].policy.rtc_slots.keys_view() {
-            if summaries[idx].policy.rtc_slots.get_view_str(key) is .Some(slot) && room.redacted.contains_str(slot.event_id) {
+            if summaries[idx].policy.rtc_slots.get_view_str(key) is .Some(slot) && redacted.contains_str(slot.event_id) {
                 expired.push(key.clone())
             }
         }
         for key in expired { let _ = summaries[idx].policy.rtc_slots.remove(key) }
         let entries = room.entries.values_view_mut()
         for i in 0..entries.len() {
-            if room.redacted.contains_str(entries[i].member.event_id) { entries[i].application = "" }
+            if redacted.contains_str(entries[i].event.event_id) {
+                entries[i].application = ""
+                entries[i].event.raw_content = ""
+            }
         }
     }
-    if !room.locked.is_empty() || !room.entries.is_empty() || !room.redacted.is_empty() {
-        s.rtc.insert(jr.room_id.clone(), move room)
+    if !room.locked.is_empty() || !room.entries.is_empty() {
+        s.sticky.insert(jr.room_id.clone(), move room)
     }
 }
 
@@ -261,14 +296,14 @@ priv fn apply_rtc(mut s: MatrixStore, jr: matrix.types.JoinedRoomSync, now_ms: i
 /// apply_sync. Membership is re-evaluated even when no new sync has arrived.
 pub fn MatrixStore.rtc_sessions(s: MatrixStore, room_id: str, now_ms: i64) -> Vec<RtcSession> {
     let result: Vec<RtcSession> = []
-    let .Some(room) = s.rtc.get_view_str(room_id) else { return result }
+    let .Some(room) = s.sticky.get_view_str(room_id) else { return result }
     let .Some(summary) = s.rooms.get_view_str(room_id) else { return result }
     let .Some(users) = s.members.get_view_str(room_id) else { return result }
     if summary.membership != "join" || now_ms < 0 { return result }
     let indices: Map<str, u64> = Map.new()
     for entry in room.entries.values_view() {
-        let m = entry.member
-        if entry.application.is_empty() || m.expires_ms <= now_ms || entry.encrypted != summary.is_encrypted
+        let m = entry.event
+        if entry.application.is_empty() || m.expires_ms <= now_ms || m.is_encrypted != summary.is_encrypted
             || s.ignored_users.contains_str(m.sender)
             || redaction_known(s, room_id, m.event_id) { continue }
         let .Some(user) = users.get_view_str(m.sender) else { continue }
@@ -281,7 +316,10 @@ pub fn MatrixStore.rtc_sessions(s: MatrixStore, room_id: str, now_ms: i64) -> Ve
             indices.insert(entry.slot_id.clone(), i)
             result.push(RtcSession { slot_id: entry.slot_id.clone(), application: entry.application.clone() })
         }
-        result[i].members.push(m.clone())
+        result[i].members.push(RtcMember {
+            sender: m.sender.clone(), member_id: m.sticky_key.clone()
+            event_id: m.event_id.clone(), expires_ms: m.expires_ms
+        })
     }
     result
 }
