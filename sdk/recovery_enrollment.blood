@@ -418,6 +418,41 @@ priv fn enrollment_storage(
     enrollment_step(mut live, vault, context, .StoreSecrets)?
 }
 
+@derive(Copy, Eq, Show)
+pub enum EnrollmentWrite { Visible, Accepted, Missing }
+
+/// Observe a pending write without advancing the journal or publishing the
+/// next record. Only Missing permits an explicit retry. Advance rechecks it.
+pub fn RecoveryEnrollment.observe_storage(
+    live: RecoveryEnrollment, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key,
+) -> EnrollmentWrite needs { std.sys.Fs, http.Client } fails { EnrollmentError } {
+    if live.record.phase != .StoreSecrets { fail .Checkpoint }
+    let _ = checked_enrollment_context(live, sess, olm, vault)?
+    let saved = enrollment_bytes(live.recovery.expose_bytes())
+    defer std.mem.volatile_zero(mut saved)
+    let (_, setup) = enrollment_journal(sess, olm, vault, "${live.path}.storage", live.record, saved)?
+    if setup.write == .Ready { fail .Checkpoint }
+    enrollment_verified(sess, live.record.pins)?
+    enrollment_inventory(sess, .Some(setup.clone()))?
+    reconcile_storage(sess, mut setup, .Some(enrollment_device(live.record.pins))) catch {
+        SecretStorageError.Unconfirmed if setup.write == .Accepted => return .Accepted
+        e => fail .Storage { reason: e }
+    }
+    if setup.write == .Uncertain { .Missing } else { .Visible }
+}
+
+priv fn checked_enrollment_context(
+    live: RecoveryEnrollment, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, vault: matrix.vault.Key,
+) -> str needs { std.sys.Fs } fails { EnrollmentError } {
+    let context = enrollment_context(sess, olm)?
+    if !live.bearer.eq_str(sess.access_token) || live.oauth != sess.oauth.is_some() { fail .Signing { reason: .WrongSession } }
+    if enrollment_read(live.path)? != live.last { fail .Checkpoint }
+    let plain = matrix.vault.open(vault, context, live.last.view_of()) catch { _ => fail .Checkpoint }
+    defer std.Vec.zeroize(mut plain)
+    if (std.text.from_utf8_slice(plain.view_of()) ?? "") != std.json.encode(live.record) { fail .Checkpoint }
+    context
+}
+
 /// One explicit step, at most one mutating request. Resume on checkpoint
 /// errors. Only set retry_missing for a user-approved missing SSSS PUT.
 pub fn RecoveryEnrollment.advance(
@@ -425,16 +460,11 @@ pub fn RecoveryEnrollment.advance(
     password: Option<std.Redacted<str>> = .None, retry_missing: bool = false,
 ) -> EnrollmentProgress needs { std.sys.Fs, std.sys.Random, http.Client } fails { EnrollmentError } {
     live.verified = false
-    let context = enrollment_context(sess, olm)?
-    if !live.bearer.eq_str(sess.access_token) || live.oauth != sess.oauth.is_some() { fail .Signing { reason: .WrongSession } }
+    let context = checked_enrollment_context(live, sess, olm, vault)?
     let phase = live.record.phase
     if password.is_some() != live.challenge.is_some() || (password.is_some() && phase != .PublishKeys)
         || (retry_missing && phase != .StoreSecrets) { fail .Signing { reason: .InvalidAuth } }
     if password is .Some(pw) && pw.expose().is_empty() { fail .Signing { reason: .InvalidAuth } }
-    if enrollment_read(live.path)? != live.last { fail .Checkpoint }
-    let plain = matrix.vault.open(vault, context, live.last.view_of()) catch { _ => fail .Checkpoint }
-    defer std.Vec.zeroize(mut plain)
-    if (std.text.from_utf8_slice(plain.view_of()) ?? "") != std.json.encode(live.record) { fail .Checkpoint }
     let saved = enrollment_bytes(live.recovery.expose_bytes())
     defer std.mem.volatile_zero(mut saved)
     let path = "${live.path}.storage"
