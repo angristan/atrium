@@ -14,6 +14,9 @@ case "$#:${1:-}" in
     1:--dev) mode=--dev ;;
     *) echo "Usage: $0 [--dev|--release]" >&2; exit 2 ;;
 esac
+version=$(awk -F'"' '/^[[:space:]]*version:/ {print $2}' app/package.blood)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid app package version" >&2; exit 1; }
+
 echo "Building Atrium native Metal binary (${mode#--})..."
 blood --frozen build atrium.main "$mode" -o "${ROOT_DIR}/atrium"
 
@@ -24,7 +27,7 @@ cp "${ROOT_DIR}/atrium" "$BIN_PATH"
 chmod +x "$BIN_PATH"
 cp "${ROOT_DIR}/assets/Atrium.icns" "${RES_DIR}/Atrium.icns"
 
-cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
+cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -46,7 +49,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>$version</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>

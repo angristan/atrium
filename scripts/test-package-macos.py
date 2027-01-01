@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -86,6 +87,9 @@ class Packaging(unittest.TestCase):
         scripts.mkdir()
         for name in ("package-macos.sh", "build-app.sh"):
             shutil.copy(Path(__file__).with_name(name), scripts)
+        app = Path(__file__).resolve().parents[1] / "app"
+        (self.root / "app").mkdir()
+        shutil.copy(app / "package.blood", self.root / "app")
         (self.root / "assets").mkdir()
         (self.root / "assets/Atrium.icns").touch()
         system_path = "/bin:/usr/bin" if sys.platform == "darwin" else None
@@ -113,7 +117,7 @@ class Packaging(unittest.TestCase):
         return [json.loads(line) for line in calls.read_text().splitlines()]
 
     def test_invalid_before_build(self):
-        for args in [[], ["../1", *ARGS[1:]], [ARGS[0], "0", *ARGS[2:]],
+        for args in [[], ["../1", *ARGS[1:]], ["1" * 29 + ".2.3", *ARGS[1:]], [ARGS[0], "0", *ARGS[2:]],
                      [*ARGS[:2], "ZZ12345678", IDENTITY], [*ARGS[:3], "-"],
                      ARGS + ["--notarize", "--password"], ARGS + ["--submit", "profile"]]:
             with self.subTest(args=args):
@@ -140,6 +144,11 @@ class Packaging(unittest.TestCase):
         self.assertEqual(list((self.root / "Atrium-1.2.0-42-arm64.zip").iterdir()), [])
 
     def test_offline_build(self):
+        manifest = self.root / "app/package.blood"
+        version = re.search(r'^\s*version: "([^"]+)"', manifest.read_text(), re.M)[1]
+        settings = Path(__file__).resolve().parents[1] / "app/settings.blood"
+        self.assertIn(f'priv const SOURCE_VERSION: str = "{version}"', settings.read_text())
+        manifest.write_text(manifest.read_text().replace(f'"{version}"', '"2.3.4"'))
         for mode in ("--dev", "--release"):
             with self.subTest(mode=mode):
                 calls = self.root / "calls"
@@ -149,6 +158,8 @@ class Packaging(unittest.TestCase):
                     env={"PATH": str(self.root / "scripts"), "ATRIUM_SIGN_IDENTITY": "-"},
                     stdout=subprocess.PIPE,
                 )
+                info = plistlib.loads((self.root / APP / INFO).read_bytes())
+                self.assertEqual(info["CFBundleShortVersionString"], "2.3.4")
                 commands = [json.loads(line) for line in calls.read_text().splitlines()]
                 self.assertEqual(commands[0][:5], ["blood", "--frozen", "build", "atrium.main", mode])
                 self.assertEqual([c[:-1] for c in commands if c[0] == "codesign"], [

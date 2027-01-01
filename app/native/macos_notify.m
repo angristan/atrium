@@ -3,6 +3,19 @@
 #import <Intents/Intents.h>
 #import <AppKit/AppKit.h>
 
+int32_t atrium_macos_bundle_version(uint8_t *out, size_t capacity) {
+    @autoreleasepool {
+        NSBundle *bundle = NSBundle.mainBundle;
+        if (![bundle.bundleIdentifier isEqualToString:@"dev.atrium.matrix"]) return 0;
+        NSString *version = bundle.infoDictionary[@"CFBundleShortVersionString"];
+        if (![version isKindOfClass:NSString.class] || version.length > capacity) return 0;
+        NSData *bytes = [version dataUsingEncoding:NSASCIIStringEncoding];
+        if (!bytes.length || bytes.length > capacity) return 0;
+        [bytes getBytes:out length:bytes.length];
+        return (int32_t)bytes.length;
+    }
+}
+
 static NSString *atrium_nsstring_from_bytes(const uint8_t *ptr, size_t len) {
     if (ptr == NULL || len == 0) {
         return @"";

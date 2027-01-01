@@ -12,7 +12,7 @@ version=$1
 build=$2
 team=$3
 identity=$4
-[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "Expected X.Y.Z"
+[[ ${#version} -le 32 && $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "Expected X.Y.Z"
 [[ $build =~ ^[1-9][0-9]{0,3}$ ]] || fail "Expected build 1 through 9999"
 [[ $team =~ ^[A-Z0-9]{10}$ ]] || fail "Expected ten-character Team ID"
 [[ $identity == "Developer ID Application: "?*" ($team)" && $identity != *[[:cntrl:]]* ]] ||
