@@ -231,3 +231,68 @@ test "rejection invalidates backup consent already queued or awaiting a reply" {
         }
     }
 }
+
+test "renewable poll rejection discards same drain SAS consent while preserving device reads" {
+    for confirm in [false, true] {
+        for first in [false, true] {
+            provide { std.sys.Host, http.Client.Stub(.empty()) } {
+                let st = compare_worker_fixture()
+                st.session = .Some(renewable())
+                if confirm {
+                    let _ = start_peer_comparison(mut st)?
+                } else {
+                    trust_routes(compare_record(compare_account("A", 10))?, compare_record(compare_account("B", 20))?)
+                    assert compare_deliver(mut st, compare_inbound("active", compare_now()))
+                }
+                let consent = st.comparisons.panel.request(7, if confirm { atrium.CompareAction.Confirm } else { .Approve })
+                http.ClientStubCtrl.clear_requests()
+                http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"replacement"}"#)
+                http.ClientStubCtrl.on_get("/_matrix/client/v3/devices", 200, r#"{"devices":[]}"#)
+                st.sync_in_flight_gen = .Some(7)
+                let done = SyncDone { session_gen: 7, is_initial: false, was_manual: false, outcome: .UnknownToken { soft_logout: false } }
+                let _ = drain_voice_events(mut st, [.Compare(move consent), .Devices { session_gen: 7, serial: 3, request: .List }],
+                    .Some(move done), first)
+                assert st.pending_refresh.is_some() && http.ClientStubCtrl.request_count() == 1
+                let serial = st.refresh_serial
+                let _ = dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial })
+                assert !http.ClientStubCtrl.requests().any { req => req.method == .Put }
+                assert st.comparisons.live.is_none() && st.after_refresh.is_empty()
+                assert http.ClientStubCtrl.requests().filter { req => req.url.ends_with("/devices") }.len() == 1
+            }
+        }
+    }
+}
+
+test "rejected decline of C cannot hide B cancellation or retire an unrelated B on refresh" {
+    for grant in [false, true] {
+        for cancel in [true, false] {
+            provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
+                let st = compare_worker_fixture()
+                if grant { st.session = .Some(renewable()) }
+                http.ClientStubCtrl.on_post(PROBE_QUERY, 200,
+                    compare_query_fixture(compare_record(compare_account("A", 10))?, compare_record(compare_account("B", 20))?))
+                assert compare_deliver(mut st, compare_inbound("active", compare_now()))
+                let other = compare_inbound("other", compare_now())
+                other.content_json = other.content_json.replace("\"B\"", "\"C\"")
+                let tail = compare_inbound("tail", compare_now())
+                tail.event_type = "m.key.verification.cancel"
+                tail.content_json = if cancel { r#"{"transaction_id":"active","code":"m.user","reason":"Cancelled"}"# }
+                    else { r#"{"transaction_id":"unrelated","code":"m.user","reason":"Cancelled"}"# }
+                http.ClientStubCtrl.clear_requests()
+                http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/_matrix/client/v3/sendToDevice/m.key.verification.cancel/" }, 401, PROBE_DENIED)
+                let _ = compare_deliver(mut st, move other, false, .Some(move tail))
+                assert st.capture == .Blocked && st.refresh_required == grant && st.comparisons.retired.contains("other")
+                if grant {
+                    assert st.comparisons.waiting.len() == 1 && st.comparisons.live.is_some()
+                    let next = renewable()
+                    next.access_token = "replacement"
+                    st.pending_refresh = .Some(move next)
+                    st.refresh_serial = 1
+                    let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 1 })
+                }
+                assert st.comparisons.live.is_none() == cancel && st.comparisons.retired.contains("active") == cancel
+                assert st.comparisons.waiting.is_empty() && http.ClientStubCtrl.request_count() == 1
+            }
+        }
+    }
+}
