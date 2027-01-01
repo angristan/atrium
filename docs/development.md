@@ -79,9 +79,10 @@ The [media scenario](../app/synapse_media.blood) uploads exactly 64 KiB, checks 
 
 The [Synapse scenario](../app/synapse.blood) runs separately from the regular suite. Two disposable accounts and three devices exercise direct invitations and `m.direct`, encrypted messages and threads, transaction replay, key rotation, offline recovery, key delivery after a member leaves and single-device sign-out. The scenario also [compares device keys](../app/compare_synapse.blood) and [exchanges poll events](../app/poll_synapse.blood) between Atrium instances.
 
-The default and federated runs exercise three more paths through the worker and simulated desktop state:
+The default and federated runs exercise these paths through the worker and simulated desktop state:
 
-- [Presence](../app/synapse_presence.blood): another account reads the initial offline state, then checks Online with a status message and withdrawal through both sync and direct reads. The single-server run includes Away with a status message. It also restarts Synapse with presence disabled. An acknowledged but ignored update must leave sync offline.
+- [Presence](../app/synapse_presence.blood): another account sees the initial offline state, Online and Away with status messages, then withdrawal. It checks both sync and direct reads. The single-server run also restarts Synapse with presence disabled. An acknowledged but ignored update must leave sync offline.
+- [Typing](../app/synapse_typing.blood): a second account observes explicit start and stop. Both users then start typing two seconds apart. Only the first renews. The observer sees the second user expire while the first is still typing beyond the original timeout, then sees the list clear. Reported times include server scheduling and sync.
 - [History visibility](../app/synapse_visibility.blood): two devices review the same state. The [worker](../app/room_policy_worker.blood) rechecks permission and the reviewed event ID before writing. One device saves `invited`. The other’s queued `world_readable` change fails, as does a member’s attempt without permission. All three devices then observe a fresh `joined` change.
 - [Message pins](../app/synapse_pins.blood): a second device adds a pin before the first syncs. A stale unpin rolls back; after sync the first device can remove each pin separately. Pinning [checks the target](../app/dispatch.blood) first. Pin and unpin both [recheck authority and the full list](../sdk/server_state.blood#L235-L259). Matrix offers no atomic conditional write for pins or visibility.
 
@@ -90,7 +91,6 @@ The [receipt scenario](../app/synapse_receipts.blood) runs on one server and acr
 The single-server run also checks:
 
 - [Account lifecycle](../app/synapse_registration.blood): register a disposable local user, change the password and sign in again. The fixture checks the homeserver, user and device before calling the SDK’s account deactivation API once with `erase: false`. Synapse must acknowledge the change and reject the session’s next `/whoami` with `401 M_UNKNOWN_TOKEN`. Atrium has no desktop deactivation control.
-- [Typing](../app/synapse_typing.blood): a second account observes explicit start and stop. Both users then start typing and only one refreshes. The observer sees the other indicator expire first, then the refreshed indicator. Reported times include server scheduling and sync.
 - [Direct messages](../app/synapse_direct.blood): two devices create encrypted chats with the same person in sequence. The second device has yet to sync the first change. Both devices must receive the original room and both new associations in `m.direct`. Matrix replaces this whole account-data event, so truly concurrent writes can still lose updates.
 - [Search](../app/synapse_search.blood): typing queues no server request. An explicit submission fetches the first page, then the test requests a second page and opens an uncached hit through `/context`.
 
@@ -115,12 +115,14 @@ The [launcher](../scripts/test-synapse.py) refuses other interfaces, runs Synaps
 | --- | --- |
 | `exec python3 -PB scripts/test-synapse.py --sliding` | A fresh device [opens a Sliding Sync window](../app/synapse_sliding.blood), subscribes to a room and expands the timeline. See [protocol limits](sliding-sync.md). The desktop uses classic sync. |
 | `exec python3 -IB scripts/test-synapse.py --interop` | A [separate Python peer](../scripts/synapse_peer.py) exchanges messages, edits, mentions, reactions and thread replies with [Atrium’s worker and reducer](../app/interop.blood). Also checks unknown message types and offline reopen as described below. |
-| `exec python3 -PB scripts/test-synapse.py --vodozemac` | The same exchange with encrypted rooms and [python-vodozemac 0.10.0](../scripts/synapse_vodozemac.py) in the peer. Use a private environment containing that module. |
+| `exec python3 -PB scripts/test-synapse.py --vodozemac` | The same exchange in an encrypted room, followed by a same-account SAS comparison. Use a private environment containing [python-vodozemac 0.10.0](../scripts/synapse_vodozemac.py). |
 | `exec python3 -IB scripts/test-federation.py` | Two [Synapse servers](../scripts/test-federation.py) federate over TLS. The test covers v12 joins by remote alias and invitation, encrypted messaging, key delivery and a [v11 → v12 upgrade](../app/synapse_upgrade_alias.blood). Both servers resolve the transferred alias. The remote client observes the tombstone, fails to join by bare ID, then joins by alias and verifies the predecessor and canonical alias. Requires OpenSSL 3. |
 
 The [federation ACL check](../app/synapse_server_acl.blood) uses distinct loopback addresses (`127.0.0.1` and `127.0.0.2`) because room ACLs match hosts without ports. The remote user joins a public v12 room and leaves. When the origin excludes the remote server, the alias still resolves but the join returns `403 M_FORBIDDEN`. The same user can join again after the origin changes the rule. The SDK reads back each ACL and checks its event ID.
 
 In both peer modes, the Python client edits text into an unknown subtype and sends replies with misleading media fields and spoilers. [Atrium checks](../app/interop.blood) literal bodies, edited quotes, hidden spoilers and empty media fields live and again when a new worker opens the cache with Synapse stopped. After restart, incremental sync must deliver the new event without replaying prior events. The Atrium process stays running.
+
+In the encrypted run, [a second Python device](../scripts/synapse_vodozemac.py) signs in to the worker’s account and initiates verification. [Atrium](../app/interop.blood) compares all three decimal values and all seven emoji indices over a private pipe before confirming. Both sides check the device keys and exchange `done`. The account’s cross-signing status must stay unchanged.
 
 The peers also exchange `m.sticker` events with different uploaded PNG URLs. Both check the exact fallback text and metadata. The encrypted case protects the room events; the two one-pixel PNG uploads are ordinary sticker assets. With automatic media loading off, the test rejects any queued network download command.
 
