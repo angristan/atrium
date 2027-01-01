@@ -181,7 +181,7 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-time]: ../sdk/client.blood#L218-L226
 [b-token]: ../sdk/api.blood#L744-L767
 [b-typing]: ../sdk/api.blood#L1519-L1539
-[b-unread]: ../sdk/store.blood#L3021-L3037
+[b-unread]: ../sdk/store.blood#L3022-L3038
 [b-upgrade]: ../sdk/room_policy_store.blood#L114-L123
 [b-upload]: ../sdk/api.blood#L1802-L1826
 [b-users]: ../sdk/api.blood#L1996-L2012

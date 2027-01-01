@@ -44,6 +44,8 @@ These medians used four workers on the [Linux benchmark machine](benchmarks.md#r
 
 The [Synapse scenario](../app/synapse.blood) runs separately from the regular suite. Two disposable accounts and three devices exercise direct invitations and `m.direct`, encrypted messages and threads, transaction replay, key rotation, offline recovery, key delivery after a member leaves and single-device sign-out. The scenario also [compares device keys](../app/compare_synapse.blood) and [exchanges poll events](../app/poll_synapse.blood) between Atrium instances.
 
+A separate [upgrade check](../app/synapse_upgrade.blood) reopens a saved cursor with missing notice tags, MatrixRTC slots and pin identifiers. It sends a message during recovery and checks the worker, the desktop and the reopened database. [Startup tests](../app/rtc_upgrade_tests.blood) cover the fallback to incremental sync when the server cannot return full state.
+
 The attachment test reloads the sender’s state from disk twice: after the upload, then after sending the event and discarding the response. Sync must clear the outbox, and the recipient must decrypt exactly one copy. Both reloads happen in one client process.
 
 On Linux, use a fresh network namespace with only loopback, Python 3 and `synapse_homeserver` on `PATH`. Fetch the locked Blood packages first. With unprivileged user namespaces and `iproute2`:
