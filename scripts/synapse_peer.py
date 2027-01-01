@@ -172,10 +172,12 @@ class Peer(Client):
             "m.relates_to": {"m.in_reply_to": {"event_id": hidden}},
         })
 
-    def respond_to_edit(self):
+    def respond_to_edit(self, root):
         self.file_id = self.send("file", self.files[0])
         self.replace_file("file-edit", self.file_id, self.files[1], self.files[2])
         missing = self.send("missing", self.files[0])
+        with (root / "file-ids").open("x") as ids:
+            ids.write(f"{self.file_id}\n{missing}")
         self.replace_file("missing-edit", missing, {"msgtype": "m.file", "body": "missing source"}, self.files[2])
         self.send_fallbacks()
         self.send("sticker", {
@@ -296,7 +298,7 @@ def exchange(directory, binary, port, homeserver, register, device):
                     e["content"].get("m.relates_to", {}).get("rel_type") == "m.replace"
                     for e in peer.events
                 ):
-                    peer.respond_to_edit()
+                    peer.respond_to_edit(root)
             peer.sync()
             peer.verify(hello)
             if device:
