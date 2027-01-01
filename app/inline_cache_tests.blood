@@ -1,0 +1,157 @@
+namespace atrium
+
+test "a public thumbnail cannot suppress a clicked encrypted original at the same MXC" {
+    let s = gallery_fixture()
+    s.drawer_tab = .None
+    let .Some(ev) = s.store.current_attachment("!a:srv", "photo") else { fail NotFound {} }
+    s.gpu_images.insert(ev.media_url.clone(), ui.ImageId { raw: 3 })
+    s.gpu_image_dims.insert(ev.media_url.clone(), (25, 16))
+    let click = Msg.LoadMediaNow(attachment_source(s, ev))
+    let _ = handle_msg(mut s, move click, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 1
+    assert s.pending_worker_cmds[0] is .DownloadMedia { mxc_url, encrypted_file: .Some(f), .. }
+        && mxc_url == ev.media_url && f.key_k == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+}
+
+test "automatic previews coalesce only equal descriptors even when the MXC matches" {
+    let s = gallery_fixture()
+    let .Some(ev) = s.store.current_attachment("!a:srv", "photo") else { fail NotFound {} }
+    let .Some(other) = ev.encrypted_file.clone() else { fail NotFound {} }
+    other.iv = "AQAAAAAAAAAAAAAAAAAAAA"
+    let rows: Vec<matrix.types.TimelineEvent> = []
+    for i in 0u64..3 {
+        let row = gallery_event("duplicate$i", .Image, 150 + i.to_i64())
+        row.media_url = ev.media_url.clone()
+        if i == 1 { row.encrypted_file = .Some(other.clone()) }
+        if i == 2 { row.encrypted_file = ev.encrypted_file.clone() }
+        row.is_encrypted = row.encrypted_file.is_some()
+        rows.push(move row)
+    }
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "n2", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: move rows }
+    ] })
+    s.store_revision += 1
+    s.auto_load_media = true
+    s.media_view.attached = true
+    s.gallery_capacity = 4
+    gallery_send(mut s, .Filter(.Images))
+    let w = ui.Scene.open<Msg>(512, 350.0, 600.0)
+    update_media_viewport(mut s, w)
+    assert s.gallery.names.len() == 4 && s.gallery.visible.len() == 3
+    assert media_interest(s).len() == 3 && s.pending_worker_cmds.len() == 3
+    for cmd in s.pending_worker_cmds {
+        assert cmd is .DownloadMedia { mxc_url, .. } && mxc_url == ev.media_url
+    }
+}
+
+test "descriptor keys isolate manual requests, retry budgets and lightbox previews from public images" {
+    let s = gallery_fixture()
+    s.drawer_tab = .None
+    let .Some(photo) = s.store.current_attachment("!a:srv", "photo") else { fail NotFound {} }
+    let raw = photo.media_url
+    let key = attachment_key(photo)
+    assert !key.is_empty() && key != raw && !key.contains("AAAAAAAA") && !key.contains("mxc://")
+    let .Some(file) = photo.encrypted_file.clone() else { fail NotFound {} }
+    assert inline_key("mxc://srv/wrong", .Some(file.clone())).is_empty()
+    assert inline_key(key, .None).is_empty()
+    assert inline_key("lb:$raw", .None).is_empty()
+    for change in ["key", "iv", "sha256", "version"] {
+        let other = file.clone()
+        if change == "key" { other.key_k = "changed" }
+        if change == "iv" { other.iv = "changed" }
+        if change == "sha256" { other.sha256 = "changed" }
+        if change == "version" { other.v = "changed" }
+        assert inline_key(raw, .Some(other)) != key
+    }
+    let plain = gallery_event("public", .Image, 150)
+    plain.media_url = raw.clone()
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "n2", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [plain.clone()] }
+    ] })
+    s.store_revision += 1
+    let private_click = Msg.LoadMediaNow(attachment_source(s, photo))
+    let public_click = Msg.LoadMediaNow(attachment_source(s, plain))
+    for i in 0..2 {
+        let _ = handle_msg(mut s, private_click.clone(), ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, public_click.clone(), ui.Cmds.new<Msg>())
+    }
+    assert s.pending_worker_cmds.len() == 2 && s.media_view.manual.len() == 2
+    let a = media_interest(s).get(key)?
+    let b = media_interest(s).get(raw)?
+    assert a != b
+    let retries: Map<str, u8> = Map.new()
+    retries.insert(key.clone(), MAX_MEDIA_RETRIES)
+    let _ = apply_worker_event(mut s, .MediaFailed { session_gen: 7, viewport_id: a, key: key.clone() }, 1, mut retries)
+    assert s.failed_mxc.contains(key) && !s.failed_mxc.contains(raw)
+    assert media_interest(s).lookup(raw) == .Some(b)
+    let _ = handle_msg(mut s, move private_click, ui.Cmds.new<Msg>())
+    let next = media_interest(s).get(key)?
+    assert next != a && next != b && !s.failed_mxc.contains(key)
+    receive(mut s, .MediaDecoded { session_gen: 7, viewport_id: next, asset: DecodedAsset {
+        key: raw.clone(), width: 1, height: 1
+    } })
+    assert s.pending_uploads.is_empty() && s.media_view.manual.len() == 2
+    receive(mut s, .MediaWithdrawn { session_gen: 7, viewport_id: b, key: raw.clone() })
+    assert !s.requested_mxc.contains(raw) && s.requested_mxc.contains(key)
+    s.gpu_images.insert(raw.clone(), ui.ImageId { raw: 3 })
+    let src = attachment_source(s, photo)
+    let _ = handle_msg(mut s, .OpenLightbox { mxc_url: raw.clone(), title: "hidden", w: 1, h: 1,
+        source: .Some(src) }, ui.Cmds.new<Msg>())
+    assert s.lightbox_inline_key(raw) == key && s.inline_image(s.lightbox_inline_key(raw)).is_none()
+    receive(mut s, .MediaFailed { session_gen: 7, lightbox_id: s.lightbox_id, key: raw.clone() })
+    assert s.lightbox_failed && !s.failed_mxc.contains(raw) && !s.failed_mxc.contains(key)
+    receive(mut s, .MediaDecoded { session_gen: 7, viewport_id: next, asset: DecodedAsset {
+        key: key.clone(), width: 1, height: 1
+    } })
+    assert s.lightbox_failed && s.pending_uploads.len() == 1 && s.pending_uploads[0].manual.is_some()
+    let retry = Msg.RetryLightbox { gen: 7, ticket: s.lightbox_id }
+    let _ = handle_msg(mut s, move retry, ui.Cmds.new<Msg>())
+    assert !s.lightbox_failed && s.lightbox_full_requested == raw
+}
+
+priv fn draw_two_textures(pair: (ui.ImageId, ui.ImageId), mut v: ui.View<Msg>) {
+    v.row("textures", ui.Box.fill()) { v =>
+        v.image("plain", ui.Size { w: 64.0, h: 64.0 }, pair.0)
+        v.image("encrypted", ui.Size { w: 64.0, h: 64.0 }, pair.1)
+    }
+}
+
+test "inline texture pixels and GIF frames stay separate for the same MXC" {
+    provide { ui.WindowHost, std.sys.Host } {
+        if std.sys.Env.var("ATRIUM_MEDIA_RENDER") != .Some("1") { return }
+        let s = gallery_fixture()
+        let .Some(photo) = s.store.current_attachment("!a:srv", "photo") else { fail NotFound {} }
+        let url = photo.media_url.clone()
+        let key = attachment_key(photo)
+        let sh = ui.Window.open(128.0, 64.0, "Inline textures", .Dark, .Headless { scale: .Scale1x })
+        defer sh.close()
+        assert sh.is_open()
+        defer atrium.media.release_all_images(mut s, mut sh)
+        s.pending_uploads.push(DecodedAsset { key: key.clone(), width: 1, height: 1,
+            frames: [[255, 255, 255, 255], [120, 120, 120, 255]], delays_ms: [100, 100] })
+        s.pending_uploads.push(DecodedAsset { key: url.clone(), width: 2, height: 1,
+            frames: [[0, 0, 0, 255, 0, 0, 0, 255]] })
+        atrium.media.flush_pending_uploads(mut s, mut sh)
+        assert s.gpu_images.len() == 2 && s.gpu_image_lru.len() == 2
+        assert s.animated_images.len() == 1 && s.animated_images[0].mxc_url == key
+        assert s.gpu_image_dims.lookup(key) == .Some((1, 1)) && s.gpu_image_dims.lookup(url) == .Some((2, 1))
+        assert s.image_for(key).is_none() && s.inline_image(key) != s.image_for(url)
+        let w = ui.Scene.open<Msg>(16, 128.0, 64.0)
+        w.prefer(.Instant)
+        let pair = (s.image_for(url), s.inline_image(key))
+        let kind = w.step_host_with(pair, mut sh, draw_two_textures)
+        let _ = sh.present_offscreen(mut w, kind, false)
+        let sz = sh.pixel_size()
+        assert sz.w == 128 && sz.h == 64
+        let pixels = Vec.filled<u8>(sz.byte_len(), 0)
+        let count = {
+            let dst = pixels.items.slice_mut(0, sz.byte_len())
+            sh.read_pixels(mut dst)
+        }
+        assert count == sz.byte_len()
+        let left = (128u64 * 32 + 32) * 4
+        let right = (128u64 * 32 + 96) * 4
+        assert pixels[left..left + 4].eq(b"\x00\x00\x00\xff")
+        assert pixels[right..right + 4].eq(b"\xff\xff\xff\xff")
+    }
+}

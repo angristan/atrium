@@ -94,6 +94,7 @@ priv struct MediaLayout {
 }
 
 priv struct MediaRequest {
+    key: str
     url: str
     thumb: bool
     size: u32
@@ -115,8 +116,10 @@ priv struct MediaDemand {
 
 priv fn MediaDemand.add(mut plan: MediaDemand, url: str, size: u32, thumb: bool = true,
     avatar: bool = false, file: Option<matrix.types.EncryptedFile> = .None) {
-    if !url.starts_with("mxc://") || matrix.store.provisional_attachment(url) || !plan.wanted.insert(url.clone()) { return }
-    plan.requests.push(MediaRequest { url: url.clone(), size, thumb, avatar, file: file.clone() })
+    if !url.starts_with("mxc://") || matrix.store.provisional_attachment(url) { return }
+    let key = inline_key(url, file)
+    if key.is_empty() || !plan.wanted.insert(key.clone()) { return }
+    plan.requests.push(MediaRequest { key, url: url.clone(), size, thumb, avatar, file: file.clone() })
 }
 
 @derive(Copy)
@@ -137,7 +140,7 @@ priv fn MediaDemand.message(mut plan: MediaDemand, s: AppState, m: matrix.types.
     if near { return }
     // Manual images can still animate with auto-load disabled. Only wanted
     // URLs authorize automatic downloads, including deferred frames.
-    if !ev.media_url.is_empty() { let _ = plan.visible.insert(ev.media_url.clone()) }
+    if !ev.media_url.is_empty() { let _ = plan.visible.insert(attachment_key(ev)) }
     if !(surface is .Feed) { plan.add(m.sender_avatar, 64, true, true) }
     if ev.formatted_body.contains("mxc://") {
         let doc = matrix.format.parse_matrix_html(ev.formatted_body, ev.body)
@@ -401,7 +404,7 @@ priv fn collect_gallery(s: AppState, mut plan: MediaDemand) {
         let row = s.gallery.rows[i]
         let ev = row.effective(events[row.index])
         let url = gallery_poster(ev, row.kind).to_owned()
-        if s.gallery.visible.contains(url) { plan.add(url, 512, true, false, ev.encrypted_file.clone()) }
+        if s.gallery.visible.contains(inline_key(url, ev.encrypted_file)) { plan.add(url, 512, true, false, ev.encrypted_file) }
     }
 }
 
@@ -415,6 +418,7 @@ priv fn collect_tiles(viewport: MediaViewport, strip: MediaStrip, mut plan: Medi
 // The lightbox uses the inline original, which can outlive its timeline row.
 // The scene carries only the event reference, never the attachment keys.
 priv struct StickerDemand {
+    key: str
     source: AttachmentSource
     sender: str
     file: Option<matrix.types.EncryptedFile>
@@ -469,7 +473,7 @@ priv fn current_sticker(store: matrix.store.MatrixStore, src: AttachmentSource, 
 priv fn sticker_current(s: AppState, sticker: StickerDemand) -> bool {
     let .Some(ev) = sticker_event(s, sticker.source, sticker.revision != s.store_revision) else { return false }
     ev.sender == sticker.sender && ev.encrypted_file == sticker.file
-        && (s.auto_load_media || s.gpu_images.contains(sticker.source.url))
+        && (s.auto_load_media || s.gpu_images.contains(sticker.key))
 }
 
 priv fn remember_lost_sticker_file(mut s: AppState, sticker: StickerDemand) {
@@ -504,22 +508,22 @@ priv fn refresh_sticker_lightbox(mut s: AppState) {
         s.modal = .None
         s.lightbox_full_requested = ""
     }
-    release_sticker_demand(mut s, url)
+    release_sticker_demand(mut s, sticker.key)
 }
 
-priv fn release_sticker_demand(mut s: AppState, url: str) {
+priv fn release_sticker_demand(mut s: AppState, key: str) {
     s.media_view.sticker_changed = true
     // The old plan can be pumped again before layout, including by a
-    // withdrawal in the same worker batch. Invalidate this URL immediately.
-    if s.media_view.plan.wanted.remove(url) {
-        s.media_view.plan.requests.retain { req => req.url != url }
-        let _ = s.media_view.plan.restore.remove(url)
+    // withdrawal in the same worker batch. Invalidate this key immediately.
+    if s.media_view.plan.wanted.remove(key) {
+        s.media_view.plan.requests.retain { req => req.key != key }
+        let _ = s.media_view.plan.restore.remove(key)
         s.media_view.plan.next = 0
     }
     // Keep counting a dispatched request until it retires. Another row with
     // the same URL can still request the media under its own ID.
-    if s.media_view.issued.lookup(url) is .Some(id) && s.media_view.superseded.insert(id) {
-        let _ = s.requested_mxc.remove(url)
+    if s.media_view.issued.lookup(key) is .Some(id) && s.media_view.superseded.insert(id) && !inline_load_pending(s, key) {
+        let _ = s.requested_mxc.remove(key)
     }
     s.media_view.publish = true
 }
@@ -533,11 +537,12 @@ pub fn AppState.sticker_retry(s: AppState) -> Msg {
 priv fn retry_sticker(mut s: AppState, source: AttachmentSource) {
     refresh_sticker_lightbox(mut s)
     let .Some(sticker) = s.media_view.lightbox_sticker else { return }
-    if sticker.source != source || !s.failed_mxc.contains(source.url)
-        || s.media_view.issued.contains(source.url) || s.media_view.manual.contains(source.url) { return }
-    let _ = s.failed_mxc.remove(source.url)
-    let _ = s.requested_mxc.remove(source.url)
-    revisit_media(mut s, source.url)
+    let key = sticker.key.clone()
+    if sticker.source != source || !s.failed_mxc.contains(key)
+        || s.media_view.issued.contains(key) || s.media_view.manual.contains(key) { return }
+    let _ = s.failed_mxc.remove(key)
+    let _ = s.requested_mxc.remove(key)
+    revisit_media(mut s, key)
 }
 
 priv fn plan_media(s: AppState, w: ui.Scene<Msg>) -> MediaDemand {
@@ -603,13 +608,13 @@ priv fn reserve_animations(mut s: AppState) {
     let (slots, bytes) = atrium.media.animation_capacity(s)
     for req in s.media_view.plan.requests {
         if slots == 0 { break }
-        let .Some(size) = s.deferred_frames.lookup(req.url) else { continue }
-        if size > bytes || !s.media_view.plan.visible.contains(req.url) || s.failed_mxc.contains(req.url) { continue }
+        let .Some(size) = s.deferred_frames.lookup(req.key) else { continue }
+        if size > bytes || !s.media_view.plan.visible.contains(req.key) || s.failed_mxc.contains(req.key) { continue }
         slots -= 1
         bytes -= size
         // Count in-flight and decoded frames without scheduling a second copy.
-        if s.media_view.issued.contains(req.url) || inline_load_pending(s, req.url) { continue }
-        let _ = s.media_view.plan.restore.insert(req.url.clone())
+        if s.media_view.issued.contains(req.key) || inline_load_pending(s, req.key) { continue }
+        let _ = s.media_view.plan.restore.insert(req.key.clone())
     }
 }
 
@@ -627,13 +632,13 @@ priv fn pump_media(mut s: AppState) {
         let i = s.media_view.plan.next
         s.media_view.plan.next += 1
         let req = s.media_view.plan.requests[i]
-        if s.failed_mxc.contains(req.url) || s.media_view.issued.contains(req.url) { continue }
-        let restore = s.media_view.plan.restore.remove(req.url) && s.deferred_frames.contains(req.url)
-        if !restore && (s.gpu_images.contains(req.url) || s.requested_mxc.contains(req.url)) { continue }
+        if s.failed_mxc.contains(req.key) || s.media_view.issued.contains(req.key) { continue }
+        let restore = s.media_view.plan.restore.remove(req.key) && s.deferred_frames.contains(req.key)
+        if !restore && (s.gpu_images.contains(req.key) || s.requested_mxc.contains(req.key)) { continue }
         s.media_view.publish = true
         s.media_view.serial += 1
-        s.media_view.issued.insert(req.url.clone(), s.media_view.serial)
-        let _ = s.requested_mxc.insert(req.url.clone())
+        s.media_view.issued.insert(req.key.clone(), s.media_view.serial)
+        let _ = s.requested_mxc.insert(req.key.clone())
         s.pending_worker_cmds.push(.DownloadMedia {
             session_gen: s.session_gen, viewport_id: s.media_view.serial, mxc_url: req.url.clone(), width: req.size, height: req.size,
             is_thumbnail: req.thumb && req.file.is_none(), crop_square: req.avatar, encrypted_file: req.file.clone()
@@ -747,19 +752,19 @@ priv fn lightbox_interest(s: AppState) -> u64 {
 priv fn media_interest(s: AppState) -> Map<str, u64> {
     let urls: Map<str, u64> = Map.new()
     if !s.window_hidden && s.screen == .Workspace && s.signout is .Idle {
-        for url in s.media_view.issued.keys_view() {
-            let .Some(id) = s.media_view.issued.lookup(url) else { continue }
-            if s.media_view.lightbox_sticker is .Some(sticker) && sticker.source.url == url
-                && (!(s.modal is .Lightbox { is_sticker: true, mxc_url, .. } && mxc_url == url) || !sticker_current(s, sticker)) { continue }
-            if !s.media_view.superseded.contains(id) && s.media_view.plan.wanted.contains(url) {
-                urls.insert(url.clone(), id)
+        for key in s.media_view.issued.keys_view() {
+            let .Some(id) = s.media_view.issued.lookup(key) else { continue }
+            if s.media_view.lightbox_sticker is .Some(sticker) && sticker.key == key
+                && (!(s.modal is .Lightbox { is_sticker: true, mxc_url, .. } && mxc_url == sticker.source.url) || !sticker_current(s, sticker)) { continue }
+            if !s.media_view.superseded.contains(id) && s.media_view.plan.wanted.contains(key) {
+                urls.insert(key.clone(), id)
             }
         }
     }
     // Explicit clicks survive scrolling. They retire on source invalidation,
     // including a room switch, before dispatch or another worker GET.
     for demand in s.media_view.manual.values_view() {
-        if inline_current(s, demand) { urls.insert(demand.source.url.clone(), demand.source.ticket) }
+        if inline_current(s, demand) { urls.insert(demand.key.clone(), demand.source.ticket) }
     }
     move urls
 }
