@@ -106,3 +106,147 @@ test "a reply waits for protected readback before consuming the one-time key and
         assert atrium.local.load_shared_backup(reopened, sess, restored.account)?.is_none()
     }
 }
+
+// Reproduce a click while the Matrix worker is servicing a live verification
+// request. Use the same queue and cancellation epoch as MatrixWorker.send.
+priv layer WithdrawDuringCheck(
+    state: Shared<std.sync.Mutex<LoginShutdown>>, commands: std.sync.Sink<WorkerInput>, withdrawal: atrium.SharingControl,
+): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url.ends_with("/_matrix/client/v3/account/whoami") {
+            let g = LoginGate { state: state.share() }
+            defer release_login_gate(move g)
+            assert enqueue_worker_cmd(g, commands, .Sharing { control: withdrawal.clone(), input: .None })
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "withdrawal during live verification survives a status publication and never retries key retention" {
+    for revoke in [false, true] {
+        provide { std.sys.Host, ui.desktop.CredentialHost.Memory, tls.Disabled, http.Client.Stub(.empty()) } {
+            let tmp = std.r#test.TempDir.with_prefix("atrium-withdraw-")?
+            let g = new_login_gate()
+            let lane = SharingLane {}
+            let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+            let wake = std.sync.Channel.unbounded<u8>()
+            let input = std.sync.Channel.unbounded<WorkerInput>()
+            let commands = input.sink()
+            let tx = events.sink()
+            let pulse = wake.sink()
+            let cache = matrix.store.ProtectedWriter.new()
+            defer {
+                commands.release(); input.release(); cache.close(); close_sharing(move lane); release_login_gate(move g)
+                tx.release(); pulse.release(); events.release(); wake.release(); tmp.close_quiet()
+            }
+            let st = compare_worker_fixture()
+            let .Some(sess) = st.session.clone() else { assert false; return }
+            let a = atrium.local.unlock(sess, tmp.join("local")?)?
+            a.commit()?
+            let done = requested_key_batch(mut st, g, mut lane, a)?
+            sharing_message(mut lane, "Waiting for a reply.")
+            publish_sharing(mut lane, tx, pulse)
+            let action: atrium.SharingAction = if revoke { .Revoke("B") } else { .Cancel }
+            let .Some(original) = lane.panel.outgoing else { assert false; return }
+            let deadline = original.deadline_ns
+            let stop = lane.panel.control(lane.generation, move action)
+            let batch: Vec<WorkerInput> = [.SyncDone(move done)]
+            provide { WithdrawDuringCheck(g.state, commands, stop) } {
+                drain_priority_inputs(g, mut lane, mut st, mut cache, input, tx, pulse, mut batch)
+            }
+            assert !sharing_allowed(g, st.sharing_epoch)
+            let local = compare_account("A", 10)
+            assert atrium.local.load_shared_backup(a, sess, local)?.is_none()
+            sharing_message(mut lane, "Checking the reply.")
+            publish_sharing(mut lane, tx, pulse)
+            drain_priority_inputs(g, mut lane, mut st, mut cache, input, tx, pulse, mut batch)
+            assert sharing_allowed(g, st.sharing_epoch)
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.sleep(std.time.Duration { ns: (deadline - 1).to_i64() })
+                if move retry_sharing_sync(g, mut lane, mut st, tx, pulse) is .Some(ready) {
+                    apply_sync_done_gated(g, mut st, mut cache, move ready, tx, pulse)
+                }
+            }
+            assert atrium.local.load_shared_backup(a, sess, local)?.is_none()
+            assert lane.panel.outgoing.is_none() && !lane.panel.retained
+            assert lane.held.is_none() && st.store.next_batch == "after"
+            if revoke { assert (try load_sharing_peer(st, "B")).is_err() }
+        }
+    }
+}
+
+test "fresh sharing hints survive the successful catch-up poll after rotation or a forced replay" {
+    for refresh in [true, false] {
+        provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+            let tmp = std.r#test.TempDir.with_prefix("atrium-sharing-catchup-")?
+            let st = compare_worker_fixture()
+            let g = new_login_gate()
+            let lane = SharingLane {}
+            let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+            let wake = std.sync.Channel.unbounded<u8>()
+            let tx = events.sink()
+            let pulse = wake.sink()
+            let cache = matrix.store.ProtectedWriter.new()
+            defer {
+                cache.close(); close_sharing(move lane); release_login_gate(move g)
+                tx.release(); pulse.release(); events.release(); wake.release(); tmp.close_quiet()
+            }
+            let (a, sess, peer) = request_fixture(mut st, mut lane, tmp.join("local")?)?
+            st.sync_in_flight_gen = .Some(7)
+            st.wait_for_note_sync = !refresh
+            st.refreshed_since_sync = refresh
+            if refresh { st.refresh_serial += 1 }
+            let received = std.sys.Clock.now() / 1_000_000
+            let done = SyncDone { session_gen: 7, was_manual: false, is_initial: false, received_mono_ms: received, outcome: .Ok {
+                resp: matrix.types.SyncResponse { next_batch: "catchup", to_device_events: [
+                    approval_request("stopped"), cancel_hint("stopped"), approval_request("fresh")
+                ] }, filter_id: ""
+            } }
+            let .Some(ready) = move stage_sharing_sync(g, mut lane, mut st, move done, tx, pulse) else { assert false; return }
+            assert lane.panel.incoming.is_none()
+            apply_sync_done_gated(g, mut st, mut cache, move ready, tx, pulse)
+            pump_sharing(g, mut lane, mut st, mut cache, tx, pulse)
+            assert st.store.next_batch == "catchup" && !st.wait_for_note_sync && !st.refreshed_since_sync
+            assert lane.panel.incoming is .Some(pending) && pending.id == "fresh"
+                && pending.deadline_ns == received * 1_000_000 + 120_000_000_000
+            for id in ["fresh", "stopped"] {
+                assert atrium.local.share_request_seen(a, sess, compare_account("A", 10), peer, id)?
+            }
+        }
+    }
+}
+
+test "sharing withdrawals follow only the original request or permission across notices" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-withdraw-target-")?
+        let lane = SharingLane {}
+        defer { close_sharing(move lane); tmp.close_quiet() }
+        let st = compare_worker_fixture()
+        let (_, _, peer) = request_fixture(mut st, mut lane, tmp.join("local")?)?
+        let revoke_old = request_click(lane, .Revoke("B"))
+        collect_requests(mut lane, st, [approval_request("first")])
+        request_turn(mut lane, mut st)
+        let decline_old = request_click(lane, .Decline)
+        let approve_old = request_click(lane, .Approve, .Some(approval_input()))
+        sharing_message(mut lane, "No change to the request.")
+        request_turn(mut lane, mut st)
+        http.ClientStubCtrl.clear_requests()
+        request_turn(mut lane, mut st, move approve_old)
+        assert http.ClientStubCtrl.request_count() == 0
+        collect_requests(mut lane, st, [approval_request("second")])
+        request_turn(mut lane, mut st)
+        request_turn(mut lane, mut st, move decline_old)
+        assert lane.panel.incoming is .Some(pending) && pending.id == "second"
+        request_turn(mut lane, mut st, move revoke_old)
+        assert lane.live.is_none() && lane.panel.allowed.is_empty()
+        let stale = lane.panel.control(lane.generation, .Revoke("B"))
+        let list = request_click(lane, .List)
+        request_turn(mut lane, mut st, move list)
+        let grant = request_click(lane, .Allow("B"))
+        request_turn(mut lane, mut st, move grant)
+        assert lane.panel.allowed == [peer.clone()]
+        request_turn(mut lane, mut st, .Some(.Sharing { control: move stale, input: .None }))
+        assert lane.panel.allowed == [peer.clone()] && (try load_sharing_peer(st, "B")).is_ok()
+    }
+}
