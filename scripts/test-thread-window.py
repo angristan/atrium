@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Detach, edit and dock a demo thread on private X11 and Wayland displays."""
+
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import subprocess
+import sys
+import tempfile
+
+clipboard = runpy.run_path(str(Path(__file__).with_name("test-clipboard.py")))
+process, run, wait_for = (clipboard[k] for k in ("process", "run", "wait_for"))
+
+MAIN = "Atrium — Matrix"
+THREAD = "Atrium — Thread"
+
+
+def x_windows():
+    result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Atrium .*"],
+                            stdout=subprocess.PIPE, timeout=3)
+    windows = {}
+    for window in result.stdout.splitlines():
+        # A window can disappear between search and getwindowname while docking.
+        name = subprocess.run(["xdotool", "getwindowname", window], capture_output=True, timeout=3)
+        if name.returncode == 0:
+            windows[window] = name.stdout.decode().strip()
+    return windows
+
+
+def wayland_windows():
+    # The X11 host of nested Weston is a single window. Inspect the compositor's
+    # mapped views, including the main window behind the active kiosk window.
+    scene = run("weston-debug", "scene-graph").decode()
+    return dict(re.findall(r"View (\S+) \(role xdg_toplevel, .*?top-level window '([^']*)'", scene))
+
+
+def key(*keys):
+    run("xdotool", "key", "--delay", "60", *keys)
+
+
+def painted(window):
+    pixels = run("magick", "import", "-window", window, "-depth", "8", "gray:-")
+    return max(pixels) - min(pixels) > 70
+
+
+def exercise(binary, host=None):
+    wayland = host is not None
+    windows = wayland_windows if wayland else x_windows
+    mime = "text/plain;charset=utf-8" if wayland else "UTF8_STRING"
+    # Force native Wayland and avoid stalled FIFO callbacks under software Vulkan.
+    prefix = ["env", "-u", "DISPLAY", "MESA_VK_WSI_PRESENT_MODE=mailbox"] if wayland else []
+    with process(*prefix, binary, "--demo", "--drawer", "thread", "--dark",
+                 "--width", "1240", "--height", "640") as app:
+        def focus(window):
+            # Bare Xvfb has no window manager. Weston manages its own seat.
+            if not wayland:
+                run("xdotool", "windowfocus", "--sync", window)
+
+        def primary():
+            return next((w for w, title in windows().items() if title == MAIN), None)
+
+        main = wait_for(app, primary, "Missing main window")
+        focus(main)
+        wait_for(app, lambda: painted(host or main), "Blank workspace")
+
+        def detached():
+            views = windows()
+            if len(views) == 2 and views.get(main) == MAIN and THREAD in views.values():
+                return next(w for w in views if w != main)
+
+        for suffix, expected in (("draft", b"draft"), ("again", b"draftagain")):
+            key("ctrl+shift+a")
+            run("xdotool", "type", "--delay", "45", "open thread in new window")
+            key("Return")
+            thread = wait_for(app, detached, "Expected main and detached thread windows")
+            focus(thread)
+            wait_for(app, lambda: painted(host or thread), "Blank thread window")
+
+            # No click: the detached editor must take focus. Append a different
+            # suffix after reopening so an old clipboard cannot satisfy the check.
+            key("End", *suffix, "ctrl+a", "ctrl+c")
+            wait_for(app, lambda: clipboard["read"](wayland, mime) == expected,
+                     f"Expected thread draft {expected!r}")
+            key("Right", "Escape")
+            wait_for(app, lambda: windows() == {main: MAIN}, "Dock did not restore main window")
+            focus(main)
+            wait_for(app, lambda: painted(host or main), "Blank workspace after docking")
+
+        key("ctrl+q")
+        if app.wait(timeout=10) != 0:
+            raise RuntimeError("Unclean exit")
+    print(f"{'Wayland' if wayland else 'X11'}: thread window, draft, dock, reopen and quit", flush=True)
+
+
+def main():
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    if sys.argv[2:] != ["--child"]:
+        with tempfile.TemporaryDirectory(prefix="atrium-thread-") as tmp:
+            os.chdir(tmp)
+            for name in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+                os.environ.pop(name, None)
+            os.environ.update(HOME=tmp, XDG_STATE_HOME=tmp + "/state", XDG_RUNTIME_DIR=tmp,
+                              XDG_CONFIG_HOME=tmp + "/config", XDG_DATA_HOME=tmp + "/data",
+                              XDG_CACHE_HOME=tmp + "/cache", DBUS_SESSION_BUS_ADDRESS=f"unix:path={tmp}/no-bus")
+            subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x900x24 -nolisten tcp -noreset",
+                            sys.executable, "-IB", __file__, binary, "--child"], check=True, timeout=120)
+        return
+    if os.environ.get("XDG_RUNTIME_DIR") != os.getcwd() or not Path.cwd().name.startswith("atrium-thread-"):
+        raise RuntimeError("Expected private test directory")
+    exercise(binary)
+    # Expose the scene graph only on this private compositor.
+    with process("weston", "-B", "x11", "--renderer=pixman", "--shell=kiosk-shell.so", "--no-config",
+                 "--debug", "--socket=wayland-thread", "--width=1240", "--height=640",
+                 "--log=weston.log") as weston:
+        wait_for(weston, lambda: Path("wayland-thread").is_socket(), "Weston unavailable")
+        os.environ["WAYLAND_DISPLAY"] = "wayland-thread"
+
+        def find_host():
+            for win in run("xdotool", "search", "--onlyvisible", "--name", ".*").splitlines():
+                if b"1240x640" in run("xdotool", "getwindowgeometry", win):
+                    return win
+
+        host = wait_for(weston, find_host, "Missing Weston display")
+        run("xdotool", "windowfocus", "--sync", host)
+        exercise(binary, host)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    main()
