@@ -82,7 +82,7 @@ The [Synapse scenario](../app/synapse.blood) runs separately from the regular su
 The default and federated runs exercise these paths through the worker and simulated desktop state:
 
 - [Presence](../app/synapse_presence.blood): another account sees the initial offline state, Online and Away with status messages, then withdrawal. It checks both sync and direct reads. The single-server run also restarts Synapse with presence disabled. An acknowledged but ignored update must leave sync offline.
-- [Typing](../app/synapse_typing.blood): a second account observes explicit start and stop. Both users then start typing two seconds apart. Only the first renews. The observer sees the second user expire while the first is still typing beyond the original timeout, then sees the list clear. Reported times include server scheduling and sync.
+- [Typing](../app/synapse_typing.blood): Bob observes Alice start and stop. Alice then renews a ten-second indicator by editing every five seconds. Each edit must receive HTTP 200. Bob lets his own 21-second indicator expire and must see a fresh update with just Alice, then an empty list after she stops editing. The timings include server scheduling and sync.
 - [History visibility](../app/synapse_visibility.blood): two devices review the same state. The [worker](../app/room_policy_worker.blood) rechecks permission and the reviewed event ID before writing. One device saves `invited`. The other’s queued `world_readable` change fails, as does a member’s attempt without permission. All three devices then observe a fresh `joined` change.
 - [Message pins](../app/synapse_pins.blood): a second device adds a pin before the first syncs. A stale unpin rolls back; after sync the first device can remove each pin separately. Pinning [checks the target](../app/dispatch.blood) first. Pin and unpin both [recheck authority and the full list](../sdk/server_state.blood#L235-L259). Matrix offers no atomic conditional write for pins or visibility.
 
@@ -125,6 +125,8 @@ In both peer modes, the Python client edits text into an unknown subtype and sen
 In the encrypted run, [a second Python device](../scripts/synapse_vodozemac.py) signs in to the worker’s account and initiates verification. [Atrium](../app/interop.blood) compares all three decimal values and all seven emoji indices over a private pipe before confirming. Both sides check the device keys and exchange `done`. The account’s cross-signing status must stay unchanged.
 
 The peers also exchange `m.sticker` events with different uploaded PNG URLs. Both check the exact fallback text and metadata. The encrypted case protects the room events; the two one-pixel PNG uploads are ordinary sticker assets. With automatic media loading off, the test rejects any queued network download command.
+
+The Python peer requires five distinct event IDs. The message, edit, thread reply and sticker must keep their order. A [queued sync](../app/reaction_lifetime_tests.blood) can delay the reaction until the worker has checked room membership, so the peer checks its target and key independently.
 
 Tested with Synapse 1.165.0 and Blood 0.0.28. These command-line scenarios use local HTTP for client connections. The peer exercises a specific set of Matrix operations; testing other desktop clients is a separate step.
 
