@@ -132,7 +132,7 @@ def run(directory, interop):
                               b"upgrade-room", b"upgrade-tags", b"upgrade-state", b"upgrade-redaction",
                               b"upgrade-save", b"upgrade-worker", b"upgrade-ui", b"upgrade-reopen",
                               b"qr-recovery", b"qr-request", b"qr-cancel", b"qr-read", b"qr-confirm", b"qr-restart",
-                              b"qr-expire", b"qr-replace", b"qr-changed",
+                              b"qr-expire", b"qr-replace", b"qr-changed", b"qr-during-enrollment",
                               b"origin membership", b"tablet sync", b"joining device sync", b"joined room",
                               b"joining device membership", b"joined encryption", b"direct echo",
                               b"origin roster", b"exchange", b"restore",
