@@ -272,13 +272,135 @@ test "thread alerts: unknown cache membership waits for initial sync and known n
                 assert reboot.journal.quiet_threads.is_empty() && reboot.journal.dirty
                 continue
             }
-            assert thread_quiet(reboot, "!a:srv", "$$root") && !reboot.journal.dirty
+            assert reboot.journal.quiet_threads.len() == 1 && !reboot.journal.dirty
+            assert thread_quiet(reboot, "!a:srv", "$$root") == (mode == "cached")
             if mode == "unknown" || mode == "cached" { continue }
             let sync = matrix.types.SyncResponse { next_batch: "first" }
             if mode == "joined" { sync.joined_rooms.push(matrix.types.JoinedRoomSync { room_id: "!a:srv" }) }
             let _ = push_sync(mut reboot, move sync, true)
-            assert thread_quiet(reboot, "!a:srv", "$$root") == (mode == "joined")
-            assert reboot.journal.dirty == (mode == "absent")
+            // A fresh establishing sync cannot prove continuity with a legacy mute.
+            assert reboot.journal.quiet_threads.is_empty() && reboot.journal.dirty
         }
+    }
+}
+
+test "thread alerts: worker and provisional UI establish identical join stamps" {
+    for mode in ["create", "public", "invite", "knock"] {
+        let s = live_room()
+        let worker = s.store.clone()
+        let room = "!new:srv"
+        let prior = matrix.types.SyncResponse { next_batch: "prior" }
+        if mode == "invite" { prior.invited_rooms.push(matrix.types.InvitedRoomSync { room_id: room.clone() }) }
+        if mode == "knock" { prior.knocked_room_ids.push(room.clone()) }
+        worker.apply_sync(prior)
+        let _ = push_sync(mut s, move prior)
+        if mode == "create" {
+            receive(mut s, .RoomCreated { session_gen: 7, room_id: room.clone(), name: "New" })
+        } else {
+            receive(mut s, .RoomJoined { session_gen: 7, room_id: room.clone() })
+        }
+        assert s.awaiting_room_state.contains_str(room) && s.store.join_stamp(room).is_none()
+        assert worker.join_stamp(room).is_none()
+        // Empty polls can advance the worker cursor without a UI event.
+        worker.next_batch = "worker-only"
+        let joined = matrix.types.SyncResponse { next_batch: "confirmed", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: room.clone() },
+        ] }
+        worker.apply_sync(joined)
+        let _ = push_sync(mut s, move joined)
+        let stamp = worker.join_stamp(room)
+        assert stamp is .Some(value) && !value.is_empty()
+        assert s.store.join_stamp(room) == stamp && !s.awaiting_room_state.contains_str(room)
+        // Resolving an alias or a delayed response must not restart this join.
+        receive(mut s, .RoomJoined { session_gen: 7, room_id: room.clone() })
+        assert s.store.join_stamp(room) == stamp && !s.awaiting_room_state.contains_str(room)
+    }
+}
+
+test "thread alerts: failed cleanup then cached rejoin invalidates only the departed room at restart" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+        for mode in ["leave", "invite", "knock"] {
+            let tmp = std.r#test.TempDir.with_prefix("thread-rejoin-")?
+            defer tmp.close_quiet()
+            let sess = journal_session()
+            let a = atrium.local.unlock(sess, std.path.join(tmp.path(), "account.sqlite"))?
+            std.sys.Fs.make_dir_all(a.path("store"))?
+            let s = live_room()
+            s.store = matrix.store.MatrixStore.new(sess.user_id)
+            s.session = .Some(sess.clone())
+            restore_journal(mut s, a.clone(), load_journal(a, sess.user_id)?)
+            let first = matrix.types.SyncResponse { next_batch: "established", joined_rooms: [
+                matrix.types.JoinedRoomSync { room_id: "!a:srv" },
+                matrix.types.JoinedRoomSync { room_id: "!b:srv" },
+            ] }
+            let _ = push_sync(mut s, move first, true)
+            receive_messages(mut s)
+            let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+            let mute = quiet_action(s)
+            let _ = handle_msg(mut s, mute, ui.Cmds.new<Msg>())
+            let .Some(old) = s.store.join_stamp("!a:srv") else { fail NotFound {} }
+            let .Some(other) = s.store.join_stamp("!b:srv") else { fail NotFound {} }
+            assert s.journal.quiet_threads.len() == 1 && s.journal.quiet_threads[0].join_stamp == old && !old.is_empty()
+            s.journal.quiet_threads.push(QuietThread { room: "!b:srv", root: "$$root", join_stamp: other.clone() })
+            save_test_journal(mut s)?
+            let worker = s.store.clone()
+            matrix.store.save_protected_sqlite(mut worker, a.database(), a.key)?
+            let departure = matrix.types.SyncResponse { next_batch: "departed" }
+            match mode {
+                "invite" => departure.invited_rooms.push(matrix.types.InvitedRoomSync { room_id: "!a:srv" })
+                "knock" => departure.knocked_room_ids.push("!a:srv")
+                _ => departure.left_room_ids.push("!a:srv")
+            }
+            worker.apply_sync(departure)
+            matrix.store.save_protected_sqlite(mut worker, a.database(), a.key)?
+            let _ = push_sync(mut s, move departure)
+            assert s.journal.quiet_threads.len() == 1 && s.journal.dirty
+            let .Some(work) = snapshot_journal(mut s)? else { fail NotFound {} }
+            receive(mut s, .JournalSaved { session_gen: 7, serial: work.serial, ok: false })
+            assert s.journal.failed
+            let rejoin = matrix.types.SyncResponse { next_batch: "returned", joined_rooms: [
+                matrix.types.JoinedRoomSync { room_id: "!a:srv" },
+            ] }
+            worker.apply_sync(rejoin)
+            matrix.store.save_protected_sqlite(mut worker, a.database(), a.key)?
+            let cached = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+            assert cached.join_stamp("!a:srv") is .Some(new_stamp) && new_stamp != old
+            assert cached.join_stamp("!b:srv") == .Some(other.clone())
+            let stale = load_journal(a, sess.user_id)?
+            assert stale.quiet_threads.len() == 2 && stale.quiet_threads[0].join_stamp == old
+            let reboot = live_room()
+            receive(mut reboot, .LoginOk {
+                session_gen: 7, session: sess.clone(), cached_store: .Some(move cached), device_fingerprint: ""
+                local_state: .Some((a.clone(), move stale))
+            })
+            assert reboot.journal.dirty && reboot.journal.quiet_threads.len() == 1
+            assert !thread_quiet(reboot, "!a:srv", "$$root") && thread_quiet(reboot, "!b:srv", "$$root")
+            reboot.window_focused = false
+            assert late_sync(mut reboot, [quiet_reply("$$fresh")]).notifications.len() == 1
+            save_test_journal(mut reboot)?
+            let corrected = load_journal(a, sess.user_id)?
+            assert corrected.quiet_threads.len() == 1 && corrected.quiet_threads[0].join_stamp == other
+        }
+    }
+}
+
+test "thread alerts: legacy mutes never acquire a new lifetime during a save" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        let .Some(a) = s.journal.account.clone() else { fail NotFound {} }
+        let raw = std.json.Value.parse(r#"[{"room":"!a:srv","root":"$root"},{"room":"!a:srv","root":"$bad","join_stamp":"bad"}]"#)?
+        s.journal.quiet_threads = load_quiet_threads(.Some(move raw))
+        assert s.journal.quiet_threads.len() == 1 && thread_quiet(s, "!a:srv", "$$root")
+        s.store.remove_room("!a:srv")
+        s.store.apply_sync(matrix.types.SyncResponse { next_batch: "new", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "!a:srv" },
+        ] })
+        assert !thread_quiet(s, "!a:srv", "$$root")
+        s.journal.dirty = true
+        save_test_journal(mut s)?
+        let stale = load_journal(a, "@me:srv")?
+        assert stale.quiet_threads.len() == 1 && stale.quiet_threads[0].join_stamp.is_empty()
+        restore_journal(mut s, move a, move stale)
+        assert s.journal.quiet_threads.is_empty() && s.journal.dirty
     }
 }
