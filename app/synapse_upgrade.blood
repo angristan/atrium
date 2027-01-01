@@ -1,0 +1,105 @@
+namespace atrium.worker
+
+// Use a real saved cursor. Unchanged state and account data are independently
+// absent from an ordinary incremental response. A message between the two
+// requests must still be delivered to both stores.
+priv fn synapse_cache_upgrade(base: str)
+    needs { ui.desktop.CredentialHost, http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { matrix.types.MatrixError } {
+    let bad = matrix.types.MatrixError.Store { message: "Incomplete room upgrade" }
+    synapse_check((try std.sys.Stdio.write_out("upgrade-room\n")).is_ok())?
+    let registration = matrix.api.Registration {
+        username: "upgrade", password: std.Redacted.new(std.enc.hex_32(random_32()?))
+    }
+    synapse_check(run_registration(base, registration, std.Redacted.new("")) is .Ok("@upgrade:atrium.test"))?
+    let sess = matrix.api.login_password(base, matrix.api.LoginRequest {
+        user: "upgrade", password: registration.password.expose().to_owned()
+    })?
+    let cfg = make_client_cfg(sess)
+    let st = synapse_device(sess)?
+    let .Some(a) = st.account.clone() else { fail bad }
+    let room = matrix.api.create_room(cfg, matrix.api.CreateRoomRequest { name: "Upgrade" })?
+    let message = matrix.api.send_text_message(cfg, room, "original", "Pinned message")?
+    let pins = matrix.api.put_room_state(cfg, room, "m.room.pinned_events", "", "{\"pinned\":[${std.json.encode(message)}]}")?
+    let slot = matrix.api.put_room_state(cfg, room, "m.rtc.slot", "org.example.call#default",
+        r#"{"status":"open","application":{"type":"org.example.call"}}"#)?
+    matrix.api.put_room_tag(cfg, sess.user_id, room, "m.server_notice")?
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    let queue = std.sync.Channel.unbounded<SyncReq>()
+    let requests = queue.sink()
+    let cache = matrix.store.ProtectedWriter.new()
+    defer {
+        cache.close()
+        requests.release()
+        queue.release()
+        tx.release()
+        pulse.release()
+        events.release()
+        wake.release()
+    }
+    let _ = synapse_sync(mut st, sess, tx, pulse)?
+    let .Some(legacy) = st.store.rooms.lookup(room) else { fail bad }
+    synapse_check(legacy.is_server_notice && legacy.pinned_state_id == pins && legacy.policy.rtc_slots.len() == 1)?
+    legacy.is_server_notice = false
+    legacy.pinned_state_id = ""
+    legacy.policy.rtc_slots = Map.new()
+    legacy.policy.rtc_and_pins_checked = false
+    st.store.rooms.insert(room.clone(), move legacy)
+    st.store.needs_notice_tags = true
+    let since = st.store.next_batch.clone()
+    matrix.store.save_protected_sqlite(mut st.store, a.database(), a.key)?
+    st = WorkerState {
+        active_session_gen: 2, session: .Some(sess.clone()), allow_local_http: true
+        account: .Some(a.clone()), crypto: st.crypto.take(), db_path: st.db_path.clone()
+        store: matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+    }
+    let app = synapse_desktop(st, sess)?
+    let ignored: Vec<atrium.WorkerEvent> = []
+    let _ = events.drain(mut ignored)
+    synapse_check((try std.sys.Stdio.write_out("upgrade-tags\n")).is_ok())?
+    maybe_launch_sync(mut st, requests)
+    let .Ok(tags) = queue.try_recv() else { fail bad }
+    synapse_check(tags.fetch_notice_tags && tags.since == since)?
+    apply_sync_done_http(mut st, mut cache, exec_sync_req_http(tags), tx, pulse)
+    synapse_check(st.notice_tags.snapshot.is_some() && st.store.next_batch == since)?
+    let during = matrix.api.send_text_message(cfg, room, "during", "During recovery")?
+    synapse_check((try std.sys.Stdio.write_out("upgrade-state\n")).is_ok())?
+    maybe_launch_sync(mut st, requests)
+    let .Ok(live) = queue.try_recv() else { fail bad }
+    synapse_check(live.is_initial && live.full_state && !live.fetch_notice_tags && live.since == since)?
+    let response = exec_sync_req_http(live)
+    synapse_check(response.outcome is .Ok { resp, .. } && resp.full_state && !resp.joined_rooms.is_empty())?
+    apply_sync_done_http(mut st, mut cache, move response, tx, pulse)
+    let out: Vec<atrium.WorkerEvent> = []
+    let _ = events.drain(mut out)
+    for event in move out { synapse_apply(mut app, move event) }
+    synapse_check((try std.sys.Stdio.write_out("upgrade-save\n")).is_ok())?
+    synapse_check(st.has_initial_sync && !st.storage_blocked && st.store.next_batch != since)?
+    let reopened = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+    synapse_check((try std.sys.Stdio.write_out("upgrade-worker\n")).is_ok())?
+    synapse_check_upgrade(st.store, room, slot, pins, message, during, st.store.next_batch)?
+    synapse_check((try std.sys.Stdio.write_out("upgrade-ui\n")).is_ok())?
+    synapse_check_upgrade(app.store, room, slot, pins, message, during, st.store.next_batch)?
+    synapse_check((try std.sys.Stdio.write_out("upgrade-reopen\n")).is_ok())?
+    synapse_check_upgrade(reopened, room, slot, pins, message, during, st.store.next_batch)?
+    synapse_check((try std.sys.Stdio.write_out("upgrade-redaction\n")).is_ok())?
+    let _ = matrix.api.redact_event(cfg, room, pins, "withdraw", "Removed pin")?
+    matrix.api.delete_room_tag(cfg, sess.user_id, room, "m.server_notice")?
+    let _ = synapse_sync(mut st, sess, tx, pulse)?
+    let .Some(after) = st.store.rooms.lookup(room) else { fail bad }
+    synapse_check(after.pinned_event_ids.is_empty() && !after.is_server_notice)?
+    matrix.api.logout(cfg)?
+}
+
+priv fn synapse_check_upgrade(
+    store: matrix.store.MatrixStore, room: str, slot: str, pins: str, message: str, during: str, cursor: str,
+) fails { matrix.types.MatrixError } {
+    let .Some(r) = store.rooms.lookup(room) else { fail .Store { message: "Missing upgraded room" } }
+    synapse_check(!store.needs_notice_tags && r.is_server_notice && r.policy.rtc_and_pins_checked)?
+    synapse_check(r.policy.rtc_slots.lookup("org.example.call#default") is .Some(entry) && entry.event_id == slot)?
+    synapse_check(r.pinned_state_id == pins && r.pinned_event_ids == [message.clone()])?
+    synapse_check(store.find_event_index(room, during).is_some() && store.next_batch == cursor)?
+}
