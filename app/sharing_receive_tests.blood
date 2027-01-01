@@ -123,8 +123,21 @@ priv layer WithdrawDuringCheck(
     ..
 }
 
+// A transient disk error during cancellation must leave no live request.
+// The binding includes a protected recovery record, read once per check.
+priv layer FailBindingRead(path: str, reads: Shared<std.sync.Mutex<u64>>, at: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(name: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if name == path {
+            let count = reads.with_mutex { mut n => n += 1; n }
+            if count == at { fail std.sys.io_of(std.os.EIO, name) }
+        }
+        std.sys.Fs.stat(name)?
+    }
+    ..
+}
+
 test "withdrawal during live verification survives a status publication and never hides bearer rejection" {
-    for mode in ["decline", "cancel", "revoke", "rejected", "denied"] {
+    for mode in ["decline", "cancel", "revoke", "rejected", "denied", "unreadable", "repeat", "cancel-first", "decline-first"] {
         provide { std.sys.Host, ui.desktop.CredentialHost.Memory, tls.Disabled, http.Client.Stub(.empty()) } {
             let tmp = std.r#test.TempDir.with_prefix("atrium-withdraw-")?
             let g = new_login_gate()
@@ -144,6 +157,7 @@ test "withdrawal during live verification survives a status publication and neve
             let rejected = mode == "rejected"
             let denied = mode == "denied"
             let decline = mode == "decline"
+            let both = mode == "cancel-first" || mode == "decline-first"
             let revoke = mode == "revoke" || rejected || denied
             if rejected || denied { st.session = .Some(renewable()) }
             let .Some(sess) = st.session.clone() else { assert false; return }
@@ -155,14 +169,14 @@ test "withdrawal during live verification survives a status publication and neve
                 let code = if rejected { "M_UNKNOWN_TOKEN" } else { "M_FORBIDDEN" }
                 http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401, "{\"errcode\":\"$code\",\"error\":\"private\"}")
             }
-            if decline {
+            if decline || both {
                 collect_requests(mut lane, st, [approval_request("opposite")])
                 pump_sharing(g, mut lane, mut st, mut cache, tx, pulse)
                 assert lane.panel.incoming is .Some(i) && i.id == "opposite" && i.phase == .Consent
             }
             sharing_message(mut lane, "Waiting for a reply.")
             publish_sharing(mut lane, tx, pulse)
-            let action: atrium.SharingAction = if revoke { .Revoke("B") } else if decline { .Decline } else { .Cancel }
+            let action: atrium.SharingAction = if revoke { .Revoke("B") } else if decline || mode == "decline-first" { .Decline } else { .Cancel }
             let .Some(original) = lane.panel.outgoing else { assert false; return }
             let deadline = original.deadline_ns
             let stop = lane.panel.control(lane.generation, move action)
@@ -184,7 +198,23 @@ test "withdrawal during live verification survives a status publication and neve
             if !decline { assert atrium.local.load_shared_backup(a, sess, local)?.is_none() }
             sharing_message(mut lane, "Checking the reply.")
             publish_sharing(mut lane, tx, pulse)
-            drain_priority_inputs(g, mut lane, mut st, mut cache, input, tx, pulse, mut batch)
+            if both {
+                let next: atrium.SharingAction = if mode == "cancel-first" { .Decline } else { .Cancel }
+                let control = lane.panel.control(lane.generation, move next)
+                assert enqueue_worker_cmd(g, commands, .Sharing { control, input: .None })
+            }
+            let binding_reads = 0u64
+            if mode == "unreadable" || mode == "repeat" {
+                let reads = Shared.new_mutex(0u64)
+                defer reads.release_mutex()
+                let at = if mode == "unreadable" { 1u64 } else { 2u64 }
+                provide { FailBindingRead(a.path("recovery-identity-v1"), reads, at) } {
+                    drain_priority_inputs(g, mut lane, mut st, mut cache, input, tx, pulse, mut batch)
+                }
+                binding_reads = reads.with_mutex { mut n => n }
+            } else {
+                drain_priority_inputs(g, mut lane, mut st, mut cache, input, tx, pulse, mut batch)
+            }
             assert sharing_allowed(g, st.sharing_epoch)
             if decline {
                 if move retry_sharing_sync(g, mut lane, mut st, tx, pulse) is .Some(ready) {
@@ -204,6 +234,8 @@ test "withdrawal during live verification survives a status publication and neve
             }
             assert atrium.local.load_shared_backup(a, sess, local)?.is_none()
             assert lane.panel.outgoing.is_none() && !lane.panel.retained
+            if both { assert lane.panel.incoming.is_none() }
+            if mode == "unreadable" || mode == "repeat" { assert binding_reads == 1 }
             assert lane.held.is_none() && st.store.next_batch == "after"
             if revoke {
                 let (_, saved) = sharing_saved(st)?
