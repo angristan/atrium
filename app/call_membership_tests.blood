@@ -1,0 +1,171 @@
+namespace atrium
+
+priv fn call_departure(transient: bool) -> matrix.types.SyncResponse {
+    if !transient { return matrix.types.SyncResponse { next_batch: "left", left_room_ids: ["!a:srv"] } }
+    matrix.types.SyncResponse { next_batch: "roundtrip", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [
+            matrix.types.TimelineEvent {
+                room_id: "!a:srv", event_id: "$$out", event_type: "m.room.member", sender: "@me:srv",
+                state_key: .Some("@me:srv"), raw_content: r#"{"membership":"leave"}"#,
+            },
+            matrix.types.TimelineEvent {
+                room_id: "!a:srv", event_id: "$$in", event_type: "m.room.member", sender: "@me:srv",
+                state_key: .Some("@me:srv"), raw_content: r#"{"membership":"join"}"#,
+            },
+        ] },
+    ] }
+}
+
+test "protected call recovery rejects a previous join after failed cleanup alongside thread mutes" {
+    for transient in [false, true] {
+        provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+            let tmp = std.r#test.TempDir.with_prefix("call-rejoin-")?
+            defer tmp.close_quiet()
+            let sess = journal_session()
+            let a = atrium.local.unlock(sess, tmp.join("profile.sqlite")?)?
+            let s = voice_fixture()
+            restore_journal(mut s, a.clone(), load_journal(a, sess.user_id)?)
+            a.commit()?
+            s.store = matrix.store.MatrixStore.new(sess.user_id)
+            let _ = push_sync(mut s, matrix.types.SyncResponse { next_batch: "first", joined_rooms: [
+                matrix.types.JoinedRoomSync { room_id: "!a:srv" },
+                matrix.types.JoinedRoomSync { room_id: "!b:srv" },
+            ] }, true)
+            enable_history(mut s)
+            s.wall_time_ms = 1_767_268_800_000
+            for room in ["!a:srv", "!b:srv"] {
+                let .Some(stamp) = s.store.join_stamp(room) else { fail NotFound {} }
+                assert !stamp.is_empty()
+                s.journal.quiet_threads.push(QuietThread { room: room.clone(), root: "$$root", join_stamp: stamp.clone() })
+                s.active_room_id = room.clone()
+                s.voice = VoicePanel { step: .Ready, ticket: 4, room: room.clone(), peer: "@other:srv" }
+                begin_record(mut s, false)
+                finish_record(mut s, .Missed)
+            }
+            s.voice = VoicePanel {}
+            s.draft = "keep"
+            save_test_journal(mut s)?
+            let worker = s.store.clone()
+            matrix.store.save_protected_sqlite(mut worker, a.database(), a.key)?
+            let departure = call_departure(transient)
+            worker.apply_sync(departure)
+            matrix.store.save_protected_sqlite(mut worker, a.database(), a.key)?
+            let old = history_control(s, .Room(0))
+            let _ = push_sync(mut s, move departure)
+            assert s.journal.calls is .Some(log) && log.entries.len() == 1 && log.entries[0].room == "!b:srv"
+            assert s.journal.calls_cleanup.is_some() && s.journal.quiet_threads.len() == 1
+            assert old != history_control(s, .Room(0))
+            let .Some(work) = snapshot_journal(mut s)? else { fail NotFound {} }
+            work.account.dir = tmp.join("missing/dir")?
+            assert (try work.write()).is_err()
+            receive(mut s, .JournalSaved { session_gen: 7, serial: work.serial, ok: false })
+            assert s.journal.failed
+            worker.apply_sync(matrix.types.SyncResponse { next_batch: "returned", joined_rooms: [
+                matrix.types.JoinedRoomSync { room_id: "!a:srv" },
+            ] })
+            matrix.store.save_protected_sqlite(mut worker, a.database(), a.key)?
+            let cache = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+            let stale = load_journal(a, sess.user_id)?
+            assert stale.calls is .Some(log) && log.entries.len() == 2 &&
+                log.entries[0].join_stamp == stale.quiet_threads[0].join_stamp &&
+                cache.join_stamp("!a:srv") != .Some(log.entries[0].join_stamp.clone())
+            let saved = load_device_journal(a, cache)?
+            assert saved.calls is .Some(log) && log.entries.len() == 1 && log.entries[0].room == "!b:srv"
+            assert saved.drafts.active.text == "keep"
+            assert load_journal(a, sess.user_id)?.calls is .Some(log) && log.entries.len() == 1
+            let reboot = voice_fixture()
+            reboot.store = move cache
+            restore_journal(mut reboot, a.clone(), move saved)
+            assert reboot.journal.quiet_threads.len() == 1 && thread_quiet(reboot, "!b:srv", "$$root")
+            save_test_journal(mut reboot)?
+            let clean = load_journal(a, sess.user_id)?
+            assert clean.calls is .Some(log) && log.entries.len() == 1 && log.entries[0].join_stamp == clean.quiet_threads[0].join_stamp
+        }
+    }
+}
+
+test "unknown and provisional joins hide legacy calls without rebinding them on save" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = history_fixture()?
+        let .Some(a) = s.journal.account.clone() else { fail NotFound {} }
+        enable_history(mut s)
+        begin_record(mut s, false)
+        finish_record(mut s, .Missed)
+        let legacy = encode_calls(s.journal.calls).replace(r#""join_stamp":"","#, "")
+        assert !legacy.contains("join_stamp")
+        s.journal.calls = decode_calls(legacy, "@me:srv")
+        assert history_entries(s).len() == 2
+        save_test_journal(mut s)?
+        s.store.remove_room("!a:srv")
+        for state in ["absent", "", "join"] {
+            if state != "absent" {
+                s.store.rooms.insert("!a:srv", matrix.types.RoomSummary { room_id: "!a:srv", membership: state.clone(), join_stamp: .None })
+            }
+            restore_journal(mut s, a.clone(), load_device_journal(a, s.store)?)
+            begin_record(mut s, true)
+            assert history_entries(s).len() == 1 && s.journal.recording_ticket.is_none()
+            assert s.journal.calls is .Some(log) && log.entries.len() == 1
+        }
+        s.store.apply_sync(matrix.types.SyncResponse { next_batch: "new", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "!a:srv" },
+        ] })
+        assert history_entries(s).len() == 1
+        s.journal.dirty = true
+        save_test_journal(mut s)?
+        let stale = load_journal(a, "@me:srv")?
+        assert stale.calls is .Some(log) && log.entries.len() == 1 && log.entries[0].join_stamp.is_empty()
+        restore_journal(mut s, move a, move stale)
+        assert s.journal.calls is .Some(log) && log.entries.is_empty() && s.journal.dirty
+    }
+}
+
+test "a transient rejoin invalidates active voice and history controls before the next tick" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs, atrium.voice.Native, std.sys.Clock.Test } {
+        let s = history_fixture()?
+        s.store.next_batch = "before"
+        enable_history(mut s)
+        begin_record(mut s, false)
+        finish_record(mut s, .Missed)
+        let old = history_control(s, .Room(0))
+        let h = VoiceRuntime { generation: 7, serial: 4 }
+        voice_input(mut h, mut s, .Dial, 0)?
+        assert s.journal.recording_ticket == .Some(4)
+        let _ = push_sync(mut s, call_departure(true))
+        assert s.journal.recording_ticket.is_none() && !voice_current(h, s)
+        assert voice_tick(mut h, mut s, false)? && s.voice.step == .Closed && h.media.is_none()
+        assert s.journal.calls is .Some(log) && log.entries.is_empty()
+        s.voice = VoicePanel { step: .Ready, ticket: 5, room: "!a:srv", peer: "@other:srv" }
+        begin_record(mut s, true)
+        finish_record(mut s, .Finished)
+        s.voice = VoicePanel {}
+        palette_msg(mut s, .OpenCommandPalette)
+        palette_msg(mut s, .SetSwitcherQuery("call history"))
+        palette_msg(mut s, .SwitcherConfirm)
+        let current = history_control(s, .Room(0))
+        assert current != old && history_entries(s)[0].action == current
+        palette_msg(mut s, .RunSwitcherAction(move old))
+        assert s.modal is .QuickSwitcher
+        palette_msg(mut s, .RunSwitcherAction(move current))
+        assert s.modal is .None
+    }
+}
+
+test "rejoining another room preserves the live recording ticket and ignore revision" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = history_fixture()?
+        s.store.next_batch = "before"
+        s.store.apply_ignore_list(r#"{"ignored_users":{"@ignored:srv":{}}}"#)
+        enable_history(mut s)
+        begin_record(mut s, false)
+        finish_record(mut s, .Missed)
+        s.store.rooms.insert("!b:srv", matrix.types.RoomSummary { room_id: "!b:srv", membership: "join" })
+        s.active_room_id = "!b:srv"
+        s.voice = VoicePanel { step: .Ready, ticket: 5, room: "!b:srv", peer: "@other:srv" }
+        begin_record(mut s, true)
+        let _ = push_sync(mut s, call_departure(true))
+        assert s.journal.recording_ticket == .Some(5) && voice_room(s)
+        finish_record(mut s, .Finished)
+        assert s.journal.calls is .Some(log) && log.ignore_revision == 1 && log.entries.len() == 1 &&
+            log.entries[0].room == "!b:srv" && log.entries[0].outcome == .Finished
+    }
+}
