@@ -70,7 +70,24 @@ def exercise(binary, host=None):
             if len(views) == 2 and views.get(main) == MAIN and THREAD in views.values():
                 return next(w for w in views if w != main)
 
-        for suffix, expected in (("draft", b"draft"), ("again", b"draftagain")):
+        def dock():
+            key("Escape")
+            wait_for(app, lambda: windows() == {main: MAIN}, "Dock did not restore main window")
+            focus(main)
+            wait_for(app, lambda: painted(host or main), "Blank workspace after docking")
+
+        def resources(stage):
+            if not os.environ.get("ATRIUM_THREAD_RESOURCES"):
+                return
+            proc = Path("/proc") / str(app.pid)
+            stat = (proc / "smaps_rollup").read_text().splitlines()
+            pss, = [int(line.split()[1]) for line in stat if line.startswith("Pss:")]
+            print(f"{'Wayland' if wayland else 'X11'}: {stage}, {pss} KiB PSS, "
+                  f"{len(list((proc / 'fd').iterdir()))} open descriptors", flush=True)
+
+        resources("primary")
+        for suffix, expected in (("draft", b"draft"), ("again", b"draftagain"),
+                                 ("third", b"draftagainxthird")):
             key("ctrl+shift+a")
             run("xdotool", "type", "--delay", "45", "open thread in new window")
             key("Return")
@@ -83,25 +100,38 @@ def exercise(binary, host=None):
             key("End", *suffix, "ctrl+a", "ctrl+c")
             wait_for(app, lambda: clipboard["read"](wayland, mime) == expected,
                      f"Expected thread draft {expected!r}")
-            if suffix == "again":
-                key("ctrl+x")
-            else:
+            if suffix == "draft":
+                # Paste text from a separate process, then replace its
+                # selection while the detached window has focus.
+                external = "café — 🌍".encode()
+                with clipboard["selection"](wayland, mime, external) as owner:
+                    key("ctrl+v", "End", "x", "ctrl+a", "ctrl+c")
+                    wait_for(app, lambda: owner.poll() is not None, "Copy did not replace external selection")
+                    wait_for(app, lambda: clipboard["read"](wayland, mime) == external + b"x",
+                             "Detached paste used the wrong selection")
+                with clipboard["selection"](wayland, mime, b"newer selection"):
+                    dock()
+                    wait_for(app, lambda: clipboard["read"](wayland, mime) == b"newer selection",
+                             "Dock replaced a newer external selection")
+                key("ctrl+a")
+                run("xdotool", "type", "--delay", "45", "draft")
                 key("Right")
-            key("Escape")
-            wait_for(app, lambda: windows() == {main: MAIN}, "Dock did not restore main window")
-            focus(main)
-            wait_for(app, lambda: painted(host or main), "Blank workspace after docking")
+                resources("docked after external replacement")
+                continue
+            resources("detached")
+            key("ctrl+x")
+            dock()
             wait_for(app, lambda: clipboard["read"](wayland, mime) == expected,
                      "Clipboard selection lost when docking")
-            if suffix == "again":
-                key("ctrl+v", "End", "x", "ctrl+a", "ctrl+c")
-                wait_for(app, lambda: clipboard["read"](wayland, mime) == expected + b"x",
-                         "Cut text did not paste in the docked composer")
+            resources("docked after cut")
+            key("ctrl+v", "End", "x", "ctrl+a", "ctrl+c")
+            wait_for(app, lambda: clipboard["read"](wayland, mime) == expected + b"x",
+                     "Cut text did not paste in the docked composer")
 
         key("ctrl+q")
         if app.wait(timeout=10) != 0:
             raise RuntimeError("Unclean exit")
-    print(f"{'Wayland' if wayland else 'X11'}: thread window, draft, dock, reopen and quit", flush=True)
+    print(f"{'Wayland' if wayland else 'X11'}: thread window, external clipboard, cut, dock, reopen and quit", flush=True)
 
 
 def main():

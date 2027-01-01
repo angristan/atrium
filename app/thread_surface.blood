@@ -1,5 +1,11 @@
 namespace atrium
 
+// Wayland selection ownership belongs to the connection with the input
+// serial. Preserve that connection, without a visible editor, after a copy
+// or cut. The host cannot tell us when another app replaces the selection.
+@derive(Copy, Eq)
+priv enum ThreadSelection { None, Offering, Hidden }
+
 // The two native shells own independent scene graphs, GPU state and IME
 // cursors. All messages are reduced on the same thread, using one worker.
 priv struct ThreadSurface {
@@ -11,6 +17,7 @@ priv struct ThreadSurface {
     count: u64 = 0
     saturated: bool = false
     quit_pending: bool = false
+    selection: ThreadSelection = .None
     host_focused: bool = false
     ime: ui.ImeCursor = ui.ImeCursor.inactive()
     zoom: WindowZoom = WindowZoom {}
@@ -65,9 +72,13 @@ priv fn thread_caption(s: AppState) -> str {
     "$name — ${s.language.text(.Thread)}"
 }
 
-priv fn thread_surface(move owner: ThreadWindowTarget, move sh: ui.Window) -> ThreadSurface {
+priv fn thread_surface(
+    move owner: ThreadWindowTarget, move sh: ui.Window, width: f32 = 500.0, height: f32 = 660.0,
+    selection: ThreadSelection = .None,
+) -> ThreadSurface {
     ThreadSurface {
-        owner: move owner, sh: move sh, scene: ui.Scene.open_in<Msg>(2, 256, 500.0, 660.0),
+        owner: move owner, sh: move sh, selection,
+        scene: ui.Scene.open_in<Msg>(2, if selection == .Hidden { 1 } else { 256 }, width, height),
         events: std.buf.filled<ui.engine.HostEvent>(
             WORKSPACE_EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 },
         ),
@@ -75,7 +86,7 @@ priv fn thread_surface(move owner: ThreadWindowTarget, move sh: ui.Window) -> Th
 }
 
 priv fn same_thread_surface(s: AppState, t: ThreadSurface) -> bool {
-    s.thread_window.target is .Some(target) && target == t.owner && thread_window_current(s)
+    t.selection != .Hidden && s.thread_window.target is .Some(target) && target == t.owner && thread_window_current(s)
 }
 
 priv fn close_thread_surface(mut slot: Option<ThreadSurface>) needs { ui.WindowHost } {
@@ -85,27 +96,80 @@ priv fn close_thread_surface(mut slot: Option<ThreadSurface>) needs { ui.WindowH
     }
 }
 
+priv fn thread_mode() -> ui.SurfaceMode {
+    .Standard { unified_toolbar: true, min_w_pt: 320.0, min_h_pt: 320.0 }
+}
+
+priv fn keep_thread_selection(s: AppState, t: ThreadSurface) -> bool {
+    t.selection != .None && t.owner.generation == s.session_gen && t.owner.demo == s.demo_mode
+        && s.screen is .Workspace && s.signout is .Idle && (s.demo_mode || s.session.is_some())
+}
+
+// Adopt resets native input, IME, accessibility and old frame bindings,
+// while keeping the seat and selection. Never re-publish clipboard text:
+// a newer selection may already belong to another application.
+priv fn hide_thread_owner(mut slot: Option<ThreadSurface>) needs { ui.WindowHost } {
+    let .Some(t) = move slot.take() else { return }
+    t.pool.close()
+    let _ = t.sh.set_ime_cursor(ui.ImeCursor.inactive())
+    let handle = ui.Window.detach(std.mem.replace(mut t.sh, ui.Window.headless(.Dark)))
+    if ui.WindowHost.set_visible(handle, 0) != 1 {
+        let _ = ui.WindowHost.close(handle)
+        return
+    }
+    let sh = ui.Window.adopt(handle, .Dark, thread_mode())
+    if !sh.is_open() {
+        let _ = ui.WindowHost.close(handle)
+        return
+    }
+    let parked = thread_surface(t.owner.clone(), move sh, t.scene.vp().w, t.scene.vp().h, .Hidden)
+    parked.zoom = t.zoom
+    slot = .Some(move parked)
+}
+
 priv fn retire_thread_surface(mut slot: Option<ThreadSurface>, mut s: AppState) needs { ui.WindowHost } {
     reconcile_thread_window(mut s)
     if slot is .Some(t) && !same_thread_surface(s, t) {
-        if s.drawer_tab is .Thread && t.owner.generation == s.session_gen && t.owner.room == s.active_room_id
+        if t.selection != .Hidden && s.drawer_tab is .Thread && t.owner.generation == s.session_gen && t.owner.room == s.active_room_id
             && t.owner.root == s.active_thread_root_id && t.owner.serial == s.thread_window.serial {
             capture_thread_reader(mut s, t.scene, true)
         }
-        close_thread_surface(mut slot)
+        if keep_thread_selection(s, t) {
+            if t.selection == .Offering { hide_thread_owner(mut slot) }
+        } else { close_thread_surface(mut slot) }
     }
+}
+
+priv fn reuse_thread_owner(mut slot: Option<ThreadSurface>, owner: ThreadWindowTarget, theme: ui.tokens.Theme)
+    -> bool needs { ui.WindowHost, std.sys.Env } {
+    let .Some(t) = move slot.take() else { return false }
+    let handle = ui.Window.detach(std.mem.replace(mut t.sh, ui.Window.headless(.Dark)))
+    let sh = ui.Window.adopt(handle, theme, thread_mode())
+    if !sh.is_open() {
+        let _ = ui.WindowHost.close(handle)
+        return false
+    }
+    if ui.WindowHost.set_visible(handle, 1) != 1 {
+        sh.close()
+        return false
+    }
+    atrium.theme.register_emoji_font(mut sh)
+    let next = thread_surface(owner.clone(), move sh, t.scene.vp().w, t.scene.vp().h, .Offering)
+    next.zoom = t.zoom
+    slot = .Some(move next)
+    true
 }
 
 priv fn ensure_thread_surface(mut slot: Option<ThreadSurface>, mut s: AppState, mut main: ui.Scene<Msg>)
     needs { ui.WindowHost, std.sys.Env } {
     retire_thread_surface(mut slot, mut s)
-    if slot.is_some() { return }
+    if slot is .Some(t) && t.selection != .Hidden { return }
     let .Some(owner) = s.thread_window.target else { return }
     capture_thread_reader(mut s, main, false)
     let title = if std.os.target() is .Linux { opening_title(s.profiles.current) } else { thread_caption(s) }
     let theme = if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
-    let sh = ui.Window.open(500.0, 660.0, title, theme,
-        .Standard { unified_toolbar: true, min_w_pt: 320.0, min_h_pt: 320.0 })
+    if reuse_thread_owner(mut slot, owner, theme) { return }
+    let sh = ui.Window.open(500.0, 660.0, title, theme, thread_mode())
     if !sh.is_open() {
         sh.close()
         dock_thread(mut s)
@@ -166,6 +230,20 @@ priv fn poll_workspace(
     text: ui.OutlineText, mut slot: Option<ThreadSurface>,
 ) -> u64 needs { ui.WindowHost } {
     let .Some(t) = move slot.take() else { return sh.poll_window(wait, mut ev, mut w, text) }
+    if t.selection == .Hidden {
+        // Every Wayland connection owns a separate dispatch queue. Service
+        // selection requests without laying out, presenting or routing keys.
+        let n = sh.poll_window(std.num.min(wait, 100u64), mut ev, mut w, text)
+        let batch = std.buf.slice_mut<ui.engine.HostEvent>(mut t.events, 0, WORKSPACE_EVENTS)
+        let count = t.sh.poll(0, mut batch)
+        let closed = false
+        for i in 0u64..count {
+            if batch[i].kind == ui.engine.EV_QUIT { closed = true }
+            discard_input(t.sh, batch[i])
+        }
+        if closed { t.sh.close() } else { slot = .Some(move t) }
+        return n
+    }
     let primary = sh.host_handle()
     let secondary = t.sh.host_handle()
     let (main_wait, thread_wait) = workspace_wait(t, wait, std.os.target())
@@ -191,20 +269,25 @@ priv fn poll_workspace(
     n
 }
 
-// Read the focused window's selection, but give copies to the long-lived
-// primary shell. Closing a selection owner can lose a cut on Linux.
-priv fn thread_clipboard(mut s: AppState, sh: ui.Window, primary: ui.Window) needs { ui.WindowHost } {
+// X11 lets the primary take ownership. Wayland requires the serial from
+// the focused window even when a sibling already owns an older selection.
+priv fn thread_clipboard(mut s: AppState, mut t: ThreadSurface, primary: ui.Window) needs { ui.WindowHost } {
     let action = std.mem.replace(mut s.thread_window.clipboard, .None)
     if action == .None || !s.thread_composer_focused || s.room_read_only() || !thread_window_current(s) { return }
     let selection = thread_draft_sel_clamped(s)
     let lo = selection.lo()
     let hi = selection.hi()
     if action == .Paste {
-        if move sh.clipboard_read() is .Some(text) && !text.is_empty() {
+        if move t.sh.clipboard_read() is .Some(text) && !text.is_empty() {
             thread_draft_replace(mut s, lo, hi, text)
         }
-    } else if lo != hi && primary.clipboard_write(s.thread_draft[lo..hi]) && action == .Cut {
-        thread_draft_replace(mut s, lo, hi, "")
+    } else if lo != hi {
+        let wayland = std.os.target() is .Linux && !t.sh.has_cap(ui.CAP_PANEL_ORIGIN)
+        if wayland {
+            if !t.sh.clipboard_write(s.thread_draft[lo..hi]) { return }
+            t.selection = .Offering
+        } else if !primary.clipboard_write(s.thread_draft[lo..hi]) { return }
+        if action == .Cut { thread_draft_replace(mut s, lo, hi, "") }
     }
 }
 
@@ -234,7 +317,7 @@ priv fn route_thread_event(mut t: ThreadSurface, mut s: AppState, e: ui.engine.H
         return false
     }
     if s.thread_window.clipboard != .None {
-        thread_clipboard(mut s, t.sh, primary)
+        thread_clipboard(mut s, mut t, primary)
         t.scene.invalidate()
     }
     if same_thread_surface(s, t) { after_thread_scroll(mut s, mut t.scene, id, before) }
@@ -254,6 +337,10 @@ priv fn route_thread_input(
     primary: ui.Window, before: Option<u64>, primary_open: bool,
 ) needs { ui.WindowHost } {
     let .Some(t) = move slot.take() else { return }
+    if t.selection == .Hidden {
+        slot = .Some(move t)
+        return
+    }
     let revision = s.store_revision
     let toasts = s.toasts.len()
     if input.at == 0 {
