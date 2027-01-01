@@ -133,6 +133,40 @@ def check_large(capture):
         check_ink(scene, login, "OAuth", (330, 583, 630, 627), 300)
 
 
+def check_search_digits(capture):
+    # Change one tabular digit per frame. Its changed pixels give the physical
+    # position of that logical digit without a font-specific reference image.
+    box = (610, 65, 910, 98)
+    digits = "12345"
+
+    def field(tag, prefix, value):
+        image = capture(f"search-{tag}-{value}", "--demo", "--dark",
+                        "--search-query", prefix + value)
+        return region(image, box)
+
+    for tag, prefix in (("ltr", "hello "), ("rtl", "مرحبا ")):
+        original = field(tag, prefix, digits)
+        positions = []
+        for i, digit in enumerate(digits):
+            edited = field(tag, prefix, digits[:i] + "0" + digits[i + 1:])
+            pairs = zip(original, edited, strict=True)
+            columns = [j % (box[2] - box[0]) for j, (a, b) in enumerate(pairs) if abs(a - b) > 50]
+            if len(columns) < 5 or max(columns) - min(columns) > 14:
+                raise RuntimeError(f"Could not isolate {tag} search digit {digit}")
+            positions.append(median(columns))
+        centers = sorted(positions)
+        if any(b - a < 4 for a, b in zip(centers, centers[1:])):
+            raise RuntimeError(f"Overlapping search digits: {positions}")
+        order = "".join(digit for _, digit in sorted(zip(positions, digits)))
+        print(f"Room search ({tag}): {digits} rendered as {order}, digit centers {positions}")
+        # Blood 0.0.28 shapes the whole Linux field in one HarfBuzz buffer.
+        # Remove this exception when field painting supports directional runs.
+        if tag == "rtl" and order == "54321":
+            print("XFAIL: Blood 0.0.28 reverses room search digits beside Arabic")
+        elif order != digits:
+            raise RuntimeError(f"Unexpected {tag} search digit order: {order}")
+
+
 def render(binary):
     for flags in (["--headless-render", "unsafe.png"], ["--headless-daemon"],
                   ["--room", "--headless-render", "unsafe.png"]):
@@ -164,6 +198,7 @@ def render(binary):
     check_ink("login", login, "sign-in label", (389, 320, 568, 350), 80)
     check_switcher(dark, switcher)
     check_large(capture)
+    check_search_digits(capture)
     if difference(dark, light) < 120 or difference(dark, hidpi) > 12:
         raise RuntimeError("Unexpected theme or backing scale")
     if difference(dark, login) < 4 or difference(dark, switcher) < 4:
