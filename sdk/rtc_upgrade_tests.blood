@@ -1,0 +1,71 @@
+namespace matrix.store
+
+priv fn reopen_state_cache(mut s: MatrixStore, path: str, secure: bool, key: matrix.vault.Key)
+    -> MatrixStore needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    if secure {
+        save_protected_sqlite(mut s, path, key)?
+        return load_protected_sqlite(path, s.me_user_id, key)?
+    }
+    save_incremental_to_sqlite(mut s, path)?
+    load_from_sqlite(path, s.me_user_id)?
+}
+
+test "saved room policy and power levels alone cannot confirm RTC slots or pin event IDs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rtc-upgrade-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([8u8; 32])?
+        let rid = "!r:example.org"
+        let user = "@me:example.org"
+        let create = make_state_ev(rid, user, "m.room.create", "", r#"{"room_version":"11"}"#)
+        let power = make_state_ev(rid, user, "m.room.power_levels", "", r#"{"redact":45}"#)
+        let pins = make_state_ev(rid, user, "m.room.pinned_events", "", r#"{"pinned":["$post"]}"#)
+        pins.event_id = r"$pins"
+        let refresh = matrix.types.parse_sync_response_json(rtc_fixture())?
+        refresh.full_state = true
+        refresh.joined_rooms[0].state_events.push(create.clone())
+        refresh.joined_rooms[0].state_events.push(power)
+        refresh.joined_rooms[0].state_events.push(pins)
+        for secure in [false, true] {
+            let path = std.path.join(dir.path(), "rooms-$secure.sqlite")
+            let old = MatrixStore.new(user)
+            old.next_batch = "stored"
+            old.rooms.insert(rid.clone(), std.json.decode<matrix.types.RoomSummary>(r#"{
+                "room_id":"!r:example.org","pinned_event_ids":["$post"],
+                "policy":{"create_id":"$create","version":"11","version_checked":true}
+            }"#)?)
+            old.power_levels.insert(rid.clone(), RoomPowerLevels { redact: 45 })
+            let s = reopen_state_cache(mut old, path, secure, key)?
+            if !secure {
+                let _ = cache_probe(path, "ALTER TABLE rooms DROP COLUMN pinned_state_id")?
+                s = load_from_sqlite(path, user)?
+            }
+            assert s.power_levels.get(rid)?.redact == 45 && s.rooms.get(rid)?.policy.version == "11"
+            assert s.needs_room_state() && s.next_batch == "stored"
+            // A partial sync and a subsequent save must not certify the old room.
+            s.apply_sync(matrix.types.SyncResponse { next_batch: "partial", joined_rooms: [
+                matrix.types.JoinedRoomSync { room_id: rid.clone(), state_events: [create.clone()] }
+            ] })
+            let resumed = reopen_state_cache(mut s, path, secure, key)?
+            assert resumed.needs_room_state() && resumed.next_batch == "partial"
+            resumed.apply_sync(refresh, 1000)
+            assert !resumed.needs_room_state()
+            assert resumed.has_active_rtc_call(rid, "org.example.call", 259169)
+            assert resumed.rtc_sessions(rid, 259170).is_empty()
+            let current = reopen_state_cache(mut resumed, path, secure, key)?
+            assert !current.needs_room_state() && current.rtc_sessions(rid, 1001).is_empty()
+            assert current.rooms.get(rid)?.pinned_state_id == r"$pins"
+            assert current.rooms.get(rid)?.pinned_event_ids == [r"$post"]
+            rtc_batch(mut current, refresh.joined_rooms[0].sticky_events.clone(), 2000)
+            assert current.has_active_rtc_call(rid, "org.example.call", 2000)
+            current.record_redaction(rid, r"$pins", r"$remove-pins")
+            current.record_redaction(rid, "$102", r"$close-slot")
+            assert current.rooms.get(rid)?.pinned_event_ids.is_empty()
+            assert current.rtc_sessions(rid, 2001).is_empty()
+            let again = reopen_state_cache(mut current, path, secure, key)?
+            assert !again.needs_room_state() && again.rooms.get(rid)?.pinned_event_ids.is_empty()
+            rtc_batch(mut again, refresh.joined_rooms[0].sticky_events.clone(), 3000)
+            assert again.rtc_sessions(rid, 3000).is_empty()
+        }
+    }
+}
