@@ -2097,10 +2097,13 @@ priv fn poll_inputs_scroll_aware(
     text: ui.OutlineText,
     mut guard: ScrollHoverGuard,
     mut secondary: Option<ThreadSurface>,
+    queued: Option<QueryBatch>,
 ) -> bool needs { ui.WindowHost, std.sys.Clock } {
     if w.quit { return false }
-    retire_thread_surface(mut secondary, mut app)
-    let n = poll_workspace(mut sh, wait_ms, mut ev, mut w, text, mut secondary)
+    let n = if queued is .Some(batch) { batch.count } else {
+        retire_thread_surface(mut secondary, mut app)
+        poll_workspace(mut sh, wait_ms, mut ev, mut w, text, mut secondary)
+    }
     let poll_ns = ui.WindowHost.now_ns()
     let _ = app.clock.advance(poll_ns)
     app.handoff.poll_ns = poll_ns
@@ -2111,7 +2114,11 @@ priv fn poll_inputs_scroll_aware(
         if expire_profile_query(mut app) { w.invalidate() }
     }
     refresh_sharing_time(mut app, mut w)
-    route_workspace_batch(mut sh, ev[0..n], mut w, mut app, mut guard, poll_ns, mut secondary)
+    let open = route_workspace_batch(mut sh, ev[0..n], mut w, mut app, mut guard, poll_ns, mut secondary)
+    if queued is .Some(batch) && batch.serial == app.handoff.serial {
+        record_query_frame(mut app, w, batch.through_ns)
+    }
+    open
 }
 
 // A key held through a menu or room change now belongs to a different
@@ -2214,17 +2221,8 @@ priv fn route_primary_input(
                 else if app.button_space || button { continue }
             }
         }
-        // AppKit can queue primary input during the secondary poll. Route it
-        // normally, but check consent against the start of the gesture.
-        app.handoff.input_ns = e.t_ns
-        defer { app.handoff.input_ns = 0 }
-        if e.kind == ui.engine.EV_DOWN && (e.mods & ui.engine.BUTTON_MASK) == 0 {
-            app.handoff.press_ns = e.t_ns
-        } else if e.kind == ui.engine.EV_UP && (e.mods & ui.engine.BUTTON_MASK) == 0 {
-            let press = app.handoff.press_ns
-            if press != 0 && (e.t_ns == 0 || press < e.t_ns) { app.handoff.input_ns = press }
-            app.handoff.press_ns = 0
-        }
+        query_input(mut app.handoff, e)
+        defer { app.handoff.blocked = false }
         guard_link_layout(mut app, mut w)
         defer finish_field_event(mut w)
         if e.kind == ui.engine.EV_MOVE {
@@ -2507,6 +2505,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     let last_composer_ime = ui.ImeCursor.inactive()
     let secondary: Option<ThreadSurface> = .None
     let scroll_hover = ScrollHoverGuard {}
+    let queued_review: Option<QueryBatch> = .None
     let media_retries: Map<str, u8> = Map.new()
     let open = true
     let submission_quit_deadline = 0u64
@@ -2701,9 +2700,10 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         let wait_ms = atrium.platform.worker_wait_ms(idle_limit, worker.wake_fd(), watching)
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, WORKSPACE_EVENTS)
-            poll_inputs_scroll_aware(mut sh, wait_ms, mut into, mut w, mut app, text, mut scroll_hover, mut secondary)
+            poll_inputs_scroll_aware(mut sh, wait_ms, mut into, mut w, mut app, text, mut scroll_hover, mut secondary, queued_review)
         }
 
+        queued_review = .None
         sync_zoom(mut app, mut sh, mut w, mut applied_zoom, !presented_first)
         guard_link_layout(mut app, mut w)
 
@@ -2935,16 +2935,20 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
             sync_pointer_cursor(app, mut sh, w)
 
             let active = w.wants_frame() || motion_active || typing_active || toast_fading
-            if !(kind is ui.engine.FrameKind.Idle) || (last_present_active && !active) {
+            let submit = !(kind is ui.engine.FrameKind.Idle) || (last_present_active && !active)
+            if submit {
                 let _ = sh.present(mut w, kind, active)
-                if app.profiles.review.is_some() {
-                    if sh.has_pending_submit() { w.invalidate() }
-                    else { record_query_frame(mut app, w, ui.WindowHost.now_ns()) }
-                }
                 last_present_active = active
                 presented_first = true
             }
             sync_composer_ime(app, mut sh, w, mut last_composer_ime)
+            if submit && app.profiles.review.is_some() {
+                if sh.has_pending_submit() { w.invalidate() }
+                else {
+                    let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, WORKSPACE_EVENTS)
+                    queued_review = poll_query_frame(mut sh, mut into, mut w, app, text, mut secondary, linux && !x11)
+                }
+            }
             render_thread_surface(mut secondary, mut app, host_ns)
         }
     }
