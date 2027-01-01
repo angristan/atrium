@@ -1,0 +1,234 @@
+namespace atrium.worker
+
+priv const PROBE_QUERY: str = "/_matrix/client/v3/keys/query"
+priv const PROBE_DATA: str = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/"
+priv const PROBE_VERSION: str = "/_matrix/client/v3/room_keys/version"
+priv const PROBE_DENIED: str = r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private-body","soft_logout":true}"#
+
+priv fn probe_routes(deny: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    if deny == PROBE_QUERY { http.ClientStubCtrl.on_post(PROBE_QUERY, 401, PROBE_DENIED) }
+    else { http.ClientStubCtrl.on_post(PROBE_QUERY, 200, "{}") }
+    for kind in ["m.secret_storage.default_key", "m.megolm_backup.v1", "m.cross_signing.self_signing", "m.secret_storage.key.test"] {
+        let path = "$PROBE_DATA$kind"
+        if path == deny { http.ClientStubCtrl.on_get(path, 401, PROBE_DENIED) }
+        else if kind == "m.secret_storage.default_key" { http.ClientStubCtrl.on_get(path, 200, r#"{"key":"test"}"#) }
+        else { http.ClientStubCtrl.on_get(path, 404, "{}") }
+    }
+    if deny == PROBE_VERSION { http.ClientStubCtrl.on_get(PROBE_VERSION, 401, PROBE_DENIED) }
+    else { http.ClientStubCtrl.on_get(PROBE_VERSION, 200, import_version()) }
+}
+
+priv fn check_probe_rejection(st: WorkerState, events: Vec<atrium.WorkerEvent>, grant: bool, path: str)
+    needs { http.ClientStubCtrl } {
+    let requests = http.ClientStubCtrl.requests()
+    assert !requests.is_empty() && requests[requests.len() - 1].url.ends_with(path)
+    assert st.capture == .Blocked && st.call.is_none() && st.force_sync_now && st.refresh_required == grant
+    assert events.filter { ev => ev is .CaptureInterrupted { session_gen: 7 } }.len() == 1
+    assert events.filter { ev => ev is .CallUpdate { session_gen: 7, update } && update.phase == .Invalid }.len() == 1
+}
+
+test "backup probe stops at the first rejected authenticated request and interrupts capture" {
+    for grant in [false, true] {
+        for path in [PROBE_QUERY, "${PROBE_DATA}m.secret_storage.default_key", "${PROBE_DATA}m.megolm_backup.v1",
+            "${PROBE_DATA}m.cross_signing.self_signing", "${PROBE_DATA}m.secret_storage.key.test", PROBE_VERSION] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = offering_without_refresh()?
+                let .Some(sess) = st.session.clone() else { assert false; return }
+                if grant { sess.refresh_token = .Some("refresh") }
+                st.session = .Some(move sess)
+                probe_routes(path)
+                let events = dispatch_stubbed(mut st, .ProbeKeyBackup { session_gen: 7 })
+                check_probe_rejection(st, events, grant, path)
+                for ev in events { assert !(ev is .BackupStatus { .. }) }
+            }
+        }
+    }
+}
+
+test "recovery discovery ignores stale commands and never rejects capture on ordinary errors or without a bearer" {
+    for mode in ["stale", "anonymous", "forbidden", "offline", "wrong-status", "missing", "malformed"] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = offering_without_refresh()?
+            let .Some(sess) = st.session.clone() else { assert false; return }
+            if mode == "anonymous" { sess.access_token = "" }
+            sess.refresh_token = .Some("refresh")
+            st.session = .Some(move sess)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            if mode == "offline" {
+                http.ClientStubCtrl.on_error(.Post, .Exact { path: PROBE_QUERY }, .Connect { detail: "private-body" })
+            } else if mode == "forbidden" {
+                http.ClientStubCtrl.on_post(PROBE_QUERY, 401, r#"{"errcode":"M_FORBIDDEN","error":"M_UNKNOWN_TOKEN"}"#)
+            } else if mode == "malformed" {
+                http.ClientStubCtrl.on_post(PROBE_QUERY, 401, r#"{"errcode":"M_UNKNOWN_TOKEN",broken"#)
+            } else if mode == "missing" {
+                http.ClientStubCtrl.on_post(PROBE_QUERY, 401, "{}")
+            } else {
+                http.ClientStubCtrl.on_post(PROBE_QUERY, if mode == "wrong-status" { 503 } else { 401 }, PROBE_DENIED)
+            }
+            http.ClientStubCtrl.on_get(PROBE_VERSION, 200, import_version())
+            let gen: u64 = if mode == "stale" { 6 } else { 7 }
+            let events = dispatch_stubbed(mut st, .ProbeKeyBackup { session_gen: gen })
+            assert st.call.is_some() && st.capture == .Allowed && !st.refresh_required
+            for ev in events { assert !(ev is .CaptureInterrupted { .. }) }
+            if mode == "stale" || mode == "anonymous" { assert http.ClientStubCtrl.request_count() == 0 }
+            else { assert events[events.len() - 1] is .BackupStatus { available: true, .. } }
+        }
+    }
+}
+
+test "legacy recovery stops on rejected account data, signing query, version or history download" {
+    for path in ["${PROBE_DATA}m.megolm_backup.v1", "${PROBE_DATA}m.secret_storage.key.test", PROBE_QUERY, PROBE_VERSION, IMPORT_TARGET] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = offering_without_refresh()?
+            probe_routes(path)
+            http.ClientStubCtrl.on(.Get, .Target { target: IMPORT_TARGET }, 401, PROBE_DENIED)
+            let events = dispatch_stubbed(mut st, .RecoverFromBackup {
+                key_or_passphrase: approval_input().into_inner(), session_gen: 7
+            })
+            check_probe_rejection(st, events, false, path)
+            assert events[events.len() - 1] is .RecoveryErr { session_gen: 7, message } && !message.contains("private-body")
+            assert !st.keys_dirty && st.after_refresh.is_empty()
+        }
+    }
+}
+
+test "initial sync ignores public discovery denials but honors authenticated backup rejection" {
+    for rejected in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            st.session = .Some(renewable())
+            st.sync_in_flight_gen = .Some(7)
+            probe_routes(if rejected { PROBE_VERSION } else { "" })
+            http.ClientStubCtrl.on_get("/.well-known/matrix/client", 401, PROBE_DENIED)
+            http.ClientStubCtrl.on_get("/_matrix/client/versions", 401, PROBE_DENIED)
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200, r#"{"next_batch":"live"}"#)
+            let done = exec_sync_req_http(SyncReq {
+                session_gen: 7, sess: renewable(), allow_local_http: false, since: "", timeout_ms: 0,
+                filter_id: "", need_filter: false, probe_auth_media: true, is_initial: true, was_manual: false
+            })
+            let out = finish_sync_reply(mut st, move done)
+            let calls = http.ClientStubCtrl.requests()
+            assert calls[0].url.ends_with("/.well-known/matrix/client") && calls[0].headers.get("Authorization").is_none()
+            assert calls[1].url.ends_with("/_matrix/client/versions") && calls[1].headers.get("Authorization").is_none()
+            let last = calls[calls.len() - 1]
+            assert last.url.ends_with(PROBE_VERSION) && last.headers.get("Authorization") == .Some("Bearer first")
+            assert st.has_initial_sync && st.store.next_batch == "live"
+            assert st.refresh_required == rejected && (st.capture == .Blocked) == rejected
+            assert out.filter { ev => ev is .CaptureInterrupted { session_gen: 7 } }.len() == (if rejected { 1u64 } else { 0u64 })
+            if rejected {
+                assert out[out.len() - 1] is .DeviceVerificationFailed { session_gen: 7 }
+                let .Some(due) = begin_refresh(mut st, 0) else { assert false; return }
+                http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"next","refresh_token":"rotated"}"#)
+                let ready = finish_sync_reply(mut st, move due)
+                assert ready[0] is .RefreshReady { session_gen: 7, .. } && st.capture == .Blocked
+            } else {
+                assert out[out.len() - 1] is .BackupStatus { available: true, has_ssss: true, .. }
+            }
+        }
+    }
+}
+
+// Use the same synthetic Secret Storage record format as the SDK recovery
+// fixture to reach the authenticated signature upload through the command.
+priv fn probe_signing_record() -> str fails { std.crypto.HkdfError } {
+    let name = "m.cross_signing.self_signing"
+    let prk = std.crypto.hkdf_sha256_extract([0u8; 32], [6u8; 32])
+    let material = [0u8; 64]
+    std.crypto.hkdf_sha256_expand_into(prk, std.bytes.of_str(name), mut material)?
+    let aes = [0u8; 32]
+    for i in 0..32 { aes[i] = material[i] }
+    let iv = [0u8; 16]
+    let plain = std.enc.base64_str([41u8; 32], .StandardNoPad)
+    let encrypted = matrix.crypto.aes256_ctr_xor(aes, iv, std.bytes.of_str(plain))
+    let h = std.crypto.HmacSha256.new(material[32..64])
+    h.update(encrypted.view_of())
+    let mac = [0u8; 32]
+    h.finish_into_wipe(mut mac)
+    let ciphertext = std.enc.base64_str(encrypted.view_of(), .StandardNoPad)
+    "{\"encrypted\":{\"test\":{\"iv\":\"${std.enc.base64_str(iv, .StandardNoPad)}\",\"ciphertext\":\"$ciphertext\",\"mac\":\"${std.enc.base64_str(mac, .StandardNoPad)}\"}}}"
+}
+
+test "legacy restore does not continue to backup after the signature upload rejects the bearer" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = offering_without_refresh()?
+        st.session = .Some(renewable())
+        st.store.account_data.insert("m.secret_storage.default_key", r#"{"key":"test"}"#)
+        st.store.account_data.insert("m.megolm_backup.v1", "{}")
+        st.store.account_data.insert("m.secret_storage.key.test", "{}")
+        st.store.account_data.insert("m.cross_signing.self_signing", probe_signing_record()?)
+        trust_signed_routes(compare_record(compare_account("A", 10))?, trust_signed_device(compare_account("B", 20))?)?
+        http.ClientStubCtrl.clear_requests()
+        let path = "/_matrix/client/v3/keys/signatures/upload"
+        http.ClientStubCtrl.on_post(path, 401, PROBE_DENIED)
+        let events = dispatch_stubbed(mut st, .RecoverFromBackup {
+            key_or_passphrase: approval_input().into_inner(), session_gen: 7
+        })
+        check_probe_rejection(st, events, true, path)
+        assert http.ClientStubCtrl.request_count() == 2 && events[events.len() - 1] is .RecoveryErr { .. }
+    }
+}
+
+test "legacy restore keeps ordinary download failures private and still imports history on a later explicit attempt" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("recovery-probe-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let (a, sess, body) = import_fixture(mut st, tmp.join("local.sqlite")?)?
+        for mode in ["forbidden", "offline", "success"] {
+            probe_routes("")
+            let target = http.StubMatch.Target { target: IMPORT_TARGET }
+            if mode == "forbidden" {
+                http.ClientStubCtrl.on(.Get, target, 401, r#"{"errcode":"M_FORBIDDEN","error":"private-body"}"#)
+            } else if mode == "offline" {
+                http.ClientStubCtrl.on_error(.Get, target, .Connect { detail: "private-body" })
+            } else {
+                http.ClientStubCtrl.on(.Get, target, 200, body)
+            }
+            let out = dispatch_with_storage(mut st, .RecoverFromBackup {
+                key_or_passphrase: approval_input().into_inner(), session_gen: 7
+            })
+            assert st.capture == .Allowed && !st.refresh_required && out.len() == 1
+            if mode == "success" {
+                assert out[0] is .KeysRecovered { imported_keys: 1, decrypted_events: 1, session_gen: 7, .. }
+                assert read_keys(a, sess)?.inbound_sessions.len() == 1
+            } else {
+                assert out[0] is .RecoveryErr { message, .. } && !message.contains("private-body") && !message.contains("https:")
+                assert read_keys(a, sess)?.inbound_sessions.is_empty()
+            }
+        }
+    }
+}
+
+test "rejected version lookup retains earlier recovery evidence through an inconclusive retry" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = offering_without_refresh()?
+        let app = atrium.AppState {
+            session: st.session.clone(), session_gen: 7, demo_mode: false, modal: .UnlockKeys, recovery_op: .Checking
+        }
+        let retries = Map.new<str, u8>()
+        probe_routes(PROBE_VERSION)
+        let denied = dispatch_stubbed(mut st, .ProbeKeyBackup { session_gen: 7 })
+        for ev in move denied { let _ = atrium.apply_worker_event(mut app, move ev, 1000, mut retries) }
+        assert st.known_recovery && app.verification_probe_failed && atrium.recovery_route(app) == .Checking
+        let live = SyncOutcome.Ok { resp: matrix.types.SyncResponse { next_batch: "n" }, filter_id: "" }
+        let _ = finish_poll(mut st, live.clone())
+        assert st.capture == .Blocked
+        let requests = std.sync.Channel.unbounded<SyncReq>()
+        let sink = requests.sink()
+        defer { sink.release(); requests.release() }
+        maybe_launch_sync(mut st, sink)
+        assert requests.try_recv().is_ok()
+        let confirmed = finish_poll(mut st, move live)
+        assert confirmed[0] is .CaptureConfirmed { session_gen: 7 } && st.capture == .Allowed
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(PROBE_QUERY, 200, "{}")
+        http.ClientStubCtrl.on(.Get, .Prefix { prefix: PROBE_DATA }, 503, "{}")
+        http.ClientStubCtrl.on_get(PROBE_VERSION, 404, "{}")
+        let retry = dispatch_stubbed(mut st, .ProbeKeyBackup { session_gen: 7 })
+        for ev in move retry { let _ = atrium.apply_worker_event(mut app, move ev, 2000, mut retries) }
+        assert app.recovery_evidence && atrium.recovery_route(app) == .Unlock && app.recovery_op is .Idle
+    }
+}

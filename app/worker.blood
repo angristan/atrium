@@ -1119,26 +1119,53 @@ priv fn percent_encode_segment(s: str) -> str {
     out.to_str() catch { std.Malformed {} => s }
 }
 
+// Discovery is best effort, except when the server rejects the current
+// bearer. Only successful bodies leave this boundary; never display server
+// error text, transport details or authenticated URLs.
+priv struct RecoveryBearerRejected {}
+
+priv enum RecoveryResponse {
+    Content(str)
+    Http(u16)
+    Unavailable
+}
+
+priv fn recovery_json(
+    sess: matrix.types.Session, path: str, timeout_ms: u64, limit: u64, post: Option<str> = .None,
+) -> RecoveryResponse needs { http.Client } fails { RecoveryBearerRejected } {
+    if !matrix.api.valid_access_token(sess.access_token) { return .Unavailable }
+    let result = if post is .Some(payload) {
+        try matrix_post_json(sess, path, payload, timeout_ms, limit)
+    } else {
+        try matrix_get_json(sess, path, timeout_ms, limit)
+    }
+    let .Ok((status, body)) = move result else { return .Unavailable }
+    if status >= 200 && status < 300 { return .Content(move body) }
+    if status == 401 && (try std.json.Doc.parse(body)).is_ok() {
+        let c = std.json.Cursor.new(std.bytes.of_str(body))
+        if (c.str_or("errcode", "") ?? "") == "M_UNKNOWN_TOKEN" { fail RecoveryBearerRejected {} }
+    }
+    .Http(status)
+}
+
+priv fn fetch_recovery_record(
+    sess: matrix.types.Session, mut ad: Map<str, str>, name: str,
+) needs { http.Client } fails { RecoveryBearerRejected } {
+    if ad.contains(name) { return }
+    let path = "/_matrix/client/v3/user/${percent_encode_segment(sess.user_id)}/account_data/${percent_encode_segment(name)}"
+    if recovery_json(sess, path, 8_000, 256 * 1024)? is .Content(body) && !body.is_empty() {
+        ad.insert(name.clone(), body.clone())
+    }
+}
+
 /// Ensures SSSS, `m.megolm_backup.v1`, and `m.cross_signing.self_signing` account-data entries
 /// are present in `ad`, fetching any missing ones directly from `/_matrix/client/v3/user/{userId}/account_data/{type}`.
 priv fn ensure_ssss_account_data(
     sess: matrix.types.Session,
     mut ad: Map<str, str>,
-) needs { http.Client } {
-    let uid_enc = percent_encode_segment(sess.user_id)
-    let base_types: Vec<str> = [
-        "m.secret_storage.default_key",
-        "m.megolm_backup.v1",
-        "m.cross_signing.self_signing",
-    ]
-    for et in base_types {
-        if ad.lookup(et) is .None {
-            if (try matrix_get_json(sess, "/_matrix/client/v3/user/${uid_enc}/account_data/${et}", 8_000u64, 256u64 * 1024u64)) is .Ok((st, body)) {
-                if st >= 200u16 && st < 300u16 && !body.is_empty() {
-                    ad.insert(et.clone(), move body)
-                }
-            }
-        }
+) needs { http.Client } fails { RecoveryBearerRejected } {
+    for name in ["m.secret_storage.default_key", "m.megolm_backup.v1", "m.cross_signing.self_signing"] {
+        fetch_recovery_record(sess, mut ad, name)?
     }
     // Fetch `m.secret_storage.key.<id>` for default key + any key listed in backup or cross-signing secrets.
     let key_ids: Vec<str> = []
@@ -1162,17 +1189,7 @@ priv fn ensure_ssss_account_data(
             }
         }
     }
-    for kid in key_ids {
-        let kt = "m.secret_storage.key.${kid}"
-        if ad.lookup(kt) is .None {
-            let kt_enc = percent_encode_segment(kt)
-            if (try matrix_get_json(sess, "/_matrix/client/v3/user/${uid_enc}/account_data/${kt_enc}", 8_000u64, 256u64 * 1024u64)) is .Ok((st, body)) {
-                if st >= 200u16 && st < 300u16 && !body.is_empty() {
-                    ad.insert(move kt, move body)
-                }
-            }
-        }
-    }
+    for kid in key_ids { fetch_recovery_record(sess, mut ad, "m.secret_storage.key.$kid")? }
 }
 
 /// Queries `/_matrix/client/v3/keys/query` for our own user and evaluates whether this device
@@ -1180,7 +1197,7 @@ priv fn ensure_ssss_account_data(
 priv fn query_own_cross_signing_probe_http(
     st: WorkerState,
     sess: matrix.types.Session,
-) -> Option<matrix.recovery.CrossSigningProbe> needs { http.Client } {
+) -> Option<matrix.recovery.CrossSigningProbe> needs { http.Client } fails { RecoveryBearerRejected } {
     if sess.user_id.is_empty() || sess.device_id.is_empty() { return .None }
     let expected_ed = match st.crypto {
         .Some(c) => c.account.ed25519_key_b64()
@@ -1195,21 +1212,17 @@ priv fn query_own_cross_signing_probe_http(
     qw.end_array()
     qw.end_object()
     qw.end_object()
-    let (status, body) = match try matrix_post_json(sess, "/_matrix/client/v3/keys/query", qw.finish(), 10_000u64, 2u64 * 1024u64 * 1024u64) {
-        .Ok(v) => move v
-        .Err(_) => return .None
-    }
-    if status < 200u16 || status >= 300u16 { return .None }
+    let .Content(body) = recovery_json(sess, "/_matrix/client/v3/keys/query", 10_000, 2 * 1024 * 1024, .Some(qw.finish()))?
+        else { return .None }
     .Some(matrix.recovery.evaluate_device_cross_signing(body, sess.user_id, sess.device_id, expected_ed))
 }
 
-priv fn probe_device_verification_http(
-    mut st: WorkerState,
+priv fn record_device_probe(
+    mut st: WorkerState, result: Option<matrix.recovery.CrossSigningProbe>,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client } {
-    let .Some(sess) = st.session.clone() else { return }
-    if query_own_cross_signing_probe_http(st, sess) is .Some(probe) {
+) {
+    if result is .Some(probe) {
         if probe.has_cross_signing || probe.verified { st.known_recovery = true }
         if probe.server_key_mismatch && !st.identity_mismatch_warned {
             st.identity_mismatch_warned = true
@@ -1218,13 +1231,6 @@ priv fn probe_device_verification_http(
                 session_gen: st.active_session_gen
             })
         }
-        emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
-            verified: probe.verified
-            has_cross_signing: probe.has_cross_signing
-            session_gen: st.active_session_gen
-        })
-    } else {
-        emit_event(ev_sink, wake_tx, .DeviceVerificationFailed { session_gen: st.active_session_gen })
     }
 }
 
@@ -1235,40 +1241,197 @@ priv fn probe_key_backup_http(
     wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client } {
     let .Some(sess) = st.session.clone() else { return }
-    probe_device_verification_http(mut st, ev_sink, wake_tx)
     let ad = st.store.account_data.clone()
-    ensure_ssss_account_data(sess, mut ad)
+    // Publish the pair only after discovery completes. An interrupted probe
+    // must not suggest setting up a new backup on an existing account.
+    let (verification, backup) = try {
+        let verification = query_own_cross_signing_probe_http(st, sess)?
+        record_device_probe(mut st, verification, ev_sink, wake_tx)
+        ensure_ssss_account_data(sess, mut ad)?
+        let backup = recovery_json(sess, "/_matrix/client/v3/room_keys/version", 10_000, 512 * 1024)?
+        (move verification, move backup)
+    } catch {
+        RecoveryBearerRejected {} => {
+            reject_capture_bearer(mut st, ev_sink, wake_tx)
+            if atrium.has_recovery_data(ad) { st.known_recovery = true }
+            emit_event(ev_sink, wake_tx, .DeviceVerificationFailed { session_gen: st.active_session_gen })
+            return
+        }
+    }
+    if verification is .Some(probe) {
+        emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
+            verified: probe.verified
+            has_cross_signing: probe.has_cross_signing
+            session_gen: st.active_session_gen
+        })
+    } else {
+        emit_event(ev_sink, wake_tx, .DeviceVerificationFailed { session_gen: st.active_session_gen })
+    }
     let has_ssss = atrium.has_recovery_data(ad)
     if has_ssss { st.known_recovery = true }
-    match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/version", 10_000u64, 512u64 * 1024u64) {
-        .Ok((status, body)) => {
-            if status >= 200u16 && status < 300u16 {
-                let bytes = std.bytes.of_str(body)
-                let cur = std.json.Cursor.new(bytes.view_of())
-                st.known_recovery = true
-                let ver = (try cur.str_or("version", "")).ok() ?? ""
-                let algo = (try cur.str_or("algorithm", "")).ok() ?? ""
-                let count = (try cur.u64_or("count", 0u64)).ok() ?? 0u64
-                emit_event(ev_sink, wake_tx, .BackupStatus {
-                    available: !ver.is_empty()
-                    version: move ver
-                    algorithm: move algo
-                    count: count
-                    has_ssss: has_ssss
-                    session_gen: st.active_session_gen
-                })
-                return
-            }
-            emit_event(ev_sink, wake_tx, .BackupStatus {
-                available: false, version: "", algorithm: "", count: 0u64, has_ssss: has_ssss,
-                session_gen: st.active_session_gen,
-            })
-        }
-        .Err(_) => emit_event(ev_sink, wake_tx, .BackupStatus {
-            available: false, version: "", algorithm: "", count: 0u64, has_ssss: has_ssss,
+    if backup is .Content(body) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(body))
+        st.known_recovery = true
+        let version = cur.str_or("version", "") ?? ""
+        emit_event(ev_sink, wake_tx, .BackupStatus {
+            available: !version.is_empty(), version: move version,
+            algorithm: cur.str_or("algorithm", "") ?? "", count: cur.u64_or("count", 0) ?? 0,
+            has_ssss, session_gen: st.active_session_gen,
+        })
+    } else {
+        // For an unavailable backup the UI uses this flag only as evidence
+        // against new setup. Keep evidence from an interrupted earlier probe.
+        emit_event(ev_sink, wake_tx, .BackupStatus {
+            available: false, version: "", algorithm: "", count: 0, has_ssss: st.known_recovery,
             session_gen: st.active_session_gen,
         })
     }
+}
+
+priv fn restore_backup_http(
+    mut st: WorkerState, mut cache: matrix.store.ProtectedWriter, sess: matrix.types.Session, key_or_passphrase: str,
+    ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Fs, std.sys.Random } fails { RecoveryBearerRejected } {
+    let session_gen = st.active_session_gen
+    let ad = st.store.account_data.clone()
+    ensure_ssss_account_data(sess, mut ad)?
+
+    // Step A: Cross-sign this device via SSSS (`m.cross_signing.self_signing`) if unverified.
+    let did_verify_device = false
+    let verify_err = ""
+    if query_own_cross_signing_probe_http(st, sess)? is .Some(probe) {
+        if probe.verified {
+            emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
+                verified: true, has_cross_signing: true, session_gen,
+            })
+        } else if probe.has_cross_signing && !probe.device_keys_json.is_empty() {
+            match try matrix.recovery.resolve_self_signing_seed(key_or_passphrase, probe.ssk_public_b64, ad) {
+                .Ok(ssk_seed) => {
+                    match try matrix.recovery.build_device_cross_signature_upload_json(
+                        sess.user_id,
+                        sess.device_id,
+                        probe.device_keys_json,
+                        ssk_seed,
+                        probe.ssk_public_b64,
+                    ) {
+                        .Ok(sig_payload) => {
+                            match move recovery_json(sess, "/_matrix/client/v3/keys/signatures/upload",
+                                12_000, 512 * 1024, .Some(move sig_payload))? {
+                                .Content(sig_body) => {
+                                    // Verify that the server reported no failure for our device.
+                                    let sb = std.bytes.of_str(sig_body)
+                                    let sc = std.json.Cursor.new(sb.view_of())
+                                    let dev_failed = if ((try sc.opt_field("failures")).ok() ?? .None) is .Some(fc) {
+                                        if ((try fc.opt_field(sess.user_id)).ok() ?? .None) is .Some(ufc) {
+                                            ((try ufc.opt_field(sess.device_id)).ok() ?? .None).is_some()
+                                        } else { false }
+                                    } else { false }
+                                    if !dev_failed {
+                                        did_verify_device = true
+                                        emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
+                                            verified: true, has_cross_signing: true, session_gen,
+                                        })
+                                    } else {
+                                        verify_err = "Homeserver rejected the device cross-signature"
+                                    }
+                                }
+                                .Http(status) => verify_err = "Could not upload device signature (HTTP $status)"
+                                .Unavailable => verify_err = "Could not upload device signature."
+                            }
+                        }
+                        .Err(e) => { verify_err = recovery_err_text(e) }
+                    }
+                }
+                .Err(e) => { verify_err = recovery_err_text(e) }
+            }
+        }
+    }
+
+    // Step B: Restore Megolm room keys from server key backup when available.
+    let imported: u64 = 0u64
+    let room_events: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []
+    let decrypted: u64 = 0u64
+    let backup_err = ""
+    match move recovery_json(sess, "/_matrix/client/v3/room_keys/version", 12_000, 512 * 1024)? {
+        .Content(ver_body) => {
+            let vb = std.bytes.of_str(ver_body)
+            let vcur = std.json.Cursor.new(vb.view_of())
+            let version = (try vcur.str_or("version", "")).ok() ?? ""
+            let algo = (try vcur.str_or("algorithm", "")).ok() ?? ""
+            let pub_b64 = ""
+            if ((try vcur.opt_field("auth_data")).ok() ?? .None) is .Some(ad_cur) {
+                pub_b64 = (try ad_cur.str_or("public_key", "")).ok() ?? ""
+            }
+            if version.is_empty() || pub_b64.is_empty() {
+                backup_err = "Server returned an invalid key backup descriptor"
+            } else if algo != "m.megolm_backup.v1.curve25519-aes-sha2" {
+                backup_err = "Unsupported server backup algorithm."
+            } else {
+                match try matrix.recovery.resolve_backup_private_key(key_or_passphrase, pub_b64, ad) {
+                    .Ok(backup_priv) => {
+                        let ver_enc = percent_encode_segment(version)
+                        match move recovery_json(sess, "/_matrix/client/v3/room_keys/keys?version=$ver_enc",
+                            30_000, 32 * 1024 * 1024)? {
+                            .Content(k_body) => {
+                                let (keys, failed, _) = matrix.recovery.decrypt_backup_keys_response(backup_priv, k_body)
+                                if !keys.is_empty() {
+                                    if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
+                                        imported = matrix.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
+                                        if imported > 0u64 {
+                                            let (dec_cnt, updates) = redecrypt_store_events(mut crypto, mut st.store)
+                                            room_events = move updates
+                                            decrypted = dec_cnt
+                                            let _ = reconcile_unread_counts(mut st.store)
+                                            st.keys_dirty = true
+                                        } else {
+                                            backup_err = "Decrypted ${keys.len()} backup sessions, but none could be imported"
+                                        }
+                                        st.crypto = .Some(move crypto)
+                                    } else {
+                                        backup_err = "E2EE engine is not initialized yet"
+                                    }
+                                } else if failed > 0u64 {
+                                    backup_err = "Could not decrypt backed-up room keys ($failed failed)"
+                                }
+                            }
+                            .Http(status) => backup_err = "Server refused key backup download (HTTP $status)"
+                            .Unavailable => backup_err = "Failed to download backed-up keys."
+                        }
+                    }
+                    .Err(e) => { backup_err = recovery_err_text(e) }
+                }
+            }
+        }
+        .Http(404) => backup_err = "No server key backup exists on this account. Export keys from another client and use Key File instead."
+        .Http(status) => backup_err = "Could not check server key backup (HTTP $status)."
+        .Unavailable => backup_err = "Could not reach server key backup."
+    }
+
+    if !did_verify_device && imported == 0u64 {
+        let err_msg = if !verify_err.is_empty() {
+            move verify_err
+        } else if !backup_err.is_empty() {
+            move backup_err
+        } else {
+            "Could not verify device or restore room keys with the provided key"
+        }
+        emit_event(ev_sink, wake_tx, .RecoveryErr { message: move err_msg, session_gen })
+        return
+    }
+
+    let (in_count, out_count) = match st.crypto {
+        .Some(c) => (c.inbound_sessions.len(), c.outbound_sessions.len())
+        .None => (0u64, 0u64)
+    }
+    save_recovery(mut st, mut cache, ev_sink, wake_tx, .KeysRecovered {
+        room_events: move room_events
+        imported_keys: imported
+        decrypted_events: decrypted
+        megolm_session_count: in_count
+        megolm_outbound_count: out_count
+        device_verified: did_verify_device
+        session_gen
+    })
 }
 
 priv fn recovery_err_text(e: matrix.recovery.RecoveryError) -> str {
@@ -3788,155 +3951,14 @@ priv fn handle_cmd_http(
                 return
             }
 
-            let ad = st.store.account_data.clone()
-            ensure_ssss_account_data(sess, mut ad)
-
-            // Step A: Cross-sign this device via SSSS (`m.cross_signing.self_signing`) if unverified.
-            let did_verify_device = false
-            let verify_err = ""
-            if query_own_cross_signing_probe_http(st, sess) is .Some(probe) {
-                if probe.verified {
-                    emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
-                        verified: true, has_cross_signing: true, session_gen,
+            restore_backup_http(mut st, mut cache, sess, key_or_passphrase, ev_sink, wake_tx) catch {
+                RecoveryBearerRejected {} => {
+                    reject_capture_bearer(mut st, ev_sink, wake_tx)
+                    emit_event(ev_sink, wake_tx, .RecoveryErr {
+                        message: "Check your sign-in and retry recovery.", session_gen
                     })
-                } else if probe.has_cross_signing && !probe.device_keys_json.is_empty() {
-                    match try matrix.recovery.resolve_self_signing_seed(key_or_passphrase, probe.ssk_public_b64, ad) {
-                        .Ok(ssk_seed) => {
-                            match try matrix.recovery.build_device_cross_signature_upload_json(
-                                sess.user_id,
-                                sess.device_id,
-                                probe.device_keys_json,
-                                ssk_seed,
-                                probe.ssk_public_b64,
-                            ) {
-                                .Ok(sig_payload) => {
-                                    match try matrix_post_json(sess, "/_matrix/client/v3/keys/signatures/upload", sig_payload, 12_000u64, 512u64 * 1024u64) {
-                                        .Ok((sig_st, sig_body)) => {
-                                            if sig_st >= 200u16 && sig_st < 300u16 {
-                                                // Verify that the server reported no failure for our device.
-                                                let sb = std.bytes.of_str(sig_body)
-                                                let sc = std.json.Cursor.new(sb.view_of())
-                                                let dev_failed = if ((try sc.opt_field("failures")).ok() ?? .None) is .Some(fc) {
-                                                    if ((try fc.opt_field(sess.user_id)).ok() ?? .None) is .Some(ufc) {
-                                                        ((try ufc.opt_field(sess.device_id)).ok() ?? .None).is_some()
-                                                    } else { false }
-                                                } else { false }
-                                                if !dev_failed {
-                                                    did_verify_device = true
-                                                    emit_event(ev_sink, wake_tx, .DeviceVerificationStatus {
-                                                        verified: true, has_cross_signing: true, session_gen,
-                                                    })
-                                                } else {
-                                                    verify_err = "Homeserver rejected the device cross-signature"
-                                                }
-                                            } else {
-                                                verify_err = "Could not upload device signature (HTTP ${sig_st})"
-                                            }
-                                        }
-                                        .Err(err) => { verify_err = "Could not upload device signature: ${err}" }
-                                    }
-                                }
-                                .Err(e) => { verify_err = recovery_err_text(e) }
-                            }
-                        }
-                        .Err(e) => { verify_err = recovery_err_text(e) }
-                    }
                 }
             }
-
-            // Step B: Restore Megolm room keys from server key backup when available.
-            let imported: u64 = 0u64
-            let room_events: Vec<(str, Vec<matrix.types.TimelineEvent>)> = []
-            let decrypted: u64 = 0u64
-            let backup_err = ""
-            match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/version", 12_000u64, 512u64 * 1024u64) {
-                .Ok((ver_status, ver_body)) => {
-                    if ver_status >= 200u16 && ver_status < 300u16 {
-                        let vb = std.bytes.of_str(ver_body)
-                        let vcur = std.json.Cursor.new(vb.view_of())
-                        let version = (try vcur.str_or("version", "")).ok() ?? ""
-                        let algo = (try vcur.str_or("algorithm", "")).ok() ?? ""
-                        let pub_b64 = ""
-                        if ((try vcur.opt_field("auth_data")).ok() ?? .None) is .Some(ad_cur) {
-                            pub_b64 = (try ad_cur.str_or("public_key", "")).ok() ?? ""
-                        }
-                        if version.is_empty() || pub_b64.is_empty() {
-                            backup_err = "Server returned an invalid key backup descriptor"
-                        } else if algo != "m.megolm_backup.v1.curve25519-aes-sha2" {
-                            backup_err = "Unsupported server backup algorithm: ${algo}"
-                        } else {
-                            match try matrix.recovery.resolve_backup_private_key(key_or_passphrase, pub_b64, ad) {
-                                .Ok(backup_priv) => {
-                                    let ver_enc = percent_encode_segment(version)
-                                    match try matrix_get_json(sess, "/_matrix/client/v3/room_keys/keys?version=${ver_enc}", 30_000u64, 32u64 * 1024u64 * 1024u64) {
-                                        .Ok((k_status, k_body)) => {
-                                            if k_status >= 200u16 && k_status < 300u16 {
-                                                let (keys, failed, first_err) = matrix.recovery.decrypt_backup_keys_response(backup_priv, k_body)
-                                                if !keys.is_empty() {
-                                                    if std.mem.replace(mut st.crypto, .None) is .Some(crypto) {
-                                                        imported = matrix.recovery.import_keys_into_crypto(mut crypto, keys.view_of())
-                                                        if imported > 0u64 {
-                                                            let (dec_cnt, updates) = redecrypt_store_events(mut crypto, mut st.store)
-                                                            room_events = move updates
-                                                            decrypted = dec_cnt
-                                                            let _ = reconcile_unread_counts(mut st.store)
-                                                            st.keys_dirty = true
-                                                        } else {
-                                                            backup_err = "Decrypted ${keys.len()} backup sessions, but none could be imported"
-                                                        }
-                                                        st.crypto = .Some(move crypto)
-                                                    } else {
-                                                        backup_err = "E2EE engine is not initialized yet"
-                                                    }
-                                                } else if failed > 0u64 {
-                                                    backup_err = "Could not decrypt backed-up room keys (${failed} failed: ${first_err})"
-                                                }
-                                            } else {
-                                                backup_err = "Server refused key backup download (HTTP ${k_status})"
-                                            }
-                                        }
-                                        .Err(err) => { backup_err = "Failed to download backed-up keys: ${err}" }
-                                    }
-                                }
-                                .Err(e) => { backup_err = recovery_err_text(e) }
-                            }
-                        }
-                    } else if !did_verify_device {
-                        backup_err = "No server key backup exists on this account (HTTP ${ver_status}). Export keys from another client and use Key File instead."
-                    }
-                }
-                .Err(err) => {
-                    if !did_verify_device {
-                        backup_err = "Could not reach server key backup: ${err}"
-                    }
-                }
-            }
-
-            if !did_verify_device && imported == 0u64 {
-                let err_msg = if !verify_err.is_empty() {
-                    move verify_err
-                } else if !backup_err.is_empty() {
-                    move backup_err
-                } else {
-                    "Could not verify device or restore room keys with the provided key"
-                }
-                emit_event(ev_sink, wake_tx, .RecoveryErr { message: move err_msg, session_gen })
-                return
-            }
-
-            let (in_count, out_count) = match st.crypto {
-                .Some(c) => (c.inbound_sessions.len(), c.outbound_sessions.len())
-                .None => (0u64, 0u64)
-            }
-            save_recovery(mut st, mut cache, ev_sink, wake_tx, .KeysRecovered {
-                room_events: move room_events
-                imported_keys: imported
-                decrypted_events: decrypted
-                megolm_session_count: in_count
-                megolm_outbound_count: out_count
-                device_verified: did_verify_device
-                session_gen
-            })
         }
 
         .ImportKeyFile { path, passphrase, session_gen } => {
