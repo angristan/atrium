@@ -106,6 +106,33 @@ def check_switcher(home, switcher):
         raise RuntimeError(f"switcher: expected a dimmed sidebar, brightness ratio {ratio:.2f}")
 
 
+def check_large(capture):
+    # At 160% zoom the minimum window fits 600×400 logical points. Probe
+    # the actual 960×640 framebuffer so a no-op scale change fails too.
+    for lang in ("en", "fr"):
+        flags = ("--dark", "--screenshot-large", "--screenshot-language", lang)
+        scene = f"workspace-large-{lang}"
+        image = capture(scene, "--demo", *flags)
+        check_ink(scene, image, "inbox", (171, 224, 308, 257), 200)
+        # The end of gpu-shaders must remain visible above both buttons.
+        # Previously the French row showed just "gp…" beside the actions.
+        check_ink(scene, image, "invitation name suffix", (295, 377, 356, 406), 115)
+        decline = (290, 411, 375, 441) if lang == "fr" else (350, 411, 435, 441)
+        check_ink(scene, image, "decline invitation", decline, 120)
+        check_ink(scene, image, "join invitation", (444, 411, 498, 441), 100)
+        check_ink(scene, image, "room title", (616, 10, 813, 54), 500)
+        check_ink(scene, image, "composer", (640, 542, 783, 588), 310)
+
+        scene = f"login-large-{lang}"
+        login = capture(scene, "--login", *flags)
+        check_ink(scene, login, "heading", (216, 61, 558, 100), 650)
+        check_ink(scene, login, "username hint", (251, 324, 463, 369), 250)
+        check_ink(scene, login, "sign in", (380, 515, 580, 560), 260)
+        if lang == "fr":
+            check_ink(scene, login, "end of Se connecter", (530, 517, 572, 556), 90)
+        check_ink(scene, login, "OAuth", (330, 583, 630, 627), 300)
+
+
 def render(binary):
     for flags in (["--headless-render", "unsafe.png"], ["--headless-daemon"],
                   ["--room", "--headless-render", "unsafe.png"]):
@@ -136,13 +163,15 @@ def render(binary):
     check_ink("login", login, "username hint", (332, 202, 553, 233), 100)
     check_ink("login", login, "sign-in label", (389, 320, 568, 350), 80)
     check_switcher(dark, switcher)
+    check_large(capture)
     if difference(dark, light) < 120 or difference(dark, hidpi) > 12:
         raise RuntimeError("Unexpected theme or backing scale")
     if difference(dark, login) < 4 or difference(dark, switcher) < 4:
         raise RuntimeError("Login, workspace and quick switcher must be distinct")
     if Path("state/Atrium").exists() or Path("config/Atrium").exists():
         raise RuntimeError("Capturing a fixture touched the user profile")
-    print("Offscreen: login, room selection, timeline, composer, themes, quick switcher, 1× and 2×")
+    print("Offscreen: login, room selection, timeline, composer, themes, quick switcher, "
+          "1× and 2×, EN/FR at 160%")
 
 
 def x11(binary):
