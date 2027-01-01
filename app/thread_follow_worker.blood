@@ -27,15 +27,8 @@ priv fn follow_allowed(st: WorkerState, r: atrium.FollowRequest) -> bool {
         && atrium.confirmed_follow_target(st.store, t.room, t.root)
 }
 
-priv fn follow_error(mut st: WorkerState, err: matrix.types.MatrixError) -> atrium.FollowResult {
+priv fn follow_error(err: matrix.types.MatrixError) -> atrium.FollowResult {
     match err {
-        .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } => {
-            // Let the actor rotate and persist credentials. A retry from the
-            // drawer always starts with a read; never replay an uncertain write.
-            if st.session is .Some(sess) && sess.refresh_token.is_some() { st.refresh_required = true }
-            else { st.force_sync_now = true }
-            .Failed
-        }
         .Http { status, errcode: "M_UNRECOGNIZED", .. } if status == 400 || status == 404 => .Unsupported
         .Http { status, .. } if status == 403 || status == 404 => .Unavailable
         _ => .Failed
@@ -70,11 +63,15 @@ priv fn prepare_follow(st: WorkerState, r: atrium.FollowRequest)
 
 /// Round-trip through the desktop after the blocking GETs so navigation,
 /// sign-out and sync changes during preflight can still cancel the write.
-priv fn begin_follow(mut st: WorkerState, move request: atrium.FollowRequest)
+priv fn begin_follow(
+    mut st: WorkerState, move request: atrium.FollowRequest, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+)
     -> Option<atrium.WorkerEvent> needs { http.Client, std.sys.Clock } {
     if request.target.generation != st.active_session_gen || request.serial <= st.follow.serial { return .None }
     st.follow = FollowLane { serial: request.serial }
-    let result = match try prepare_follow(st, request) {
+    // The subscription capability probe also uses the signed-in bearer.
+    let preflight = try prepare_follow(st, request)
+    let result = match observe_bearer(mut st, events, wake, move preflight) {
         .Ok(.Ok(api)) => {
             st.follow.prepared = .Some(PreparedFollow {
                 request: request.clone(), api: api.clone(), window: st.thread_windows.lookup_str(request.target.room) ?? 0,
@@ -83,13 +80,15 @@ priv fn begin_follow(mut st: WorkerState, move request: atrium.FollowRequest)
             return .Some(.ThreadFollowReady(move request))
         }
         .Ok(.Err(outcome)) => outcome.clone()
-        .Err(err) => follow_error(mut st, err)
+        .Err(err) => follow_error(err)
     }
     st.follow.pending = .Some((request.clone(), result.clone()))
     .Some(.ThreadFollowResult { request, result })
 }
 
-priv fn commit_follow(mut st: WorkerState, move request: atrium.FollowRequest)
+priv fn commit_follow(
+    mut st: WorkerState, move request: atrium.FollowRequest, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+)
     -> Option<atrium.WorkerEvent> needs { http.Client, std.sys.Clock } {
     if !(st.follow.prepared is .Some(p) && p.request == request) { return .None }
     let .Some(prepared) = st.follow.prepared.take() else { return .None }
@@ -105,9 +104,9 @@ priv fn commit_follow(mut st: WorkerState, move request: atrium.FollowRequest)
                 .Check => return .None
             }
         }
-        match outcome {
+        match observe_bearer(mut st, events, wake, move outcome) {
             .Ok(entry) => .Known(entry.clone())
-            .Err(err) => follow_error(mut st, err)
+            .Err(err) => follow_error(err)
         }
     } else { return .Some(.ThreadFollowResult { request, result: .Stale }) }
     // This actor owns the HTTP exchange. A queued cancellation can discard

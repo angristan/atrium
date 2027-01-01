@@ -195,18 +195,13 @@ test "thread follow cancels refresh-held writes, gates credentials and rejects s
         http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:srv","device_id":"B"}"#)
         newer.serial += 1
         assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Unavailable, .. } && http.ClientStubCtrl.request_count() == 4
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
-        newer.serial += 1
-        assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Failed, .. } && st.refresh_required && st.after_refresh.is_empty()
-        st.refresh_required = false
         assert st.store.invalidate_thread_subscription("!r:s", "$$root", 1)
         newer.serial += 1
         assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Stale, .. }
         st.store.remove_room("!r:s")
         newer.revision = st.store.thread_subscription_revision()
         newer.serial += 1
-        assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Stale, .. } && http.ClientStubCtrl.request_count() == 5
+        assert dispatch_stubbed(mut st, .ThreadFollow(newer.clone()))[0] is .ThreadFollowResult { result: .Stale, .. } && http.ClientStubCtrl.request_count() == 4
     }
 }
 
@@ -331,6 +326,63 @@ test "thread follow acknowledgement cannot revive a subscription after invite or
             assert st.store.thread_subscription_revision() == 2
             assert app.pending_notifications.is_empty()
             assert st.thread_windows.lookup_str("!r:s") == .Some(1)
+        }
+    }
+}
+
+test "thread subscription bearer rejection interrupts capture without replaying consent or writes" {
+    for mode in ["whoami", "check", "versions", "membership", "put", "delete", "forbidden", "rotated"] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = offering_without_refresh()?
+            st.force_sync_now = false
+            let app = follow_fixture(mut st)
+            let writing = mode == "put" || mode == "delete" || mode == "rotated"
+            if writing || mode == "membership" {
+                follow_stub(mode == "delete")
+                deliver_follow(mut st, mut app)?
+                press_follow(mut app, if mode == "delete" { .Unfollow } else { .Follow })
+            }
+            if writing {
+                let ready = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+                assert ready.len() == 1 && ready[0] is .ThreadFollowReady(_)
+                synapse_apply(mut app, ready.pop()?)
+            }
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            if !writing && mode != "whoami" {
+                http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:srv","device_id":"A"}"#)
+                if mode != "versions" {
+                    http.ClientStubCtrl.on_get("/_matrix/client/versions", 200,
+                        r#"{"versions":["v1.20"],"unstable_features":{"org.matrix.msc4306":true}}"#)
+                }
+            }
+            let method: http.Method = if mode == "delete" { .Delete } else if writing { .Put } else { .Get }
+            let rejected = mode != "forbidden"
+            let path = match mode {
+                "whoami" => "/_matrix/client/v3/account/whoami"
+                "versions" => "/_matrix/client/versions"
+                "membership" => "/_matrix/client/v3/rooms/%21r%3As/state/m.room.member/%40alice%3Asrv"
+                _ => "/_matrix/client/unstable/io.element.msc4306/rooms/%21r%3As/thread/%24root/subscription"
+            }
+            http.ClientStubCtrl.on(method, .Exact { path }, 401, if rejected { r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private-error"}"# }
+                else { r#"{"errcode":"M_FORBIDDEN"}"# })
+            if mode == "check" { st.session = signed_in_worker().session }
+            st.refreshed_since_sync = mode == "rotated"
+            let events = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == (if writing || mode == "whoami" { 1u64 } else if mode == "versions" { 2u64 } else { 3u64 })
+            assert sent[sent.len() - 1].headers.get("Authorization").is_some()
+            assert st.call.is_none() == rejected && (st.capture == .Blocked) == rejected && st.force_sync_now == rejected
+            assert st.refresh_required == (rejected && mode != "check" && mode != "rotated")
+            assert st.after_refresh.is_empty() && st.follow.prepared.is_none()
+            let result = events.pop()?
+            if writing {
+                assert result is .ThreadFollowWriteResult { result: .Failed, .. }
+                assert st.store.thread_subscription("!r:s", "$$root").is_none()
+            } else { assert result is .ThreadFollowResult { result: .Failed, .. } }
+            if rejected {
+                assert events.len() == 2 && events[0] is .CallUpdate { .. } && events[1] is .CaptureInterrupted { session_gen: 7 }
+            } else { assert events.is_empty() }
         }
     }
 }
