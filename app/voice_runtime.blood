@@ -5,6 +5,7 @@ namespace atrium
 priv struct VoiceRuntime {
     generation: u64 = 0
     serial: u64 = 0
+    list: u64 = 0
     armed: bool = false
     dialing: bool = false
     selection_seen: bool = false
@@ -23,6 +24,8 @@ priv fn voice_stop(mut h: VoiceRuntime, mut s: AppState, reason: str, outcome: a
         finish_record(mut s, outcome)
     }
     if std.mem.replace(mut h.media, .None) is .Some(media) { media.close() }
+    atrium.voice.forget_devices(h.list)
+    h.list = 0
     if h.armed { voice_queue(mut h, .Release) }
     h.armed = false
     h.dialing = false
@@ -63,6 +66,22 @@ priv fn voice_input(mut h: VoiceRuntime, mut s: AppState, choice: VoiceChoice, n
             s.voice = VoicePanel { step: .Checking, ticket: h.serial, room: s.active_room_id.clone() }
             voice_queue(mut h, .Inspect { room_id: s.voice.room.clone() })
         }
+        .ListDevices => {
+            if s.voice.step != .Ready || h.list != 0 || s.voice.devices.is_some() { fail .InvalidCall }
+            h.list = atrium.voice.list_devices()
+            if h.list == 0 { fail .MediaFailed }
+            h.deadline_ms = now + 10000
+            s.voice.step = .Scanning
+        }
+        .NextInput | .NextOutput => {
+            if s.voice.step != .Ready || h.list == 0 { fail .InvalidCall }
+            let .Some(rows) = s.voice.devices else { fail .InvalidCall }
+            if choice == .NextInput {
+                s.voice.input = (s.voice.input + 1) % (rows.inputs.len().to_u32() + 1)
+            } else {
+                s.voice.output = (s.voice.output + 1) % (rows.outputs.len().to_u32() + 1)
+            }
+        }
         .Listen | .Dial => {
             if choice == .Dial { begin_record(mut s, true) }
             h.armed = true
@@ -93,11 +112,19 @@ priv fn voice_input(mut h: VoiceRuntime, mut s: AppState, choice: VoiceChoice, n
 }
 
 priv fn voice_error(mut h: VoiceRuntime, mut s: AppState, err: atrium.voice.Error) needs { atrium.voice.Native } {
+    let fr = s.language == .French
     let message = match err {
-        .Unavailable => "Voice needs GStreamer WebRTC, Opus and libnice on Linux."
-        .InvalidCall => "Call stopped. Check the room and try again."
-        .InvalidTurn => "The call relay details are invalid or expired."
-        .MediaFailed => "Audio connection failed. Check your devices and network."
+        .Unavailable => if fr { "Les appels sous Linux nécessitent GStreamer WebRTC, Opus et libnice." }
+            else { "Voice needs GStreamer WebRTC, Opus and libnice on Linux." }
+        .InvalidCall => if fr { "Appel arrêté. Vérifiez le salon puis réessayez." }
+            else { "Call stopped. Check the room and try again." }
+        .InvalidTurn => if fr { "Les paramètres du relais sont invalides ou expirés." }
+            else { "The call relay details are invalid or expired." }
+        .MediaFailed if s.voice.input != 0 || s.voice.output != 0 =>
+            if fr { "Échec audio. Vérifiez le réseau et la disponibilité des périphériques ALSA choisis." }
+            else { "Audio failed. Check your network and whether the selected ALSA devices are available." }
+        .MediaFailed => if fr { "Échec audio. Vérifiez vos périphériques et le réseau." }
+            else { "Audio connection failed. Check your devices and network." }
     }
     voice_stop(mut h, mut s, message, .Failed)
 }
@@ -150,7 +177,9 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
     if s.voice.step == .Checking {
         if expired { return }
         if u.phase != .Idle || u.target.peer_user_id.is_empty() {
-            voice_stop(mut h, mut s, "Calls need an invite-only room with exactly two joined members.")
+            let message = if s.language == .French { "Les appels nécessitent un salon sur invitation avec exactement deux membres." }
+                else { "Calls need an invite-only room with exactly two joined members." }
+            voice_stop(mut h, mut s, message)
             return
         }
         s.voice.peer = u.target.peer_user_id.clone()
@@ -161,11 +190,18 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
     }
     if !h.armed || s.voice.peer != u.target.peer_user_id || s.voice.encrypted != u.encrypted { fail .InvalidCall }
     if u.phase == .Ended || u.phase == .Invalid {
-        let message = if u.phase == .Invalid { "Call stopped. Room membership could not be confirmed." }
-            else if u.end_reason == "send_failed" { "Call signaling failed." }
-            else if u.end_reason == "invite_timeout" || u.end_reason == "selection_timeout" { "Call timed out." }
-            else if u.end_reason == "rejected" { "Call declined." }
-            else { "Call ended." }
+        let fr = s.language == .French
+        let message = if u.phase == .Invalid {
+            if fr { "Appel arrêté. Impossible de vérifier les membres du salon." }
+            else { "Call stopped. Room membership could not be confirmed." }
+        } else {
+            match u.end_reason {
+                "send_failed" => if fr { "Échec de la signalisation de l’appel." } else { "Call signaling failed." }
+                "invite_timeout" | "selection_timeout" => if fr { "Délai d’appel dépassé." } else { "Call timed out." }
+                "rejected" => if fr { "Appel refusé." } else { "Call declined." }
+                _ => if fr { "Appel terminé." } else { "Call ended." }
+            }
+        }
         // An invite and its hangup can arrive in the same live batch.
         let outcome = u.outcome
         if u.phase == .Ended && u.polite && matrix.calls.valid_id(u.target.call_id) &&
@@ -178,13 +214,14 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
         voice_stop(mut h, mut s, message, outcome)
         return
     }
+    let selection = atrium.voice.Selection { list: h.list, input: s.voice.input, output: s.voice.output }
     if u.phase == .Idle && s.voice.step == .Arming {
         // Stage the acknowledged watch for any invite queued behind it.
         // An expired acknowledgement cannot start media or renew the watch.
         s.voice.step = if h.dialing { .Dialing } else { .Listening }
         if expired { return }
         if h.dialing {
-            h.media = .Some(atrium.voice.dial(generation, s.voice.room, s.voice.peer, u.relay)?)
+            h.media = .Some(atrium.voice.dial(generation, s.voice.room, s.voice.peer, u.relay, selection)?)
             h.deadline_ms = now + 30000
         } else { h.deadline_ms = 0 }
         return
@@ -226,7 +263,7 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
     }
     if u.phase != .Selected && u.deadline_ms == 0 { fail .InvalidCall }
     if u.phase == .PreparingAnswer && s.voice.step == .Answering && h.media.is_none() {
-        h.media = .Some(atrium.voice.answer(generation, u, u.relay)?)
+        h.media = .Some(atrium.voice.answer(generation, u, u.relay, selection)?)
         return
     }
     let .Some(media) = std.mem.replace(mut h.media, .None) else { fail .InvalidCall }
@@ -244,7 +281,7 @@ priv enum VoicePumpPhase { AfterDrain, AfterInput, Quit }
 priv fn voice_tick(mut h: VoiceRuntime, mut s: AppState, phase: VoicePumpPhase) -> bool
     needs { atrium.voice.Native, std.sys.Clock } fails { atrium.voice.Error } {
     let now = std.sys.Clock.now() / 1000000u64
-    if phase is .Quit || ((h.armed || h.deadline_ms != 0 || s.voice.step != .Closed) && !voice_current(h, s)) {
+    if phase is .Quit || ((h.armed || h.list != 0 || h.deadline_ms != 0 || s.voice.step != .Closed) && !voice_current(h, s)) {
         voice_stop(mut h, mut s, "")
         return true
     }
@@ -261,12 +298,24 @@ priv fn voice_tick(mut h: VoiceRuntime, mut s: AppState, phase: VoicePumpPhase) 
     }
     if h.deadline_ms != 0 && now >= h.deadline_ms {
         let outcome = timeout_outcome(h, s)
-        voice_stop(mut h, mut s, "Call timed out.", outcome)
+        let message = if s.voice.step == .Scanning {
+            if s.language == .French { "Recherche audio trop longue." } else { "Audio device lookup timed out." }
+        } else { if s.language == .French { "Délai d’appel dépassé." } else { "Call timed out." } }
+        voice_stop(mut h, mut s, message, outcome)
         return true
     }
     let changed = s.voice.intent.is_some()
     if std.mem.replace(mut s.voice.intent, .None) is .Some(choice) {
         voice_input(mut h, mut s, choice, now)?
+    }
+    if s.voice.step == .Scanning {
+        if atrium.voice.device_rows(h.list)? is .Some(rows) {
+            s.voice.devices = .Some(move rows)
+            s.voice.step = .Ready
+            h.deadline_ms = 0
+            return true
+        }
+        return changed
     }
     let .Some(media) = std.mem.replace(mut h.media, .None) else { return changed }
     if media.poll(s.session_gen)? is .Some(action) { voice_queue(mut h, move action) }
@@ -281,7 +330,7 @@ priv fn voice_tick(mut h: VoiceRuntime, mut s: AppState, phase: VoicePumpPhase) 
 
 priv fn voice_pump(mut h: VoiceRuntime, mut s: AppState, worker: atrium.worker.MatrixWorker, phase: VoicePumpPhase) -> bool
     needs { atrium.voice.Native, std.sys.Clock } {
-    if s.voice.step == .Closed && s.voice.intent.is_none() && !h.armed && h.deadline_ms == 0 &&
+    if s.voice.step == .Closed && s.voice.intent.is_none() && !h.armed && h.list == 0 && h.deadline_ms == 0 &&
         h.outgoing.is_empty() && h.media.is_none() { return false }
     let changed = voice_tick(mut h, mut s, phase) catch { err => {
         voice_error(mut h, mut s, err)
@@ -289,7 +338,8 @@ priv fn voice_pump(mut h: VoiceRuntime, mut s: AppState, worker: atrium.worker.M
     } }
     for cmd in move std.mem.take(mut h.outgoing) {
         if !worker.send(move cmd) {
-            voice_stop(mut h, mut s, "Voice worker disconnected.", .Failed)
+            let message = if s.language == .French { "Service d’appel déconnecté." } else { "Voice worker disconnected." }
+            voice_stop(mut h, mut s, message, .Failed)
             h.outgoing.clear()
             return true
         }
