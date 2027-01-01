@@ -8,7 +8,7 @@ priv layer RejectDuringRequest(input: std.sync.Sink<WorkerInput>, target: str, r
     ..
 }
 
-priv fn late_consent(phase: str, poll: bool, stale: bool = false, grant: bool = false)
+priv fn late_consent(phase: str, poll: bool, stale: bool = false, grant: bool = false, backup: str = "")
     needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Poll, std.sys.Net } fails { NotFound } {
     provide { std.sys.MemFs, std.sys.Random.Fixed, tls.Unaudited, http.Client.Stub(.empty()), std.sys.Clock.Test } {
         let st = call_fixture_worker()
@@ -44,11 +44,22 @@ priv fn late_consent(phase: str, poll: bool, stale: bool = false, grant: bool = 
         }
         if phase == "download" { batch.push(.Cmd(.Call { session_gen: 7, action: watch() })) }
         batch.push(.Cmd(queued_dial()))
-        let reply: WorkerInput = if poll {
+        let reply: WorkerInput = if !backup.is_empty() {
+            st.backup.running = .Some(4)
+            .BackupDone(BackupReply {
+                generation: if backup == "generation" { 6u64 } else { 7u64 },
+                serial: if backup == "serial" { 1u64 } else { 0u64 },
+                epoch: if backup == "epoch" { 1u64 } else { 0u64 },
+                refresh_serial: 4, count: 0,
+                result: .Failed(.Http { status: 401, unknown_token: backup != "other", retry_after_ms: 0, soft_logout: false })
+            })
+        } else if poll {
             .SyncDone(SyncDone { session_gen: if stale { 6u64 } else { 7u64 }, is_initial: false,
                 was_manual: false, outcome: .UnknownToken { soft_logout: true } })
         } else { .MediaRejected { session_gen: 7, refresh_serial: if stale { 3u64 } else { 4u64 } } }
         let gate = new_login_gate()
+        if backup == "cancelled" { gate.state.with_mutex { mut state => state.backup_epoch += 1 } }
+        if backup == "rotated" { st.refresh_serial += 1 }
         let sharing = SharingLane {}
         let cache = matrix.store.ProtectedWriter.new()
         let input = std.sync.Channel.unbounded<WorkerInput>()
@@ -74,14 +85,60 @@ priv fn late_consent(phase: str, poll: bool, stale: bool = false, grant: bool = 
         let _ = events.drain(mut out)
         assert out.filter { ev => ev is .CaptureInterrupted { session_gen: 7 } }.len() == (if stale { 0u64 } else { 1u64 })
         if poll { assert is_sync_in_flight_for_current(st) && batch.len() == 1 }
+        else if !backup.is_empty() && stale { assert batch.len() == 1 && batch[0] is .BackupDone(_) }
         else { assert batch.is_empty() }
+        if backup == "current" { assert st.backup.running.is_none() && st.backup.status == .Rejected }
         drain_priority_inputs(gate, mut sharing, mut st, mut cache, input, tx, pulse, mut batch)
         assert batch.is_empty() && input.len() == 0
+        if backup == "other" || backup == "rotated" { assert events.try_recv() is .Ok(.AutomaticBackup { status: .Rejected, .. }) }
         if poll && !stale {
             if grant { assert events.try_recv() is .Ok(.RefreshReady { serial: 5, .. }) }
             else { assert events.try_recv() is .Ok(.SessionExpired { session_gen: 7, soft_logout: true }) }
         }
         assert events.try_recv().is_err()
+    }
+}
+
+test "late current backup rejection stops queued dialing during urgent HTTP" {
+    provide { std.sys.Host } {
+        late_consent("urgent", false, false, false, "current")?
+    }
+}
+
+test "late unrelated and cancelled backup results wait for normal dispatch" {
+    provide { std.sys.Host } {
+        for reason in ["generation", "serial", "epoch", "cancelled", "other", "rotated"] {
+            late_consent("urgent", false, true, false, reason)?
+        }
+    }
+}
+
+test "pending refresh keeps a late backup failure in its original position" {
+    provide { std.sys.Host, tls.Unaudited, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.pending_refresh = .Some(renewable())
+        st.backup.running = .Some(0)
+        let gate = new_login_gate()
+        let cache = matrix.store.ProtectedWriter.new()
+        let input = std.sync.Channel.unbounded<WorkerInput>()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let sink = input.sink()
+        defer {
+            sink.release(); input.release(); tx.release(); pulse.release()
+            events.release(); wake.release(); cache.close(); release_login_gate(move gate)
+        }
+        let batch: Vec<WorkerInput> = [.Cmd(.ManualSync)]
+        assert sink.send(.BackupDone(BackupReply {
+            generation: 7, serial: 0, epoch: 0, refresh_serial: 0, count: 0,
+            result: .Failed(.Http { status: 401, unknown_token: true, retry_after_ms: 0, soft_logout: false })
+        })).is_ok()
+        assert sink.send(.Cmd(queued_dial())).is_ok()
+        assert !buffer_late_inputs(gate, mut st, mut cache, input, mut batch, tx, pulse)
+        assert batch.len() == 3 && batch[0] is .Cmd(.ManualSync) && batch[1] is .BackupDone(_) && batch[2] is .Cmd(.Call { .. })
+        assert st.backup.running == .Some(0) && st.capture == .Allowed && events.try_recv().is_err()
     }
 }
 
