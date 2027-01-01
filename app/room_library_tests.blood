@@ -1,0 +1,209 @@
+namespace atrium
+
+priv fn library_enter(mut s: AppState, move query: str) {
+    palette_msg(mut s, .SetSwitcherQuery(move query))
+    palette_msg(mut s, .SwitcherConfirm)
+}
+
+priv fn library_command(mut s: AppState, move query: str) {
+    palette_msg(mut s, .OpenCommandPalette)
+    library_enter(mut s, move query)
+}
+
+test "local organization leaves tags, drafts and unread rooms alone and survives protected recovery" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.store.rooms.insert("!a:srv", matrix.types.RoomSummary {
+            room_id: "!a:srv", membership: "join", name: "Alpha", is_low_priority: true
+        })
+        s.store.rooms.insert("!b:srv", matrix.types.RoomSummary {
+            room_id: "!b:srv", membership: "join", is_favourite: true, unread_count: 7, marked_unread: true
+        })
+        s.draft = "unfinished"
+        library_command(mut s, "pin conversation")
+        assert s.journal.library.pins.len() == 1
+        library_command(mut s, "create collection")
+        library_enter(mut s, "  Private trips  ")
+        assert s.palette.library == .Group(0)
+        library_enter(mut s, "add current")
+        assert s.journal.library.collections[0].rooms == s.journal.library.pins
+        assert s.pending_worker_cmds.is_empty() && s.draft == "unfinished"
+        assert s.store.rooms.get("!a:srv")?.is_low_priority && s.store.rooms.get("!b:srv")?.is_favourite
+        assert s.store.rooms.get("!b:srv")?.unread_count == 7 && s.store.rooms.get("!b:srv")?.marked_unread
+        save_test_journal(mut s)?
+        let .Some(a) = s.journal.account else { fail NotFound {} }
+        let bytes = std.sys.Fs.read(a.path("outbox"))?
+        assert !std.text.from_utf8_lossy(bytes.view_of()).contains("Private trips")
+        let restored = open_test_journal()?
+        assert restored.journal.library == s.journal.library && restored.draft == "unfinished"
+        assert snapshot_journal(mut restored)?.is_none()
+        palette_msg(mut restored, .OpenQuickSwitcher)
+        let entries = atrium.sidebar.build_switcher_entries(restored)
+        assert entries[0].action is .Library { choice: .Open(item), .. } && item.room == "!a:srv"
+        assert !offers(restored, .OpenRoom { room_id: "!a:srv" })
+        palette_msg(mut restored, .CloseModal)
+        library_command(mut restored, "unpin conversation")
+        assert restored.journal.library.pins.is_empty() && restored.journal.library.collections[0].rooms.len() == 1
+        let .Some(work) = snapshot_journal(mut restored)? else { fail NotFound {} }
+        receive(mut restored, .JournalSaved { session_gen: 7, serial: work.serial, ok: false })
+        assert quit_warning(restored, false).contains(library_save_warning(restored))
+        assert restored.journal.failed && restored.journal.library_save.is_some()
+        assert restored.toasts[restored.toasts.len() - 1].message == library_save_warning(restored)
+    }
+}
+
+test "collections browse and open a room, rename, remove and require explicit deletion" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.store.rooms.insert("!a:srv", matrix.types.RoomSummary { room_id: "!a:srv", membership: "join", name: "Alpha" })
+        library_command(mut s, "create collection")
+        library_enter(mut s, "Work")
+        library_enter(mut s, "add current")
+        sync_palette_room(mut s, "!b:srv", 42)
+        s.active_room_id = "!b:srv"
+        s.draft = "keep this"
+        library_command(mut s, "my collections")
+        library_enter(mut s, "work")
+        library_enter(mut s, "Alpha")
+        assert s.active_room_id == "!a:srv" && s.room_drafts.get("!b:srv")? == "keep this"
+        library_command(mut s, "my collections")
+        library_enter(mut s, "Work")
+        library_enter(mut s, "rename")
+        library_enter(mut s, "work")
+        assert s.palette.library == .Name(.Some(0))
+        library_enter(mut s, "Family")
+        assert s.journal.library.collections[0].name == "Family"
+        library_enter(mut s, "remove current")
+        assert s.journal.library.collections[0].rooms.is_empty()
+        library_command(mut s, "my collections")
+        library_enter(mut s, "Family")
+        library_enter(mut s, "delete")
+        assert s.palette.library == .Delete(0)
+        palette_msg(mut s, .SwitcherConfirm)
+        assert s.palette.library == .Group(0) && s.journal.library.collections.len() == 1
+        library_enter(mut s, "delete")
+        palette_msg(mut s, .SwitcherMove(1))
+        palette_msg(mut s, .SwitcherConfirm)
+        assert s.journal.library.collections.is_empty() && s.palette.library == .List
+    }
+}
+
+test "room library drops explicit departures and transient rejoins even after a lost journal write" {
+    for transient in [true, false] {
+        provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+            let s = open_test_journal()?
+            s.store = matrix.store.MatrixStore.new("@me:srv")
+            let _ = push_sync(mut s, matrix.types.SyncResponse { next_batch: "first", joined_rooms: [
+                matrix.types.JoinedRoomSync { room_id: "!a:srv" }
+            ] }, true)
+            library_command(mut s, "pin conversation")
+            library_command(mut s, "create collection")
+            library_enter(mut s, "Local")
+            library_enter(mut s, "add current")
+            assert !s.journal.library.pins[0].join_stamp.is_empty()
+            save_test_journal(mut s)?
+            palette_msg(mut s, .OpenQuickSwitcher)
+            let .Some(old) = s.palette.selected.clone() else { fail NotFound {} }
+            let _ = push_sync(mut s, call_departure(transient))
+            assert s.journal.library.pins.is_empty() && s.journal.library.collections[0].rooms.is_empty()
+            assert s.journal.dirty && !offers(s, old)
+            let .Some(a) = s.journal.account else { fail NotFound {} }
+            let stale = load_journal(a, "@me:srv")?
+            assert stale.library.pins.len() == 1
+            restore_journal(mut s, a.clone(), move stale)
+            assert s.journal.library.pins.is_empty() && s.journal.library.collections[0].rooms.is_empty()
+        }
+    }
+}
+
+test "room library bounds and validates optional data and never upgrades legacy pins" {
+    let bad = std.json.Value.parse(r#"{"pins":[{"room":"!a:srv"}]}"#)?
+    assert load_library(.Some(move bad)).pins.is_empty()
+    let raw = std.json.Value.parse(r#"{"pins":[{"room":"!a:srv","join_stamp":""},{"room":"!a:srv","join_stamp":""},{"room":"!b:srv","join_stamp":"bad"},{"room":"bad","join_stamp":""},{"room":"!nostamp:srv"},false],"collections":[{"name":" A "},{"name":"Work"},{"name":"work"}]}"#)?
+    let j = Journal { library: load_library(.Some(move raw)) }
+    assert j.library.pins.len() == 1 && j.library.collections.len() == 1
+    let store = matrix.store.MatrixStore.new("@me:srv")
+    reconcile_library(mut j, store)
+    assert !j.dirty && j.library.pins.len() == 1
+    store.rooms.insert("!a:srv", matrix.types.RoomSummary { room_id: "!a:srv", membership: "join", join_stamp: .None })
+    reconcile_library(mut j, store)
+    assert !j.dirty && j.library.pins[0].join_stamp.is_empty()
+    store.rooms.insert("!a:srv", matrix.types.RoomSummary { room_id: "!a:srv", membership: "join", join_stamp: .Some(std.enc.hex_32(std.crypto.sha256("fresh"))) })
+    reconcile_library(mut j, store)
+    assert j.dirty && j.library.pins.is_empty()
+    let lib = RoomLibrary {}
+    for i in 0u64..80u64 { lib.pins.push(LocalConversation { room: "!$i:srv", join_stamp: "" }) }
+    for i in 0u64..20u64 { lib.collections.push(RoomCollection { name: "Trips $i", rooms: lib.pins.clone() }) }
+    let clipped = load_library(save_library(lib)?)
+    assert clipped.pins.len() == MAX_PINS && clipped.collections.len() == MAX_COLLECTIONS
+    assert clipped.collections[0].rooms.len() == MAX_COLLECTION_ROOMS
+    assert !valid_collection_name("a\nb") && !valid_collection_name("   ")
+}
+
+test "French pin command works by pointer, keyboard unpin and stale controls cannot retarget" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.language = .French
+        palette_msg(mut s, .OpenCommandPalette)
+        palette_msg(mut s, .SetSwitcherQuery("Épingler la conversation"))
+        let .Some(action) = s.palette.selected.clone() else { fail NotFound {} }
+        assert action is .Library { choice: .Pin(_), .. }
+        let _ = s.leaving_rooms.insert("!a:srv")
+        palette_msg(mut s, .RunSwitcherAction(action.clone()))
+        assert !s.journal.dirty
+        let _ = s.leaving_rooms.remove("!a:srv")
+        let w = ui.Scene.open<Msg>(2048, 960.0, 720.0)
+        let sh = ui.Window.headless(.Dark)
+        focus_palette(mut s, mut w, mut sh)
+        let .Some(row) = w.rect_of(palette_list_id().child(atrium.sidebar.result_key(action))) else { fail NotFound {} }
+        let x = row.x + 30.0
+        let y = row.y + row.h / 2.0
+        w.input_with(mut s, .Down { x, y }, draw, handle_msg)
+        w.input_with(mut s, .Up { x, y }, draw, handle_msg)
+        assert s.journal.library.pins.len() == 1 && s.modal is .None
+        palette_msg(mut s, .OpenCommandPalette)
+        palette_msg(mut s, .SetSwitcherQuery("Désépingler"))
+        focus_palette(mut s, mut w, mut sh)
+        w.input_with(mut s, .Key { key: .Enter }, draw, handle_msg)
+        assert s.journal.library.pins.is_empty()
+        palette_msg(mut s, .OpenCommandPalette)
+        palette_msg(mut s, .RunSwitcherAction(action.clone()))
+        assert s.journal.library.pins.is_empty()
+        let other = journal_session()
+        other.device_id = "other"
+        s.session = .Some(move other)
+        assert library_entries(s).is_empty()
+    }
+}
+
+test "library rejects ineligible targets and stale selection while sync or naming changes" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        palette_msg(mut s, .OpenCommandPalette)
+        palette_msg(mut s, .SetSwitcherQuery("pin conversation"))
+        let .Some(action) = s.palette.selected.clone() else { fail NotFound {} }
+        assert action is .Library { choice: .Pin(_), .. }
+        for room in [
+            matrix.types.RoomSummary { room_id: "!a:srv", membership: "invite" },
+            matrix.types.RoomSummary { room_id: "!a:srv", membership: "join", kind: .Space },
+            matrix.types.RoomSummary { room_id: "!a:srv", membership: "join", join_stamp: .None },
+            matrix.types.RoomSummary { room_id: "!a:srv", membership: "join", tombstone_replacement: "!new:srv" },
+            matrix.types.RoomSummary { room_id: "!a:srv", membership: "join", join_stamp: .Some(std.enc.hex_32(std.crypto.sha256("changed"))) },
+        ] {
+            s.store.rooms.insert("!a:srv", room.clone())
+            palette_msg(mut s, .RunSwitcherAction(action.clone()))
+            assert !s.journal.dirty && s.journal.library.pins.is_empty()
+        }
+        let _ = s.awaiting_room_state.insert("!a:srv")
+        assert library_current(s).is_none()
+        library_enter(mut s, "create collection")
+        palette_msg(mut s, .SetSwitcherQuery("First"))
+        let .Some(first) = s.palette.selected.clone() else { fail NotFound {} }
+        palette_msg(mut s, .SetSwitcherQuery("Second"))
+        palette_msg(mut s, .RunSwitcherAction(move first))
+        assert !s.journal.dirty && s.journal.library.collections.is_empty()
+        s.storage_blocked = true
+        palette_msg(mut s, .SwitcherConfirm)
+        assert s.pending_worker_cmds.is_empty() && snapshot_journal(mut s)?.is_none()
+    }
+}
