@@ -146,3 +146,84 @@ test "only a fresh successful sync after rejection restores capture with or with
         }
     }
 }
+
+// Simulate the actor observing a rejection while the backup thread is
+// waiting for the first version GET. The wrong key normally triggers SSSS.
+priv layer RejectDuringVersion(state: Shared<std.sync.Mutex<LoginShutdown>>): http.Client needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url.ends_with("/room_keys/version") {
+            let g = LoginGate { state: state.share() }
+            defer release_login_gate(move g)
+            let st = signed_in_worker()
+            st.backup_epoch = g.state.with_mutex { mut s => s.backup_epoch }
+            st.backup = AutoBackup { loaded: true, running: .Some(0), serial: 1, status: .Verifying }
+            let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+            let wake = std.sync.Channel.unbounded<u8>()
+            let tx = events.sink()
+            let pulse = wake.sink()
+            let cache = matrix.store.ProtectedWriter.new()
+            defer { cache.close(); tx.release(); pulse.release(); events.release(); wake.release() }
+            handle_cmd_http(g, mut st, mut cache, tx, pulse, .Devices { session_gen: 7, serial: 1, request: .List }, false)
+            assert st.capture == .Blocked && st.backup.running.is_none()
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "backup thread stops before secret storage when actor rejects during version lookup" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let g = new_login_gate()
+        let replies = std.sync.Channel.unbounded<WorkerInput>()
+        let tx = replies.sink()
+        defer { tx.release(); replies.release(); release_login_gate(move g) }
+        stub_backup_version()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/devices", 401, PROBE_DENIED)
+        for key in [78u8, 77u8] {
+            http.ClientStubCtrl.clear_requests()
+            let epoch = g.state.with_mutex { mut s => s.backup_epoch }
+            provide { RejectDuringVersion(g.state) } {
+                run_backup(g, BackupJob { session: renewable(), generation: 7, serial: 1, refresh_serial: 0,
+                    epoch, count: 0, local: false, task: .Verify(std.Redacted.new(std.enc.hex_32([key; 32]))) }, tx)
+            }
+            assert http.ClientStubCtrl.request_count() == 2
+            assert !backup_allowed(g, epoch) && replies.try_recv().is_err()
+        }
+    }
+}
+
+test "rejected verification cannot accept late success or consume a queued backup Stop" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let g = new_login_gate()
+        let st = signed_in_worker()
+        st.backup = AutoBackup { loaded: true, running: .Some(0), serial: 1, status: .Verifying }
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let commands = std.sync.Channel.unbounded<WorkerInput>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let input = commands.sink()
+        let cache = matrix.store.ProtectedWriter.new()
+        defer {
+            cache.close(); tx.release(); pulse.release(); input.release()
+            events.release(); wake.release(); commands.release(); release_login_gate(move g)
+        }
+        stub_backup_version()
+        let target = matrix.api.lookup_backup(renewable(), [77u8; 32])?
+        let late = BackupReply { generation: 7, serial: 1, refresh_serial: 0, epoch: 0, count: 0, result: .Verified(move target) }
+        assert enqueue_worker_cmd(g, input, .AutomaticBackup { session_gen: 7, serial: 2, request: .Stop })
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/devices", 401, PROBE_DENIED)
+        handle_cmd_http(g, mut st, mut cache, tx, pulse, .Devices { session_gen: 7, serial: 1, request: .List }, false)
+        assert st.backup_epoch == 1 && !backup_allowed(g, st.backup_epoch) && backup_allowed(g, 2)
+        assert st.backup.running.is_none() && st.backup.status == .SignInPending
+        finish_backup(g, mut st, move late, tx, pulse)
+        assert st.backup.sync.is_none() && st.backup.status == .SignInPending
+        let sharing = SharingLane {}
+        defer close_sharing(move sharing)
+        let batch: Vec<WorkerInput> = []
+        provide { tls.Unaudited } {
+            drain_priority_inputs(g, mut sharing, mut st, mut cache, commands, tx, pulse, mut batch)
+        }
+        assert st.backup_epoch == 2 && backup_allowed(g, st.backup_epoch)
+    }
+}

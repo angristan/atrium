@@ -165,9 +165,10 @@ priv enum CaptureGate { Allowed, Blocked, Rotated, Confirming }
 
 /// Internal worker-thread state owned exclusively by the background OS thread.
 priv struct WorkerState {
-    // Number of cancellation commands consumed. A cancellation published
-    // during this drain must also veto a job prepared just after the drain.
+    // Count consumed cancellation commands plus actor-side revocations.
+    // A published but undrained Stop must still veto new jobs.
     priv backup_epoch: u64 = 0
+    priv backup_cancel_pending: bool = false
     priv sharing_epoch: u64 = 0
     priv sharing_invalidated: bool = false
     priv sharing_action: Option<SharingSubmission> = .None
@@ -1801,7 +1802,18 @@ priv fn process_sync_e2ee(
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) -> (matrix.types.SyncResponse, u64, u64, bool) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    // Standalone sync fixtures have no concurrent backup thread.
+    let gate = new_login_gate()
+    defer release_login_gate(move gate)
+    process_sync_e2ee_gated(gate, mut st, sess, move resp, is_initial, ev_sink, wake_tx)
+}
+
+priv fn process_sync_e2ee_gated(
+    gate: LoginGate, mut st: WorkerState, sess: matrix.types.Session, move resp: matrix.types.SyncResponse,
+    is_initial: bool, ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
+) -> (matrix.types.SyncResponse, u64, u64, bool) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     compare_sync(mut st, sess, resp, ev_sink, wake_tx)
+    publish_backup_cancel(gate, mut st)
     for u in resp.changed_device_lists { let _ = st.peer_keys.remove(u) }
     let left_users: Set<str> = Set.new()
     for u in resp.left_device_lists {
@@ -2553,6 +2565,7 @@ priv fn resume_after_refresh(
     // To-device events have their own ordering. A cancellation in the
     // catch-up sync must be processed after the request we already hold.
     resume_comparisons(mut st, ev_sink, wake_tx)
+    publish_backup_cancel(login_gate, mut st)
     if wait { return }
     let held = std.mem.replace(mut st.after_refresh, [])
     for queued in move held {
@@ -2600,7 +2613,10 @@ priv fn handle_cmd_http(
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     // A command can reject the bearer while the long poll is still running.
     // Interrupt before the next command or a blocking receive.
-    defer { if st.refresh_required { interrupt_call(mut st, ev_sink, wake_tx) } }
+    defer {
+        publish_backup_cancel(login_gate, mut st)
+        if st.refresh_required { interrupt_call(mut st, ev_sink, wake_tx) }
+    }
     let retried_check = check is .Retried
     let now_ms = atrium.overlays.wall_time_ms()
     if cmd is .DownloadNote { session_gen, .. } {
@@ -4475,10 +4491,13 @@ priv fn apply_sync_done_gated(
     // A membership refresh supersedes a stale timeline, never a revoked token.
     if done.outcome is .UnknownToken { .. } && st.sync_in_flight_gen == .Some(done.session_gen)
         && st.active_session_gen == done.session_gen {
+        retire_backup_verification(mut st, ev_sink, wake_tx)
         interrupt_qr(mut st, ev_sink, wake_tx)
         interrupt_call(mut st, ev_sink, wake_tx)
         st.repeat_in_flight_sync = false
     }
+    // Sharing may also have rejected the bearer while staging this batch.
+    publish_backup_cancel(login_gate, mut st)
     if st.repeat_in_flight_sync && st.sync_in_flight_gen == .Some(done.session_gen)
         && done.session_gen == st.active_session_gen && done.outcome is .Ok { resp, .. }
         && st.call is .Some(c) && missed_call_change(c, resp)
@@ -4571,7 +4590,8 @@ priv fn apply_sync_done_gated(
                 return
             }
 
-            let (dec_resp, megolm_in, megolm_out, got_new_keys) = process_sync_e2ee(mut st, sess, move resp, is_initial, ev_sink, wake_tx)
+            let (dec_resp, megolm_in, megolm_out, got_new_keys) = process_sync_e2ee_gated(
+                login_gate, mut st, sess, move resp, is_initial, ev_sink, wake_tx)
             if st.call.is_some() && bearer_blocked(st, atrium.overlays.wall_time_ms()) {
                 interrupt_call(mut st, ev_sink, wake_tx)
             } else if st.call is .Some(active) {
@@ -4621,6 +4641,7 @@ priv fn apply_sync_done_gated(
             }
             if is_initial {
                 probe_key_backup_http(mut st, ev_sink, wake_tx)
+                publish_backup_cancel(login_gate, mut st)
             }
         }
         .Err { message, retry_after_ms, recovery_failed } => {
@@ -4765,8 +4786,10 @@ priv fn drain_priority_inputs(
                         st.refresh_required = true
                     } else {
                         st.capture = .Blocked
+                        retire_backup_verification(mut st, ev_sink, wake_tx)
                         interrupt_call(mut st, ev_sink, wake_tx)
                     }
+                    publish_backup_cancel(login_gate, mut st)
                 }
                 // A busy actor can drain an entire watch and its first live
                 // poll together. Only watches already queued at receipt may
@@ -4821,6 +4844,7 @@ priv fn drain_priority_inputs(
             if !(cmd is .Sharing { control, .. } && control.session_gen == st.active_session_gen) { continue }
             dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
             pump_sharing(login_gate, mut sharing, mut st, mut cache, ev_sink, wake_tx)
+            publish_backup_cancel(login_gate, mut st)
         }
         st.sharing_action = move after_sync
     }
@@ -5450,7 +5474,9 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             pump_enrollment(mut enrollment, mut st, ev_sink, wake_tx)
+            publish_backup_cancel(login_gate, mut st)
             pump_sharing(login_gate, mut sharing, mut st, mut cache, ev_sink, wake_tx)
+            publish_backup_cancel(login_gate, mut st)
             if move retry_sharing_sync(login_gate, mut sharing, mut st, ev_sink, wake_tx) is .Some(ready) {
                 apply_sync_done(login_gate, mut st, mut cache, move ready, ev_sink, wake_tx)
                 publish_sharing(mut sharing, ev_sink, wake_tx)
