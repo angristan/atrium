@@ -10,7 +10,7 @@ For OAuth sessions, save the replacement from [`matrix.api.rotate_oauth`](oauth_
 
 ## Sync
 
-Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1635-L1683) before [calling `apply_sync`](../app/worker.blood#L4306-L4321). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
+Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1646-L1694) before [calling `apply_sync`](../app/worker.blood#L4363-L4378). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
 
 Create a store with `matrix.store.MatrixStore.new(session.user_id)`. Set `homeserver` and `access_token` on [`ClientConfig`](api.blood). The first request uses an empty `next_batch`; `apply_sync` sets it for the next one.
 
