@@ -76,43 +76,105 @@ pub enum ActivityScope {
 pub fn MatrixStore.recent_activity(
     s: MatrixStore, rid: str, scope: ActivityScope = .Personal, local_direct: bool = false,
 ) -> Vec<PersonalActivity> {
-    let results: Vec<PersonalActivity> = []
-    let .Some(room) = s.rooms.get_view_str(rid) else { return [] }
-    if room.membership != "join" || room.kind == .Space || s.me_user_id.is_empty() { return [] }
-    if scope == .Followed && !s.thread_subscriptions.contains_str(rid) { return [] }
-    let .Some(rows) = s.timelines.get_view_str(rid) else { return [] }
-    let direct = local_direct || room.kind == .Direct
+    let rows = scan_activity(s, rid, scope, local_direct, .Feed)
+    move rows.feed
+}
+
+/// Matches carry only the event key and requested flags so clients can
+/// apply their own exclusions without materializing display rows.
+pub struct PersonalMatch {
+    pub event_id: str
+    pub mention: bool
+    pub reply: bool
+}
+
+@derive(Copy, Eq)
+pub enum PersonalFilter { Both, Mentions, Replies }
+
+pub fn MatrixStore.recent_personal_matches(
+    s: MatrixStore, rid: str, filter: PersonalFilter = .Both,
+) -> Vec<PersonalMatch> {
+    let rows = scan_activity(s, rid, .Personal, false, .Matches(filter))
+    move rows.matches
+}
+
+@derive(Copy, Eq)
+priv enum ActivityOutput { Feed, Matches(PersonalFilter) }
+
+priv struct ActivityRows {
+    feed: Vec<PersonalActivity> = []
+    matches: Vec<PersonalMatch> = []
+}
+
+// Reject rooms without a possible reply before collecting redactions.
+// A thread can carry a reply target independently of its root.
+priv fn reply_candidate(rel: matrix.types.EventRelation) -> bool {
+    !rel.is_falling_back && (rel.kind == .Reply || !rel.reply_to_event_id.is_empty())
+}
+
+priv fn scan_activity(
+    s: MatrixStore, rid: str, scope: ActivityScope, local_direct: bool, output: ActivityOutput,
+) -> ActivityRows {
+    let results = ActivityRows {}
+    let .Some(room) = s.rooms.get_view_str(rid) else { return move results }
+    if room.membership != "join" || room.kind == .Space || s.me_user_id.is_empty() { return move results }
+    if scope == .Followed && !s.thread_subscriptions.contains_str(rid) { return move results }
+    let .Some(rows) = s.timelines.get_view_str(rid) else { return move results }
+    let direct = output == .Feed && (local_direct || room.kind == .Direct)
     let start = if rows.len() > 96u64 { rows.len() - 96u64 } else { 0u64 }
     let events = rows.view_of()[start..rows.len()]
-    let agg = build_aggregation_state(s, rid, events, .Edits)
+    let replies_only = output == .Matches(.Replies)
+    let first = if replies_only {
+        for i in 0u64..events.len() {
+            if reply_candidate(events[i].relation) { break i }
+        } else { return move results }
+    } else { 0u64 }
+    // Edits can change mentions and display content, never the original
+    // reply relation. Keep pending redactions in either projection.
+    let (redacted, edits) = if replies_only {
+        (redacted_event_ids(events, true), Map.new<str, EditRecord>())
+    } else {
+        let agg = build_aggregation_state(s, rid, events, .Edits)
+        (move agg.redacted_ids, move agg.edits)
+    }
     // Room counts can only ride on the same live main-timeline event
     // selected for the room preview. A newer locked event still wins.
-    let latest: Option<u64> = if direct { preview_index(events, s.ignored_users, agg.redacted_ids) } else { .None }
-    for index in 0u64..events.len() {
+    let latest: Option<u64> = if direct { preview_index(events, s.ignored_users, redacted) } else { .None }
+    for index in first..events.len() {
         let ev = events[index]
+        if replies_only && !reply_candidate(ev.relation) { continue }
         if ev.room_id != rid || ev.event_id.is_empty() || ev.sender.is_empty() || ev.sender == s.me_user_id
             || ev.is_local_echo || ev.send_failed || ev.state_key.is_some() || ev.msgtype == .Redacted
             || ev.relation.kind == .Replace || ev.relation.kind == .Annotation
             || (ev.event_type != "m.room.message" && ev.event_type != "m.sticker" && ev.event_type != matrix.poll.START)
             || (ev.is_encrypted && !ev.decrypted_ok) || s.is_user_ignored(ev.sender) || !notice_allowed(s, ev)
-            || agg.redacted_ids.contains_str(ev.event_id) || redaction_known(s, rid, ev.event_id) { continue }
+            || redacted.contains_str(ev.event_id) || redaction_known(s, rid, ev.event_id) { continue }
         let followed = scope != .Personal && followed_reply(s, rid, ev)
         if scope == .Followed && !followed { continue }
         let rel = ev.relation
         let target = if rel.kind == .Reply && rel.reply_to_event_id.is_empty() { rel.event_id }
             else { rel.reply_to_event_id }
         let reply = false
-        if !rel.is_falling_back && !target.is_empty() && s.find_event_index(rid, target) is .Some(i)
+        if output != .Matches(.Mentions) && !target.is_empty() && reply_candidate(rel)
+            && s.find_event_index(rid, target) is .Some(i)
             && i < rows.len() && rows[i].sender == s.me_user_id && rows[i].room_id == rid
-            && notice_allowed(s, rows[i]) && rows[i].msgtype != .Redacted && !agg.redacted_ids.contains_str(target)
+            && notice_allowed(s, rows[i]) && rows[i].msgtype != .Redacted && !redacted.contains_str(target)
             && !redaction_known(s, rid, target) { reply = true }
-        let edit = agg.edits.get_view_str(ev.event_id)
+        if replies_only {
+            if reply { results.matches.push(PersonalMatch { event_id: ev.event_id.clone(), mention: false, reply }) }
+            continue
+        }
+        let edit = edits.get_view_str(ev.event_id)
         let bundled = bundled_content(ev)
-            && !agg.redacted_ids.contains_str(ev.bundled_edit_id) && !redaction_known(s, rid, ev.bundled_edit_id)
+            && !redacted.contains_str(ev.bundled_edit_id) && !redaction_known(s, rid, ev.bundled_edit_id)
         let mention = if edit is .Some(ed) { s.mentions_me(ev, ed.mentions) }
             else if bundled { s.mentions_me(ev, ev.bundled_mentions) }
             else { s.mentions_me(ev, matrix.types.content_mentions(ev.raw_content)) }
         if !mention && !reply && !followed && !(scope == .Conversations && direct) { continue }
+        if output != .Feed {
+            results.matches.push(PersonalMatch { event_id: ev.event_id.clone(), mention, reply })
+            continue
+        }
         let body: view str = match edit {
             .Some(ed) => ed.body
             .None => if bundled && bundled_plain(ev) { ev.bundled_edit_body } else { ev.body }
@@ -121,7 +183,7 @@ pub fn MatrixStore.recent_activity(
             else if fallback_excerpt(ev, edit, bundled) is .Some(text) { move text }
             else { matrix.format.strip_reply_fallback_body(body).clone() }
         let end = plain.floor_char_boundary(std.num.min(plain.len(), 320u64))
-        results.push(PersonalActivity {
+        results.feed.push(PersonalActivity {
             event_id: ev.event_id.clone(), timestamp: ev.origin_server_ts, mention, reply, followed,
             latest_main: latest == .Some(index) && ev.position == .Ordered && rel.kind != .Thread
                 && ev.origin_server_ts == room.last_message_ts,
