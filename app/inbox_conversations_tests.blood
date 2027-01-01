@@ -1,0 +1,219 @@
+namespace atrium
+
+priv fn inbox_subscription(mut s: AppState, rid: str, status: matrix.api.ThreadSubscriptionStatus) {
+    let revision = s.store.thread_subscription_revision()
+    let _ = s.store.record_thread_subscription(rid, "$$root", revision, matrix.api.ThreadSubscription { status, raw_json: "{}" })
+}
+
+priv fn inbox_conversations(mut s: AppState) {
+    s.screen = .Workspace
+    s.wall_time_ms = 1_767_268_800_000
+    let dm = inbox_event("$$private")
+    dm.raw_content = "{}"
+    dm.body = "hidden DM contents"
+    let mine = inbox_event("$$mine")
+    mine.sender = "@me:srv"
+    let both = inbox_event("$$both")
+    both.body = dm.body.clone()
+    both.relation = matrix.types.EventRelation { kind: .Reply, event_id: "$$mine" }
+    both.origin_server_ts = 60
+    let root = inbox_event("$$root")
+    root.room_id = "!b:srv"
+    root.sender = "@me:srv"
+    let first = root.clone()
+    first.event_id = "$$first"
+    first.raw_content = "{}"
+    first.sender = "@peer:srv"
+    first.relation = matrix.types.EventRelation { kind: .Thread, event_id: "$$root", reply_to_event_id: "$$root", is_falling_back: true }
+    let last = first.clone()
+    last.event_id = "$$last"
+    last.origin_server_ts = 90
+    last.bundled_edit_id = "$$edit"
+    last.bundled_edit_body = "revised reply"
+    let ignored = first.clone()
+    ignored.event_id = "$$ignored"
+    ignored.sender = "@ignored:srv"
+    s.store.apply_sync(matrix.types.SyncResponse {
+        next_batch: "n", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [mine, dm, both], has_unread_counts: true, unread_count: 2 },
+            matrix.types.JoinedRoomSync { room_id: "!b:srv", timeline_events: [root, first, last, ignored] },
+        ],
+    })
+    s.store.apply_direct_rooms(r#"{"@other:srv":["!a:srv"]}"#)
+    s.store.apply_ignore_list(r#"{"ignored_users":{"@ignored:srv":{}}}"#)
+    inbox_subscription(mut s, "!b:srv", .Manual)
+    bump_store_rev(mut s)
+    inbox_msg(mut s, .Inbox(.Open))
+}
+
+test "Inbox conversations collapse in All, hide private previews and track subscription changes without new sync" {
+    let s = live_room()
+    inbox_conversations(mut s)
+    assert s.inbox.rows.len() == 2 && s.inbox.rows[0].event == "$$last"
+    assert s.inbox.rows[1].kind == "Mention & reply" && s.inbox.rows[1].detail.contains("2 notifications")
+    for filter in [InboxFilter.Mentions, .Replies, .Directs] {
+        inbox_msg(mut s, .Inbox(.Filter(filter)))
+        assert s.inbox.rows.len() == (if filter == .Directs { 2u64 } else { 1u64 })
+        for row in s.inbox.rows { assert row.room == "!a:srv" && !row.detail.contains("hidden DM") }
+    }
+    inbox_msg(mut s, .Inbox(.Filter(.Followed)))
+    assert s.inbox.rows.len() == 2 && s.inbox.rows[0].detail.contains("revised reply")
+    for status in [matrix.api.ThreadSubscriptionStatus.Unsubscribed, .Missing, .Automatic, .Manual] {
+        inbox_subscription(mut s, "!b:srv", status)
+        refresh_inbox(mut s)
+        assert s.inbox.rows.is_empty() == (status is .Unsubscribed | .Missing)
+    }
+    let rev = s.store.thread_subscription_revision()
+    assert s.store.invalidate_thread_subscription("!b:srv", "$$root", rev)
+    inbox_msg(mut s, .Inbox(.Visit { room: "!b:srv", event: "$$last" }))
+    assert s.inbox.rows.is_empty() && s.main_pane is .Inbox && s.pending_worker_cmds.is_empty()
+}
+
+test "Inbox conversation filters reject hidden and stale activity, including removed bundled replacements" {
+    let s = live_room()
+    inbox_conversations(mut s)
+    inbox_msg(mut s, .Inbox(.Filter(.Directs)))
+    inbox_msg(mut s, .ToggleDesktopRoomMute("!a:srv"))
+    refresh_inbox(mut s)
+    assert s.inbox.rows.is_empty()
+    inbox_msg(mut s, .Inbox(.Filter(.Followed)))
+    s.store.record_redaction("!b:srv", "$$edit", "$$remove")
+    bump_store_rev(mut s)
+    refresh_inbox(mut s)
+    assert s.inbox.rows.len() == 2 && !s.inbox.rows[0].detail.contains("revised reply")
+    s.store.record_redaction("!b:srv", "$$last", "$$delete")
+    bump_store_rev(mut s)
+    inbox_msg(mut s, .Inbox(.Visit { room: "!b:srv", event: "$$last" }))
+    assert s.main_pane is .Inbox && s.inbox.rows.len() == 1 && s.inbox.rows[0].event == "$$first"
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "leave", left_room_ids: ["!b:srv"] })
+    bump_store_rev(mut s)
+    refresh_inbox(mut s)
+    assert s.inbox.rows.is_empty() && s.pending_worker_cmds.is_empty()
+}
+
+test "Inbox drops conversations after a membership change and keeps a redaction across a replaced timeline" {
+    let s = live_room()
+    inbox_conversations(mut s)
+    let members: Map<str, matrix.types.RoomMember> = Map.new()
+    members.insert("@me:srv", matrix.types.RoomMember { user_id: "@me:srv", membership: "leave" })
+    s.store.members.insert("!a:srv", move members)
+    s.store.record_redaction("!b:srv", "$$edit", "$$remove")
+    let stale = inbox_event("$$last")
+    stale.room_id = "!b:srv"
+    stale.raw_content = "{}"
+    stale.bundled_edit_id = "$$edit"
+    stale.bundled_edit_body = "retracted"
+    stale.relation = matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "gap", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!b:srv", timeline_limited: true, prev_batch: "older", timeline_events: [stale],
+    }] })
+    bump_store_rev(mut s)
+    refresh_inbox(mut s)
+    assert s.inbox.rows.len() == 1 && s.inbox.rows[0].event == "$$last"
+    assert !s.inbox.rows[0].detail.contains("retracted")
+    inbox_msg(mut s, .Inbox(.Filter(.Directs)))
+    assert s.inbox.rows.is_empty()
+}
+
+test "Inbox compact French filters: click, save, snooze, switch by key and jump to a specific followed reply" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.language = .French
+        inbox_conversations(mut s)
+        inbox_msg(mut s, .Inbox(.Filter(.Replies)))
+        s.chat_pane_width = 340.0
+        atrium.theme.settle_all_motion(mut s)
+        s.refresh_derived_cache()
+        let sh = ui.Window.headless(.Light)
+        let w = ui.Scene.open<Msg>(2048, 740.0, 750.0)
+        w.prefer(.Instant)
+        let text = ui.OutlineText { advance: 7.5 }
+        let pane = ui.Id.root().child("atrium-root").child("workspace").child("chat-pane")
+        let page = pane.child("feed-0").child("page")
+        let _ = w.step_with(s, mut sh, text, draw)
+        let .Some(next) = w.rect_of(pane.child("filters").child("›")) else { assert false; return }
+        w.input_with(mut s, .Down { x: next.x + 8.0, y: next.y + 8.0 }, draw, handle_msg)
+        w.input_with(mut s, .Up { x: next.x + 8.0, y: next.y + 8.0 }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert s.inbox.filter == .Directs
+        let item = page.child("item-6:!a:srv$$both-false")
+        assert s.inbox.rows[0].kind == "Message privé" && w.a11y.speak(item).contains("@other:srv") && !w.a11y.speak(item).contains("hidden DM")
+        let .Some(save) = w.rect_of(item.child("summary").child("actions").child("Save")) else { assert false; return }
+        w.input_with(mut s, .Down { x: save.x + 8.0, y: save.y + 8.0 }, draw, handle_msg)
+        w.input_with(mut s, .Up { x: save.x + 8.0, y: save.y + 8.0 }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert s.journal.followups.len() == 1 && s.main_pane is .Inbox
+        w.input_with(mut s, .Key { key: .Char { ch: 104u32 } }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert s.inbox.rows.len() == 1 && s.inbox.rows[0].event == "$$private"
+        w.input_with(mut s, .Key { key: .Right }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert s.inbox.filter == .Followed && s.inbox.rows[0].kind == "Fil suivi"
+        assert std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of()).contains("Fils suivis")
+        w.input_with(mut s, .Key { key: .Down }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert s.inbox.selected == 1 && s.pending_worker_cmds.is_empty()
+        w.input_with(mut s, .Key { key: .Enter }, draw, handle_msg)
+        assert s.active_room_id == "!b:srv" && s.active_thread_root_id == "$$root"
+        assert s.drawer_tab is .Thread && s.pending_thread_jump == "$$first"
+        inbox_msg(mut s, .NavBack)
+        assert s.main_pane is .Inbox && s.inbox.filter == .Followed && s.inbox.selected == 1
+        for filter in [InboxFilter.Saved, .Reminders] {
+            inbox_msg(mut s, .Inbox(.Filter(filter)))
+            assert s.inbox.rows.len() == 1 && s.inbox.rows[0].event == "$$both" && !s.inbox.rows[0].detail.contains("hidden DM")
+        }
+    }
+}
+
+test "Offline Inbox restores DM privacy and redactions but requires fresh subscriptions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("inbox-cache-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "store.sqlite")
+        let key = matrix.vault.Key.from_bytes([3u8; 32])?
+        let s = live_room()
+        inbox_conversations(mut s)
+        s.store.record_redaction("!b:srv", "$$edit", "$$delete")
+        matrix.store.save_protected_sqlite(mut s.store, path, key)?
+        let restored = live_room()
+        restored.store = matrix.store.load_protected_sqlite(path, "@me:srv", key)?
+        inbox_msg(mut restored, .Inbox(.Open))
+        inbox_msg(mut restored, .Inbox(.Filter(.Directs)))
+        assert restored.inbox.rows.len() == 2
+        for row in restored.inbox.rows { assert !row.detail.contains("hidden DM") }
+        inbox_msg(mut restored, .Inbox(.Filter(.Followed)))
+        assert restored.inbox.rows.is_empty()
+        inbox_subscription(mut restored, "!b:srv", .Automatic)
+        refresh_inbox(mut restored)
+        assert restored.inbox.rows.len() == 2 && !restored.inbox.rows[0].detail.contains("revised reply")
+        assert restored.pending_worker_cmds.is_empty()
+    }
+}
+
+test "Inbox mouse opens the selected DM in a wrapped English filter layout" {
+    let s = live_room()
+    inbox_conversations(mut s)
+    s.chat_pane_width = 530.0
+    atrium.theme.settle_all_motion(mut s)
+    s.refresh_derived_cache()
+    let w = ui.Scene.open<Msg>(2048, 920.0, 750.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText { advance: 7.5 }
+    let pane = ui.Id.root().child("atrium-root").child("workspace").child("chat-pane")
+    let _ = w.step_with(s, mut sh, text, draw)
+    let dm = pane.child("filters-0").child(std.text.show(InboxFilter.Directs))
+    let followed = pane.child("filters-1").child(std.text.show(InboxFilter.Followed))
+    assert w.a11y.speak(dm).contains("Direct messages") && w.a11y.speak(followed).contains("Followed Threads")
+    let .Some(button) = w.rect_of(dm) else { assert false; return }
+    w.input_with(mut s, .Down { x: button.x + 8.0, y: button.y + 8.0 }, draw, handle_msg)
+    w.input_with(mut s, .Up { x: button.x + 8.0, y: button.y + 8.0 }, draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert s.inbox.filter == .Directs && s.inbox.selected == 0 && s.pending_worker_cmds.is_empty()
+    assert !std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of()).contains("hidden DM")
+    let other = pane.child("feed-0").child("page").child("item-6:!a:srv$$private-false")
+    let .Some(item) = w.rect_of(other) else { assert false; return }
+    w.input_with(mut s, .Down { x: item.x + 20.0, y: item.y + 20.0 }, draw, handle_msg)
+    w.input_with(mut s, .Up { x: item.x + 20.0, y: item.y + 20.0 }, draw, handle_msg)
+    assert s.main_pane is .Room && s.scroll_intent is .JumpToEvent { event_id: "$$private" }
+}

@@ -20,18 +20,45 @@ pub struct PersonalActivity {
     pub timestamp: i64
     pub mention: bool
     pub reply: bool
+    pub followed: bool = false
+}
+
+priv fn followed_reply(s: MatrixStore, rid: str, ev: matrix.types.TimelineEvent) -> bool {
+    let root = ev.relation.event_id
+    if !confirmed_thread_reply(ev, root) || redaction_known(s, rid, root) { return false }
+    let .Some(subscriptions) = s.thread_subscriptions.get_view_str(rid) else { return false }
+    let .Some(entry) = subscriptions.get_view_str(root) else { return false }
+    if !(entry.status is .Manual | .Automatic) { return false }
+    // A reply can outlive its root in the local window. Never infer a
+    // subscription from participation, a bundle or a notification count.
+    if s.find_event_index(rid, root) is .Some(i) && s.timelines.get_view_str(rid) is .Some(rows) {
+        let parent = rows[i]
+        if parent.room_id != rid || parent.msgtype == .Redacted || parent.is_local_echo || parent.send_failed
+            || parent.relation.kind == .Thread || s.is_user_ignored(parent.sender) || !notice_allowed(s, parent) { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum ActivityScope {
+    Personal
+    /// Mentions, replies, incoming direct messages and followed replies.
+    Conversations
+    /// Only confirmed manual or automatic subscriptions from this session.
+    Followed
 }
 
 /// Only aggregate a bounded tail of the local window. A reply can point
 /// further back, so resolve its parent through the full room's ID index.
-pub fn MatrixStore.recent_activity(s: MatrixStore, rid: str) -> Vec<PersonalActivity> {
+pub fn MatrixStore.recent_activity(s: MatrixStore, rid: str, scope: ActivityScope = .Personal) -> Vec<PersonalActivity> {
     let results: Vec<PersonalActivity> = []
     let .Some(room) = s.rooms.get_view_str(rid) else { return [] }
     if room.membership != "join" || room.kind == .Space || s.me_user_id.is_empty() { return [] }
+    if scope == .Followed && !s.thread_subscriptions.contains_str(rid) { return [] }
     let .Some(rows) = s.timelines.get_view_str(rid) else { return [] }
     let start = if rows.len() > 96u64 { rows.len() - 96u64 } else { 0u64 }
     let events = rows.view_of()[start..rows.len()]
-    let agg = build_aggregation_state(s, rid, events)
+    let agg = build_aggregation_state(s, rid, events, true)
     for ev in events {
         if ev.room_id != rid || ev.event_id.is_empty() || ev.sender.is_empty() || ev.sender == s.me_user_id
             || ev.is_local_echo || ev.send_failed || ev.state_key.is_some() || ev.msgtype == .Redacted
@@ -39,6 +66,8 @@ pub fn MatrixStore.recent_activity(s: MatrixStore, rid: str) -> Vec<PersonalActi
             || (ev.event_type != "m.room.message" && ev.event_type != "m.sticker")
             || (ev.is_encrypted && !ev.decrypted_ok) || s.is_user_ignored(ev.sender) || !notice_allowed(s, ev)
             || agg.redacted_ids.contains_str(ev.event_id) || redaction_known(s, rid, ev.event_id) { continue }
+        let followed = scope != .Personal && followed_reply(s, rid, ev)
+        if scope == .Followed && !followed { continue }
         let rel = ev.relation
         let target = if rel.kind == .Reply && rel.reply_to_event_id.is_empty() { rel.event_id }
             else { rel.reply_to_event_id }
@@ -53,16 +82,16 @@ pub fn MatrixStore.recent_activity(s: MatrixStore, rid: str) -> Vec<PersonalActi
         let mention = if edit is .Some(ed) { s.mentions_me(ev, ed.mentions) }
             else if bundled { s.mentions_me(ev, ev.bundled_mentions) }
             else { s.mentions_me(ev, matrix.types.content_mentions(ev.raw_content)) }
-        if !mention && !reply { continue }
+        if !mention && !reply && !followed && !(scope == .Conversations && room.kind == .Direct) { continue }
         let body: view str = match edit {
             .Some(ed) => ed.body
             .None => if bundled && !ev.bundled_edit_body.is_empty() { ev.bundled_edit_body } else { ev.body }
         }
-        let plain = matrix.format.strip_reply_fallback_body(body)
+        let plain = if room.kind == .Direct { "" } else { matrix.format.strip_reply_fallback_body(body) }
         let end = plain.floor_char_boundary(std.num.min(plain.len(), 320u64))
         results.push(PersonalActivity {
-            event_id: ev.event_id.clone(), timestamp: ev.origin_server_ts, mention, reply,
-            sender: resolve_member_name(s, rid, ev.sender),
+            event_id: ev.event_id.clone(), timestamp: ev.origin_server_ts, mention, reply, followed,
+            sender: resolve_member_name(s, rid, ev.sender, true),
             preview: plain[0u64..end].clone().replace("\n", " ").replace("\r", " "),
             thread_root: if rel.kind == .Thread { rel.event_id.clone() } else { "" },
         })
