@@ -1,0 +1,307 @@
+namespace atrium
+
+// The two native shells own independent scene graphs, GPU state and IME
+// cursors. All messages are reduced on the same thread, using one worker.
+priv struct ThreadSurface {
+    owner: ThreadWindowTarget
+    sh: ui.Window
+    scene: ui.Scene<Msg>
+    pool: ui.LiveRelayoutPool = ui.LiveRelayoutPool.empty()
+    events: buf<ui.engine.HostEvent>
+    count: u64 = 0
+    saturated: bool = false
+    ime: ui.ImeCursor = ui.ImeCursor.inactive()
+    zoom: WindowZoom = WindowZoom {}
+    zoom_ok: bool = true
+    presented: bool = false
+    active: bool = false
+    follow: bool = true
+    style: Option<ThreadStyle> = .None
+}
+
+@derive(Copy, Eq)
+priv enum PageControl { None, Loading, More, Retry }
+
+@derive(Copy, Eq)
+priv struct ThreadStyle {
+    revision: u64
+    theme: ThemeMode
+    language: Language
+    contrast: bool
+    font: FontScale
+    clock24: bool
+    offset: i64
+    blocked: bool
+    read_only: bool
+    page: PageControl
+}
+
+priv fn thread_style(s: AppState) -> ThreadStyle {
+    let key = thread_draft_key(s.active_room_id, s.active_thread_root_id)
+    let page: PageControl = match s.thread_pages.get_view(key) {
+        .Some(.Loading { .. }) => .Loading
+        .Some(.More(_)) => .More
+        .Some(.Failed(_)) => .Retry
+        _ => .None
+    }
+    ThreadStyle {
+        revision: s.store_revision, theme: s.theme, language: s.language, contrast: s.high_contrast,
+        font: s.font_scale, clock24: s.use_24h_clock, offset: s.local_tz_offset_secs,
+        blocked: !s.send_block_reason().is_empty(), read_only: s.room_read_only(), page,
+    }
+}
+
+priv fn thread_caption(s: AppState) -> str {
+    let profile = s.profiles.current
+    let name = if profile.is_default() { "Atrium" } else { "Atrium [${profile.name()}]" }
+    "$name — ${s.language.text(.Thread)}"
+}
+
+priv fn thread_surface(move owner: ThreadWindowTarget, move sh: ui.Window) -> ThreadSurface {
+    ThreadSurface {
+        owner: move owner, sh: move sh, scene: ui.Scene.open_in<Msg>(2, 256, 500.0, 660.0),
+        events: std.buf.filled<ui.engine.HostEvent>(
+            32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 },
+        ),
+    }
+}
+
+priv fn same_thread_surface(s: AppState, t: ThreadSurface) -> bool {
+    s.thread_window.target is .Some(target) && target == t.owner && thread_window_current(s)
+}
+
+priv fn close_thread_surface(mut slot: Option<ThreadSurface>) needs { ui.WindowHost } {
+    if move slot.take() is .Some(t) {
+        t.pool.close()
+        t.sh.close()
+    }
+}
+
+priv fn retire_thread_surface(mut slot: Option<ThreadSurface>, mut s: AppState) needs { ui.WindowHost } {
+    reconcile_thread_window(mut s)
+    if slot is .Some(t) && !same_thread_surface(s, t) { close_thread_surface(mut slot) }
+}
+
+priv fn ensure_thread_surface(mut slot: Option<ThreadSurface>, mut s: AppState, mut main: ui.Scene<Msg>)
+    needs { ui.WindowHost, std.sys.Env } {
+    retire_thread_surface(mut slot, mut s)
+    if slot.is_some() { return }
+    let .Some(owner) = s.thread_window.target else { return }
+    let title = if std.os.target() is .Linux { opening_title(s.profiles.current) } else { thread_caption(s) }
+    let theme = if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(500.0, 660.0, title, theme,
+        .Standard { unified_toolbar: true, min_w_pt: 320.0, min_h_pt: 320.0 })
+    if !sh.is_open() {
+        sh.close()
+        dock_thread(mut s)
+        let message = if s.language == .French { "Impossible d’ouvrir la fenêtre du fil." }
+            else { "Could not open the thread window." }
+        s.push_toast(message, true, s.clock.now_ns())
+        main.invalidate()
+        return
+    }
+    atrium.theme.register_emoji_font(mut sh)
+    slot = .Some(thread_surface(owner.clone(), move sh))
+}
+
+// As in ui.app.Runner, park eligible windows together so a modal native
+// resize can repaint either. Bound each event batch so neither can starve.
+priv fn poll_surface(handle: u64, wait: u64, mut ev: [ui.engine.HostEvent], pool: u64) -> u64 needs { ui.WindowHost } {
+    if handle == 0 { return 0 }
+    if pool == 0 { return ui.WindowHost.poll(handle, wait, mut ev) }
+    ui.WindowHost.poll_live(handle, wait, mut ev,
+        Option<std.ffi.CFn<ui.LiveEventCAbi>>.Some { value: ui.WindowHost.live_relayout_sym() }, pool)
+}
+
+priv fn poll_workspace(
+    mut sh: ui.Window, wait: u64, mut ev: [ui.engine.HostEvent], mut w: ui.Scene<Msg>,
+    text: ui.OutlineText, mut slot: Option<ThreadSurface>,
+) -> u64 needs { ui.WindowHost } {
+    let .Some(t) = move slot.take() else { return sh.poll_window(wait, mut ev, mut w, text) }
+    let primary = sh.host_handle()
+    let secondary = t.sh.host_handle()
+    let delay = if t.saturated { 0u64 } else { std.num.min(wait, 16u64) }
+    let a = t.pool.park(mut sh, mut w, true)
+    let b = t.pool.park(mut t.sh, mut t.scene, true)
+    let pool = if a || b { t.pool.box_id() } else { 0u64 }
+    let n = poll_surface(primary, delay, mut ev, pool)
+    {
+        let into = std.buf.slice_mut<ui.engine.HostEvent>(mut t.events, 0, 32)
+        t.count = poll_surface(secondary, 0, mut into, pool)
+    }
+    if b { t.pool.unpark_last(mut t.sh, mut t.scene) }
+    if a { t.pool.unpark_last(mut sh, mut w) }
+    t.saturated = n == ev.len || t.count == 32
+    slot = .Some(move t)
+    n
+}
+
+// Read and write through this window's native selection owner. The room's
+// pending file/PNG actions always belong to its own host and focus.
+priv fn thread_clipboard(mut s: AppState, sh: ui.Window) needs { ui.WindowHost } {
+    let action = std.mem.replace(mut s.thread_window.clipboard, .None)
+    if action == .None || !s.thread_composer_focused || s.room_read_only() || !thread_window_current(s) { return }
+    let selection = thread_draft_sel_clamped(s)
+    let lo = selection.lo()
+    let hi = selection.hi()
+    if action == .Paste {
+        if move sh.clipboard_read() is .Some(text) && !text.is_empty() {
+            thread_draft_replace(mut s, lo, hi, text)
+        }
+    } else if lo != hi && sh.clipboard_write(s.thread_draft[lo..hi]) && action == .Cut {
+        thread_draft_replace(mut s, lo, hi, "")
+    }
+}
+
+priv fn route_thread_event(mut t: ThreadSurface, mut s: AppState, e: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    if !same_thread_surface(s, t) { return true }
+    defer finish_field_event(mut t.scene)
+    if e.kind == ui.engine.EV_QUIT {
+        // AppKit sends Quit to every shell. Its primary event owns shutdown.
+        if !(std.os.target() is .MacOs) || (e.mods & 1u32) == 0 { dock_thread(mut s) }
+        return true
+    }
+    if e.kind == ui.engine.EV_BLUR || e.kind == ui.EV_HIDDEN {
+        s.thread_editor.preedit = ""
+        s.thread_composer_dragging = false
+        t.scene.invalidate()
+    }
+    let id = popout_scroll_id(s)
+    let before = t.scene.scroll_of(id)
+    let alive = t.sh.route_event_with(e, mut t.scene, mut s, draw_thread_popout, thread_window_msg)
+    if t.scene.quit || !alive {
+        t.scene.quit = false
+        return false
+    }
+    if s.thread_window.clipboard != .None {
+        thread_clipboard(mut s, t.sh)
+        t.scene.invalidate()
+    }
+    if t.scene.scroll_of(id) != before && scroll_range_for(t.scene, id.bits) is .Some(r) {
+        t.follow = r.most - t.scene.scroll_of(id) <= 1.0
+    }
+    true
+}
+
+priv fn route_thread_input(mut slot: Option<ThreadSurface>, mut s: AppState, mut main: ui.Scene<Msg>) -> bool
+    needs { ui.WindowHost } {
+    let .Some(t) = move slot.take() else { return true }
+    let open = true
+    let revision = s.store_revision
+    let toasts = s.toasts.len()
+    for i in 0u64..t.count {
+        if !same_thread_surface(s, t) { break }
+        let e = t.events[i]
+        if !route_thread_event(mut t, mut s, e) { open = false; break }
+    }
+    t.count = 0
+    if revision != s.store_revision || toasts != s.toasts.len() || !same_thread_surface(s, t) || s.pending_focus != .None {
+        main.invalidate()
+    }
+    slot = .Some(move t)
+    retire_thread_surface(mut slot, mut s)
+    open
+}
+
+// Only a visible reply is an anchor. A page may prepend older replies at
+// the same time as a new reply arrives at the other end of the list.
+priv fn thread_surface_anchor(w: ui.Scene<Msg>, list: ui.Id) -> Option<(ui.Id, f32)> {
+    let .Some(box) = w.rect_of(list) else { return .None }
+    let body = list.child("messages")
+    let d = w.slab.v.decl
+    let .Some(parent) = d.find(body) else { return .None }
+    let i = parent.to_u64() + 1
+    let end = d.end[parent.to_u64()].to_u64()
+    if end > w.slab.shown.presented.len() { return .None }
+    while i < end {
+        let id = d.id[i]
+        let rect = w.slab.shown.presented[i]
+        if id != body.child("earlier") && id != body.child("divider") && id != body.child("missing")
+            && rect.y + rect.h >= box.y + 2.0 && rect.y < box.y + box.h
+            && row_top(w, list, id) is .Some(top) { return .Some((id, top)) }
+        i = d.end[i].to_u64()
+    }
+    .None
+}
+
+priv fn step_thread_surface(mut t: ThreadSurface, mut s: AppState, now: u64) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    let list = popout_scroll_id(s)
+    let style = thread_style(s)
+    if t.style != .Some(style) {
+        if t.style is .Some(old) && old.theme != s.theme {
+            let _ = t.sh.set_theme(if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
+        }
+        let _ = t.sh.set_title(thread_caption(s))
+        t.style = .Some(style)
+        t.scene.invalidate()
+    }
+    t.scene.prefer(s.motion_pref)
+    if t.zoom_ok && s.zoom_available {
+        match apply_window_zoom(mut t.sh, t.scene, mut t.zoom, s.zoom_percent, 320.0, 320.0) {
+            .Rejected => t.zoom_ok = false
+            .Resize { width, height } => t.scene.input_with(mut s,
+                .Resize { width: width.to_f32(), height: height.to_f32() }, draw_thread_popout, thread_window_msg)
+            .Applied => t.scene.invalidate()
+            .Same => {}
+        }
+    }
+    if s.pending_thread_scroll_bottom {
+        s.pending_thread_scroll_bottom = false
+        t.follow = true
+    }
+    let anchor: Option<(ui.Id, f32)> = if !t.follow && t.scene.wants_frame() { thread_surface_anchor(t.scene, list) } else { .None }
+    let pose = t.scene.eph.scroll_at(list, t.scene.now_ns).x
+    if t.scene.wants_frame() && now > t.scene.now_ns {
+        t.scene.input_with(mut s, .Tick { now_ns: now }, draw_thread_popout, thread_window_msg)
+    }
+    let kind = t.scene.step_host_with(s, mut t.sh, draw_thread_popout)
+    if s.thread_window.focus && s.modal is .None && !s.picker_open && !s.room_read_only() {
+        let editor = popout_editor_id()
+        if t.scene.control(editor).is_some() {
+            s.thread_window.focus = false
+            if t.scene.focused() != editor {
+                t.scene.input_with(mut s, .Focus { id: editor }, draw_thread_popout, thread_window_msg)
+                let focused = t.scene.step_host_with(s, mut t.sh, draw_thread_popout)
+                if !(focused is .Idle) { kind = focused }
+            }
+        }
+    }
+    if scroll_range_for(t.scene, list.bits) is .Some(r) {
+        let delta = if t.follow {
+            r.most - t.scene.scroll_of(list)
+        } else if anchor is .Some((id, old)) && row_top(t.scene, list, id) is .Some(top) {
+            top - old + std.f32.max(0.0, pose - r.most)
+        } else { 0.0 }
+        if shift_timeline(mut t.scene, delta, r.most, list) {
+            t.scene.invalidate()
+            let corrected = t.scene.step_host_with(s, mut t.sh, draw_thread_popout)
+            if !(corrected is .Idle) { kind = corrected }
+        }
+    }
+    kind
+}
+
+priv fn render_thread_surface(mut slot: Option<ThreadSurface>, mut s: AppState, now: u64) needs { ui.WindowHost } {
+    let .Some(t) = move slot.take() else { return }
+    if same_thread_surface(s, t) {
+        let kind = step_thread_surface(mut t, mut s, now)
+        let active = t.scene.wants_frame()
+        if !(kind is .Idle) || !t.presented || (t.active && !active) {
+            let _ = t.sh.present(mut t.scene, kind, active)
+            t.active = active
+            t.presented = true
+        }
+        let id = t.scene.hovered()
+        let editor = popout_editor_id()
+        let cursor = if id == editor { ui.PointerCursor.Text }
+            else if !id.is_none() && t.scene.control(id).is_some() { ui.PointerCursor.Pointer }
+            else { ui.PointerCursor.Default }
+        let _ = t.sh.set_cursor(cursor)
+        let ime = if s.thread_composer_focused && s.modal is .None && !s.picker_open {
+            editor_ime_cursor(t.scene, editor, s.thread_composer_scroll_line, s.thread_draft, thread_draft_sel_clamped(s))
+        } else { ui.ImeCursor.inactive() }
+        if t.ime != ime && t.sh.set_ime_cursor(ime) { t.ime = ime }
+    }
+    slot = .Some(move t)
+    retire_thread_surface(mut slot, mut s)
+}
