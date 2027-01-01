@@ -105,13 +105,9 @@ priv fn interaction_blocked(st: WorkerState, now_ms: i64) -> bool {
     bearer_rejected(st) || bearer_blocked(st, now_ms)
 }
 
-// Only call for M_UNKNOWN_TOKEN from the current bearer. Stop microphone
-// capture immediately, even if a refresh grant is unavailable. A live poll
-// started after this point must confirm the session before capture can resume.
-priv fn reject_capture_bearer(
+priv fn block_session_capture(
     mut st: WorkerState, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
 ) {
-    if st.session.is_none() || st.pending_refresh.is_some() { return }
     retire_prepared_follow(mut st, events, wake)
     retire_backup_verification(mut st, events, wake)
     let before = std.mem.replace(mut st.capture, .Blocked)
@@ -119,6 +115,16 @@ priv fn reject_capture_bearer(
     if before != .Blocked && before != .Rotated {
         emit_event(events, wake, .CaptureInterrupted { session_gen: st.active_session_gen })
     }
+}
+
+// Only call for M_UNKNOWN_TOKEN from the current bearer. Stop microphone
+// capture immediately, even if a refresh grant is unavailable. A live poll
+// started after this point must confirm the session before capture can resume.
+priv fn reject_capture_bearer(
+    mut st: WorkerState, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) {
+    if st.session.is_none() || st.pending_refresh.is_some() { return }
+    block_session_capture(mut st, events, wake)
     if !st.refreshed_since_sync && st.session is .Some(sess) && sess.refresh_token.is_some() {
         st.refresh_required = true
     }
@@ -150,12 +156,6 @@ priv fn resume_bearer(
         let .Some(sess) = st.session.clone() else { return }
         st.force_sync_now = false
         let verification = try matrix.api.verify_oauth(sess)
-        // A proactive rotation can leave recording active. Stop it before
-        // another grant exchange or synchronous token revocation.
-        if verification is .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. }) {
-            reject_capture_bearer(mut st, ev_sink, wake_tx)
-            publish_backup_cancel(login_gate, mut st)
-        }
         // The bearer can expire while whoami is in flight.
         let now = std.num.max(0i64, atrium.overlays.wall_time_ms()).to_u64()
         match move verification {
@@ -163,6 +163,8 @@ priv fn resume_bearer(
             .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. })
                 if sess.refresh_token.is_some() && (!st.refreshed_since_sync
                     || (sess.expires_at_ms is .Some(end) && now >= end)) => {
+                reject_capture_bearer(mut st, ev_sink, wake_tx)
+                publish_backup_cancel(login_gate, mut st)
                 // A restored token may be rejected early. For a replacement,
                 // require actual expiry, never just the long-poll lead time.
                 if st.refreshed_since_sync {
@@ -197,6 +199,10 @@ priv fn resume_bearer(
                     })
                     return
                 }
+                // A failed identity check can leave recording active even on
+                // HTTP 200. Stop capture before either blocking revocation.
+                block_session_capture(mut st, ev_sink, wake_tx)
+                publish_backup_cancel(login_gate, mut st)
                 let _ = matrix.api.revoke_oauth(sess)
                 cache.reset()
                 clear_worker_session_state(mut st)
