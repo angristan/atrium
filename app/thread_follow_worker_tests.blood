@@ -162,7 +162,7 @@ test "thread follow rejects cancelled, reordered and stale panel results and wro
     }
 }
 
-test "thread follow cancels refresh-held writes, gates credentials and rejects stale revisions" {
+test "thread follow settles blocked writes, gates credentials and rejects stale revisions" {
     provide { http.Client.Stub(.empty()) } {
         let st = signed_in_worker()
         let app = follow_fixture(mut st)
@@ -171,7 +171,9 @@ test "thread follow cancels refresh-held writes, gates credentials and rejects s
         press_follow(mut app, .Follow)
         let cmd = app.pending_worker_cmds.pop()?
         st.refresh_required = true
-        assert dispatch_stubbed(mut st, cmd.clone()).is_empty() && st.after_refresh.len() == 1
+        let blocked = dispatch_stubbed(mut st, cmd.clone())
+        assert blocked.len() == 1 && blocked[0] is .ThreadFollowResult { result: .Stale, .. }
+        assert st.after_refresh.is_empty() && dispatch_stubbed(mut st, cmd.clone()).is_empty()
         let _ = atrium.handle_msg(mut app, .CloseDrawer, ui.Cmds.new<atrium.Msg>())
         let cancel = app.pending_worker_cmds.pop()?
         assert cancel is .CancelThreadFollow { .. }
@@ -242,7 +244,7 @@ test "thread follow preflight is cancelled before a write, and a commit is singl
 }
 
 test "thread follow checks live membership, keeps outages retryable and waits for durable refresh" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
         let st = signed_in_worker()
         let app = follow_fixture(mut st)
         let fresh = renewable()
@@ -262,6 +264,10 @@ test "thread follow checks live membership, keeps outages retryable and waits fo
         press_follow(mut app, .Check)
         follow_stub(false)
         deliver_follow(mut st, mut app)?
+        assert st.refreshed_since_sync
+        st.sync_in_flight_gen = .Some(7)
+        let _ = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "live" } })
+        assert !st.refreshed_since_sync
         press_follow(mut app, .Follow)
         follow_stub(false, true, 200, "leave")
         deliver_follow(mut st, mut app)?
@@ -370,10 +376,16 @@ test "thread subscription bearer rejection interrupts capture without replaying 
             st.refreshed_since_sync = mode == "rotated"
             let events = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
             let sent = http.ClientStubCtrl.requests()
+            if mode == "rotated" {
+                assert sent.is_empty() && st.follow.prepared.is_none() && st.after_refresh.is_empty()
+                assert events.len() == 1 && events[0] is .ThreadFollowResult { result: .Stale, .. }
+                assert st.call.is_some() && st.capture == .Allowed && !st.refresh_required
+                continue
+            }
             assert sent.len() == (if writing || mode == "whoami" { 1u64 } else if mode == "versions" { 2u64 } else { 3u64 })
             assert sent[sent.len() - 1].headers.get("Authorization").is_some()
             assert st.call.is_none() == rejected && (st.capture == .Blocked) == rejected && st.force_sync_now == rejected
-            assert st.refresh_required == (rejected && mode != "check" && mode != "rotated")
+            assert st.refresh_required == (rejected && mode != "check")
             assert st.after_refresh.is_empty() && st.follow.prepared.is_none()
             let result = events.pop()?
             if writing {
@@ -384,5 +396,147 @@ test "thread subscription bearer rejection interrupts capture without replaying 
                 assert events.len() == 2 && events[0] is .CallUpdate { .. } && events[1] is .CaptureInterrupted { session_gen: 7 }
             } else { assert events.is_empty() }
         }
+    }
+}
+
+test "a confirming poll cannot replay a prepared follow or unfollow after unrelated rejection" {
+    for subscribed in [false, true] {
+        for late in [false, true] {
+            provide { std.sys.Host, http.Client.Stub(.empty()) } {
+                let st = signed_in_worker()
+                let app = follow_fixture(mut st)
+                st.session = signed_in_worker().session
+                app.session = st.session.clone()
+                follow_stub(subscribed)
+                deliver_follow(mut st, mut app)?
+                app.pending_worker_cmds.clear()
+                let revision = st.store.thread_subscription_revision()
+                press_follow(mut app, if subscribed { .Unfollow } else { .Follow })
+                let start = app.pending_worker_cmds.pop()?
+                let ready = dispatch_with_storage(mut st, start.clone())
+                assert ready.len() == 1 && ready[0] is .ThreadFollowReady(_)
+                synapse_apply(mut app, ready.pop()?)
+                let commit = app.pending_worker_cmds.pop()?
+                let .CommitThreadFollow(request) = commit else { assert false; return }
+                assert app.follow_panel is .Some(p) && p.committing
+                http.ClientStubCtrl.on_get("/_matrix/client/v3/devices", 401, PROBE_DENIED)
+                let rejected = dispatch_with_storage(mut st, .Devices { session_gen: 7, serial: 1, request: .List })
+                assert st.capture == .Blocked && !st.refresh_required
+                http.ClientStubCtrl.clear_requests()
+                if !late { assert dispatch_with_storage(mut st, commit.clone()).is_empty() && st.after_refresh.is_empty() }
+                let polls = std.sync.Channel.unbounded<SyncReq>()
+                let sink = polls.sink()
+                defer { sink.release(); polls.release() }
+                maybe_launch_sync(mut st, sink)
+                assert polls.try_recv().is_ok() && st.capture == .Confirming
+                let resumed = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "live" } })
+                assert st.capture == .Allowed
+                let duplicate = dispatch_with_storage(mut st, commit.clone())
+                assert http.ClientStubCtrl.request_count() == 0
+                assert duplicate.is_empty() && st.follow.prepared.is_none() && st.after_refresh.is_empty()
+                assert !resumed.any { ev => ev is .ThreadFollowWriteResult { .. } | .ThreadFollowResult { .. } }
+                let settled = rejected.filter { ev => ev is .ThreadFollowResult { .. } }
+                assert settled.len() == 1 && settled[0] is .ThreadFollowResult { request: r, result: .Stale } && r == request
+                synapse_apply(mut app, settled.pop()?)
+                assert app.follow_panel is .Some(p) && !p.committing && p.result is .Some(.Stale)
+                assert app.pending_worker_cmds.is_empty()
+                assert st.store.thread_subscription_revision() == revision && app.store.thread_subscription_revision() == revision
+                assert dispatch_with_storage(mut st, move start).is_empty()
+                assert http.ClientStubCtrl.request_count() == 0
+                press_follow(mut app, .Check)
+                deliver_follow(mut st, mut app)?
+                press_follow(mut app, if subscribed { .Unfollow } else { .Follow })
+                deliver_follow(mut st, mut app)?
+                assert http.ClientStubCtrl.request_count() == 8
+                assert http.ClientStubCtrl.requests()[7].method == if subscribed { http.Method.Delete } else { http.Method.Put }
+            }
+        }
+    }
+}
+
+test "rotation retires prepared consent once and preserves a refresh-held status check" {
+    for subscribed in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let app = follow_fixture(mut st)
+            let commit = ready_thread_write(mut st, mut app, subscribed)?
+            let .CommitThreadFollow(r) = commit else { assert false; return }
+            http.ClientStubCtrl.clear_requests()
+            st.sync_in_flight_gen = .Some(7)
+            assert finish_poll(mut st, .Refreshed(renewable()), 6).is_empty()
+            assert st.follow.prepared.is_some()
+            let events = finish_poll(mut st, .Refreshed(renewable()))
+            assert events.len() == 2 && events[0] is .ThreadFollowResult { request, result: .Stale } && request == r
+            let .RefreshReady { serial, .. } = events[1] else { assert false; return }
+            synapse_apply(mut app, events[0].clone())
+            assert st.follow.prepared.is_none() && dispatch_stubbed(mut st, commit.clone()).is_empty()
+            press_follow(mut app, .Check)
+            assert dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?).is_empty()
+            assert st.after_refresh.len() == 1 && http.ClientStubCtrl.request_count() == 0
+            let checked = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial })
+            assert checked.len() == 1 && checked[0] is .ThreadFollowResult { result: .Known(_), .. }
+            synapse_apply(mut app, checked.pop()?)
+            assert dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?).is_empty()
+            assert st.store.thread_subscription_revision() == app.store.thread_subscription_revision()
+            assert st.after_refresh.is_empty() && dispatch_stubbed(mut st, move commit).is_empty()
+            assert http.ClientStubCtrl.request_count() == 3
+            for request in http.ClientStubCtrl.requests() { assert request.method == .Get }
+        }
+    }
+}
+
+test "blocked follow clicks settle locally once while stale and cancelled serials stay silent" {
+    for subscribed in [false, true] {
+        for phase in ["blocked", "confirming", "saving", "rotated"] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = signed_in_worker()
+                let app = follow_fixture(mut st)
+                follow_stub(subscribed)
+                deliver_follow(mut st, mut app)?
+                press_follow(mut app, if subscribed { .Unfollow } else { .Follow })
+                let cmd = app.pending_worker_cmds.pop()?
+                let .ThreadFollow(r) = cmd else { assert false; return }
+                match phase {
+                    "blocked" => st.capture = .Blocked
+                    "confirming" => st.capture = .Confirming
+                    "saving" => st.pending_refresh = .Some(renewable())
+                    _ => st.capture = .Rotated
+                }
+                let old = r.clone()
+                old.target.generation -= 1
+                assert dispatch_stubbed(mut st, .ThreadFollow(move old)).is_empty()
+                let events = dispatch_stubbed(mut st, cmd.clone())
+                assert events.len() == 1 && events[0] is .ThreadFollowResult { request, result: .Stale } && request == r
+                synapse_apply(mut app, events.pop()?)
+                assert app.follow_panel is .Some(p) && p.result is .Some(.Stale)
+                assert dispatch_stubbed(mut st, cmd.clone()).is_empty()
+                let cancelled = r.clone()
+                cancelled.serial += 1
+                assert dispatch_stubbed(mut st, .CancelThreadFollow { generation: 7, serial: cancelled.serial }).is_empty()
+                assert dispatch_stubbed(mut st, .ThreadFollow(move cancelled)).is_empty()
+                assert st.after_refresh.is_empty() && st.follow.prepared.is_none()
+                assert http.ClientStubCtrl.request_count() == 3
+            }
+        }
+    }
+}
+
+test "a blocked commit consumes only the matching preparation and never joins the read queue" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        let commit = ready_thread_write(mut st, mut app, true)?
+        let .CommitThreadFollow(request) = commit else { assert false; return }
+        st.refresh_required = true
+        let wrong = request.clone()
+        wrong.serial += 1
+        assert dispatch_stubbed(mut st, .CommitThreadFollow(move wrong)).is_empty()
+        assert st.follow.prepared.is_some() && st.after_refresh.is_empty()
+        let events = dispatch_stubbed(mut st, commit.clone())
+        assert events.len() == 1 && events[0] is .ThreadFollowResult { request: r, result: .Stale } && r == request
+        assert st.follow.prepared.is_none() && st.after_refresh.is_empty()
+        st.refresh_required = false
+        assert dispatch_stubbed(mut st, move commit).is_empty()
+        assert http.ClientStubCtrl.request_count() == 7
     }
 }
