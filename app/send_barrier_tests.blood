@@ -1,0 +1,84 @@
+namespace atrium.worker
+
+priv fn encryption_change_sync() -> SyncDone {
+    let response = matrix.types.SyncResponse { next_batch: "encrypted", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "room", state_events: [matrix.types.TimelineEvent {
+            room_id: "room", event_id: "$$enable", state_key: .Some(""), sender: "@alice:srv",
+            event_type: "m.room.encryption", raw_content: r#"{"algorithm":"m.megolm.v1.aes-sha2"}"#,
+        }],
+    }] }
+    SyncDone { session_gen: 7, is_initial: false, was_manual: false, outcome: .Ok { resp: move response, filter_id: "" } }
+}
+
+test "a queued encryption update fences urgent plaintext even when another command discards the poll" {
+    for replay in [true, false] {
+        for sync_first in [true, false] {
+            provide { std.sys.Host, http.Client.Stub(.empty()) } {
+                let st = signed_in_worker()
+                st.has_initial_sync = true
+                st.sync_in_flight_gen = .Some(7)
+                stub_send_state(true)
+                http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/m.room.message/now", 200,
+                    r#"{"event_id":"$unexpected"}"#)
+                let commands: Vec<atrium.WorkerCmd> = []
+                if replay { commands.push(note_presence()) }
+                commands.push(held_send("now"))
+                let out = drain_voice_events(mut st, move commands, .Some(encryption_change_sync()), sync_first)
+                let index = if replay { 1u64 } else { 0u64 }
+                assert http.ClientStubCtrl.requests()[index].url.ends_with("/state")
+                assert out[index] is .SendFailed { txn_id: "now", .. }
+                assert st.sync_barrier == .Replay && !st.repeat_in_flight_sync
+                assert dispatch_stubbed(mut st, held_send("later"))[0] is .SendFailed { txn_id: "later", .. }
+                assert http.ClientStubCtrl.request_count() == index + 2
+                assert http.ClientStubCtrl.requests()[index + 1].url.ends_with("/state")
+            }
+        }
+    }
+}
+
+test "a missing or held poll requires fresh checks until an applicable sync succeeds" {
+    for held in [true, false] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            st.has_initial_sync = true
+            st.sync_in_flight_gen = .Some(7)
+            if held { st.sync_barrier = .Held }
+            else {
+                replay_sync(mut st)
+                assert !finish_sync(mut st, 7)
+            }
+            stub_send_state()
+            http.ClientStubCtrl.on(.Put, .Any, 200, r#"{"event_id":"$sent"}"#)
+            for id in ["one", "two"] {
+                let events = dispatch_stubbed(mut st, held_send(id))
+                assert events[0] is .SendConfirmed { .. }
+            }
+            assert http.ClientStubCtrl.request_count() == 4
+            let requests = http.ClientStubCtrl.requests()
+            assert requests[0].url.ends_with("/state") && requests[2].url.ends_with("/state")
+            st.sync_in_flight_gen = .Some(7)
+            let _ = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "live" }, filter_id: "" })
+            assert st.sync_barrier == .Ready && st.store.next_batch == "live"
+            assert dispatch_stubbed(mut st, held_send("three"))[0] is .SendConfirmed { .. }
+            assert http.ClientStubCtrl.request_count() == 5
+        }
+    }
+}
+
+test "manual key rotation checks current recipients before any new sharing" {
+    provide { http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        let rooms = st.store.rooms.values_view_mut()
+        rooms[0].is_encrypted = true
+        st.crypto = .Some(fixture_identity(storage_session()))
+        let _ = st.loaded_member_rooms.insert("room")
+        st.peer_keys.insert("@alice:srv", [])
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/room/state", 200, send_state(true).replace("join", "leave"))
+        let result = dispatch_stubbed(mut st, .RotateRoomMegolmSession { room_id: "room" })
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/state")
+        assert result[0] is .SessionError { .. } && !st.loaded_member_rooms.contains_str("room")
+        assert st.shared_sessions.is_empty()
+    }
+}
