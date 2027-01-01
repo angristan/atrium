@@ -1,0 +1,290 @@
+namespace atrium.worker
+
+// One synchronous turn of the desktop actor. Both commands and actual /sync
+// completions go through the production drain, including its cancellation
+// epoch, stage_sharing_sync, ordinary sync processing and publication order.
+priv linear struct SharingDesktop {
+    st: WorkerState
+    app: atrium.AppState
+    gate: LoginGate
+    lane: SharingLane
+    cache: matrix.store.ProtectedWriter
+}
+
+priv fn sharing_desktop(st: WorkerState, sess: matrix.types.Session) -> SharingDesktop {
+    let app = qr_synapse_app(sess)
+    app.session_gen = st.active_session_gen
+    app.store = st.store.clone()
+    SharingDesktop { st: st.clone(), app, gate: new_login_gate(), lane: SharingLane {}, cache: matrix.store.ProtectedWriter.new() }
+}
+
+priv fn close_desktop(move desktop: SharingDesktop) needs { std.sys.Fs } {
+    let SharingDesktop { gate, lane, cache, .. } = move desktop
+    cache.close()
+    close_sharing(move lane)
+    release_login_gate(move gate)
+}
+
+priv fn sharing_turn(mut desktop: SharingDesktop, move action: Option<atrium.SharingAction>)
+    needs { tls.Tls, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs }
+    fails { matrix.types.MatrixError } {
+    let failure = matrix.types.MatrixError.Store { message: "Sharing turn failed" }
+    let inputs = std.sync.Channel.unbounded<WorkerInput>()
+    let commands = inputs.sink()
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    defer {
+        commands.release(); inputs.release()
+        tx.release(); events.release()
+        pulse.release(); wake.release()
+    }
+    let revision = desktop.app.sharing.revision
+    let click = action.is_some()
+    let encrypted = false
+    let restored = false
+    let restore = action is .Some(.Restore)
+    if move action is .Some(a) {
+        if a is .Request(_) | .ForgetKey {
+            let confirm = desktop.app.sharing_control(a.clone())
+            let _ = atrium.handle_msg(mut desktop.app, .SharingConfirm(move confirm), ui.Cmds.new<atrium.Msg>())
+            synapse_check(desktop.app.sharing_ui.confirm == .Some(a.clone()) && desktop.app.pending_worker_cmds.is_empty())?
+        }
+        let c = desktop.app.sharing_control(move a)
+        let _ = atrium.handle_msg(mut desktop.app, .Sharing(move c), ui.Cmds.new<atrium.Msg>())
+        synapse_check(desktop.app.sharing_ui.busy && desktop.app.pending_worker_cmds.len() == 1)?
+        let cmd = desktop.app.pending_worker_cmds.pop() catch { _ => fail failure }
+        synapse_check(cmd is .Sharing { .. } && enqueue_worker_cmd(desktop.gate, commands, move cmd))?
+    } else {
+        let .Some(sess) = desktop.st.session else { fail failure }
+        let resp = matrix.sync(make_client_cfg(sess), desktop.st.store.next_batch, 500, "")?
+        synapse_check(!resp.next_batch.is_empty())?
+        for event in resp.to_device_events {
+            synapse_check(event.event_type != "m.secret.send")?
+            if event.event_type == "m.room.encrypted" && event.sender == sess.user_id
+                && desktop.app.sharing.peer is .Some(peer) && parse_olm_sender_key(event.content_json) == .Some(peer.curve25519.clone()) {
+                encrypted = true
+            }
+        }
+        desktop.st.sync_in_flight_gen = .Some(desktop.st.active_session_gen)
+        let done = SyncDone {
+            session_gen: desktop.st.active_session_gen, is_initial: !desktop.st.has_initial_sync, was_manual: false
+            received_mono_ms: std.sys.Clock.now() / 1_000_000, received_wall_ms: atrium.overlays.wall_time_ms()
+            outcome: .Ok { resp, filter_id: "" }
+        }
+        synapse_check(commands.send(.SyncDone(move done)).is_ok())?
+    }
+    let batch: Vec<WorkerInput> = []
+    drain_priority_inputs(desktop.gate, mut desktop.lane, mut desktop.st, mut desktop.cache, inputs, tx, pulse, mut batch)
+    pump_sharing(desktop.gate, mut desktop.lane, mut desktop.st, mut desktop.cache, tx, pulse)
+    synapse_check(desktop.st.sync_in_flight_gen.is_none() && sharing_online(desktop.st))?
+    let replies: Vec<atrium.WorkerEvent> = []
+    let _ = events.drain(mut replies)
+    for event in move replies {
+        if event is .KeysRecovered { imported_keys: 1, decrypted_events: 1, .. } { restored = true }
+        if event is .Sharing { panel, .. } && panel.retained && !desktop.app.sharing.retained && !click {
+            synapse_check(encrypted)?
+        }
+        synapse_apply(mut desktop.app, move event)
+    }
+    synapse_check(!desktop.app.sharing_ui.busy && (!click || desktop.app.sharing.revision > revision) && restore == restored)?
+}
+
+priv fn sharing_wait(mut desktop: SharingDesktop, active: bool)
+    needs { tls.Tls, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs }
+    fails { matrix.types.MatrixError } {
+    for _ in 0..10 {
+        sharing_turn(mut desktop, .None)?
+        if desktop.app.sharing.active() == active { return }
+    }
+    fail .Store { message: "Sharing sync timed out" }
+}
+
+priv fn sharing_grant(mut desktop: SharingDesktop, peer: matrix.crypto.SasDevice)
+    needs { tls.Tls, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs }
+    fails { matrix.types.MatrixError } {
+    sharing_turn(mut desktop, .None)?
+    sharing_turn(mut desktop, .Some(.Inspect))?
+    synapse_check(desktop.app.sharing.allowed.is_empty() && !desktop.app.sharing.retained)?
+    sharing_turn(mut desktop, .Some(.List))?
+    synapse_check(desktop.app.sharing.choices == [peer.clone()])?
+    sharing_turn(mut desktop, .Some(.Allow(peer.device_id.clone())))?
+    synapse_check(desktop.app.sharing.allowed == [peer.clone()])?
+}
+
+priv fn sharing_device(olm: matrix.crypto.OlmAccount) -> matrix.crypto.SasDevice {
+    matrix.crypto.SasDevice {
+        user_id: olm.user_id.clone(), device_id: olm.device_id.clone(),
+        ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
+    }
+}
+
+// The QR comparison deliberately left this device unsigned. Sign exactly the
+// second device using the already authenticated identity, then read it back.
+priv fn sharing_sign(st: WorkerState, sess: matrix.types.Session, key: std.Redacted<str>, identity: matrix.api.CrossSigningIdentity)
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let failure = matrix.types.MatrixError.Crypto { message: "Sharing signature failed" }
+    let .Some(probe) = query_own_cross_signing_probe_http(st, sess) else { fail failure }
+    synapse_check(!probe.verified && probe.ssk_public_b64 == identity.self_signing)?
+    let data = Map.new<str, str>()
+    ensure_ssss_account_data(sess, mut data)
+    let seed = matrix.recovery.resolve_self_signing_seed(key.expose(), identity.self_signing, data) catch { _ => fail failure }
+    defer std.mem.volatile_zero(mut seed)
+    let signed = matrix.recovery.build_device_cross_signature_upload_json(
+        sess.user_id, sess.device_id, probe.device_keys_json, seed, identity.self_signing
+    ) catch { _ => fail failure }
+    let (status, _) = matrix_post_json(sess, "/_matrix/client/v3/keys/signatures/upload", signed, 12000, 524288)?
+    synapse_check(status == 200)?
+}
+
+// Publish one encrypted event without distributing its Megolm key. This
+// makes an explicit restore observable independently of the Olm exchange.
+priv fn sharing_history(sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, target: matrix.api.BackupVersion)
+    -> (str, str) needs { http.Client, std.sys.Random } fails { matrix.types.MatrixError } {
+    let failure = matrix.types.MatrixError.Crypto { message: "Sharing history failed" }
+    let cfg = make_client_cfg(sess)
+    let room = matrix.api.create_room(cfg, matrix.api.CreateRoomRequest {
+        initial_state_json: r#"[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]"#
+    })?
+    let machine = matrix.crypto.CryptoMachine.new(olm.clone())
+    let content = build_message_content_json("Recovered history", "", .Normal)
+    let encrypted = machine.encrypt_room_event(room, "m.room.message", content)?
+    let id = matrix.api.send_event(cfg, room, "m.room.encrypted", "history", encrypted)?
+    let .Some(batch) = matrix.api.prepare_backup(target, machine, 0) catch { _ => fail failure } else { fail failure }
+    let result = matrix.api.upload_backup(sess, batch) catch { _ => fail failure }
+    synapse_check(result.count == 1)?
+    (room, id)
+}
+
+priv fn sharing_readback(store: matrix.store.MatrixStore, room: str, id: str, unlocked: bool) fails { matrix.types.MatrixError } {
+    for ev in store.timelines.lookup(room) ?? [] {
+        if ev.event_id == id {
+            synapse_check(ev.is_encrypted && ev.decrypted_ok == unlocked && (ev.body == "Recovered history") == unlocked)?
+            return
+        }
+    }
+    fail .Store { message: "Missing shared history" }
+}
+
+priv fn synapse_sharing(
+    a: WorkerState, b: WorkerState, saved: std.Redacted<str>, verified: matrix.api.VerifiedRecovery,
+) needs { tls.Tls, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Stdio }
+    fails { matrix.types.MatrixError } {
+    let failure = matrix.types.MatrixError.Store { message: "Missing sharing fixture" }
+    let .Some(sess) = a.session else { fail failure }
+    let .Some(other) = b.session else { fail failure }
+    let .Some(owner) = a.account else { fail failure }
+    let .Some(account) = b.account else { fail failure }
+    let .Some(left) = a.crypto else { fail failure }
+    let .Some(right) = b.crypto else { fail failure }
+    let .Some(target) = verified.backup() else { fail failure }
+    let first = sharing_device(left.account)
+    let second = sharing_device(right.account)
+    synapse_check(first.user_id == second.user_id && first.device_id != second.device_id)?
+    synapse_check((try std.sys.Stdio.write_out("sharing-sign\n")).is_ok())?
+    std.sys.Fs.make_dir_all(owner.path("store")) catch { _ => fail failure }
+    std.sys.Fs.make_dir_all(account.path("store")) catch { _ => fail failure }
+    let (room, id) = sharing_history(sess, left.account, target)?
+    {
+        let sender = sharing_desktop(a, sess)
+        defer close_desktop(move sender)
+        let receiver = sharing_desktop(b, other)
+        defer close_desktop(move receiver)
+        let keys = prepare_keys(mut receiver.st)?
+        publish_keys(mut receiver.st, other, keys)
+        sharing_sign(receiver.st, other, saved, verified.identity())?
+        matrix.api.check_own_device(sess, verified.identity(), second) catch { _ => fail failure }
+        matrix.api.check_own_device(other, verified.identity(), first) catch { _ => fail failure }
+        synapse_check((try std.sys.Stdio.write_out("sharing-grants\n")).is_ok())?
+        sharing_grant(mut sender, second)?
+        sharing_grant(mut receiver, first)?
+        synapse_check((try std.sys.Stdio.write_out("sharing-request\n")).is_ok())?
+        sharing_turn(mut receiver, .Some(.Request(first.device_id.clone())))?
+        let .Some(old) = receiver.app.sharing.outgoing.clone() else { fail failure }
+        synapse_check(old.phase == .AwaitingReply)?
+        sharing_wait(mut sender, true)?
+        synapse_check(sender.app.sharing.incoming is .Some(i) && i.id == old.id && i.phase == .Consent)?
+        let stale = sender.app.sharing_control(.Approve)
+        synapse_check((try std.sys.Stdio.write_out("sharing-cancel\n")).is_ok())?
+        sharing_turn(mut receiver, .Some(.Cancel))?
+        synapse_check(!receiver.app.sharing.active())?
+        sharing_wait(mut sender, false)?
+        synapse_check((try std.sys.Stdio.write_out("sharing-again\n")).is_ok())?
+        sharing_turn(mut receiver, .Some(.Request(first.device_id.clone())))?
+        let .Some(fresh) = receiver.app.sharing.outgoing.clone() else { fail failure }
+        synapse_check(fresh.phase == .AwaitingReply && fresh.id != old.id)?
+        sharing_wait(mut sender, true)?
+        synapse_check(sender.app.sharing.incoming is .Some(i) && i.id == fresh.id && i.phase == .Consent)?
+        synapse_check(atrium.local.load_shared_backup(account, other, right.account)?.is_none())?
+        synapse_check((try std.sys.Stdio.write_out("sharing-consent\n")).is_ok())?
+        let edit = atrium.SecretEdit { value: saved.clone() }
+        let dest = atrium.SecretTarget.Sharing(sender.app.session_gen, sender.app.sharing_revision())
+        let _ = atrium.handle_msg(mut sender.app, .SecretEdited(dest, move edit), ui.Cmds.new<atrium.Msg>())
+        let _ = atrium.handle_msg(mut sender.app, .Sharing(move stale), ui.Cmds.new<atrium.Msg>())
+        synapse_check(sender.app.pending_worker_cmds.is_empty() && !sender.app.sharing_ui.input.value.expose().is_empty())?
+        sharing_turn(mut sender, .Some(.Approve))?
+        synapse_check(!sender.app.sharing.active() && sender.app.sharing_ui.input.value.expose().is_empty())?
+        synapse_check((try std.sys.Stdio.write_out("sharing-delivery\n")).is_ok())?
+        sharing_wait(mut receiver, false)?
+        synapse_check(receiver.app.sharing.retained && !receiver.app.sharing.unreadable)?
+        synapse_check(receiver.st.crypto is .Some(cm) && cm.olm_session_count(first.curve25519) > 0 && cm.inbound_sessions.is_empty())?
+        sharing_readback(receiver.st.store, room, id, false)?
+    }
+    synapse_check((try std.sys.Stdio.write_out("sharing-restart\n")).is_ok())?
+    let reopened = WorkerState {
+        session: .Some(other.clone()), active_session_gen: 2, account: .Some(account.clone())
+        crypto: .Some(read_keys(account, other)?)
+        store: matrix.store.load_protected_sqlite(account.database(), other.user_id, account.key)?
+    }
+    sharing_readback(reopened.store, room, id, false)?
+    let receiver = sharing_desktop(reopened, other)
+    defer close_desktop(move receiver)
+    sharing_turn(mut receiver, .None)?
+    sharing_turn(mut receiver, .Some(.Inspect))?
+    synapse_check(receiver.app.sharing.retained && receiver.app.sharing.allowed == [first.clone()])?
+    synapse_check((try std.sys.Stdio.write_out("sharing-restore\n")).is_ok())?
+    sharing_turn(mut receiver, .Some(.Restore))?
+    sharing_readback(receiver.app.store, room, id, true)?
+    synapse_check((try std.sys.Stdio.write_out("sharing-forget\n")).is_ok())?
+    sharing_turn(mut receiver, .Some(.ForgetKey))?
+    synapse_check(!receiver.app.sharing.retained && atrium.local.load_shared_backup(account, other, right.account)?.is_none())?
+    synapse_check(read_keys(account, other)?.inbound_sessions.len() == 1)?
+    sharing_readback(matrix.store.load_protected_sqlite(account.database(), other.user_id, account.key)?, room, id, true)?
+}
+
+// Reusing the Matrix device ID must not transfer its grant to new keys.
+priv fn synapse_sharing_replacement(
+    st: WorkerState, sess: matrix.types.Session, fresh: matrix.types.Session,
+    keys: matrix.crypto.OlmAccount,
+) needs {
+    tls.Tls, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+    std.sys.Fs, std.sys.Stdio,
+} fails { matrix.types.MatrixError } {
+    synapse_check((try std.sys.Stdio.write_out("sharing-replace\n")).is_ok())?
+    let failure = matrix.types.MatrixError.Store { message: "Missing replacement fixture" }
+    let .Some(a) = st.account else { fail failure }
+    let cm = read_keys(a, sess)?
+    let peer = sharing_device(keys)
+    let records = checked_records(make_client_cfg(sess), cm.account) catch { _ => fail failure }
+    let .Some(row) = records.get_view(peer.device_id) else { fail failure }
+    synapse_check((row.checked_device() catch { _ => fail failure }) == peer)?
+    let original = WorkerState {
+        session: .Some(sess.clone()), active_session_gen: 2, account: .Some(a.clone()), crypto: .Some(move cm)
+        store: matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+    }
+    let desktop = sharing_desktop(original, sess)
+    defer close_desktop(move desktop)
+    sharing_turn(mut desktop, .None)?
+    sharing_turn(mut desktop, .Some(.Inspect))?
+    synapse_check(desktop.app.sharing.allowed.len() == 1 && desktop.app.sharing.allowed[0].device_id == peer.device_id
+        && desktop.app.sharing.allowed[0] != peer)?
+    sharing_turn(mut desktop, .Some(.Request(peer.device_id.clone())))?
+    synapse_check(!desktop.app.sharing.active() && desktop.lane.live.is_none() && !desktop.app.sharing.notice.is_empty())?
+    let received = matrix.sync(make_client_cfg(fresh), "", 500, "")?
+    for event in received.to_device_events {
+        synapse_check(matrix.api.classify_sharing_request(event, sess.user_id).is_none())?
+    }
+    sharing_turn(mut desktop, .Some(.Revoke(peer.device_id.clone())))?
+    synapse_check(desktop.app.sharing.allowed.is_empty())?
+}
