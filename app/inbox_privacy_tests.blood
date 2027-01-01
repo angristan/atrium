@@ -170,3 +170,97 @@ test "Inbox merges room counts by ordered DM identity even when timestamps tie" 
     assert s.inbox.rows[0].event == "$$z" && !s.inbox.rows[0].detail.contains("notifications")
     assert s.inbox.rows[1].event == "$$a" && s.inbox.rows[1].detail.contains("7 notifications")
 }
+
+test "Inbox manually marked DM retains a room action which clears the flag on activation" {
+    let s = live_room()
+    inbox_dm_batch(mut s, [inbox_event("$$latest")])
+    s.store.set_marked_unread("!a:srv", true)
+    bump_store_rev(mut s)
+    refresh_inbox(mut s)
+    assert s.inbox.rows.len() == 2 && s.inbox.rows[0].event.is_empty()
+    assert s.pending_worker_cmds.is_empty()
+    inbox_msg(mut s, .Inbox(.Visit { room: "!a:srv", event: "" }))
+    assert s.main_pane is .Room && s.active_room_id == "!a:srv"
+    assert s.pending_worker_cmds[0] is .WriteFlag { room_id: "!a:srv", unread: false, .. }
+    receive(mut s, .FlagResult { room_id: "!a:srv", unread: false, session_gen: 7, request: 1, saved: true })
+    assert !s.store.rooms.get("!a:srv")?.marked_unread
+}
+
+test "Inbox unread room beats the same room's thread at the last available slot" {
+    let s = live_room()
+    for i in 0u64..99u64 {
+        let id = "!$i:srv"
+        s.store.rooms.insert(id.clone(), matrix.types.RoomSummary { room_id: id, marked_unread: true, last_message_ts: 100 + i.to_i64() })
+    }
+    let thread = inbox_event("$$thread")
+    thread.raw_content = "{}"
+    thread.relation = matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+    inbox_dm_batch(mut s, [thread])
+    assert s.inbox.limited && s.inbox.rows.len() == 100
+    assert s.inbox.rows[99].room == "!a:srv" && s.inbox.rows[99].event.is_empty()
+    inbox_msg(mut s, .Inbox(.Filter(.Directs)))
+    assert s.inbox.rows.len() == 1 && s.inbox.rows[0].event == "$$thread"
+}
+
+test "Quit journals accepted direct rooms before registration completes, even before the first sync" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("inbox-quit-")?
+        defer tmp.close_quiet()
+        let sess = journal_session()
+        let a = atrium.local.unlock(sess, std.path.join(tmp.path(), "account.sqlite"))?
+        let s = live_room()
+        s.session = .Some(sess.clone())
+        restore_journal(mut s, a.clone(), load_journal(a, sess.user_id)?)
+        a.commit()?
+        let worker = atrium.worker.MatrixWorker.start()?
+        defer { let _ = worker.shutdown() }
+        // The real writer takes an older snapshot; the idle test actor has
+        // no matching session. Inject only the pre-registration responses.
+        s.draft = "before"
+        s.pending_worker_cmds.push(.CreateDm { user_id: "@other:srv", session_gen: 7 })
+        inbox_msg(mut s, .AcceptInvite("!invited:srv"))
+        flush_worker_cmds(mut s, worker)
+        assert s.pending_direct_results == 2 && s.journal.busy
+        let deadline = 0u64
+        assert defer_submission_quit(mut deadline, s, 100, true)
+        receive(mut s, .DirectResult { session_gen: 6, room: .Some("!stale:srv") })
+        assert s.pending_direct_results == 2 && !inbox_direct(s, "!stale:srv")
+        receive(mut s, .DirectResult { session_gen: 7, room: .Some("!created:srv") })
+        assert defer_submission_quit(mut deadline, s, 200, false)
+        receive(mut s, .DirectResult { session_gen: 7, room: .Some("!invited:srv") })
+        assert !defer_submission_quit(mut deadline, s, 300, false)
+        assert s.pending_direct_results == 0 && quit_warning(s, true).is_empty()
+        assert save_for_quit(mut s, worker)
+        let reopened = live_room()
+        restore_journal(mut reopened, a.clone(), load_journal(a, sess.user_id)?)
+        assert reopened.pending_worker_cmds.is_empty() && reopened.journal.direct_chats.len() == 2
+        let rooms: Vec<matrix.types.JoinedRoomSync> = []
+        for rid in ["!created:srv", "!invited:srv"] {
+            let msg = inbox_event("$$private")
+            msg.room_id = rid.clone()
+            rooms.push(matrix.types.JoinedRoomSync { room_id: rid.clone(), timeline_events: [msg] })
+        }
+        receive(mut reopened, .SyncOk { session_gen: 7, is_initial: true, sync: matrix.types.SyncResponse {
+            next_batch: "offline", joined_rooms: move rooms,
+        } })
+        inbox_msg(mut reopened, .Inbox(.Open))
+        assert reopened.inbox.rows.len() == 2
+        for row in reopened.inbox.rows { assert !row.detail.contains("Are you there?") }
+        assert !reopened.store.account_data.contains_str("m.direct")
+    }
+}
+
+test "Direct quit grace is bounded; failures and sign-out retire pending work" {
+    let s = live_room()
+    s.pending_direct_results = 1
+    let deadline = 0u64
+    assert defer_submission_quit(mut deadline, s, 1, true)
+    assert !defer_submission_quit(mut deadline, s, 3_000_000_001, false)
+    assert quit_warning(s, true).contains("Inbox previews")
+    receive(mut s, .DirectResult { session_gen: 7, room: .None })
+    assert quit_warning(s, true).is_empty() && s.journal.direct_chats.is_empty()
+    s.pending_direct_results = 1
+    inbox_msg(mut s, .SignOut)
+    receive(mut s, .DirectResult { session_gen: 7, room: .Some("!late:srv") })
+    assert s.session_gen != 7 && s.pending_direct_results == 0 && s.journal.direct_chats.is_empty()
+}
