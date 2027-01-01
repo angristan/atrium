@@ -52,6 +52,8 @@ priv struct StickyTimes {
 priv struct StickyRoom {
     locked: Map<str, LockedSticky> = Map.new()
     generic_count: u64 = 0
+    rtc_raw_count: u64 = 0
+    pruned_ms: i64 = 0
     entries: Map<str, StickyEntry> = Map.new()
 }
 
@@ -126,43 +128,56 @@ priv fn sticky_times(ev: matrix.types.TimelineEvent, now_ms: i64) -> Option<Stic
     .Some(StickyTimes { intended_end: ev.origin_server_ts + duration, expires_ms: now_ms + remaining })
 }
 
-priv fn update_sticky(mut room: StickyRoom, ev: matrix.types.TimelineEvent, times: StickyTimes) -> bool {
+// Local resource policy, independent of the homeserver's event size limit.
+// Cap each raw body at 64 KiB, with separate room budgets for generic keys,
+// RTC bodies and pending envelopes. RTC membership still resolves beyond the
+// raw budget, including invalidations of earlier joins.
+priv const STICKY_RAW_BYTES: u64 = 65536
+priv const STICKY_ROOM_LIMIT: u64 = 256
+
+priv fn update_sticky(mut room: StickyRoom, ev: matrix.types.TimelineEvent, times: StickyTimes) {
     // Preserve the store's exclusion of classic call signalling (SDP/ICE).
     if ev.event_type.is_empty() || ev.event_type.starts_with("m.call.") || ev.event_type == "m.room.encrypted"
-        || ev.raw_content.len() > 65536 { return false }
+        || ev.raw_content.len() > STICKY_RAW_BYTES { return }
     let bytes = std.bytes.of_str(ev.raw_content)
     let c = std.json.Cursor.new(bytes)
-    let .Ok(field) = try c.field("sticky_key") else { return false }
-    let .Ok(key) = try field.as_str() else { return false }
+    let .Ok(field) = try c.field("sticky_key") else { return }
+    let .Ok(key) = try field.as_str() else { return }
     // Length prefixes keep arbitrary type and key strings unambiguous.
     let index = "${ev.sender.len()}:${ev.sender}${ev.event_type.len()}:${ev.event_type}${key}"
     let rtc = ev.event_type == "m.rtc.member"
+    let retain_raw = true
     if room.entries.get_view_str(index) is .Some(old) {
         if old.event.event_id == ev.event_id || old.intended_end > times.intended_end
-            || (old.intended_end == times.intended_end && old.event.event_id >= ev.event_id) { return false }
+            || (old.intended_end == times.intended_end && old.event.event_id >= ev.event_id) { return }
+        if rtc && !old.event.raw_content.is_empty() { room.rtc_raw_count -= 1 }
     } else if !rtc {
         // Never evict another key or block RTC updates under generic traffic.
-        if room.generic_count >= 256 { return false }
+        if room.generic_count >= STICKY_ROOM_LIMIT { return }
         room.generic_count += 1
+    }
+    if rtc {
+        retain_raw = room.rtc_raw_count < STICKY_ROOM_LIMIT
+        if retain_raw { room.rtc_raw_count += 1 }
     }
     // Keep a winning invalidation even if it cannot be projected as a join.
     room.entries.insert(index, StickyEntry {
         event: StickyEvent {
             sender: ev.sender.clone(), event_type: ev.event_type.clone(), sticky_key: key.clone()
             event_id: ev.event_id.clone(), expires_ms: times.expires_ms
-            raw_content: ev.raw_content.clone(), is_encrypted: ev.is_encrypted
+            raw_content: if retain_raw { ev.raw_content.clone() } else { "" }, is_encrypted: ev.is_encrypted
         }
         intended_end: times.intended_end
         slot_id: if rtc { c.str_or("slot_id", "") ?? "" } else { "" }
         application: if rtc { rtc_join(c, key) ?? "" } else { "" }
     })
-    true
 }
 
 /// Live keyed message events of this decrypted type. Pass the same clock as
 /// apply_sync. Key-only invalidations are returned for application handling.
-/// At most 256 non-RTC keys per room; new keys beyond that are ignored until
-/// expiry. Excludes classic call signalling. No history or SQLite hydration.
+/// Local limits: 64 KiB per body, 256 non-RTC keys and 256 RTC bodies per
+/// room. Use rtc_sessions for membership even when the raw budget is full.
+/// Excludes classic call signalling. No history or SQLite hydration.
 /// Check is_encrypted and application-specific policy before trusting content.
 pub fn MatrixStore.sticky_events(s: MatrixStore, room_id: str, event_type: str, now_ms: i64) -> Vec<StickyEvent> {
     let result: Vec<StickyEvent> = []
@@ -204,20 +219,25 @@ priv fn unlock_sticky(mut room: StickyRoom, ev: matrix.types.TimelineEvent) -> b
         || !ev.is_encrypted || !ev.decrypted_ok || ev.event_type == "m.room.encrypted"
         || ev.is_local_echo || ev.send_failed || ev.state_key.is_some() || was_redacted(ev) { return false }
     let .Some(pending) = room.locked.remove(ev.event_id) else { return false }
-    // Forward even losing RTC decryptions so a second store can retire its
-    // own pending envelope and resolve membership against its own history.
-    let accepted = update_sticky(mut room, ev, pending.times)
-    accepted || ev.event_type == "m.rtc.member"
+    if pending.times.expires_ms > room.pruned_ms { update_sticky(mut room, ev, pending.times) }
+    // A matched envelope is resolved even if it loses or has no sticky_key.
+    true
 }
 
 priv fn unlock_sticky_events(mut s: MatrixStore, rid: str, events: [matrix.types.TimelineEvent]) -> Vec<matrix.types.TimelineEvent> {
     let accepted: Vec<matrix.types.TimelineEvent> = []
     let .Some(i) = s.sticky.index_of_str_opt(rid) else { return accepted }
+    if !s.sticky.values_view()[i].locked.is_empty() {
+        let rooms = s.sticky.values_view_mut()
+        prune_sticky_entries(mut rooms[i], s.sticky_sync_ms)
+    }
     for ev in events {
         if ev.room_id != rid || redaction_known(s, rid, ev.event_id) { continue }
         let rooms = s.sticky.values_view_mut()
         if unlock_sticky(mut rooms[i], ev) && s.find_event_index(rid, ev.event_id).is_none() {
-            accepted.push(ev.clone())
+            let resolved = ev.clone()
+            scrub_call(mut resolved)
+            accepted.push(move resolved)
         }
     }
     accepted
@@ -230,11 +250,27 @@ priv fn observe_sticky(mut room: StickyRoom, ev: matrix.types.TimelineEvent, now
     }
     let .Some(times) = sticky_times(ev, now_ms) else { return }
     if ev.event_type == "m.room.encrypted" && ev.is_encrypted && !ev.decrypted_ok {
-        if room.locked.len() >= 256 || ev.raw_content.len() > 65536 { return }
+        if room.locked.len() >= STICKY_ROOM_LIMIT || ev.raw_content.len() > STICKY_RAW_BYTES { return }
         room.locked.insert(ev.event_id.clone(), LockedSticky { event: ev.clone(), times: times })
     } else if ev.decrypted_ok {
-        let _ = update_sticky(mut room, ev, times)
+        update_sticky(mut room, ev, times)
     }
+}
+
+priv fn prune_sticky_entries(mut room: StickyRoom, now_ms: i64) {
+    // A recovery pass can unlock each envelope in a separate call.
+    if now_ms == room.pruned_ms { return }
+    room.pruned_ms = now_ms
+    let expired: Vec<str> = []
+    for key in room.entries.keys_view() {
+        if room.entries.get_view_str(key) is .Some(entry) && entry.event.expires_ms <= now_ms {
+            if entry.event.event_type != "m.rtc.member" {
+                room.generic_count -= 1
+            } else if !entry.event.raw_content.is_empty() { room.rtc_raw_count -= 1 }
+            expired.push(key.clone())
+        }
+    }
+    for key in expired { let _ = room.entries.remove(key) }
 }
 
 priv fn apply_sticky(mut s: MatrixStore, jr: matrix.types.JoinedRoomSync, now_ms: i64, redacted: Set<str>) {
@@ -246,14 +282,7 @@ priv fn apply_sticky(mut s: MatrixStore, jr: matrix.types.JoinedRoomSync, now_ms
         if room.locked.get_view_str(key) is .Some(pending) && pending.times.expires_ms <= now_ms { expired.push(key.clone()) }
     }
     for key in expired { let _ = room.locked.remove(key) }
-    expired.clear()
-    for key in room.entries.keys_view() {
-        if room.entries.get_view_str(key) is .Some(entry) && entry.event.expires_ms <= now_ms {
-            if entry.event.event_type != "m.rtc.member" { room.generic_count -= 1 }
-            expired.push(key.clone())
-        }
-    }
-    for key in expired { let _ = room.entries.remove(key) }
+    prune_sticky_entries(mut room, now_ms)
     for ev in jr.state_events {
         if ev.event_type == "m.rtc.slot" && ev.room_id == jr.room_id && !ev.is_local_echo && !ev.send_failed {
             rtc_slot(mut summaries[idx].policy, ev)
@@ -282,6 +311,9 @@ priv fn apply_sticky(mut s: MatrixStore, jr: matrix.types.JoinedRoomSync, now_ms
         let entries = room.entries.values_view_mut()
         for i in 0..entries.len() {
             if redacted.contains_str(entries[i].event.event_id) {
+                if entries[i].event.event_type == "m.rtc.member" && !entries[i].event.raw_content.is_empty() {
+                    room.rtc_raw_count -= 1
+                }
                 entries[i].application = ""
                 entries[i].event.raw_content = ""
             }
