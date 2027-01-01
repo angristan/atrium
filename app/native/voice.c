@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdint.h>
 #include <stddef.h>
 
@@ -10,6 +13,11 @@
 #endif
 
 #ifndef ATRIUM_WEBRTC
+uint64_t atrium_voice_list(uint32_t synthetic) { return 0; }
+int32_t atrium_voice_row(uint64_t id, uint32_t side, uint32_t index, char *out, size_t cap) { return -1; }
+void atrium_voice_forget(uint64_t id) {}
+void atrium_voice_test_remove(uint64_t id, uint32_t side, uint32_t index) {}
+uint64_t atrium_voice_open_selected(uint32_t synthetic, uint64_t list, uint32_t input, uint32_t output) { return 0; }
 int32_t atrium_voice_available(void) { return 0; }
 uint64_t atrium_voice_open(uint32_t synthetic) { return 0; }
 int32_t atrium_voice_send(uint64_t id, uint32_t kind, const char *a, size_t na,
@@ -32,6 +40,8 @@ LIB(gstreamer, "gstreamer-1.0");
 LIB(gobject, "gobject-2.0");
 LIB(glib, "glib-2.0");
 
+#include "voice_devices.h"
+
 enum { TURN = 1, BEGIN, ANSWER, ICE, DEVICES = 8 };
 enum { FAILED = -1, IDLE, DESCRIPTION, CANDIDATE, COMPLETE, CONNECTED, AUDIO };
 typedef struct {
@@ -42,6 +52,8 @@ typedef struct {
 typedef struct {
     uint64_t id;
     gboolean synthetic;
+    DeviceList *list;
+    Endpoint *input, *output;
     GAsyncQueue *commands, *events;
     gint stopped, failed, devices, frames;
     // Owned by the session thread. Signal handlers only touch atomic fields,
@@ -76,6 +88,7 @@ static void destroy(gpointer data) {
     g_async_queue_unref(v->events);
     g_queue_clear_full(&v->turns, discard);
     g_free(v->mid);
+    drop_list(v->list);
 }
 
 static void release(Voice *v) { g_atomic_rc_box_release_full(v, destroy); }
@@ -229,6 +242,7 @@ static GstWebRTCSessionDescription *remote(Voice *v, const char *text, gboolean 
 static GstPadProbeReturn allow_audio(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
     Voice *v = data;
     int bit = GST_PAD_DIRECTION(pad) == GST_PAD_SRC ? 1 : 2;
+    if (!present(v->input) || !present(v->output)) fail(v);
     return live(v) && (g_atomic_int_get(&v->devices) & bit) ? GST_PAD_PROBE_OK : GST_PAD_PROBE_DROP;
 }
 
@@ -256,8 +270,8 @@ static gboolean negotiate(Voice *v, const char *offer) {
         "! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=%d,ssrc=(uint)%u "
         "! peer. queue name=receive ! rtpopusdepay ! opusdec ! audioconvert ! audioresample "
         "! audio/x-raw,format=S16LE ! valve name=gate drop=true ! %s name=speaker",
-        v->synthetic ? "audiotestsrc is-live=true" : "autoaudiosrc", pt, ssrc, pt, ssrc,
-        v->synthetic ? "fakesink signal-handoffs=true sync=false async=false" : "autoaudiosink");
+        v->synthetic ? "audiotestsrc is-live=true" : v->input ? "alsasrc" : "autoaudiosrc", pt, ssrc, pt, ssrc,
+        v->synthetic ? "fakesink signal-handoffs=true sync=false async=false" : v->output ? "alsasink" : "autoaudiosink");
     GError *error = NULL;
     v->pipe = gst_parse_launch_full(pipeline, NULL, GST_PARSE_FLAG_FATAL_ERRORS, &error);
     g_free(pipeline);
@@ -269,6 +283,7 @@ static gboolean negotiate(Voice *v, const char *offer) {
     v->speaker = gst_bin_get_by_name(GST_BIN(v->pipe), "speaker");
     v->receive = gst_bin_get_by_name(GST_BIN(v->pipe), "gate");
     if (!v->peer || !v->mic || !v->speaker || !v->receive) goto end;
+    if (!v->synthetic && (!bind_pcm(v->mic, v->input) || !bind_pcm(v->speaker, v->output))) goto end;
     if (!guard(v, v->mic, "src") || !guard(v, v->speaker, "sink")) goto end;
     while (!g_queue_is_empty(&v->turns)) {
         Message *turn = g_queue_pop_head(&v->turns);
@@ -330,6 +345,7 @@ static gboolean real_device(GstElement *device) {
 }
 
 static gboolean devices(Voice *v, int flags) {
+    if (!present(v->input) || !present(v->output)) return FALSE;
     gboolean capture = flags & 1;
     gboolean playback = flags & 2;
     if (!playback) g_object_set(v->receive, "drop", TRUE, NULL);
@@ -337,8 +353,9 @@ static gboolean devices(Voice *v, int flags) {
         return FALSE;
     if (gst_element_set_state(v->speaker, playback ? GST_STATE_PLAYING : GST_STATE_NULL) == GST_STATE_CHANGE_FAILURE)
         return FALSE;
-    if (!v->synthetic && ((capture && !real_device(v->mic)) ||
-                          (playback && !real_device(v->speaker)))) return FALSE;
+    if (!v->synthetic && ((capture && !v->input && !real_device(v->mic)) ||
+                          (playback && !v->output && !real_device(v->speaker)))) return FALSE;
+    if (!present(v->input) || !present(v->output)) return FALSE;
     if (playback) g_object_set(v->receive, "drop", FALSE, NULL);
     return TRUE;
 }
@@ -349,6 +366,7 @@ static gpointer run(gpointer data) {
     int flags = 0;
     gint64 deadline = g_get_monotonic_time() + 120 * G_TIME_SPAN_SECOND;
     while (live(v)) {
+        if (!present(v->input) || !present(v->output)) { fail(v); break; }
         Message *m = g_async_queue_timeout_pop(v->commands, 10000);
         if (m) {
             if (m->kind == TURN && !v->pipe && v->turns.length < 16) {
@@ -466,8 +484,10 @@ static int32_t available(uint32_t synthetic) {
 
 int32_t atrium_voice_available(void) { return available(0); }
 
-uint64_t atrium_voice_open(uint32_t synthetic) {
+uint64_t atrium_voice_open_selected(uint32_t synthetic, uint64_t token, uint32_t input, uint32_t output) {
     if (!available(synthetic)) return 0;
+    DeviceList *list = token ? take_snapshot(token, synthetic != 0, input, output) : NULL;
+    if (!list && (token || input || output)) return 0;
     uint64_t id = 0;
     g_mutex_lock(&lock);
     for (unsigned i = 0; !note_busy && workers < G_N_ELEMENTS(slots) && i < G_N_ELEMENTS(slots); ++i) {
@@ -476,6 +496,10 @@ uint64_t atrium_voice_open(uint32_t synthetic) {
         slots[i] = v;
         id = v->id = ++serial;
         v->synthetic = synthetic != 0;
+        v->list = list;
+        if (input) v->input = &list->rows[0][input - 1];
+        if (output) v->output = &list->rows[1][output - 1];
+        list = NULL;
         v->commands = g_async_queue_new_full(discard);
         v->events = g_async_queue_new_full(discard);
         workers++;
@@ -491,7 +515,12 @@ uint64_t atrium_voice_open(uint32_t synthetic) {
         break;
     }
     g_mutex_unlock(&lock);
+    drop_list(list);
     return id;
+}
+
+uint64_t atrium_voice_open(uint32_t synthetic) {
+    return atrium_voice_open_selected(synthetic, 0, 0, 0);
 }
 
 static gboolean valid(const char *s, size_t n, size_t max) {
