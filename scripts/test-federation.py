@@ -143,6 +143,8 @@ def run(directory):
                 if marker in (b"login", b"routing", b"join", b"remote invite", b"remote join",
                               b"origin membership", b"tablet sync", b"joining device sync", b"joined room",
                               b"joining device membership", b"joined encryption", b"origin roster", b"exchange", b"restore",
+                              b"receipts-main", b"receipts-thread", b"receipts-private", b"receipts-local",
+                              b"receipts-flag", b"receipts-public",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke", b"logout"):
                     stage = marker.decode()
             sys.exit(f"Federation scenario failed during {stage}.")

@@ -1,5 +1,26 @@
 namespace atrium.worker
 
+priv fn synapse_flag(
+    mut st: WorkerState, room: str, expected: bool, move cmd: atrium.WorkerCmd,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    synapse_check(cmd is .WriteFlag { room_id, unread, .. } && room_id == room && unread == expected)?
+    let result = synapse_dispatch(mut st, move cmd)?
+    synapse_check(result is .FlagResult { saved: true, .. })?
+    synapse_check(st.store.rooms.get_view_str(room) is .Some(r) && r.marked_unread == expected)?
+}
+
+priv fn synapse_wait_flag(
+    mut st: WorkerState, sess: matrix.types.Session, room: str, expected: bool,
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    synapse_check(st.store.rooms.get_view_str(room) is .Some(r) && r.marked_unread != expected)?
+    for _ in 0..12 {
+        let _ = synapse_sync(mut st, sess, tx, pulse)?
+        if st.store.rooms.get_view_str(room) is .Some(r) && r.marked_unread == expected { return }
+    }
+    fail .Store { message: "Missing marked unread update" }
+}
+
 priv struct SynapseReceipt {
     scope: str
     target: str
@@ -9,7 +30,7 @@ priv struct SynapseReceipt {
 // Successful sends have no acknowledgement. Check the command here and
 // prove delivery separately via independent sync cursors.
 priv fn synapse_mark(
-    mut st: WorkerState, room: str, expected: SynapseReceipt,
+    mut st: WorkerState, room: str, expected: SynapseReceipt, clear_flag: bool = false,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
     let app = atrium.AppState {
         store: st.store.clone(), active_room_id: room.clone(), session_gen: st.active_session_gen,
@@ -19,7 +40,12 @@ priv fn synapse_mark(
         atrium.Msg.MarkThreadRead { room_id: room.clone(), root_event_id: expected.scope.clone() }
     }
     let _ = atrium.handle_msg(mut app, move msg, ui.Cmds.new<atrium.Msg>())
-    synapse_check(app.pending_worker_cmds.len() == 1)?
+    if clear_flag {
+        synapse_check(app.pending_worker_cmds.len() == 2)?
+        synapse_flag(mut st, room, false, app.pending_worker_cmds[0].clone())?
+    } else {
+        synapse_check(app.pending_worker_cmds.len() == 1)?
+    }
     let cmd = app.pending_worker_cmds.pop() catch { _ => fail .Store { message: "Missing read command" } }
     if expected.kind.is_empty() {
         synapse_check(cmd is .CacheThreadRead { root, event_id, .. } && root == expected.scope && event_id == expected.target)?
@@ -112,15 +138,26 @@ priv fn synapse_receipts(
     synapse_check(t.store.receipt_for_type(room, uid, "main", "m.read.private") is .Some(rc) && rc.event_id == main.event_id)?
     synapse_thread_status(t, root, third, true)?
 
+    synapse_check((try std.sys.Stdio.write_out("receipts-flag\n")).is_ok())?
+    let app = atrium.AppState { store: t.store.clone(), session_gen: t.active_session_gen, demo_mode: false }
+    let _ = atrium.handle_msg(mut app, .MarkRoomUnread(room.clone()), ui.Cmds.new<atrium.Msg>())
+    synapse_check(app.pending_worker_cmds.len() == 1)?
+    synapse_flag(mut t, room, true, app.pending_worker_cmds[0].clone())?
+    synapse_wait_flag(mut a, alice, room, true, tx, pulse)?
+
     // A public main receipt advances both observers but leaves the thread alone.
+    synapse_check((try std.sys.Stdio.write_out("receipts-public\n")).is_ok())?
     let public_main = SynapseReceipt { scope: "main", target: last.event_id.clone(), kind: "m.read" }
-    synapse_mark(mut a, room, public_main)?
+    synapse_mark(mut a, room, public_main, true)?
+    synapse_wait_flag(mut t, tablet, room, false, tx, pulse)?
     synapse_wait_receipt(mut t, tablet, room, uid, public_main, tx, pulse)?
     synapse_wait_receipt(mut b, bob, room, uid, public_main, tx, pulse)?
     synapse_thread_status(t, root, third, true)?
     synapse_check(t.store.receipt_for_type(room, uid, root, "m.read.private") is .Some(rc) && rc.event_id == second)?
     synapse_check(t.store.receipt_for_type(room, uid, root, "m.read") is .Some(rc) && rc.event_id == reply)?
     synapse_check(b.store.receipt_for_type(room, uid, root, "m.read") is .Some(rc) && rc.event_id == reply)?
+    synapse_thread_status(a, root, third, false)?
+    synapse_check(a.store.receipt_for_type(room, uid, root, "m.read.private") is .Some(rc) && rc.event_id == third)?
     let observer = atrium.AppState { store: b.store.clone() }
     let timeline = b.store.aggregated_timeline(room)
     let thread = b.store.thread_timeline(room, root)
