@@ -4889,6 +4889,18 @@ priv fn withdrawn(
     true
 }
 
+priv fn download_preview(
+    cfg: matrix.api.ClientConfig, mxc: matrix.types.MxcUri, thumbnail: bool,
+    w: u32, h: u32, method: str, allowed: () -> bool,
+) -> Option<Vec<u8>> needs { http.Client } fails { matrix.types.MatrixError } {
+    if thumbnail {
+        // Only a failed thumbnail warrants trying the original. None means withdrawn.
+        let result = try matrix.api.download_thumbnail_if(cfg, mxc.server, mxc.media_id, w, h, method, allowed)
+        if move result is .Ok(bytes) { return move bytes }
+    }
+    matrix.api.download_media_if(cfg, mxc.server, mxc.media_id, allowed)?
+}
+
 priv fn run_media_job_http(
     interest: Shared<std.sync.Mutex<MediaInterest>>,
     job: MediaDownloadJob,
@@ -4919,30 +4931,11 @@ priv fn run_media_job_http(
     let thumb_method = if job.crop_square { "crop" } else { "scale" }
     let cache_path = media_cache_file_path(job.cache_dir, mxc_url, is_enc, job.is_thumbnail, job.crop_square, w, h)
 
-    // 0. Background cache-warming fast path: skip completely if already on disk; never decode/upload to GPU.
+    // Background cache warming skips existing files and never decodes them.
     if job.cache_only {
         if cache_path.is_empty() { return }
         if ((try std.sys.Fs.exists(cache_path)).ok() ?? false) { return }
-        let cfg = make_client_cfg(job.sess, 10_000u64, job.authenticated_media)
-        let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_enc || !job.is_thumbnail {
-            try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
-        } else {
-            let t = try matrix.api.download_thumbnail(cfg, mxc.server, mxc.media_id, w, h, thumb_method)
-            if t is .Ok(bytes) { .Ok(move bytes) } else { try matrix.api.download_media(cfg, mxc.server, mxc.media_id) }
-        }
-        if move dl_res is .Ok(raw) {
-            if !raw.is_empty() && media_directory(job.cache_dir) {
-                match try std.sys.Fs.write_atomic(cache_path, raw.view_of()) {
-                    .Ok(_) => {}
-                    .Err(_) => {}
-                }
-            }
-        }
-        return
-    }
-
-    // 1. Fast path: local disk cache hit (raw media for public files, ciphertext-only for E2EE).
-    if !cache_path.is_empty() {
+    } else if !cache_path.is_empty() {
         if (try std.sys.Fs.read(cache_path)) is .Ok(cached_bytes) {
             if !cached_bytes.is_empty() {
                 if withdrawn(interest, job, ev_sink, wake_tx) { return }
@@ -4967,25 +4960,27 @@ priv fn run_media_job_http(
         }
     }
 
-    if withdrawn(interest, job, ev_sink, wake_tx) { return }
-    // 2. Network fetch (raw media for E2EE attachments, animated emotes, and full-res Lightbox;
+    // Network fetch (raw media for E2EE attachments, animated emotes, and full-res Lightbox;
     // thumbnail with raw fallback for inline previews).
-    let cfg = make_client_cfg(
-        job.sess,
-        if is_enc || job.for_lightbox { 20_000u64 } else { 8_000u64 },
-        job.authenticated_media,
-    )
-    let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_enc || !job.is_thumbnail {
-        try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
-    } else {
-        let t = try matrix.api.download_thumbnail(cfg, mxc.server, mxc.media_id, w, h, thumb_method)
-        if t is .Ok(bytes) { .Ok(move bytes) } else {
-            if withdrawn(interest, job, ev_sink, wake_tx) { return }
-            try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
+    let timeout = if job.cache_only { 10_000u64 } else if is_enc || job.for_lightbox { 20_000u64 } else { 8_000u64 }
+    let cfg = make_client_cfg(job.sess, timeout, job.authenticated_media)
+    let dl_res = try (download_preview(cfg, mxc, job.is_thumbnail && !is_enc, w, h, thumb_method) {
+        !withdrawn(interest, job, ev_sink, wake_tx)
+    })
+    if job.cache_only {
+        if move dl_res is .Ok(.Some(raw)) {
+            if !raw.is_empty() && media_directory(job.cache_dir) {
+                match try std.sys.Fs.write_atomic(cache_path, raw.view_of()) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
         }
+        return
     }
     match move dl_res {
-        .Ok(raw) => {
+        .Ok(.None) => return
+        .Ok(.Some(raw)) => {
             if withdrawn(interest, job, ev_sink, wake_tx) { return }
             let plain_res: Result<Vec<u8>, matrix.types.MatrixError> = match job.encrypted_file {
                 .Some(ef) => try matrix.crypto.decrypt_attachment(raw.view_of(), ef)
