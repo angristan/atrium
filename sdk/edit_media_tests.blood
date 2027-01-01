@@ -1,0 +1,173 @@
+namespace matrix.store
+
+priv fn media_pair(content: str, bundled: bool, kind: str = "m.file") -> Vec<matrix.types.TimelineEvent>
+    fails { matrix.types.MatrixError } {
+    let source = r#"{"type":"m.room.message","event_id":"$source","sender":"@a:s","origin_server_ts":1,
+        "content":{"msgtype":"KIND","body":"same.dat","filename":"same.dat","url":"mxc://s/A",
+        "info":{"w":42,"size":999,"thumbnail_url":"mxc://s/old","mimetype":"old/type"}}BUNDLE}"#.replace("KIND", kind)
+    let edit = r#"{"type":"m.room.message","event_id":"$edit","sender":"@a:s","origin_server_ts":2,
+        "content":{"msgtype":"m.file","body":"* same.dat","url":"mxc://s/outer","filename":"wrong",
+            "m.relates_to":{"rel_type":"m.replace","event_id":"$source"},"m.new_content":NEW}}"#.replace("NEW", content)
+    if bundled {
+        let bundle = r#","unsigned":{"m.relations":{"m.replace":EDIT}}"#.replace("EDIT", edit)
+        return [matrix.types.parse_timeline_event_str("!one:s", source.replace("BUNDLE", bundle))?]
+    }
+    [matrix.types.parse_timeline_event_str("!one:s", source.replace("BUNDLE", ""))?,
+        matrix.types.parse_timeline_event_str("!one:s", edit)?]
+}
+
+priv const NEW_FILE: str = r#"{"msgtype":"m.file","body":"same.dat","filename":"same.dat","url":"mxc://s/B",
+    "info":{"size":12,"mimetype":"application/octet-stream"}}"#
+
+priv fn check_replaced_file(s: MatrixStore) {
+    let msg = s.aggregated_timeline("!one:s")[0]
+    assert msg.edited && msg.event.media_url == "mxc://s/B"
+    assert msg.event.media_info == (matrix.types.MediaInfo { filename: "same.dat", size: 12, mimetype: "application/octet-stream" })
+    assert !s.matches_attachment_source("!one:s", "$$source", "mxc://s/A", false)
+    assert s.matches_attachment_source("!one:s", "$$source", "mxc://s/B", false)
+    assert s.attachment_indices("!one:s") == [0u64]
+}
+
+test "standalone same-name file replacement switches the whole descriptor" {
+    let s = MatrixStore.new("@me:s")
+    search_sync(mut s, media_pair(NEW_FILE, false)?)
+    check_replaced_file(s)
+}
+
+test "bundled same-name file replacement switches the whole descriptor" {
+    let s = MatrixStore.new("@me:s")
+    search_sync(mut s, media_pair(NEW_FILE, true)?)
+    check_replaced_file(s)
+}
+
+test "edits with no valid media source cannot reuse either the outer or the original attachment" {
+    for bundled in [false, true] {
+        for raw in [r#"{"msgtype":"m.file","url":"mxc://s/B"}"#,
+            r#"{"msgtype":"m.file","body":"bad","url":"mxc://s/B","url":"mxc://s/C"}"#,
+            r#"{"msgtype":"m.file","body":"same.dat"}"#, r#"{"msgtype":"m.text","body":"changed"}"#,
+            r#"{"msgtype":"m.file","body":"changed","url":"https://s/bad"}"#,
+            r#"{"msgtype":"m.file","body":"changed","file":{"url":"mxc://s/B"}}"#,
+            r#"{"msgtype":"m.file","body":"changed","url":"mxc://s/B","file":{}}"#] {
+            let s = MatrixStore.new("@me:s")
+            search_sync(mut s, media_pair(raw, bundled)?)
+            let ev = s.aggregated_timeline("!one:s")[0].event
+            assert ev.media_url.is_empty() && ev.encrypted_file.is_none() && ev.media_info == (matrix.types.MediaInfo {})
+            assert s.current_attachment("!one:s", "$$source").is_none() && s.attachment_rows("!one:s").is_empty()
+        }
+    }
+}
+
+test "both caches resolve standalone edits from raw content and persist unsigned media" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("edited-media-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([6u8; 32])?
+        for bundled in [false, true] {
+            let s = MatrixStore.new("@me:s")
+            let pair = media_pair(NEW_FILE, bundled)?
+            if !bundled {
+                assert pair[1].media_url == "mxc://s/B"
+                // Legacy cached rows normalized the outer fields instead.
+                pair[1].media_url = "mxc://s/outer"
+                pair[1].media_info.filename = "wrong"
+            }
+            search_sync(mut s, move pair)
+            let plain = std.path.join(dir.path(), "store-$bundled.sqlite")
+            let protected = std.path.join(dir.path(), "protected-$bundled.sqlite")
+            save_to_sqlite(s, plain)?
+            save_protected_sqlite(mut s, protected, key)?
+            for cached in [load_from_sqlite(plain, "@me:s")?, load_protected_sqlite(protected, "@me:s", key)?] {
+                let store = cached.clone()
+                check_replaced_file(store)
+                search_sync(mut store, [matrix.types.TimelineEvent {
+                    room_id: "!one:s", event_id: "$$del", sender: "@a:s", event_type: "m.room.redaction", redacts: "$$edit"
+                }])
+                assert store.matches_attachment_source("!one:s", "$$source", "mxc://s/A", false)
+                assert store.aggregated_timeline("!one:s")[0].event.fallback.bundled_media.is_empty()
+            }
+        }
+    }
+}
+
+test "a fresh duplicate fills a legacy bundled descriptor even when the caption and timestamp match" {
+    let s = MatrixStore.new("@me:s")
+    let old = media_pair(NEW_FILE, true)?
+    old[0].fallback.bundled_media = ""
+    search_sync(mut s, move old)
+    assert s.current_attachment("!one:s", "$$source").is_none()
+    assert s.merge_room_page("!one:s", media_pair(NEW_FILE, true)?).changed()
+    check_replaced_file(s)
+}
+
+test "encrypted voice edits replace file keys and audio metadata together" {
+    let (_, meta) = matrix.crypto.encrypt_attachment([1u8, 2u8], [7u8; 32], [8u8; 8])
+    meta.url = "mxc://s/clip"
+    let note = matrix.types.VoiceNote { duration: 1234, waveform: [5u16, 20u16] }
+    let raw = matrix.api.attachment_content("note.ogg", "audio/ogg", 2, 0, 0, false, false,
+        meta.url, .Some(meta.clone()), "", .Some(note.clone()))
+    for bundled in [true, false] {
+        let s = MatrixStore.new("@me:s")
+        let pair = media_pair(raw, bundled, "m.audio")?
+        pair[0].is_encrypted = true
+        pair[0].decrypted_ok = true
+        pair[0].encrypted_file = .Some(matrix.types.EncryptedFile { url: "mxc://s/A", iv: "old", key_k: "old", sha256: "old" })
+        search_sync(mut s, move pair)
+        let .Some(ev) = s.current_attachment("!one:s", "$$source") else { fail NotFound {} }
+        assert ev.media_url == meta.url && ev.encrypted_file == .Some(meta.clone())
+        assert ev.media_info.voice == .Some(note.clone()) && ev.media_info.thumbnail_url.is_empty()
+        assert !s.matches_attachment_source("!one:s", "$$source", meta.url, false)
+        for bad in [raw.replace(meta.key_k, "broken"), raw.replace(meta.iv, "bad"), raw.replace(meta.sha256, "bad"),
+            raw.replace("v2", "v1"), raw.replace("A256CTR", "A128CTR"), NEW_FILE] {
+            let invalid = MatrixStore.new("@me:s")
+            let rows = media_pair(bad, bundled)?
+            rows[0].is_encrypted = true
+            rows[0].decrypted_ok = true
+            search_sync(mut invalid, move rows)
+            assert invalid.aggregated_timeline("!one:s")[0].event.media_url.is_empty()
+            assert invalid.attachment_rows("!one:s").is_empty()
+        }
+    }
+}
+
+test "winning media edits replace the kind and poster until redaction reveals the bundle" {
+    let store = MatrixStore.new("@me:s")
+    search_sync(mut store, media_pair(NEW_FILE, true)?)
+    let pair = media_pair(r#"{"msgtype":"m.video","body":"movie","url":"mxc://s/movie",
+        "info":{"w":640,"h":400,"duration":6000,"thumbnail_url":"mxc://s/thumb"}}"#, false)?
+    let video = pair.pop()?
+    video.event_id = "$$video"
+    video.origin_server_ts = 3
+    search_sync(mut store, [move video])
+    let .Some(current) = store.transfer_attachment("!one:s", "$$source", "mxc://s/movie", true) else { fail NotFound {} }
+    assert current.media_info == (matrix.types.MediaInfo { w: 640, h: 400, duration_ms: 6000, thumbnail_url: "mxc://s/thumb" })
+    assert !store.matches_attachment_source("!one:s", "$$source", "mxc://s/B", false)
+    search_sync(mut store, [matrix.types.TimelineEvent {
+        room_id: "!one:s", event_id: "$$del", sender: "@a:s", event_type: "m.room.redaction", redacts: "$$video"
+    }])
+    check_replaced_file(store)
+}
+
+test "an audio replacement without a voice marker becomes a regular downloadable file" {
+    for bundled in [true, false] {
+        let s = MatrixStore.new("@me:s")
+        let pair = media_pair(r#"{"msgtype":"m.audio","body":"song","url":"mxc://s/B"}"#, bundled, "m.audio")?
+        pair[0].media_info.voice = .Some(matrix.types.VoiceNote { duration: 700 })
+        search_sync(mut s, move pair)
+        let .Some(ev) = s.transfer_attachment("!one:s", "$$source", "mxc://s/B", false) else { fail NotFound {} }
+        assert ev.media_info.voice.is_none() && ev.media_info.duration_ms == 0
+    }
+}
+
+test "an ID-only cached edit cannot authorize the original media while awaiting a full event" {
+    let store = MatrixStore.new("@me:s")
+    let rows = media_pair(NEW_FILE, true)?
+    rows[0].fallback.bundled_media = ""
+    rows[0].bundled_edit_body = ""
+    search_sync(mut store, move rows)
+    assert store.aggregated_timeline("!one:s")[0].event.media_url.is_empty()
+    assert store.attachment_rows("!one:s").is_empty()
+    assert store.current_attachment("!one:s", "$$source").is_none()
+    let fresh = media_pair(NEW_FILE, false)?
+    search_sync(mut store, [fresh.pop()?])
+    check_replaced_file(store)
+}

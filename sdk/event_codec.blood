@@ -52,6 +52,10 @@ pub fn TimelineEvent.apply_plain_fallback(mut ev: TimelineEvent) {
     }
     ev.formatted_body = ""
     ev.bundled_edit_formatted = ""
+    ev.clear_media()
+}
+
+pub fn TimelineEvent.clear_media(mut ev: TimelineEvent) {
     ev.media_url = ""
     ev.media_info = MediaInfo {}
     ev.encrypted_file = .None
@@ -282,6 +286,75 @@ priv fn parse_encrypted_file(cur: std.json.Cursor) -> Option<EncryptedFile> fail
     })
 }
 
+priv fn unique_media_fields(cur: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let c = cur
+    let keys: Set<str> = Set.new()
+    while c.next_field()? is .Some(field) {
+        if !keys.insert(field.key_str()?) { return false }
+    }
+    true
+}
+
+priv fn compatible_file(f: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let key = f.field("key")?
+    unique_media_fields(f)? && unique_media_fields(key)? && unique_media_fields(f.field("hashes")?)?
+        && f.field("v")?.as_str()? == "v2" && key.str_or("alg", "A256CTR")? == "A256CTR"
+        && key.str_or("kty", "oct")? == "oct"
+}
+
+// Never fill gaps from the target, the outer compatibility body or an older cache row.
+pub fn TimelineEvent.replace_media(mut ev: TimelineEvent, raw: str, bundled: bool) {
+    if raw.is_empty() { ev.clear_media(); return }
+    let bytes = std.bytes.of_str(raw)
+    ev.read_replacement_media(std.json.Cursor.new(bytes), bundled)
+}
+
+priv fn TimelineEvent.read_replacement_media(mut ev: TimelineEvent, root: std.json.Cursor, bundled: bool) {
+    ev.clear_media()
+    let content = root
+    if !bundled {
+        let .Ok(nc) = try root.field("m.new_content") else { return }
+        content = nc
+    }
+    let kind = content.str_or("msgtype", "") ?? ""
+    if kind.is_empty() { return }
+    ev.msgtype = MsgType.from_str(kind)
+    if !(ev.msgtype is .Image | .Video | .Audio | .File) { return }
+    if !(unique_media_fields(content) ?? false) || (!bundled && !(unique_media_fields(root) ?? false)) { return }
+    let .Ok(body) = try content.field("body") else { return }
+    if (try body.as_str()).is_err() { return }
+    let url = ""
+    let file: Option<EncryptedFile> = .None
+    let info = MediaInfo {}
+    let .Ok(plain) = try content.get_field("url") else { return }
+    let .Ok(encrypted) = try content.get_field("file") else { return }
+    if encrypted is .Some(f) {
+        if plain.is_some() || !(compatible_file(f) ?? false) { return }
+        let .Some(meta) = parse_encrypted_file(f) ?? .None else { return }
+        if !matrix.crypto.valid_attachment_metadata(meta) { return }
+        url = meta.url.clone()
+        file = .Some(move meta)
+    } else {
+        if ev.is_encrypted { return }
+        let .Some(u) = plain else { return }
+        url = u.as_str() ?? ""
+    }
+    if (try parse_mxc(url)).is_err() || url.starts_with("mxc://local.atrium/att_") { return }
+    if (content.opt_field("info") ?? .None) is .Some(i) {
+        if !(unique_media_fields(i) ?? false) || (try parse_media_info(i, mut info)).is_err() { return }
+        // An encrypted thumbnail cannot be fetched as a plaintext poster.
+        if (try i.field("thumbnail_file")).is_ok() || info.thumbnail_url.starts_with("mxc://local.atrium/att_")
+            || (!info.thumbnail_url.is_empty() && (try parse_mxc(info.thumbnail_url)).is_err()) {
+            info.thumbnail_url = ""
+        }
+    }
+    info.filename = content.str_or("filename", "") ?? ""
+    if ev.msgtype == .Audio { read_voice_note(content, mut info) }
+    ev.media_url = move url
+    ev.media_info = move info
+    ev.encrypted_file = move file
+}
+
 priv fn parse_relates_to(cur: std.json.Cursor) -> EventRelation fails { MatrixError } {
     let k = cur.kind() catch { b => fail event_json_err(b) }
     if k != .Object {
@@ -355,6 +428,7 @@ priv fn parse_bundled_relations(
     mut edit_body: str,
     mut edit_formatted: str,
     mut edit_fallback: str,
+    mut edit_media: str,
     mut thread_count: u64,
     mut participated: bool,
 ) fails { MatrixError } {
@@ -412,6 +486,7 @@ priv fn parse_bundled_relations(
                             // Only an absent field permits the legacy outer fallback.
                             has_nc = true
                             if cfk != .Object { continue }
+                            if unique_media_fields(cc_val) ?? false { edit_media = cursor_raw_str(cf.value)? }
                             edit_mentions = read_mentions(cf.value)
                             let nc = cf.value
                             while true {
@@ -492,6 +567,7 @@ pub fn parse_timeline_event(room_id: str, cur: std.json.Cursor) -> TimelineEvent
     let redacts = ""
     let has_redacted_because = false
     let bundled_mentions = Mentions {}
+    let bundled_media = ""
     let bundled_edit_id = ""
     let bundled_edit_ts = 0i64
     let bundled_empty_body = false
@@ -561,6 +637,7 @@ pub fn parse_timeline_event(room_id: str, cur: std.json.Cursor) -> TimelineEvent
                         mut bundled_edit_body,
                         mut bundled_edit_formatted,
                         mut bundled_fallback,
+                        mut bundled_media,
                         mut bundled_thread_count,
                         mut bundled_participated,
                     )?
@@ -718,6 +795,14 @@ pub fn parse_timeline_event(room_id: str, cur: std.json.Cursor) -> TimelineEvent
     }
 
     let fallback = FallbackHints {}
+    if !bundled_media.is_empty() && !bundled_edit_id.is_empty() && !has_redacted_because
+        && event_type == "m.room.message" && state_key.is_none() {
+        let raw = std.bytes.of_str(bundled_media)
+        let kind = MsgType.from_str(std.json.Cursor.new(raw).str_or("msgtype", "") ?? "")
+        if msgtype is .Image | .Video | .Audio | .File || kind is .Image | .Video | .Audio | .File {
+            fallback.bundled_media = move bundled_media
+        }
+    }
     if !bundled_fallback.is_empty() && event_type == "m.room.message" && state_key.is_none() && !has_redacted_because {
         fallback.bundled_type = move bundled_fallback
         fallback.bundled_spoiler = std.text.ascii_lower_str(bundled_edit_formatted).contains("data-mx-spoiler")
@@ -757,6 +842,9 @@ pub fn parse_timeline_event(room_id: str, cur: std.json.Cursor) -> TimelineEvent
         bundled_thread_count: bundled_thread_count,
         bundled_participated,
         raw_content: raw_content,
+    }
+    if ev.relation.kind == .Replace && ev.event_type == "m.room.message" && !has_redacted_because {
+        if content_cur is .Some(root) { ev.read_replacement_media(root, false) }
     }
     ev.apply_plain_fallback()
     move ev
