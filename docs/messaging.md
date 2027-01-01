@@ -157,7 +157,7 @@ If a room is upgraded, Atrium stops sending to the old room. Check the proposed 
 
 ## Organize conversations
 
-Open a joined room and press `⌘⇧A` for the Command Palette.
+Open a joined room and press `⌘⇧A` for the Command Palette. Type `mentions` or `dms` to jump to an Inbox filter. Try `photos`, `profiles`, `keyboard` or `emoji settings` to open the corresponding view. Gallery downloads follow your media settings. **Enter a location** and **Room settings** open forms for review.
 
 - **Pin conversation** puts the room at the top of the quick switcher (`⌘K`) when the search field is empty. Pinned rooms keep their unread and mention badges. Choose **Unpin conversation** to free one of the 12 slots.
 - **Create collection…** lets you name a private group (up to 64 UTF-8 bytes). Choose **Add current conversation** to put the open room in it.
@@ -181,6 +181,19 @@ To ignore someone, open the room’s member list and confirm **Ignore**. To undo
 In a thread, choose **Follow** or **Unfollow** to update your subscription on a server that advertises MSC4306. Atrium checks the subscription when you open the thread. After an uncertain response, reopen it to check the server’s decision.
 
 To silence alerts for replies, including mentions, choose **Mute** under **Alerts on this device** in the thread. Atrium must be able to identify the reply’s thread. **Unmute** restores alerts. These choices stay in the encrypted journal, leave your subscription unchanged and expire when Atrium detects you’ve left the room.
+
+### Check another profile’s Inbox
+
+Open [two signed-in profiles](#use-two-accounts-at-once) under the same computer login. Use **Ctrl** on Linux or **Cmd** on macOS.
+
+1. In each window open **Inbox** (`Ctrl/Cmd+Shift+I` by default), then **Other profiles** (`Ctrl/Cmd+Shift+H`).
+2. Use **←** and **→** to choose the other profile. Check the names and choose **Share and view totals** (`Ctrl/Cmd+Enter`) in both windows. Leave both panels open.
+3. Choose **Refresh** (`Ctrl/Cmd+R`) in the window where you want the counts. It shows unread rooms, invitations, mentions and replies. The categories can overlap. A dash means you have no current count. Each refresh gives you a snapshot for up to 30 seconds.
+4. Choose **Switch to Inbox** (`Ctrl/Cmd+O`) while the snapshot is current to end sharing and request focus in the other window. If your desktop keeps the first window active, switch windows manually.
+
+The [local response](../app/inbox_totals.blood) contains the four counts and a partial-scan flag. It leaves room names, messages and account IDs in their original profile. Counts stop at **100+**. A partial snapshot covers the first 512 cached rooms. Mentions and replies use the same recent history as Inbox.
+
+Approval lasts up to two minutes. **Stop sharing** or **Esc** closes the panel. Hiding the window or changing accounts also ends approval. A snapshot already visible in the other window can remain until its 30 seconds are up. Refreshing never starts a closed profile.
 
 ## Search this device
 
