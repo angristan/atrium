@@ -84,6 +84,49 @@ priv fn read_media<S>(
     .None
 }
 
+// Never expose server text or accept an authentication decision from a prefix.
+// Apply the same strict JSON and token checks as authenticated URL previews.
+priv fn media_http_error(status: u16, headers: http.ClientHeaders, bytes: [u8]) -> matrix.types.MatrixError {
+    let code = ""
+    let soft = false
+    let retry = parse_retry_after_header_ms(headers)
+    if bytes.len > 0 && (try preview_json(bytes)) is .Ok(doc)
+        && decode_matrix_http_error(status, headers, doc.raw()) is .Http { errcode, retry_after_ms, .. } {
+        retry = retry_after_ms
+        let cursor = std.json.Cursor.new(doc.raw())
+        if status == 401 && (preview_rejection(cursor) ?? .None) is .Some(flag) {
+            code = "M_UNKNOWN_TOKEN"
+            soft = flag
+        } else {
+            code = match errcode {
+                "M_MISSING_TOKEN" if status == 401 => "M_MISSING_TOKEN"
+                "M_FORBIDDEN" | "M_NOT_FOUND" | "M_UNRECOGNIZED" | "M_UNAUTHORIZED"
+                | "M_LIMIT_EXCEEDED" | "M_TOO_LARGE" | "M_INVALID_PARAM" | "M_UNKNOWN"
+                | "M_RESOURCE_LIMIT_EXCEEDED" | "M_NOT_YET_UPLOADED" => errcode.clone()
+                _ => ""
+            }
+        }
+    }
+    .Http { status, errcode: code, message: "HTTP ${status}", retry_after_ms: retry, soft_logout: soft }
+}
+
+priv fn read_media_error<S>(
+    mut body: http.BodyHandle, status: u16, headers: http.ClientHeaders, sink: S, allowed: S -> bool,
+) -> Option<matrix.types.MatrixError> needs { http.Client } {
+    let bytes: Vec<u8> = []
+    let result = try read_media<Vec<u8>>(mut body, headers, MEDIA_ERROR_BYTES, mut bytes,
+        { _ => allowed(sink) },
+        |mut buffer: Vec<u8>, move data: Vec<u8>, move _p: MediaProgress| -> Result<(), matrix.types.MatrixError> {
+            buffer.push_bytes(data.view_of())
+            .Ok(())
+        })
+    match result {
+        .Ok(.None) => .None
+        .Ok(.Some(_)) => .Some(media_http_error(status, headers, bytes.view_of()))
+        .Err(_) => .Some(media_http_error(status, headers, []))
+    }
+}
+
 /// Stream one MXC download into caller-owned state. `write` must accept all
 /// bytes synchronously or fail. Publish output only on Some, after EOF and
 /// close; discard partial writes on failure or cancellation (None). `allowed`
@@ -94,7 +137,9 @@ priv fn read_media<S>(
 /// and buffers during open up to max(effective media cap, 64 KiB). Beyond that
 /// it can fail before exposing status, preventing fallback or error decoding.
 /// Only HTTP 200 is a complete download. Error bodies are never sent to the
-/// sink or reflected in diagnostics; HTTP failures retain status and Retry-After.
+/// sink or reflected in diagnostics. Complete Matrix errors up to 64 KiB
+/// can supply known codes, token rejection details and JSON retry delays;
+/// otherwise only status and Retry-After are retained.
 pub fn download_media_to<S>(
     cfg: ClientConfig, uri: str, mut sink: S,
     allowed: S -> bool, write: |mut S, move Vec<u8>, move MediaProgress| -> Result<(), matrix.types.MatrixError>,
@@ -124,14 +169,23 @@ pub fn download_media_to<S>(
         }
         let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
         if status != 200 {
+            let fallback = authenticated && (status == 404 || status == 405)
+            let error: Option<matrix.types.MatrixError> = if fallback {
+                .None
+            } else if status < 400 {
+                .Some(media_http_error(status, headers, []))
+            } else {
+                read_media_error(mut body, status, headers, sink, allowed)
+            }
             http.Client.close_body(move body) catch {
                 _ => fail .Transport { message: "media close failed" }
             }
-            if authenticated && (status == 404 || status == 405) {
+            if fallback {
                 authenticated = false
                 continue
             }
-            fail .Http { status, errcode: "", message: "HTTP ${status}", retry_after_ms: parse_retry_after_header_ms(headers) }
+            if error is .Some(err) { fail err }
+            return .None
         }
         let result = try read_media(mut body, headers, media_limit, mut sink, allowed, write)
         http.Client.close_body(move body) catch {
