@@ -90,8 +90,8 @@ def run(directory, interop):
         }
         if not interop:
             config["presence"] = {"enabled": True}
-            # Permit the opt-in and withdrawal back to back (default burst: one).
-            config["rc_presence"] = {"per_user": {"per_second": 0.1, "burst_count": 2}}
+            # Permit Online, Away and withdrawal back to back (default burst: one).
+            config["rc_presence"] = {"per_user": {"per_second": 0.1, "burst_count": 3}}
             config["max_upload_size"] = "64K"
             config["allow_guest_access"] = True
             config["rc_registration"] = {"per_second": 1, "burst_count": 8}
@@ -153,7 +153,8 @@ def run(directory, interop):
                               b"origin membership", b"tablet sync", b"joining device sync", b"joined room",
                               b"joining device membership", b"joined encryption", b"direct echo",
                               b"origin roster", b"exchange", b"restore",
-                              b"presence-private", b"presence-online", b"presence-withdraw",
+                              b"presence-private", b"presence-online", b"presence-away", b"presence-withdraw",
+                              b"typing-start", b"typing-stop", b"typing-refresh", b"typing-expiry",
                               b"receipts-main", b"receipts-thread", b"receipts-private", b"receipts-local",
                               b"receipts-flag", b"receipts-public",
                               b"pin encrypted message", b"concurrent pins", b"unpin after sync",
@@ -167,6 +168,14 @@ def run(directory, interop):
                               b"logout", b"refresh-login", b"refresh-rotation", b"refresh-expiry"):
                     stage = marker.decode()
             sys.exit(f"Synapse scenario failed during {stage}.")
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) == 4 and fields[0] == b"typing-ms" and all(
+                v.isdigit() and len(v) <= 6 for v in fields[1:]
+            ):
+                start, stop, expiry = map(int, fields[1:])
+                print(f"Typing observed on loopback: start {start} ms, stop {stop} ms, "
+                      f"expiry after refresh {expiry} ms.")
 
     if not interop:
         # Synapse acknowledges presence PUTs even when publication is disabled.
