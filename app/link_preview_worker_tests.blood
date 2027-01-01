@@ -1,0 +1,115 @@
+namespace atrium.worker
+
+priv const LINK_TARGET: str = "https://example.org/_matrix/client/v1/media/preview_url?url=https%3A%2F%2Fnews.example.org%2Fa%3Fx%3D1%26y%3D2"
+
+priv fn link_job(mut st: WorkerState) -> atrium.WorkerCmd fails { std.NotFound } {
+    st.has_initial_sync = true
+    st.session = .Some(renewable())
+    st.store.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!r:s", timeline_events: [matrix.types.TimelineEvent {
+            event_id: "$$source", room_id: "!r:s", sender: "@b:s", event_type: "m.room.message",
+            body: "Read https://news.example.org/a?x=1&y=2"
+        }]
+    }] })
+    let app = atrium.AppState {
+        store: st.store.clone(), session: st.session.clone(), session_gen: 7, demo_mode: false, active_room_id: "!r:s",
+        sync_phase: .Live { megolm_in: 0, megolm_out: 0 }
+    }
+    let action = app.link_action("!r:s", "$$source")
+    let _ = atrium.handle_msg(mut app, move action, ui.Cmds.new<atrium.Msg>())
+    let _ = atrium.handle_msg(mut app, .LoadLink(app.link_serial), ui.Cmds.new<atrium.Msg>())
+    app.pending_worker_cmds.pop()?
+}
+
+test "link actor makes one authenticated preview GET, drops images and consumes its ticket" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: LINK_TARGET.clone() }, 200,
+            r#"{"og:title":"A","og:site_name":"B","og:description":"C","og:image":"mxc://server/id","og:url":"https://other.example.org"}"#)
+        let st = signed_in_worker()
+        let cmd = link_job(mut st)?
+        let events = dispatch_stubbed(mut st, cmd.clone())
+        assert events.len() == 1
+        assert events[0] is .LinkResult { result: .Some(data), .. }
+            && data == matrix.api.UrlPreview { title: "A", site_name: "B", description: "C" }
+        assert dispatch_stubbed(mut st, move cmd).is_empty()
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == LINK_TARGET && sent[0].headers.get("Connection") == .Some("close")
+        assert sent[0].headers.get("Authorization") == .Some("Bearer first")
+    }
+}
+
+test "link actor rechecks current provenance, capabilities, consent and bearer without deferring requests" {
+    provide { http.Client.Stub(.empty()) } {
+        for i in 0..12 {
+            let st = signed_in_worker()
+            let cmd = link_job(mut st)?
+            let rows = st.store.timelines.get("!r:s")?
+            match i {
+                0 => st.active_session_gen += 1
+                1 => st.link_enabled = false
+                2 => st.refresh_required = true
+                3 => st.refreshed_since_sync = true
+                4 => { let _ = st.store.ignored_users.insert("@b:s") }
+                5 => rows[0].is_encrypted = true
+                6 => rows[0].body.push(" changed")
+                7 => rows[0].position = .Detached
+                8 => st.store.rooms.insert("!r:s", matrix.types.RoomSummary { room_id: "!r:s", membership: "leave" })
+                9 => {
+                    let session = renewable()
+                    session.access_token = "new"
+                    st.session = .Some(move session)
+                }
+                10 => { let _ = dispatch_stubbed(mut st, .CancelLink(1)) }
+                _ => st.store.rooms.insert("!r:s", matrix.types.RoomSummary { room_id: "!r:s", membership: "join", is_encrypted: true })
+            }
+            st.store.timelines.insert("!r:s", move rows)
+            let _ = dispatch_stubbed(mut st, move cmd)
+            assert http.ClientStubCtrl.request_count() == 0 && st.after_refresh.is_empty()
+        }
+    }
+}
+
+test "preview bearer rejection gates the actor without retrying the disclosed link" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: LINK_TARGET.clone() }, 401, r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired"}"#)
+        let st = signed_in_worker()
+        let cmd = link_job(mut st)?
+        let events = dispatch_stubbed(mut st, cmd.clone())
+        assert events.len() == 2 && events[0] is .CaptureInterrupted { .. } && events[1] is .LinkResult { result: .None, .. }
+        assert st.refresh_required && st.after_refresh.is_empty()
+        st.refresh_required = false
+        st.capture = .Allowed
+        assert dispatch_stubbed(mut st, move cmd).is_empty()
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "preview withdrawal after dequeue closes the final GET gate" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        let st = signed_in_worker()
+        let .LoadLink(r) = link_job(mut st)? else { assert false; return }
+        let gate = new_login_gate()
+        let input = std.sync.Channel.unbounded<WorkerInput>()
+        let commands = input.sink()
+        defer { commands.release(); input.release(); release_login_gate(move gate) }
+        assert link_allowed(gate, r.serial)
+        assert enqueue_worker_cmd(gate, commands, .CancelLink(r.serial))
+        assert !link_allowed(gate, r.serial)
+        assert fetch_link(gate, st, r)?.is_none()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "account capabilities disable previews without another capabilities read" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let cmd = link_job(mut st)?
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/auth_metadata", 404, r#"{"errcode":"M_UNRECOGNIZED"}"#)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/capabilities", 200, r#"{"capabilities":{"m.preview_url":{"enabled":false}}}"#)
+        let _ = dispatch_stubbed(mut st, .Devices { session_gen: 7, serial: 1, request: .ManageAccount })
+        assert !st.link_enabled
+        let count = http.ClientStubCtrl.request_count()
+        let result = dispatch_stubbed(mut st, move cmd)
+        assert result[0] is .LinkResult { result: .None, .. } && http.ClientStubCtrl.request_count() == count
+    }
+}

@@ -1,0 +1,171 @@
+namespace atrium
+
+// Only the selected URL crosses the actor boundary. Bind it to the exact
+// displayed message and credential without copying the rest of either.
+@derive(Eq, Show)
+pub struct LinkRequestTarget {
+    pub generation: u64
+    pub serial: u64
+    pub room: str
+    pub event: str
+    pub server: str
+    pub url: str
+    pub started: i64
+    priv credential: str
+    priv source: str
+}
+
+@derive(Eq, Show)
+pub enum LinkStatus {
+    Review
+    Loading
+    Ready(matrix.api.UrlPreview)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub struct LinkDialog {
+    pub request: LinkRequestTarget
+    pub urls: Vec<str>
+    pub index: u64 = 0
+    pub revision: u64
+    pub status: LinkStatus = .Review
+}
+
+priv fn link_source(store: matrix.store.MatrixStore, room: str, event: str) -> Option<matrix.types.TimelineEvent> {
+    if store.find_event_index(room, event).is_none() || !thread_follow_room(store, room) || (try matrix.types.validate_room_id(room)).is_err()
+        || (try matrix.types.validate_event_id(event)).is_err() || store.hidden_notice(room, event)
+        || store.known_redaction(room, event) || store.has_history_gap_after(room, event) { return .None }
+    let .Some(summary) = store.rooms.get_view_str(room) else { return .None }
+    if summary.is_encrypted { return .None }
+    let .Some(m) = store.resolved_message(room, event) else { return .None }
+    let ev = m.event
+    // An edit can have a different encryption provenance from the root.
+    if m.redacted || m.edited || ev.is_encrypted || !ev.decrypted_ok || ev.encrypted_file.is_some()
+        || ev.position != .Ordered || ev.is_local_echo || ev.send_failed || event.starts_with("$$local_")
+        || ev.room_id != room || ev.event_id != event || (try matrix.types.validate_user_id(ev.sender)).is_err() || store.is_user_ignored(ev.sender)
+        || ev.event_type != "m.room.message" || ev.state_key.is_some() || ev.msgtype != .Text
+        || !(ev.relation.kind is .None | .Reply) || !ev.formatted_body.is_empty() || ev.body.len() > 65_536
+        || !ev.body.contains("https://") { return .None }
+    .Some(ev.clone())
+}
+
+priv fn link_urls(body: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    let doc = matrix.format.parse_plain_text(body)
+    for block in doc.blocks {
+        if block is .Paragraph { inlines } {
+            for item in inlines {
+                if item is .Link { label, url } && label == url && matrix.api.valid_preview_url(url)
+                    && parse_matrix_permalink(url).is_none() && !urls.contains(url) {
+                    urls.push(url.clone())
+                    if urls.len() == 16 { return move urls }
+                }
+            }
+        }
+    }
+    move urls
+}
+
+priv fn link_stamp(ev: matrix.types.TimelineEvent) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(ev)))
+}
+
+pub fn LinkRequestTarget.current(r: LinkRequestTarget, store: matrix.store.MatrixStore, session: matrix.types.Session,
+    generation: u64, now: i64, resolve: bool) -> bool {
+    if generation != r.generation || session.user_id != store.me_user_id || !matrix.api.valid_device_session(session)
+        || r.credential != session_fingerprint(session) || r.server != session.homeserver || !r.server.starts_with("https://")
+        || matrix.api.login_origin(r.server) != .Some(r.server.clone()) || r.started < 0 || now < r.started
+        || now - r.started >= 120_000 || (session.expires_at_ms is .Some(end) && end <= now.to_u64()) { return false }
+    if !resolve { return true }
+    let .Some(ev) = link_source(store, r.room, r.event) else { return false }
+    r.source == link_stamp(ev) && link_urls(ev.body).contains(r.url)
+}
+
+priv fn link_context(s: AppState, room: str) -> bool {
+    !s.demo_mode && s.screen is .Workspace && s.main_pane is .Room && s.active_room_id == room
+        && s.window_focused && !s.window_hidden && !s.picker_open && !s.storage_blocked && !s.capture_blocked
+        && s.sync_phase is .Live { .. } && s.pending_final_save.is_none() && !s.leaving_rooms.contains_str(room)
+        && !s.pending_upgrades.contains_str(room) && !s.awaiting_room_state.contains_str(room)
+}
+
+pub fn AppState.link_action(s: AppState, room: str, event: str) -> Msg {
+    .ReviewLink { generation: s.session_gen, revision: s.store_revision, room: room.clone(), event: event.clone() }
+}
+
+priv fn review_link(mut s: AppState, generation: u64, revision: u64, room: str, event: str) {
+    if !(s.modal is .None) || generation != s.session_gen || revision != s.store_revision || !link_context(s, room) { return }
+    let .Some(session) = s.session else { return }
+    let .Some(ev) = link_source(s.store, room, event) else {
+        s.push_toast("Preview requires an unedited plain link in an unencrypted room.", false, s.clock.now_ns())
+        return
+    }
+    let urls = link_urls(ev.body)
+    if urls.is_empty() {
+        s.push_toast("No eligible HTTPS link in this message.", false, s.clock.now_ns())
+        return
+    }
+    s.link_serial += 1
+    let request = LinkRequestTarget {
+        generation, serial: s.link_serial, room: room.clone(), event: event.clone(), server: session.homeserver.clone(),
+        url: urls[0].clone(), started: s.wall_time_ms, credential: session_fingerprint(session), source: link_stamp(ev)
+    }
+    if !request.current(s.store, session, generation, s.wall_time_ms, false) { return }
+    s.modal = .LinkPreview(LinkDialog { request, urls, revision })
+    s.pending_focus = .LinkCancel
+}
+
+pub fn link_current(s: AppState, d: LinkDialog, resolve: bool = false) -> bool {
+    let .Some(session) = s.session else { return false }
+    link_context(s, d.request.room) && d.request.serial == s.link_serial
+        && d.request.current(s.store, session, s.session_gen, s.wall_time_ms, resolve || d.revision != s.store_revision)
+}
+
+priv fn choose_link(mut s: AppState, serial: u64, load: bool) {
+    let .LinkPreview(d) = s.modal.clone() else { return }
+    if !(d.status is .Review) || d.request.serial != serial || !link_current(s, d, true) { return }
+    if load {
+        d.status = .Loading
+        d.request.started = s.wall_time_ms
+        s.link_pending = .Some(serial)
+        s.pending_worker_cmds.push(.LoadLink(d.request.clone()))
+    } else {
+        s.link_serial += 1
+        d.index = (d.index + 1) % d.urls.len()
+        d.request.url = d.urls[d.index].clone()
+        d.request.serial = s.link_serial
+    }
+    s.modal = .LinkPreview(move d)
+    s.pending_focus = .LinkCancel
+}
+
+priv fn link_pending(s: AppState, r: LinkRequestTarget) -> bool {
+    s.link_pending == .Some(r.serial) && s.modal is .LinkPreview(d) && d.status is .Loading
+        && d.request == r && link_current(s, d, true)
+}
+
+priv fn finish_link(mut s: AppState, r: LinkRequestTarget, move result: Option<matrix.api.UrlPreview>) {
+    if !link_pending(s, r) { return }
+    let .LinkPreview(d) = s.modal.clone() else { return }
+    d.status = match move result { .Some(data) => .Ready(move data), .None => .Unavailable }
+    s.modal = .LinkPreview(move d)
+    s.link_pending = .None
+}
+
+priv fn reconcile_link(mut s: AppState) {
+    if s.modal is .LinkPreview(d) {
+        if !link_current(s, d) {
+            s.modal = .None
+            s.pending_focus = .Composer
+        } else if d.revision != s.store_revision {
+            let updated = d.clone()
+            updated.revision = s.store_revision
+            s.modal = .LinkPreview(move updated)
+        }
+    }
+    if s.modal is .LinkPreview(d) && d.status is .Loading { return }
+    if s.link_pending.take() is .Some(serial) {
+        s.pending_worker_cmds.retain { cmd => !(cmd is .LoadLink(r) && r.serial == serial) }
+        s.pending_worker_cmds.push(.CancelLink(serial))
+    }
+}

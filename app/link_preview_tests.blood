@@ -1,0 +1,186 @@
+namespace atrium
+
+priv fn link_fixture() -> AppState {
+    let s = live_room()
+    s.session = .Some(matrix.types.Session {
+        homeserver: "https://matrix.example.org", user_id: "@me:srv", device_id: "A", access_token: "fixture"
+    })
+    s.sync_phase = .Live { megolm_in: 0, megolm_out: 0 }
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "b", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!a:srv", timeline_events: [matrix.types.TimelineEvent {
+            room_id: "!a:srv", event_id: "$$links", sender: "@b:srv", event_type: "m.room.message",
+            body: "Read https://example.org/one or https://example.org/two?a=3&b=4"
+        }]
+    }] })
+    s
+}
+
+priv fn open_links_review(mut s: AppState) {
+    let action = s.link_action(s.active_room_id, "$$links")
+    let _ = handle_msg(mut s, move action, ui.Cmds.new<Msg>())
+}
+
+test "link consent binds one choice, expires on changes and rejects replay and late results" {
+    let s = link_fixture()
+    open_links_review(mut s)
+    assert s.pending_worker_cmds.is_empty()
+    let .LinkPreview(first) = s.modal.clone() else { assert false; return }
+    assert first.urls.len() == 2 && first.request.url == "https://example.org/one"
+    let _ = handle_msg(mut s, .NextLink(first.request.serial), ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, .LoadLink(first.request.serial), ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.is_empty()
+    let .LinkPreview(second) = s.modal.clone() else { assert false; return }
+    let r = second.request
+    assert r.url == "https://example.org/two?a=3&b=4"
+    for _ in 0..2 { let _ = handle_msg(mut s, .LoadLink(r.serial), ui.Cmds.new<Msg>()) }
+    assert s.pending_worker_cmds.len() == 1
+    let .LoadLink(sent) = s.pending_worker_cmds.pop()? else { assert false; return }
+    assert sent == r
+    let result = WorkerEvent.LinkResult { request: sent, result: .Some(matrix.api.UrlPreview { title: "title" }) }
+    for i in 0..9 {
+        let copy = s.clone()
+        match i {
+            0 => copy.session_gen += 1
+            1 => copy.active_room_id = "!else:srv"
+            2 => copy.wall_time_ms += 120_000
+            3 => { let _ = copy.store.ignored_users.insert("@b:srv") }
+            4 => copy.store.remove_room("!a:srv")
+            5 => copy.store.rooms.insert("!a:srv", matrix.types.RoomSummary { room_id: "!a:srv", membership: "join", is_encrypted: true })
+            6 => { let _ = handle_msg(mut copy, .CloseModal, ui.Cmds.new<Msg>()) }
+            7 => {
+                let .Some(session) = copy.session.clone() else { assert false; return }
+                receive(mut copy, .RefreshReady { session_gen: 7, serial: 1, previous: session.clone(), replacement: session })
+            }
+            _ => copy.window_focused = false
+        }
+        copy.store_revision += 1
+        receive(mut copy, result.clone())
+        assert copy.modal is .None && copy.link_pending.is_none()
+        assert copy.pending_worker_cmds[0] is .CancelLink(serial) && serial == r.serial
+    }
+    receive(mut s, move result)
+    assert s.modal is .LinkPreview(d) && d.status is .Ready(data) && data.title == "title"
+    let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    open_links_review(mut s)
+    let _ = handle_msg(mut s, .LoadLink(r.serial), ui.Cmds.new<Msg>())
+    assert s.modal is .LinkPreview(d) && d.status is .Review
+    for cmd in s.pending_worker_cmds { assert cmd is .SendReadReceipt { .. } }
+}
+
+test "link preview only uses plain visible text and rejects hidden and encrypted origins" {
+    assert link_urls("> <@a:srv> https://quoted.example.org\n\n```\nhttps://code.example.org\n```\nhttps://example.org/#secret").is_empty()
+    for i in 0..7 {
+        let s = link_fixture()
+        let rows = s.store.timelines.get("!a:srv")?
+        match i {
+            0 => rows[0].is_encrypted = true
+            1 => rows[0].position = .Detached
+            2 => rows[0].msgtype = .Redacted
+            3 => rows[0].is_local_echo = true
+            4 => rows[0].formatted_body = "<a href='https://other.example.org'>link</a>"
+            5 => rows[0].relation.kind = .Thread
+            _ => rows[0].event_type = "m.room.encrypted"
+        }
+        s.store.timelines.insert("!a:srv", move rows)
+        open_links_review(mut s)
+        assert s.modal is .None && s.pending_worker_cmds.is_empty()
+    }
+}
+
+test "keyboard link preview shows full target and server, requires explicit Load and renders inert text" {
+    provide { ui.WindowHost } {
+        let s = link_fixture()
+        let w = ui.Scene.open<Msg>(512, 1200.0, 800.0)
+        let sh = ui.Window.headless(.Dark)
+        w.prefer(.Instant)
+        keyboard_frame(mut s, mut w, mut sh)
+        let row = timeline_scroll_id().child("msg-$$links")
+        w.input_with(mut s, .Focus { id: row }, draw, handle_msg)
+        press_key(mut s, mut w, mut sh, .Char { ch: 112 })
+        let cancel = focus_target_id(.LinkCancel)
+        assert w.focused() == cancel
+        let box = ui.key("atrium-root").child("modal-overlay").child("modal-center").child("link-preview")
+        let buttons = box.child("buttons")
+        assert w.a11y.speak(buttons.child("load-${s.link_serial}")).contains("Load")
+        press_key(mut s, mut w, mut sh, .Right)
+        let .Some(url) = w.slab.v.decl.find(box.child("url-0")) else { assert false; return }
+        assert audit_node_label(w, url) == "https://example.org/two?a=3&b=4"
+        let .Some(server) = w.slab.v.decl.find(box.child("server-0")) else { assert false; return }
+        assert audit_node_label(w, server) == "https://matrix.example.org"
+        assert s.pending_worker_cmds.is_empty()
+        let small = ui.Scene.open<Msg>(512, 560.0, 320.0)
+        let _ = small.step_host_with(s, mut sh, draw)
+        assert small.rect_of(buttons.child("load-${s.link_serial}")).is_none()
+        small.input_with(mut s, .Key { key: .Char { ch: 108 }, mods: ui.Mods { cmd: true } }, draw, handle_msg)
+        assert s.pending_worker_cmds.is_empty()
+        press_key(mut s, mut w, mut sh, .Char { ch: 108 })
+        assert s.pending_worker_cmds.is_empty()
+        press_key(mut s, mut w, mut sh, .Char { ch: 108 }, ui.Mods { cmd: true })
+        let .LoadLink(request) = s.pending_worker_cmds.pop()? else { assert false; return }
+        receive(mut s, .LinkResult { request, result: .Some(matrix.api.UrlPreview {
+            title: "<i>Title</i>", site_name: "News", description: "https://other.example.org"
+        }) })
+        w.invalidate()
+        keyboard_frame(mut s, mut w, mut sh)
+        let .Some(title) = w.slab.v.decl.find(box.child("headline")) else { assert false; return }
+        assert audit_node_label(w, title) == "<i>Title</i>" && w.control(box.child("description")).is_none()
+        assert w.rect_of(buttons.child("load-${s.link_serial}")).is_none()
+        press_key(mut s, mut w, mut sh, .Escape)
+        assert s.modal is .None
+        for cmd in s.pending_worker_cmds { assert cmd is .SendReadReceipt { .. } }
+    }
+}
+
+test "message menu opens a local review, and a redaction invalidates the displayed Load action" {
+    provide { ui.WindowHost } {
+        let s = link_fixture()
+        let w = ui.Scene.open<Msg>(512, 980.0, 620.0)
+        let sh = ui.Window.headless(.Light)
+        w.prefer(.Instant)
+        keyboard_frame(mut s, mut w, mut sh)
+        let .Some(row) = w.rect_of(timeline_scroll_id().child("msg-$$links")) else { assert false; return }
+        let .Some(menu) = hit_test_context_menu(s, w, row.x + 10.0, row.y + 10.0) else { assert false; return }
+        let _ = handle_msg(mut s, .OpenContextMenu(move menu), ui.Cmds.new<Msg>())
+        w.invalidate()
+        keyboard_frame(mut s, mut w, mut sh)
+        let preview = ui.key("atrium-root").child("cm-overlay").child("cm-pos").child("cm-card").child("cm-preview")
+        assert w.a11y.speak(preview).contains("Preview link")
+        selection_click(mut s, mut w, mut sh, preview)
+        assert s.modal is .LinkPreview(_) && s.pending_worker_cmds.is_empty() && s.pending_host_actions.is_empty()
+        let load = ui.key("atrium-root").child("modal-overlay").child("modal-center").child("link-preview")
+            .child("buttons").child("load-${s.link_serial}")
+        s.store.record_redaction("!a:srv", "$$links", "$$remove")
+        s.store_revision += 1
+        selection_click(mut s, mut w, mut sh, load)
+        assert s.modal is .None && s.pending_host_actions.is_empty()
+        for cmd in s.pending_worker_cmds { assert !(cmd is .LoadLink(_)) }
+    }
+}
+
+test "link disclosure wraps the full query before enabling Load in either theme" {
+    let s = link_fixture()
+    let rows = s.store.timelines.get("!a:srv")?
+    let url = "https://example.org/news?first=123456789&second=123456789&third=123456789&last=secret"
+    rows[0].body = url.clone()
+    s.store.timelines.insert("!a:srv", move rows)
+    open_links_review(mut s)
+    for mode in ["light", "dark"] {
+        let c = AuditCase { name: "link", args: ["--theme", mode.clone()], w: 980.0, h: 620.0 }
+        assert std.text.join(audit_one(s, c), "\n") == ""
+    }
+    let w = ui.Scene.open<Msg>(512, 980.0, 620.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 7.5 }, draw)
+    let panel = ui.key("atrium-root").child("modal-overlay").child("modal-center").child("link-preview")
+    let shown = ""
+    let d = w.slab.v.decl
+    while shown.len() < url.len() {
+        let .Some(node) = d.find(panel.child("url-${shown.len()}")) else { assert false; return }
+        let i = node.to_u64()
+        let at = d.text_at[i].to_u64()
+        let len = d.text_len[i].to_u64()
+        assert len > 0 && len < url.len()
+        shown.push(std.text.from_utf8_lossy(d.bytes.view_of()[at..at + len]))
+    }
+    assert shown == url && w.rect_of(panel.child("buttons").child("load-${s.link_serial}")).is_some()
+}

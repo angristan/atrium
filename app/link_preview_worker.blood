@@ -1,0 +1,40 @@
+namespace atrium.worker
+
+// Cancellation is published by the sender even if the actor is blocked in HTTP.
+priv fn link_allowed(gate: LoginGate, serial: u64) -> bool {
+    gate.state.with_mutex { mut s => !s.closing && serial > s.cancelled_link && serial >= s.latest_link }
+}
+
+priv fn fetch_link(gate: LoginGate, st: WorkerState, r: atrium.LinkRequestTarget)
+    -> Option<matrix.api.UrlPreview> needs { http.Client, std.sys.Clock } fails { matrix.api.UrlPreviewError } {
+    let .Some(session) = st.session else { return .None }
+    let now = atrium.overlays.wall_time_ms()
+    if r.started < 0 || now < r.started || now - r.started >= 10_000 { return .None }
+    if !st.link_enabled || !st.has_initial_sync || st.pending_session.is_some() || st.storage_blocked || st.pending_upgrades.contains_str(r.room)
+        || st.last_sync_errored || interaction_blocked(st, now) || st.refreshed_since_sync || st.capture != .Allowed
+        || !r.current(st.store, session, st.active_session_gen, now, true) || !link_allowed(gate, r.serial) { return .None }
+    let cfg = make_client_cfg(session, 5_000)
+    // The actor remembers only the permission from existing capabilities reads.
+    let result = (matrix.api.get_url_preview_if(cfg, r.url, .None, .None) { link_allowed(gate, r.serial) })?
+    let .Some(data) = move result else { return .None }
+    if !link_allowed(gate, r.serial) || (data.title.is_empty() && data.site_name.is_empty() && data.description.is_empty()) {
+        return .None
+    }
+    data.image = .None
+    .Some(move data)
+}
+
+priv fn load_link(gate: LoginGate, mut st: WorkerState, move request: atrium.LinkRequestTarget,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>) needs { http.Client, std.sys.Clock } {
+    if request.generation != st.active_session_gen || request.serial <= st.link_serial { return }
+    st.link_serial = request.serial
+    let result: Option<matrix.api.UrlPreview> = match try fetch_link(gate, st, request) {
+        .Ok(value) => value.clone()
+        .Err(.Http { status: 401, unknown_token: true, .. }) => {
+            reject_capture_bearer(mut st, events, wake)
+            .None
+        }
+        .Err(_) => .None
+    }
+    emit_event(events, wake, .LinkResult { request, result })
+}

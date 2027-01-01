@@ -177,6 +177,8 @@ priv struct WorkerState {
     priv enrollment: Option<(u64, u64, atrium.EnrollmentRequest)> = .None
     pub sync_presence: matrix.types.Presence = .Offline
     priv reauthenticating: bool = false
+    priv link_serial: u64 = 0
+    priv link_enabled: bool = true
     priv pending_refresh: Option<matrix.types.Session> = .None
     // Some blocks every bearer lane except the durable grant's identity check.
     priv oauth_attempts: Option<u8> = .None
@@ -514,6 +516,15 @@ priv fn enqueue_worker_cmd(gate: LoginGate, commands: std.sync.Sink<WorkerInput>
     if sharing_stops(cmd) { gate.state.with_mutex { mut s => s.sharing_epoch += 1 } }
     record_call_release(gate, cmd)
     record_note_cancel(gate, cmd)
+    if cmd is .LoadLink(r) {
+        gate.state.with_mutex { mut s => s.latest_link = std.num.max(s.latest_link, r.serial) }
+    }
+    if cmd is .SignOut { .. } | .StopSession { .. } | .RefreshSaved { .. } {
+        gate.state.with_mutex { mut s => s.cancelled_link = std.num.max(s.cancelled_link, s.latest_link) }
+    }
+    if cmd is .CancelLink(serial) {
+        gate.state.with_mutex { mut s => s.cancelled_link = std.num.max(s.cancelled_link, serial) }
+    }
     if cmd is .CancelUpload { session_gen, txn_id } {
         gate.state.with_mutex { mut s => let _ = s.cancelled_uploads.insert("$session_gen:$txn_id") }
     }
@@ -2617,6 +2628,15 @@ priv fn handle_cmd_http(
         publish_backup_cancel(login_gate, mut st)
         if st.refresh_required { interrupt_call(mut st, ev_sink, wake_tx) }
     }
+    // Never hold or replay URL disclosure across a credential change.
+    if cmd is .LoadLink(request) {
+        load_link(login_gate, mut st, request.clone(), ev_sink, wake_tx)
+        return
+    }
+    if cmd is .CancelLink(serial) {
+        st.link_serial = std.num.max(st.link_serial, serial)
+        return
+    }
     let retried_check = check is .Retried
     let now_ms = atrium.overlays.wall_time_ms()
     if cmd is .DownloadNote { session_gen, .. } {
@@ -3099,7 +3119,7 @@ priv fn handle_cmd_http(
         }
         .ApplyPolicy(req) => {
             if req.session_gen != st.active_session_gen { return }
-            match move submit_policy(st, req) {
+            match move submit_policy(mut st, req) {
                 .Reviewed(plan) => emit_event(ev_sink, wake_tx, .UpgradeReviewed { req, plan })
                 .Applied(event_id) => {
                     atrium.track_upgrade(mut st.pending_upgrades, st.store, req, .Accepted)
@@ -3370,6 +3390,7 @@ priv fn handle_cmd_http(
             if reply is .Confirmed(_) { save_store_wal(mut st, mut cache, ev_sink, wake_tx) }
             emit_event(ev_sink, wake_tx, .InvitePermissionResult { action, reply })
         }
+        .LoadLink(_) | .CancelLink(_) => {}
         .Preview(request) => {
             if request.session_gen != st.active_session_gen { return }
             let result = public_snapshot(mut st, request)
@@ -3415,7 +3436,7 @@ priv fn handle_cmd_http(
             }
             let retired_revision: Option<str> = .None
             let changing_password = request is .ChangePassword { .. }
-            let reply = run_device_request(st, move request, mut retired_revision) catch { e => {
+            let reply = run_device_request(mut st, move request, mut retired_revision) catch { e => {
                 if e is .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } {
                     reject_capture_bearer(mut st, ev_sink, wake_tx)
                     atrium.DeviceReply.Failed("Check your sign-in, then try again.")
@@ -4138,6 +4159,7 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     st.session = .None
     st.pending_session = .None
     st.pending_refresh = .None
+    st.link_enabled = true
     st.oauth_attempts = .None
     st.oauth_expiry_retried = false
     st.refresh_required = false
@@ -4240,6 +4262,12 @@ priv fn dispatch_cmd(
         .Login { homeserver, allow_local_http, .. } => should_use_local_http(homeserver, allow_local_http)
         .StartSession { session, allow_local_http, .. } => should_use_local_http(session.homeserver, allow_local_http)
         _ => st.allow_local_http
+    }
+    if cmd is .LoadLink(_) {
+        // Use the actor's plain Reactor, bypassing both ClientFetch branches.
+        // The SDK marks this single-use request Connection: close.
+        handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, false)
+        return
     }
     // Keep issuer requests out of the general Matrix connection pool,
     // including revocation on cancellation or storage failure.
@@ -4775,6 +4803,7 @@ priv fn drain_priority_inputs(
     let urgent: Vec<atrium.WorkerCmd> = []
     let withdrawals: Vec<atrium.WorkerCmd> = []
     let syncs: Vec<SyncDone> = []
+    let links: Vec<atrium.WorkerCmd> = []
     let watches: Vec<atrium.WorkerCmd> = []
     let calls: Vec<atrium.WorkerCmd> = []
     for item in move drained {
@@ -4795,6 +4824,7 @@ priv fn drain_priority_inputs(
                     cancel_download(mut st, session_gen, ticket)
                     urgent.retain { pending => !matches_download(pending, session_gen, ticket) }
                 }
+                else if cmd is .LoadLink(_) { links.push(move cmd) }
                 else if cmd is .Call { .. } {
                     record_call_release(login_gate, cmd)
                     calls.push(move cmd)
@@ -4885,6 +4915,15 @@ priv fn drain_priority_inputs(
             apply_sync_done(login_gate, mut st, mut cache, move ready, ev_sink, wake_tx)
         }
         if st.should_stop { return }
+    }
+    // Membership, edits and redactions already in this drain take priority.
+    for cmd in move links {
+        if (sharing.held.is_some() || st.repeat_in_flight_sync) && cmd is .LoadLink(request) {
+            st.link_serial = std.num.max(st.link_serial, request.serial)
+            emit_event(ev_sink, wake_tx, .LinkResult { request: request.clone(), result: .None })
+            continue
+        }
+        dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
     }
     for cmd in move downloads {
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
