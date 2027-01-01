@@ -17,6 +17,74 @@ from unittest.mock import call, Mock, patch
 from desktop_fixture import parse_sync_stats, SyncStats
 
 bench = runpy.run_path(str(Path(__file__).with_name("desktop-bench.py")))
+results = runpy.run_path(str(Path(__file__).with_name("desktop_results.py")))
+
+
+class ResultTests(unittest.TestCase):
+    def run_rows(self, reverse=False, first=False):
+        names = ["atrium", "cinny"]
+        if reverse:
+            names.reverse()
+        rows = [dict(client=name, sha256="0"*64, plan_sha256="1"*64, pairs=2,
+                     kernel="test", machine="test", cpus=4, python="test", size=[1320, 840],
+                     idle_s=30, settle_s=10, sync_timeout_s=45, ticks_per_s=100,
+                     icd="test", lp_threads="4") for name in names]
+        for name in names:
+            for probe in ("startup", "scroll", "input", "search", "room"):
+                rows.append(dict(client=name, probe=probe, sha256=["2"*64]))
+            rows.append(dict(client=name, expected="3"*64))
+        groups = {(name, mode): [] for name in names for mode in ("cold", "warm")}
+        for pair in (1, 2):
+            for position, name in enumerate(names[::-1] if pair == 1 else names):
+                for mode in ("cold", "warm"):
+                    data = dict(sync_200=2, sync_errors=0, sync_body_bytes=200, sync_window_ms=42000,
+                                forced_exit=0, cpu_percent=0, processes=1, rss_KiB=200, pss_KiB=150,
+                                sync_observed_ms=1000, input_ms=10, search_ms=15, scroll_ms=130,
+                                room_ms=20 + position * 8 + reverse * 2)
+                    if name == "cinny":
+                        data.update(chooser_ms=400, assisted_workspace_ms=950)
+                    else:
+                        data.update(startup_ms=230)
+                    if first:
+                        data.update(dict.fromkeys(results["FIRST"], 8))
+                    groups[name, mode].append(data)
+                    rows.append(dict(client=name, pair=pair, mode=mode, **data))
+        for (name, mode), samples in groups.items():
+            rows.append(dict(client=name, mode=mode, summary=bench["summary"](samples)))
+        return rows
+
+    def test_pool_raw_samples_and_keep_order_effects(self):
+        for first in (False, True):
+            a, b = [results["parse"](self.run_rows(rev, first)) for rev in (False, True)]
+            report = list(results["combine"](a, b))
+            self.assertEqual(len(report), 4)
+            for row in report:
+                stats = row["summary"]
+                self.assertEqual(stats["room_ms"], dict(n=4, median=25, p95=30,
+                                                       run_medians=[24, 26], order_medians=[21, 29]))
+                self.assertEqual("startup_ms" in stats, row["client"] == "atrium")
+                self.assertEqual("input_first_change_ms" in stats, first)
+
+    def test_reject_invalid_measurements_and_reordered_or_partial_logs(self):
+        for change in (dict(pair=2), dict(sync_errors=1), dict(forced_exit=1), dict(sync_200=0),
+                       dict(pss_KiB=205), dict(cpu_percent=float("nan")), dict(input_first_change_ms=5),
+                       dict(input_ms=11), dict(sync_window_ms=2000)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                rows = self.run_rows()
+                next(row for row in rows if "pair" in row).update(change)
+                results["parse"](rows)
+        rows = self.run_rows()
+        for invalid in (rows[:-1], rows + rows[-1:], rows[:14] + rows[15:]):
+            with self.assertRaises(ValueError):
+                results["parse"](invalid)
+
+    def test_reject_mismatched_runs(self):
+        a = results["parse"](self.run_rows())
+        changed = self.run_rows(True)
+        changed[0]["plan_sha256"] = "f"*64
+        for b in (a, results["parse"](changed), results["parse"](self.run_rows(True, True))):
+            with self.assertRaises(ValueError):
+                list(results["combine"](a, b))
 
 
 class DesktopTests(unittest.TestCase):

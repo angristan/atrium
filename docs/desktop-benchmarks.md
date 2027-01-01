@@ -95,7 +95,7 @@ During connection, a banner shifts the header and room list by 28 pixels. The pl
 
 ### Compare multiple clients
 
-Use `--live plans.json` with an array of approved plans. Atrium and Cinny Desktop have been exercised separately. Start with their built-in plans. Add entries named `element` and `nheko` after inspecting those versions in the isolated environment.
+Use `--live plans.json` with an array of approved plans. Start with the built-in Atrium and Cinny Desktop plans. Add entries named `element` and `nheko` after inspecting those versions in the isolated environment.
 
 ```sh
 python3 -B - <<'PY' > /tmp/plans.json
@@ -116,3 +116,15 @@ python3 -B scripts/desktop-bench.py --live /tmp/plans.json --review /tmp/client-
 python3 -B scripts/desktop-bench.py --live /tmp/plans.json \
   --runs 20 --settle 10 --idle 30 --calibrate 10 > /tmp/desktop.jsonl
 ```
+
+### Check a two-client comparison
+
+Reverse the array in `plans.json` and repeat the timed run with the same options. Save the second output as `/tmp/reversed.jsonl`. After both processes exit successfully, run:
+
+```sh
+python3 -IB scripts/desktop_results.py /tmp/desktop.jsonl /tmp/reversed.jsonl
+```
+
+The [reader](../scripts/desktop_results.py) checks matching build, plan and calibration hashes, recorded environment, alternating launch order, complete cold/warm pairs and the original summaries. It requires an even pair count in each run, successful sync observations and clean exits. Use the same `--first-change` setting throughout.
+
+Each output line pools one client and cache mode. Median and p95 come from the individual observations. `run_medians` follows file order; `order_medians` separates pairs where this client ran first from pairs where it ran second. Use both to spot drift. Matching metadata cannot rule out changes in background load.
