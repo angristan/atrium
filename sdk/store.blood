@@ -375,36 +375,40 @@ priv fn new_join_stamp(user: str, room: str, batch: str) -> str {
     std.enc.hex_32(std.crypto.sha256(std.json.encode(binding)))
 }
 
-// A continuous incremental timeline can contain the whole leave/rejoin
-// between polls. State snapshots describe the start of the window, not
-// transitions. Only count a complete pair beyond the last cached overlap.
-priv fn timeline_rejoin(s: MatrixStore, jr: matrix.types.JoinedRoomSync) -> bool {
-    if jr.timeline_limited || jr.timeline_events.len() < 2 || s.me_user_id.is_empty() { return false }
+/// Before apply_sync, find the index of the last confirmed return in this
+/// joined room's incremental timeline. State snapshots describe the start
+/// of the window. Only count a complete pair beyond the last cached overlap.
+pub fn MatrixStore.timeline_rejoin(s: MatrixStore, resp: matrix.types.SyncResponse, jr: matrix.types.JoinedRoomSync) -> Option<u64> {
+    if resp.full_state || s.next_batch.is_empty() || resp.next_batch.is_empty() || resp.next_batch == s.next_batch
+        || jr.timeline_limited || jr.timeline_events.len() < 2 || s.me_user_id.is_empty() { return .None }
+    let .Some(prior) = s.rooms.get_view_str(jr.room_id) else { return .None }
+    if prior.membership != "join" || prior.join_stamp.is_none() { return .None }
     let departed = false
-    let returned = false
+    let returned: Option<u64> = .None
     let seen: Set<str> = Set.new()
-    for ev in jr.timeline_events {
+    for index in 0..jr.timeline_events.len() {
+        let ev = jr.timeline_events[index]
         let own = ev.event_type == "m.room.member" && ev.state_key is .Some(uid) && uid == s.me_user_id
         if !own && !departed { continue }
         // Detached hits and optimistic sends do not anchor room order.
         if s.find_event_index(jr.room_id, ev.event_id) is .Some(i)
             && s.timelines.get_view_str(jr.room_id) is .Some(rows) && rows[i].position == .Ordered {
             departed = false
-            returned = false
+            returned = .None
             continue
         }
         if !own { continue }
         if ev.room_id != jr.room_id || ev.position != .Ordered || ev.is_local_echo || ev.is_encrypted
             || ev.msgtype == .Redacted || (try matrix.types.validate_event_id(ev.event_id)).is_err()
-            || (try matrix.types.validate_user_id(ev.sender)).is_err() || !seen.insert(ev.event_id.clone()) { return false }
+            || (try matrix.types.validate_user_id(ev.sender)).is_err() || !seen.insert(ev.event_id.clone()) { return .None }
         match json_str_field(ev.raw_content, "membership", "") {
-            "leave" | "ban" => { departed = true; returned = false }
+            "leave" | "ban" => { departed = true; returned = .None }
             "join" => {
-                if ev.sender != s.me_user_id { return false }
-                returned = departed
+                if ev.sender != s.me_user_id { return .None }
+                if departed && returned.is_none() { returned = .Some(index) }
             }
-            "invite" | "knock" => returned = false
-            _ => return false
+            "invite" | "knock" => returned = .None
+            _ => return .None
         }
     }
     returned
@@ -451,12 +455,6 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
         }
         s.needs_notice_tags = false
     }
-    let incremental = !resp.full_state && !s.next_batch.is_empty()
-        && !resp.next_batch.is_empty() && resp.next_batch != s.next_batch
-    if !resp.next_batch.is_empty() {
-        s.next_batch = resp.next_batch.clone()
-    }
-
     for ad in resp.account_data {
         apply_global_account_data(mut s, ad.event_type, ad.content_json)
     }
@@ -471,8 +469,9 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
         let establishing = !(s.rooms.get_view_str(jr.room_id) is .Some(prior)
             && prior.membership == "join" && prior.join_stamp.is_some())
         let complete = resp.full_state || establishing
+        let new_lifetime = establishing || s.timeline_rejoin(resp, jr).is_some()
         ensure_room(mut s, jr.room_id, "join")
-        if (establishing || (incremental && timeline_rejoin(s, jr))) && s.rooms.index_of_str_opt(jr.room_id) is .Some(slot) {
+        if new_lifetime && s.rooms.index_of_str_opt(jr.room_id) is .Some(slot) {
             let rooms = s.rooms.values_view_mut()
             rooms[slot].join_stamp = .Some(new_join_stamp(s.me_user_id, jr.room_id, resp.next_batch))
         }
@@ -636,6 +635,8 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
     for rid in resp.left_room_ids {
         s.remove_room(rid)
     }
+    // Keep the previous cursor available to timeline_rejoin until all rooms are reduced.
+    if !resp.next_batch.is_empty() { s.next_batch = resp.next_batch.clone() }
 }
 
 /// Apply an acknowledged leave or a /sync departure, including persisted rows.
