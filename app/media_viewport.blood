@@ -123,7 +123,7 @@ priv enum MediaSurface { Timeline, Replies, Card, Feed }
 priv fn MediaDemand.message(mut plan: MediaDemand, s: AppState, m: matrix.types.AggregatedMessage,
     surface: MediaSurface, near: bool = false) {
     let ev = m.event
-    if ev.msgtype == .Sticker && !s.demo_mode && !follow_room(s, ev.room_id) { return }
+    if ev.msgtype == .Sticker && !s.demo_mode && (!follow_room(s, ev.room_id) || !sticker_media_ready(s, ev)) { return }
     if m.redacted || s.store.is_user_ignored(ev.sender) || s.store.known_redaction(ev.room_id, ev.event_id) { return }
     if s.auto_load_media {
         if ev.msgtype is .Image | .Sticker {
@@ -176,6 +176,7 @@ pub struct MediaViewport {
     priv rail: MediaStrip = MediaStrip {}
     priv footer: ui.Id = ui.NO_KEY
     priv previews: Map<u64, u64> = Map.new()
+    priv lost_sticker_files: Set<(u64, str, str, str)> = Set.new()
     priv sticker_changed: bool = false
     priv lightbox_sticker: Option<StickerDemand> = .None
     priv avatar: str = ""
@@ -415,6 +416,21 @@ priv struct StickerDemand {
     revision: u64
 }
 
+// Room encryption protects the event. A decrypted sticker can still point
+// to ordinary pack artwork. Never interpret a lost file descriptor as a URL.
+priv fn sticker_media_ready(s: AppState, ev: matrix.types.TimelineEvent, check_content: bool = true) -> bool {
+    if !ev.decrypted_ok { return false }
+    if ev.encrypted_file is .Some(file) { return file.url == ev.media_url }
+    if !s.media_view.lost_sticker_files.is_empty()
+        && s.media_view.lost_sticker_files.contains((s.session_gen, ev.room_id.clone(), ev.event_id.clone(), ev.media_url.clone())) { return false }
+    if !check_content || ev.raw_content.is_empty() { return true }
+    // The worker retains the inner content when it decrypts a room event.
+    let content = std.json.Cursor.new(std.bytes.of_str(ev.raw_content))
+    let url = content.str_or("url", "") catch { std.json.Bad { .. } => return false }
+    let file = content.opt_field("file") catch { std.json.Bad { .. } => return false }
+    !url.is_empty() && url == ev.media_url && file.is_none()
+}
+
 priv fn sticker_event(s: AppState, src: AttachmentSource, check_pending: bool) -> Option<view matrix.types.TimelineEvent> {
     if src.gen != s.session_gen || s.session.is_none() || s.screen != .Workspace || !(s.signout is .Idle)
         || s.main_pane != src.pane || (src.pane != .AllThreads && src.room != s.active_room_id)
@@ -426,8 +442,7 @@ priv fn sticker_event(s: AppState, src: AttachmentSource, check_pending: bool) -
         || ev.sender.is_empty() || s.store.is_user_ignored(ev.sender) || ev.send_failed || ev.state_key.is_some()
         || ev.relation.kind == .Replace || ev.relation.kind == .Annotation
         || (ev.event_type != "m.sticker" && ev.event_type != "m.room.message")
-        || (ev.is_encrypted && (!ev.decrypted_ok || ev.encrypted_file.is_none()))
-        || (ev.encrypted_file is .Some(file) && file.url != src.url) { return .None }
+        || !sticker_media_ready(s, ev, check_pending) { return .None }
     // Local redactions hide the row before the server confirms the target.
     if check_pending && (rows.any { row => row.is_local_echo && !row.send_failed
         && row.event_type == "m.room.redaction" && row.redacts == src.event }) { return .None }
@@ -438,6 +453,19 @@ priv fn sticker_current(s: AppState, sticker: StickerDemand) -> bool {
     let .Some(ev) = sticker_event(s, sticker.source, sticker.revision != s.store_revision) else { return false }
     ev.sender == sticker.sender && ev.encrypted_file == sticker.file
         && (s.auto_load_media || s.gpu_images.contains(sticker.source.url))
+}
+
+priv fn remember_lost_sticker_file(mut s: AppState, sticker: StickerDemand) {
+    // A live event that lost its descriptor cannot be reinterpreted as
+    // ordinary artwork by the next timeline plan or a stale click.
+    let src = sticker.source
+    if sticker.file.is_some() && src.gen == s.session_gen
+        && s.store.find_event_index(src.room, src.event) is .Some(i)
+        && s.store.timelines.get_view_str(src.room) is .Some(rows)
+        && rows.get_view(i) is .Some(ev) && ev.event_id == src.event
+        && ev.media_url == src.url && ev.encrypted_file.is_none() {
+        let _ = s.media_view.lost_sticker_files.insert((src.gen, src.room.clone(), src.event.clone(), src.url.clone()))
+    }
 }
 
 priv fn refresh_sticker_lightbox(mut s: AppState) {
@@ -455,6 +483,7 @@ priv fn refresh_sticker_lightbox(mut s: AppState) {
             s.media_view.lightbox_sticker = .Some(move sticker)
             return
         }
+        remember_lost_sticker_file(mut s, sticker)
         s.modal = .None
         s.lightbox_full_requested = ""
     }
