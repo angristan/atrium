@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Detach, edit and dock a demo thread on private X11 and Wayland displays."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -31,13 +32,23 @@ def x_windows():
 
 def wayland_windows():
     # The X11 host of nested Weston is a single window. Inspect the compositor's
-    # mapped views, including the main window behind the active kiosk window.
+    # mapped views, including the main window behind the active thread.
     scene = run("weston-debug", "scene-graph").decode()
     return dict(re.findall(r"View (\S+) \(role xdg_toplevel, .*?top-level window '([^']*)'", scene))
 
 
 def key(*keys):
     run("xdotool", "key", "--delay", "60", *keys)
+
+
+@contextmanager
+def stopped(app):
+    app.send_signal(signal.SIGSTOP)
+    try:
+        os.waitid(os.P_PID, app.pid, os.WSTOPPED)
+        yield
+    finally:
+        app.send_signal(signal.SIGCONT)
 
 
 def painted(window):
@@ -88,16 +99,12 @@ def exercise(binary, host=None):
                 key("ctrl+a", "ctrl+c")
                 wait_for(app, lambda: clipboard["read"](False, mime) == b"room", "Room lost focus")
                 with clipboard["selection"](False, mime, b"old") as owner:
-                    app.send_signal(signal.SIGSTOP)
-                    try:
-                        os.waitid(os.P_PID, app.pid, os.WSTOPPED)
+                    with stopped(app):
                         key("ctrl+c")
                         focus(thread)
                         if operation == "ctrl+v":
                             key("End")
                         key(operation)
-                    finally:
-                        app.send_signal(signal.SIGCONT)
                     wait_for(app, lambda: owner.poll() is not None, "Primary copy did not run")
                     if operation == "ctrl+x":
                         wait_for(app, lambda: clipboard["read"](False, mime) == b"draft",
@@ -107,6 +114,61 @@ def exercise(binary, host=None):
                         wait_for(app, lambda: clipboard["read"](False, mime) == b"roomx",
                                  "Detached Paste missed the room copy or Cut left text behind")
             run("xdotool", "windowraise", thread)
+
+        def reverse_clipboard(thread, selected):
+            def switch(window):
+                if wayland:
+                    # wl-clipboard maps temporary surfaces on Weston. Do not
+                    # let them enter the switcher or receive the next shortcut.
+                    other = thread if window == main else main
+                    wait_for(app, lambda: list(windows()) == [other, window],
+                             "Unexpected Weston views before switching")
+                    key("Super_L+Tab")
+                    wait_for(app, lambda: list(windows()) == [window, other],
+                             "Weston did not bring the requested editor forward")
+                else:
+                    run("xdotool", "windowraise", window)
+                    focus(window)
+
+            switch(main)
+            if wayland:
+                key("ctrl+a", *"room")
+            key("ctrl+a", "ctrl+c")
+            wait_for(app, lambda: clipboard["read"](wayland, mime) == b"room",
+                     "Room selection unavailable before Paste")
+
+            # First invalidate the Cut before the write can run. End collapses
+            # the selection, so the subsequent Copy must include the old text
+            # and the new marker. Then cut that entire draft successfully.
+            marked = selected + b"z"
+            for cancel, previous in ((True, b"first selection"), (False, "previous — café 🌍".encode())):
+                with clipboard["selection"](wayland, mime, previous) as owner:
+                    if wayland:
+                        wait_for(app, lambda: list(windows()) == [main, thread], "Room not frontmost after selection")
+                    # Buffer both windows' input before the Linux reader starts.
+                    with stopped(app):
+                        key("ctrl+v")
+                        switch(thread)
+                        key("ctrl+x")
+                        if cancel:
+                            key("End", "z", "ctrl+a", "ctrl+c")
+                    wait_for(app, lambda: owner.poll() is not None, "Detached editor did not take ownership")
+                    value = clipboard["read"](wayland, mime)
+                    if value != marked:
+                        raise RuntimeError(f"Expected {marked!r}, got {value!r} (cancel={cancel})")
+
+                if not cancel:
+                    key("End", "y", "ctrl+a", "ctrl+c")
+                    wait_for(app, lambda: clipboard["read"](wayland, mime) == b"y",
+                             "Successful detached Cut left text behind")
+
+                # The clipboard now differs from the external value. Only a
+                # fresh copy from the room can prove which bytes Paste used.
+                switch(main)
+                key("ctrl+a", "ctrl+c")
+                wait_for(app, lambda: clipboard["read"](wayland, mime) == previous,
+                         "Room Paste did not use the previous external selection")
+            switch(thread)
 
         def resources(stage):
             if not os.environ.get("ATRIUM_THREAD_RESOURCES"):
@@ -135,6 +197,7 @@ def exercise(binary, host=None):
             if suffix == "draft":
                 if not wayland:
                     mixed_clipboard(thread)
+                reverse_clipboard(thread, b"draft" if wayland else b"roomx")
                 # Paste text from a separate process, then replace its
                 # selection while the detached window has focus.
                 external = "café — 🌍".encode()
@@ -169,7 +232,7 @@ def exercise(binary, host=None):
         key("ctrl+q")
         if app.wait(timeout=10) != 0:
             raise RuntimeError("Unclean exit")
-    print(f"{'Wayland' if wayland else 'X11'}: thread window, external clipboard, cut, dock, reopen and quit", flush=True)
+    print(f"{'Wayland' if wayland else 'X11'}: thread window, ordered clipboard, cut, dock, reopen and quit", flush=True)
 
 
 def main():
@@ -188,8 +251,11 @@ def main():
     if os.environ.get("XDG_RUNTIME_DIR") != os.getcwd() or not Path.cwd().name.startswith("atrium-thread-"):
         raise RuntimeError("Expected private test directory")
     exercise(binary)
-    # Expose the scene graph only on this private compositor.
-    with process("weston", "-B", "x11", "--renderer=pixman", "--shell=kiosk-shell.so", "--no-config",
+    # Use Weston's desktop switcher to change keyboard focus even while
+    # Atrium is stopped. Expose the scene graph only on this private display.
+    Path("weston.ini").write_text("[shell]\nlocking=false\npanel-position=none\nclose-animation=none\n")
+    with process("weston", "-B", "x11", "--renderer=pixman", "--shell=desktop-shell.so",
+                 f"--config={Path.cwd() / 'weston.ini'}",
                  "--debug", "--socket=wayland-thread", "--width=1240", "--height=640",
                  "--log=weston.log") as weston:
         wait_for(weston, lambda: Path("wayland-thread").is_socket(), "Weston unavailable")
