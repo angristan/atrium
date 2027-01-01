@@ -328,6 +328,11 @@ done:
 uint64_t atrium_voice_note_open(uint32_t mode, const uint8_t *bytes, size_t len) {
     if ((mode > 3 && mode != 7 && mode != 11) || len > NOTE_BYTES || !gst_init_check(NULL, NULL, NULL)) return 0;
     if ((mode & 1) ? (len < 4 || memcmp(bytes, "OggS", 4)) : len != 0) return 0;
+#ifdef ATRIUM_TEST_VOICE_X11
+    // The X11 fixture checks this marker before launch and counts opens.
+    mode |= 2;
+    g_print("atrium-test-voice-x11:%s\n", (mode & 1) ? "play" : "record");
+#endif
     g_mutex_lock(&lock);
     uint64_t id = 0;
     if (!note_busy && !current_note && !workers) {

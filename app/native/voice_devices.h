@@ -225,6 +225,9 @@ static gpointer discover(gpointer data) {
 // Never join from the UI. One retiring scan cannot monopolize discovery.
 // If both slots are retiring, the UI retries within its original deadline.
 uint64_t atrium_voice_list(uint32_t synthetic) {
+#ifdef ATRIUM_TEST_VOICE_X11
+    if (!synthetic) return 0;
+#endif
     g_mutex_lock(&list_lock);
     if (scanners >= 2 || requested) { g_mutex_unlock(&list_lock); return 0; }
     DeviceList *list = g_atomic_rc_box_new0(DeviceList);

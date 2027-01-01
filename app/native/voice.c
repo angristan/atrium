@@ -533,6 +533,9 @@ static char *turn_url(const char *uri, const char *user, const char *password) {
 }
 
 static int32_t available(uint32_t synthetic) {
+#ifdef ATRIUM_TEST_VOICE_X11
+    if (!synthetic) return 0;
+#endif
     if (!gst_init_check(NULL, NULL, NULL)) return 0;
     const char *plugins[] = {"webrtcbin", "nicesrc", "nicesink", "dtlssrtpenc", "dtlssrtpdec",
         "rtpbin", "opusenc", "opusdec", "rtpopuspay", "rtpopusdepay", "valve", "queue",
