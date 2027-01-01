@@ -1,0 +1,109 @@
+namespace matrix.store
+
+test "unknown room message keeps its plain body and subtype across cache, edit and redaction" {
+    let rid = "!one:s"
+    let original = matrix.types.parse_timeline_event_str(rid, r#"{
+        "event_id":"$source","type":"m.room.message","sender":"@a:s","origin_server_ts":1,
+        "content":{"msgtype":"org.example.weather","body":"Sunny ☀","url":"mxc://s/media",
+            "info":{"thumbnail_url":"mxc://s/thumb"},"filename":"photo.png",
+            "file":{"url":"mxc://s/file","key":{"k":"k"},"iv":"iv","hashes":{"sha256":"hash"}},
+            "format":"org.matrix.custom.html","formatted_body":"<b>misleading</b>"}
+    }"#)?
+    assert original.msgtype is .Other { raw: "org.example.weather" } && original.body == "Sunny ☀"
+    assert original.formatted_body.is_empty() && original.raw_content.contains("misleading")
+    assert original.media_url.is_empty() && original.media_info.thumbnail_url.is_empty()
+    assert original.media_info.filename.is_empty() && original.encrypted_file.is_none()
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-fallback-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([9u8; 32])?
+        defer key.clear()
+        for protected in [false, true] {
+            let path = dir.join("old-$protected.sqlite")?
+            let s = MatrixStore.new("@me:s")
+            let legacy = original.clone()
+            legacy.formatted_body = "<b>misleading</b>"
+            legacy.media_url = "mxc://s/media"
+            search_sync(mut s, [move legacy])
+            if protected { save_protected_sqlite(mut s, path, key)? } else { save_to_sqlite(s, path)? }
+            let store = if protected { load_protected_sqlite(path, "@me:s", key)? } else { load_from_sqlite(path, "@me:s")? }
+            let cached = store.timelines.get(rid)?[0]
+            assert cached.msgtype == original.msgtype && cached.body == original.body
+            assert cached.formatted_body.is_empty() && cached.media_url.is_empty()
+            let edit = matrix.types.parse_timeline_event_str(rid, r#"{
+                "event_id":"$edit","type":"m.room.message","sender":"@a:s","origin_server_ts":2,
+                "content":{"msgtype":"m.text","body":"* outer","m.relates_to":{"rel_type":"m.replace","event_id":"$source"},
+                    "m.new_content":{"msgtype":"org.example.weather","body":"Rain","format":"org.matrix.custom.html",
+                        "formatted_body":"<a href='https://example.org'>misleading</a>"}}
+            }"#)?
+            search_sync(mut store, [move edit])
+            let row = store.aggregated_timeline(rid)[0]
+            assert row.edited && row.event.body == "Rain" && row.event.formatted_body.is_empty()
+            assert store.recent_messages(rid, 1)[0].formatted_body.is_empty()
+            for indexed in [false, true] {
+                if indexed { store.prepare_local_search(.None) }
+                assert store.search_local_events("Rain", .None, 10).len() == 1
+                assert store.search_local_events("Sunny", .None, 10).is_empty()
+                assert store.search_filtered("", LocalSearchFilter { has: .Attachment }, 10).is_empty()
+            }
+            search_sync(mut store, [matrix.types.parse_timeline_event_str(rid, r#"{
+                "event_id":"$del","type":"m.room.redaction","sender":"@a:s","redacts":"$source","content":{}
+            }"#)?])
+            let deleted = store.aggregated_timeline(rid)[0]
+            assert deleted.redacted && deleted.event.body.is_empty() && deleted.event.formatted_body.is_empty()
+            assert store.search_local_events("Rain", .None, 10).is_empty()
+        }
+    }
+}
+
+test "unknown room message honors empty bundled edits and leaves unrelated event types alone" {
+    let store = MatrixStore.new("@me:s")
+    let ev = matrix.types.parse_timeline_event_str("!one:s", r#"{
+        "event_id":"$source","type":"m.room.message","sender":"@a:s",
+        "content":{"msgtype":"org.example.weather","body":"old"},
+        "unsigned":{"m.relations":{"m.replace":{"event_id":"$edit","content":{"body":"* outer",
+            "m.new_content":{"msgtype":"org.example.weather","body":"","format":"org.matrix.custom.html","formatted_body":"<b>wrong</b>"}}}}}
+    }"#)?
+    search_sync(mut store, [move ev])
+    let row = store.aggregated_timeline("!one:s")[0]
+    assert row.edited && row.event.body.is_empty() && row.event.formatted_body.is_empty()
+    let other = matrix.types.parse_timeline_event_str("!one:s", r#"{
+        "type":"org.example.event","content":{"msgtype":"org.example.weather","body":"old",
+            "url":"mxc://s/media","format":"org.matrix.custom.html","formatted_body":"<b>old</b>"}
+    }"#)?
+    assert other.formatted_body == "<b>old</b>" && other.media_url == "mxc://s/media"
+}
+
+test "bundled edit switching to an unknown subtype cannot add HTML to a text message" {
+    let store = MatrixStore.new("@me:s")
+    let ev = matrix.types.parse_timeline_event_str("!one:s", r#"{
+        "unsigned":{"m.relations":{"m.replace":{"event_id":"$edit","content":{
+            "m.new_content":{"msgtype":"org.example.weather","body":"Cloudy","format":"org.matrix.custom.html",
+                "formatted_body":"<b>misleading</b>"}}}}},
+        "event_id":"$source","type":"m.room.message","sender":"@a:s",
+        "content":{"msgtype":"m.text","body":"old"}
+    }"#)?
+    search_sync(mut store, [move ev])
+    let row = store.aggregated_timeline("!one:s")[0]
+    assert row.edited && row.event.body == "Cloudy" && row.event.formatted_body.is_empty()
+}
+
+test "unknown standalone edit withdraws the original attachment from both search paths" {
+    let store = MatrixStore.new("@me:s")
+    let original = matrix.types.parse_timeline_event_str("!one:s", r#"{
+        "event_id":"$source","type":"m.room.message","sender":"@a:s","origin_server_ts":1,
+        "content":{"msgtype":"m.image","body":"photo","url":"mxc://s/photo"}
+    }"#)?
+    let edit = matrix.types.parse_timeline_event_str("!one:s", r#"{
+        "event_id":"$edit","type":"m.room.message","sender":"@a:s","origin_server_ts":2,
+        "content":{"msgtype":"m.text","body":"* outer","m.relates_to":{"rel_type":"m.replace","event_id":"$source"},
+            "m.new_content":{"msgtype":"org.example.weather","body":"Cloudy"}}
+    }"#)?
+    search_sync(mut store, [move original, move edit])
+    let row = store.aggregated_timeline("!one:s")[0]
+    assert row.event.body == "Cloudy" && row.event.media_url.is_empty()
+    for indexed in [false, true] {
+        if indexed { store.prepare_local_search(.None) }
+        assert store.search_filtered("", LocalSearchFilter { has: .Attachment }, 10).is_empty()
+    }
+}
