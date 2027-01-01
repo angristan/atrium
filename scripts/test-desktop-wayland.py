@@ -7,7 +7,9 @@ loopback-only environment as test-desktop-inbox.py, with Weston available.
 
 from contextlib import contextmanager
 import http.client
+import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -33,8 +35,8 @@ class Kiosk(desktop["Desktop"]):
 def login(binary, env, port, user, password, marker):
     socket = "wayland-" + user
     command = ["weston", "-B", "x11", "--renderer=pixman", "--shell=kiosk-shell.so",
-               "--socket=" + socket, "--no-config", "--width=960", "--height=720",
-               "--log=" + socket + ".log"]
+               "--socket=" + socket, "--debug", "--no-config", "--width=960", "--height=720",
+               "--log=" + os.devnull]
     quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     with desktop["daemon"](command, env=env, **quiet) as weston:
         def output():
@@ -53,7 +55,7 @@ def login(binary, env, port, user, password, marker):
         if user != "alice":
             args.extend(["--profile", "work", "--login"])
         with desktop["daemon"](args, env=client, **quiet) as child:
-            app = Kiosk(child, env, window)
+            app = Kiosk(child, dict(env, WAYLAND_DISPLAY=socket), window)
             app.login(port, password, user)
             app.dismiss_recovery()
             app.wait(lambda: app.shows(marker), "Wayland timeline missing")
@@ -62,10 +64,24 @@ def login(binary, env, port, user, password, marker):
 
 
 def review(app):
-    # Queue approval before the client can draw the review. Pick must
-    # remain visible until a fresh, explicit chord.
-    with stopped(app.process):
+    # Subscribe only after login, in memory, on this private kiosk. Verify
+    # Weston emitted both chords to this PID before resuming Atrium. The
+    # headless tests cover the exact poll and frame that consume the keys.
+    with stopped(app.process), desktop["daemon"](
+        ["weston-debug", "proto"], env=app.env, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+    ) as trace:
+        os.set_blocking(trace.stdout.fileno(), False)
+        desktop["wait_for"](trace, trace.stdout.read, "Weston protocol stream unavailable")
         app.x("key", "ctrl+shift+h", "ctrl+Return")
+        events = bytearray()
+        key = re.compile(rb"\(PID %d\) ev wl_keyboard@\d+\.key\(\d+, \d+, (\d+), 1\)" % app.process.pid)
+
+        def emitted():
+            events.extend(trace.stdout.read() or b"")
+            # Linux evdev press codes: Ctrl, Shift, H, Ctrl, Enter.
+            return key.findall(events) == [b"29", b"42", b"35", b"29", b"28"]
+
+        desktop["wait_for"](trace, emitted, "Weston did not emit both shortcuts to Atrium")
     inbox["expect"](app, inbox["EMPTY"], "Expected unapproved Inbox panel after queued keys", inbox["PICK"])
 
 
@@ -87,8 +103,11 @@ def exercise(binary, env, port, alice, bob, carol):
                     review(source)
                     inbox["approve"](source)
                     review(target)
-                    inbox["refused"](source)
+                    denial = inbox["refused"](source)
                     inbox["approve"](target)
+                    inbox["expect"](source, inbox["EMPTY"], "Peer approval populated the first window")
+                    if source.region(inbox["STATUS"]) != denial:
+                        raise RuntimeError("Peer approval changed the first window")
                     source.x("key", "ctrl+r")
                     inbox["expect"](source, counts, "Wrong Wayland peer totals")
                     target.x("key", "Escape")
@@ -106,4 +125,5 @@ if __name__ == "__main__":
         sys.exit("Wayland Inbox setup, local Matrix request or child process failed.")
     except RuntimeError as error:
         sys.exit(str(error))
-    print("Wayland Inbox: queued approval blocked, bilateral consent, distinct counts and dismissal passed.")
+    print("Wayland Inbox: review stayed unapproved after Weston emitted both shortcuts; "
+          "explicit refresh, distinct counts and dismissal passed.")
