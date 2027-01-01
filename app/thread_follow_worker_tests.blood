@@ -443,6 +443,7 @@ test "a confirming poll cannot replay a prepared follow or unfollow after unrela
                 assert st.store.thread_subscription_revision() == revision && app.store.thread_subscription_revision() == revision
                 assert dispatch_with_storage(mut st, move start).is_empty()
                 assert http.ClientStubCtrl.request_count() == 0
+                for ev in move resumed { synapse_apply(mut app, move ev) }
                 press_follow(mut app, .Check)
                 deliver_follow(mut st, mut app)?
                 press_follow(mut app, if subscribed { .Unfollow } else { .Follow })
@@ -538,5 +539,74 @@ test "a blocked commit consumes only the matching preparation and never joins th
         st.refresh_required = false
         assert dispatch_stubbed(mut st, move commit).is_empty()
         assert http.ClientStubCtrl.request_count() == 7
+    }
+}
+
+test "blocked follow controls reject clicks and delayed approval while keeping read checks available" {
+    for subscribed in [false, true] {
+        for phase in ["click", "approval"] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = signed_in_worker()
+                let app = follow_fixture(mut st)
+                follow_stub(subscribed)
+                app.capture_blocked = true
+                deliver_follow(mut st, mut app)?
+                app.pending_worker_cmds.clear()
+                let revision = app.store.thread_subscription_revision()
+                let action = if subscribed { atrium.ThreadFollowAction.Unfollow } else { atrium.ThreadFollowAction.Follow }
+                if phase == "click" {
+                    press_follow(mut app, action)
+                    assert app.follow_panel is .Some(p) && p.result is .Some(.Known(_))
+                } else {
+                    app.capture_blocked = false
+                    press_follow(mut app, action)
+                    let ready = dispatch_stubbed(mut st, app.pending_worker_cmds.pop()?)
+                    assert ready[0] is .ThreadFollowReady(_)
+                    app.capture_blocked = true
+                    synapse_apply(mut app, ready.pop()?)
+                }
+                assert !app.pending_worker_cmds.any { c => c is .ThreadFollow(_) | .CommitThreadFollow(_) }
+                assert app.store.thread_subscription_revision() == revision && app.store.thread_subscription("!r:s", "$$root").is_some()
+                for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+            }
+        }
+    }
+}
+
+test "a click held during confirming sync cannot start a subscription preflight after confirmation" {
+    for subscribed in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let app = follow_fixture(mut st)
+            st.session = signed_in_worker().session
+            app.session = st.session.clone()
+            follow_stub(subscribed)
+            deliver_follow(mut st, mut app)?
+            app.pending_worker_cmds.clear()
+            reject_for_continuity(mut st, false)
+            let polls = std.sync.Channel.unbounded<SyncReq>()
+            let sink = polls.sink()
+            defer { sink.release(); polls.release() }
+            maybe_launch_sync(mut st, sink)
+            assert polls.try_recv().is_ok() && st.capture == .Confirming
+            // The desktop has not drained the interruption yet.
+            let action = if subscribed { atrium.ThreadFollowAction.Unfollow } else { atrium.ThreadFollowAction.Follow }
+            press_follow(mut app, action)
+            let held = app.pending_worker_cmds.pop()?
+            let confirmed = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "live" } })
+            assert st.capture == .Allowed
+            let stale = dispatch_stubbed(mut st, held.clone())
+            assert http.ClientStubCtrl.request_count() == 0
+            assert stale.len() == 1 && stale[0] is .ThreadFollowResult { result: .Stale, .. }
+            assert st.follow.prepared.is_none() && st.follow.pending.is_none() && st.after_refresh.is_empty()
+            assert dispatch_stubbed(mut st, move held).is_empty()
+            for e in move confirmed { synapse_apply(mut app, move e) }
+            synapse_apply(mut app, stale.pop()?)
+            assert app.follow_panel is .Some(p) && p.result is .Some(.Known(_)) && !p.committing
+            press_follow(mut app, action)
+            deliver_follow(mut st, mut app)?
+            assert http.ClientStubCtrl.request_count() == 5
+            assert http.ClientStubCtrl.requests()[4].method == if subscribed { http.Method.Delete } else { http.Method.Put }
+        }
     }
 }
