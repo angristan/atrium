@@ -89,6 +89,7 @@ def run(directory, interop):
                            "type": "http", "resources": [{"names": ["client"]}]}],
         }
         if not interop:
+            config["max_upload_size"] = "64K"
             config["allow_guest_access"] = True
             config["rc_registration"] = {"per_second": 1, "burst_count": 8}
             # Seed enough public history for a second page.
@@ -155,6 +156,7 @@ def run(directory, interop):
                               b"guest-register", b"guest-preview", b"guest-history", b"guest-poll",
                               b"guest-hidden", b"guest-join", b"guest-revoke",
                               b"search-seed", b"search-pages", b"search-context",
+                              b"media-limit", b"media-thumbnail", b"media-missing", b"media-expired",
                               b"logout", b"refresh-login", b"refresh-rotation", b"refresh-expiry"):
                     stage = marker.decode()
             sys.exit(f"Synapse scenario failed during {stage}.")
