@@ -1,0 +1,218 @@
+namespace atrium.worker
+
+test "terminal poll rejection gates urgent device and password work in either drain order" {
+    for first in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            st.sync_in_flight_gen = .Some(7)
+            let done = SyncDone { session_gen: 7, is_initial: false, was_manual: false, outcome: .UnknownToken { soft_logout: true } }
+            let events = drain_voice_events(mut st, [
+                .Devices { session_gen: 7, serial: 1, request: .ChangePassword {
+                    current: std.Redacted.new("private"), replacement: std.Redacted.new("replacement")
+                } }
+                .Devices { session_gen: 7, serial: 2, request: .Delete {
+                    id: "B", auth: .Some(matrix.api.DevicePassword { session: "stage", password: std.Redacted.new("private") })
+                } }
+                .Devices { session_gen: 7, serial: 3, request: .List }
+                .Devices { session_gen: 7, serial: 4, request: .Saved }
+            ], .Some(move done), first)
+            assert http.ClientStubCtrl.request_count() == 0
+            assert events.any { ev => ev is .Devices { serial: 4, .. } }
+            assert events.any { ev => ev is .SessionExpired { session_gen: 7, soft_logout: true } }
+            assert st.session.is_none() && st.after_refresh.is_empty()
+        }
+    }
+}
+
+priv fn reject_for_continuity(mut st: WorkerState, rotated: bool) needs { http.Client, http.ClientStubCtrl } {
+    if rotated {
+        st.session = .Some(renewable())
+        st.refreshed_since_sync = true
+    }
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/devices", 401, PROBE_DENIED)
+    let _ = dispatch_stubbed(mut st, .Devices { session_gen: 7, serial: 1, request: .List })
+    assert st.capture == .Blocked && !st.refresh_required && st.force_sync_now
+    http.ClientStubCtrl.clear_requests()
+}
+
+test "QR recovery and peer selection cannot use a rejected bearer while waiting for confirmation" {
+    for rotated in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()), ui.desktop.CredentialHost.Memory } {
+            let tmp = std.r#test.TempDir.with_prefix("continuity-")?
+            defer tmp.close_quiet()
+            let st = compare_worker_fixture()
+            reject_for_continuity(mut st, rotated)
+            let .Some(sess) = st.session.clone() else { assert false; return }
+            let a = atrium.local.unlock(sess, tmp.join("local")?)?
+            a.commit()?
+            st.account = .Some(move a)
+            st.comparisons.panel.choices = [matrix.crypto.SasDevice {
+                user_id: sess.user_id.clone(), device_id: "B", ed25519: "e", curve25519: "c"
+            }]
+            let request = st.comparisons.panel.request(7, .CheckRecovery(1))
+            let _ = dispatch_with_storage(mut st, .CheckRecovery { request, input: std.Redacted.new("private") })
+            assert http.ClientStubCtrl.request_count() == 0 && st.comparisons.authenticated.is_none()
+            let list = st.comparisons.panel.request(7, .List)
+            let _ = dispatch_with_storage(mut st, .Compare(move list))
+            let _ = trust_command(mut st, .Read("B"))
+            assert http.ClientStubCtrl.request_count() == 0 && st.after_refresh.is_empty()
+            assert !st.refresh_required && begin_refresh(mut st, 0).is_none()
+        }
+    }
+}
+
+test "enrollment preparation cannot rediscover recovery on a rejected bearer" {
+    for rotated in [false, true] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(.empty()) } {
+            let st = enrollment_fixture()?
+            reject_for_continuity(mut st, rotated)
+            let lane = EnrollmentLane {}
+            defer close_enrollment(move lane)
+            assert enrollment_pump_test(mut lane, mut st, 1, .Inspect) is .Idle
+            let reply = enrollment_pump_test(mut lane, mut st, 2, .Prepare(false))
+            assert http.ClientStubCtrl.request_count() == 0
+            assert reply is .Failed(reason) && reason == ENROLL_SESSION && lane.draft.is_none()
+        }
+    }
+}
+
+test "automatic backup drops new consent after rejection but still permits local stop" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-continuity-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        reject_for_continuity(mut st, true)
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let a = atrium.local.unlock(sess, tmp.join("local")?)?
+        a.commit()?
+        st.account = .Some(move a)
+        let _ = dispatch_with_storage(mut st, .AutomaticBackup {
+            session_gen: 7, serial: 1, request: .Enable(std.Redacted.new("private"))
+        })
+        assert st.backup.pending.is_none() && st.backup.status == .SignInPending
+        let _ = dispatch_with_storage(mut st, .AutomaticBackup { session_gen: 7, serial: 2, request: .Stop })
+        assert st.backup.status == .Off && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "unauthorized active recheck ends the batch without querying a different invitation" {
+    for retry in [false, true] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
+            let st = compare_worker_fixture()
+            if retry { st.session = .Some(renewable()) }
+            http.ClientStubCtrl.on_post(PROBE_QUERY, 200,
+                compare_query_fixture(compare_record(compare_account("A", 10))?, compare_record(compare_account("B", 20))?))
+            assert compare_deliver(mut st, compare_inbound("active", compare_now()))
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_post(PROBE_QUERY, 401, PROBE_DENIED)
+            let _ = compare_deliver(mut st, compare_inbound("fresh", compare_now()), true)
+            if retry {
+                assert st.comparisons.recheck && http.ClientStubCtrl.request_count() == 1
+                let next = renewable()
+                next.access_token = "replacement"
+                st.pending_refresh = .Some(move next)
+                st.refresh_serial = 1
+                http.ClientStubCtrl.clear_requests()
+                let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 1 })
+            }
+            assert http.ClientStubCtrl.request_count() == 1
+            assert st.capture == .Blocked && !st.refresh_required && st.comparisons.waiting.is_empty()
+            assert st.comparisons.live.is_none() && st.comparisons.retired.contains("active")
+        }
+    }
+}
+
+test "initial invitation rejection stops backup discovery in the same sync" {
+    for grant in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = compare_worker_fixture()
+            if grant { st.session = .Some(renewable()) }
+            st.sync_in_flight_gen = .Some(7)
+            probe_routes(PROBE_QUERY)
+            let events = finish_sync_reply(mut st, SyncDone { session_gen: 7, is_initial: true, was_manual: false,
+                outcome: .Ok { filter_id: "", resp: matrix.types.SyncResponse {
+                    next_batch: "initial", to_device_events: [compare_inbound("invitation", compare_now())]
+                } }
+            })
+            assert st.capture == .Blocked && st.refresh_required == grant
+            assert http.ClientStubCtrl.requests().filter { r => r.url.ends_with(PROBE_QUERY) }.len() == 1
+            assert events.any { ev => ev is .DeviceVerificationFailed { session_gen: 7 } }
+            assert !(events.any { ev => ev is .BackupStatus { .. } })
+        }
+    }
+}
+
+test "explicit backup probes fail locally until a later live sync confirms the bearer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.has_initial_sync = true
+        reject_for_continuity(mut st, false)
+        probe_routes("")
+        let requests = std.sync.Channel.unbounded<SyncReq>()
+        let sink = requests.sink()
+        defer { sink.release(); requests.release() }
+        for confirming in [false, true] {
+            if confirming {
+                assert begin_refresh(mut st, 0).is_none()
+                maybe_launch_sync(mut st, sink)
+                assert requests.try_recv().is_ok() && st.capture == .Confirming
+            }
+            let out = dispatch_stubbed(mut st, .ProbeKeyBackup { session_gen: 7 })
+            assert http.ClientStubCtrl.request_count() == 0 && st.after_refresh.is_empty()
+            assert out.len() == 1 && out[0] is .DeviceVerificationFailed { session_gen: 7 }
+        }
+        let _ = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "live" } })
+        assert st.capture == .Allowed
+        let out = dispatch_stubbed(mut st, .ProbeKeyBackup { session_gen: 7 })
+        assert out.any { ev => ev is .BackupStatus { available: true, .. } }
+    }
+}
+
+test "enrollment consent submitted before the confirming sync cannot run after that drain" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        reject_for_continuity(mut st, false)
+        let requests = std.sync.Channel.unbounded<SyncReq>()
+        let sink = requests.sink()
+        defer { sink.release(); requests.release() }
+        maybe_launch_sync(mut st, sink)
+        assert requests.try_recv().is_ok() && st.capture == .Confirming
+        let done = SyncDone { session_gen: 7, is_initial: false, was_manual: false, outcome: .Ok {
+            filter_id: "", resp: matrix.types.SyncResponse { next_batch: "confirmed" }
+        } }
+        let events = drain_voice_events(mut st, [.Enroll {
+            session_gen: 7, serial: 2, request: .Password(std.Redacted.new("private"))
+        }], .Some(move done))
+        assert st.capture == .Allowed && st.enrollment.is_none() && st.after_refresh.is_empty()
+        assert events.any { ev => ev is .Enroll { serial: 2, reply: .Failed(_), .. } }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "rejected bearer holds ordinary sends through an older poll and releases once after confirmation" {
+    for rotated in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            st.has_initial_sync = true
+            st.sync_in_flight_gen = .Some(7)
+            reject_for_continuity(mut st, rotated)
+            stub_send_state()
+            http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/m.room.message/held", 200, r#"{"event_id":"$sent"}"#)
+            assert dispatch_stubbed(mut st, held_send("held")).is_empty()
+            let ok = SyncOutcome.Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "n" } }
+            let _ = finish_poll(mut st, ok.clone())
+            assert st.capture == .Blocked && st.after_refresh.len() == 1 && http.ClientStubCtrl.request_count() == 0
+            let polls = std.sync.Channel.unbounded<SyncReq>()
+            let sink = polls.sink()
+            defer { sink.release(); polls.release() }
+            assert begin_refresh(mut st, 0).is_none()
+            maybe_launch_sync(mut st, sink)
+            assert polls.try_recv().is_ok() && st.capture == .Confirming
+            let events = finish_poll(mut st, move ok)
+            assert events.any { ev => ev is .SendConfirmed { txn_id: "held", .. } }
+            assert st.after_refresh.is_empty() && st.capture == .Allowed
+            assert http.ClientStubCtrl.requests().filter { r => r.method == .Put }.len() == 1
+        }
+    }
+}

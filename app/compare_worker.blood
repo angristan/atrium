@@ -398,7 +398,7 @@ priv fn resume_comparisons(
     mut st: WorkerState, sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
 ) needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     if st.comparisons.waiting.is_empty() && !st.comparisons.recheck { return }
-    if bearer_blocked(st, atrium.overlays.wall_time_ms()) { return }
+    if interaction_blocked(st, atrium.overlays.wall_time_ms()) { return }
     let .Some(sess) = st.session.clone() else { return }
     let events = std.mem.replace(mut st.comparisons.waiting, [])
     let recheck = std.mem.replace(mut st.comparisons.recheck, false)
@@ -418,8 +418,23 @@ priv fn compare_batch(
         if !st.comparisons.hold(sess.user_id, events) { publish_comparison(mut st.comparisons, st.active_session_gen, sink, wake) }
         return
     }
+    if bearer_rejected(st) {
+        interrupt_qr(mut st, sink, wake)
+        // An older poll may contain a cancellation or changed device list.
+        // Do not keep an approval live across a skipped verification batch.
+        let missed = for event in events {
+            if event.sender == sess.user_id && event.event_type.starts_with("m.key.verification.") { break true }
+        } else { false }
+        if (recheck && (st.comparisons.panel.peer.is_some() || !st.comparisons.panel.choices.is_empty()))
+            || (st.comparisons.live.is_some() && missed) {
+            reset_comparison(mut st.comparisons, "Check your sign-in, then start a new comparison.")
+            publish_comparison(mut st.comparisons, st.active_session_gen, sink, wake)
+        }
+        return
+    }
     let c = std.mem.replace(mut st.comparisons, Comparisons {})
     let cfg = make_client_cfg(sess, 8000)
+    let can_retry = !retried && !st.refreshed_since_sync && sess.refresh_token.is_some()
     let changed = false
     let has_request = for event in events {
         if event.sender == sess.user_id && event.event_type == "m.key.verification.request" { break true }
@@ -439,7 +454,7 @@ priv fn compare_batch(
         if c.panel.peer is .Some(peer) && (c.live.is_some() || c.panel.phase is .Some(.Verified)) {
             let checked = try recheck_device(cfg, cm.account, peer)
             if checked is .Err(.Unauthorized) { reject_capture_bearer(mut st, sink, wake) }
-            if checked is .Err(.Unauthorized) && !retried && sess.refresh_token.is_some() {
+            if checked is .Err(.Unauthorized) && can_retry {
                 // Preserve both the original deadline and event order. A
                 // queued approval must still wait for the fresh device list.
                 c.recheck = true
@@ -460,8 +475,9 @@ priv fn compare_batch(
     for i in 0..events.len {
         // A timeout, decline or completed proof can reject the bearer.
         // Resume only unprocessed events, never the PUT or approval.
+        if bearer_rejected(st) { break }
         if c.renew {
-            if !retried && sess.refresh_token.is_some() && !c.hold(sess.user_id, events[i..events.len]) { changed = true }
+            if can_retry && !c.hold(sess.user_id, events[i..events.len]) { changed = true }
             break
         }
         match try c.receive(sess, cfg, cm.account, events[i]) {
@@ -469,7 +485,7 @@ priv fn compare_batch(
                 changed = true
                 save_comparison(mut c, st, sess, cm.account)
             }
-            .Err(.Unauthorized) if !retried && sess.refresh_token.is_some() => {
+            .Err(.Unauthorized) if can_retry => {
                 reject_capture_bearer(mut st, sink, wake)
                 if c.qr.is_some() {
                     reset_comparison(mut c, "Sign-in changed. Start QR verification again.")
@@ -498,10 +514,10 @@ priv fn stop_comparison(
     if c.qr.is_some() {
         let cancel = qr_cancel(mut c)
         c.panel.erase_symbol()
-        if !bearer_blocked(st, atrium.overlays.wall_time_ms()) && st.session is .Some(sess) {
+        if !interaction_blocked(st, atrium.overlays.wall_time_ms()) && st.session is .Some(sess) {
             let _ = send_comparison(mut c, make_client_cfg(sess, 1500), cancel)
         }
-    } else if c.live.is_some() && !bearer_blocked(st, atrium.overlays.wall_time_ms())
+    } else if c.live.is_some() && !interaction_blocked(st, atrium.overlays.wall_time_ms())
         && st.session is .Some(sess) && st.crypto is .Some(cm) {
         c.advance(make_client_cfg(sess, 1500), cm.account, .Cancel)
     }
@@ -551,7 +567,7 @@ priv fn notify_peer_cancel(
     mut st: WorkerState, messages: [matrix.crypto.SasMessage],
     sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
 ) needs { std.sys.Clock, std.sys.Random, http.Client } {
-    if messages.len == 0 || bearer_blocked(st, atrium.overlays.wall_time_ms()) { return }
+    if messages.len == 0 || interaction_blocked(st, atrium.overlays.wall_time_ms()) { return }
     let .Some(sess) = st.session else { return }
     let cfg = make_client_cfg(sess, 1500)
     for m in messages {

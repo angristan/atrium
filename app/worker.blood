@@ -158,8 +158,10 @@ priv enum ProfileLookup {
 }
 
 // A poll already in flight at rejection cannot confirm the bearer.
+// A saved replacement can resume held work, but microphone capture still
+// needs a successful poll. A rejection of that replacement blocks it anew.
 @derive(Copy, Eq)
-priv enum CaptureGate { Allowed, Blocked, Confirming }
+priv enum CaptureGate { Allowed, Blocked, Rotated, Confirming }
 
 /// Internal worker-thread state owned exclusively by the background OS thread.
 priv struct WorkerState {
@@ -1242,8 +1244,12 @@ priv fn probe_key_backup_http(
     mut st: WorkerState,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
-) needs { http.Client } {
+) needs { http.Client, std.sys.Clock } {
     let .Some(sess) = st.session.clone() else { return }
+    if interaction_blocked(st, atrium.overlays.wall_time_ms()) {
+        emit_event(ev_sink, wake_tx, .DeviceVerificationFailed { session_gen: st.active_session_gen })
+        return
+    }
     let ad = st.store.account_data.clone()
     // Publish the pair only after discovery completes. An interrupted probe
     // must not suggest setting up a new backup on an existing account.
@@ -1902,6 +1908,9 @@ priv fn process_sync_e2ee(
     }
     st.crypto = .Some(move crypto)
 
+    // Keep local sync progress, but do not follow a rejected comparison
+    // with more authenticated key requests.
+    if bearer_rejected(st) { return (move resp, megolm_in, megolm_out, got_new_keys) }
     for (sender_uid, sender_key) in failed_olm_peers {
         maybe_unwedge_olm_peer(mut st, sess, sender_uid, sender_key)
     }
@@ -2604,6 +2613,7 @@ priv fn handle_cmd_http(
     // queues. Local key files need no bearer; an already confirmed,
     // password-free device removal can wait for renewal.
     let wait_for_token = bearer_blocked(st, now_ms)
+    let wait_for_confirmation = bearer_rejected(st) && !wait_for_token
     let wait_for_identity = wait_for_token || st.refreshed_since_sync || st.capture != .Allowed
     if cmd is .RecoverFromBackup { session_gen, .. } {
         if session_gen != st.active_session_gen { return }
@@ -2617,7 +2627,8 @@ priv fn handle_cmd_http(
     if cmd is .ImportKeyFile { session_gen, .. } && session_gen != st.active_session_gen { return }
     if cmd is .Devices { session_gen, serial, request } {
         if session_gen != st.active_session_gen { return }
-        if request.contains_password() && wait_for_identity {
+        if (request.contains_password() && wait_for_identity)
+            || (wait_for_confirmation && !local_peer_request(cmd)) {
             emit_event(ev_sink, wake_tx, .Devices {
                 session_gen, serial, reply: .Failed("Wait for sign-in and sync, then try again.")
             })
@@ -2627,13 +2638,18 @@ priv fn handle_cmd_http(
     if cmd is .UploadAndSendAttachment { journal_gen: .Some(gen), txn_id, .. } {
         if gen != st.active_session_gen || st.account.is_none() || !upload_allowed(login_gate, gen, txn_id) { return }
     }
+    if bearer_rejected(st) && cmd is .ProbeKeyBackup { session_gen } {
+        if session_gen == st.active_session_gen { probe_key_backup_http(mut st, ev_sink, wake_tx) }
+        return
+    }
     // Login, logout and shutdown must always be able to cancel the queue.
     // Preserve each command intact, including transaction IDs and uploads.
-    if requires_bearer(cmd) && wait_for_token {
-        st.refresh_required = true
-        if cmd is .Compare(req) && (st.comparisons.qr.is_some() || req.action is .ShowQr(_)) {
+    if requires_bearer(cmd) && (wait_for_token || wait_for_confirmation) {
+        if wait_for_token { st.refresh_required = true }
+        if cmd is .Compare(req) && (st.comparisons.qr.is_some() || req.action is .ShowQr(_)
+            || wait_for_confirmation || (bearer_rejected(st) && req.action is .Approve | .Confirm)) {
             if req.session_gen == st.active_session_gen && st.comparisons.panel.current(req) {
-                reset_comparison(mut st.comparisons, "Sign-in changed. Start QR verification again.")
+                reset_comparison(mut st.comparisons, "Sign-in changed. Start verification again.")
                 publish_comparison(mut st.comparisons, st.active_session_gen, ev_sink, wake_tx)
             }
             return
@@ -2825,6 +2841,7 @@ priv fn handle_cmd_http(
             st.session = .Some(move next)
             st.refresh_required = false
             st.refreshed_since_sync = true
+            if bearer_rejected(st) { st.capture = .Rotated }
             if st.backup.status == .Paused { st.backup.due = 0 }
             if st.session is .Some(sess) && sess.oauth.is_some() { st.oauth_attempts = .Some(0) }
             resume_bearer(login_gate, mut st, mut cache, ev_sink, wake_tx, use_local)
@@ -3344,6 +3361,13 @@ priv fn handle_cmd_http(
         .Enroll { session_gen, serial, request } => {
             if session_gen == st.active_session_gen {
                 if st.enrollment is .Some((_, newer, _)) && newer >= serial { return }
+                // A confirming sync can run between dispatch and pump_enrollment.
+                // Discard input submitted before confirmation at both boundaries.
+                if !(request is .Inspect | .Cancel) && (wait_for_token || wait_for_confirmation) {
+                    st.enrollment = .None
+                    emit_event(ev_sink, wake_tx, .Enroll { session_gen, serial, reply: .Failed(ENROLL_SESSION) })
+                    return
+                }
                 st.enrollment = .Some((session_gen, serial, move request))
             }
         }
@@ -4529,9 +4553,12 @@ priv fn apply_sync_done_gated(
                 st.profile = .Queued
             }
 
-            if st.capture == .Confirming && !bearer_blocked(st, atrium.overlays.wall_time_ms()) {
+            // Rotation owns the sync slot until acknowledgement, so no
+            // pre-rotation poll can be accepted for the replacement.
+            if (st.capture is .Confirming | .Rotated) && !bearer_blocked(st, atrium.overlays.wall_time_ms()) {
                 st.capture = .Allowed
                 emit_event(ev_sink, wake_tx, .CaptureConfirmed { session_gen: done.session_gen })
+                if st.backup.status == .SignInPending { report_backup(mut st, .Off, ev_sink, wake_tx) }
             }
 
             // Fast path: an empty incremental `/sync` carries no state, timeline, receipt, or E2EE
@@ -4613,9 +4640,10 @@ priv fn apply_sync_and_resume_http(
     login_gate: LoginGate, mut st: WorkerState, mut cache: matrix.store.ProtectedWriter,
     move done: SyncDone, ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let catching_up = (st.refreshed_since_sync || !st.poll_sync_rooms.is_empty()) && (done.outcome is .Ok { .. })
+    let catching_up = (st.refreshed_since_sync || st.capture == .Confirming || !st.poll_sync_rooms.is_empty())
+        && (done.outcome is .Ok { .. })
     apply_sync_done_gated(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
-    if catching_up && !st.refreshed_since_sync && st.poll_sync_rooms.is_empty() && !st.refresh_required
+    if catching_up && !st.refreshed_since_sync && st.poll_sync_rooms.is_empty() && !st.refresh_required && !bearer_rejected(st)
         && (st.rejected_put.is_some() || !st.after_refresh.is_empty()) {
         let local = st.allow_local_http
         resume_after_refresh(login_gate, mut st, mut cache, ev_sink, wake_tx, local)
@@ -4730,6 +4758,9 @@ priv fn drain_priority_inputs(
                 if done.outcome is .UnknownToken { .. } && done.session_gen == st.active_session_gen
                     && is_sync_in_flight_for_current(st) && st.session is .Some(sess) {
                     if sess.refresh_token.is_some() { st.refresh_required = true }
+                    // Terminal expiry is applied after urgent local commands.
+                    // Close online work now without inventing a refresh grant.
+                    else { st.capture = .Blocked }
                     interrupt_call(mut st, ev_sink, wake_tx)
                 }
                 // A busy actor can drain an entire watch and its first live
@@ -4749,7 +4780,7 @@ priv fn drain_priority_inputs(
     }
     // RefreshSaved may unblock the bearer in this very drain. Consent
     // queued against the old token must never cross that boundary.
-    if bearer_blocked(st, atrium.overlays.wall_time_ms()) {
+    if interaction_blocked(st, atrium.overlays.wall_time_ms()) {
         interrupt_call(mut st, ev_sink, wake_tx)
         watches.clear()
         calls.clear()
