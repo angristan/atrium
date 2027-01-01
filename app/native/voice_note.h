@@ -165,7 +165,12 @@ static gboolean note_update(VoiceNote *n, GstElement *pipe, GstState *target) {
     gboolean change;
     if (!note_claim(n, target, &change)) return FALSE;
     GstState wanted = *target;
-    if (change && gst_element_set_state(pipe, wanted) == GST_STATE_CHANGE_FAILURE) return FALSE;
+    if (change) {
+        if (g_atomic_int_get(&n->cancel)) return FALSE;
+        if (gst_element_set_state(pipe, wanted) == GST_STATE_CHANGE_FAILURE) return FALSE;
+        // A cancellation during the call should go straight to NULL.
+        if (g_atomic_int_get(&n->cancel)) return FALSE;
+    }
     GstState actual;
     GstStateChangeReturn result = gst_element_get_state(pipe, &actual, NULL, 0);
     if (result == GST_STATE_CHANGE_FAILURE) return FALSE;
@@ -278,6 +283,7 @@ static gpointer note_run(gpointer user) {
             deadline = now + 3 * G_TIME_SPAN_SECOND;
             if (!gst_element_send_event(pipe, gst_event_new_eos())) break;
         }
+        if (g_atomic_int_get(&n->cancel)) break;
         GstMessage *msg = gst_bus_timed_pop_filtered(bus, 20 * GST_MSECOND, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
         if (msg) {
             success = GST_MESSAGE_TYPE(msg) == GST_MESSAGE_EOS && (n->playing || finishing);

@@ -575,7 +575,7 @@ test "held Space never activates Record or Send or types after focus returns to 
             w.prefer(.Instant)
             keyboard_frame(mut s, mut w, mut sh)
             let actions = ui.key("atrium-root").child("note-overlay").child("note-card:5").child("actions")
-            let id = actions.child(if step == .Ready { "record" } else { "send" })
+            let id = actions.child(if step == .Ready { "record" } else { "send:0" })
             w.input_with(mut s, .Focus { id }, draw, handle_msg)
             keyboard_frame(mut s, mut w, mut sh)
             assert_row_focus(w, id)
@@ -701,9 +701,123 @@ test "gallery Play binds the rendered voice descriptor and keeps a fresh keyboar
         assert gallery_focus_id(s) != old
         w.input_with(mut s, .Up { x, y }, draw, handle_msg)
         assert s.note.intent.is_none()
-        let fresh = gallery_focus_id(s)
-        w.input_with(mut s, .Focus { id: fresh }, draw, handle_msg)
+        assert w.focused() == gallery_focus_id(s)
         press_key(mut s, mut w, mut sh, .Enter)
         assert s.note.intent == .Some(.Play("note"))
+    }
+}
+
+test "capture interruption withdraws staged and held Send even when confirmed in the same drain" {
+    provide { atrium.voice.Native, std.sys.Clock.Test } {
+        for stage in ["held", "redrawn", "staged"] {
+            let s = note_fixture()
+            let h = NoteRuntime {}
+            let v = VoiceRuntime {}
+            press_note(mut s, .Open)
+            assert note_pump(mut h, mut s, .AfterInput)
+            h.clip = .Some(atrium.voice.Clip {
+                data: [1u8, 2u8], note: matrix.types.VoiceNote { duration: 750 }
+            })
+            s.note.total = 750
+            review_note(mut s)
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<Msg>(2048, 820.0, 620.0)
+            w.prefer(.Instant)
+            let text = ui.OutlineText { advance: 7.5 }
+            let _ = w.step_with(s, mut sh, text, draw)
+            let send = spoken_control(w, "Send, button")
+            let .Some(box) = w.rect_of(send) else { fail NotFound {} }
+            let x = box.x + box.w / 2.0
+            let y = box.y + box.h / 2.0
+            let stale = note_msg(s, .Send)
+            w.input_with(mut s, .Down { x, y }, draw, handle_msg)
+            assert w.pressed() == send
+            if stage == "staged" {
+                w.input_with(mut s, .Up { x, y }, draw, handle_msg)
+                assert s.note.intent == .Some(.Send)
+                assert !note_pump(mut h, mut s, .AfterInput) && s.outgoing.is_empty()
+            }
+            interrupt_capture(mut v, mut h, mut s, s.session_gen)
+            receive(mut s, .CaptureConfirmed { session_gen: s.session_gen })
+            assert !s.capture_blocked && s.note.intent.is_none()
+            if stage == "redrawn" {
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, text, draw)
+                assert w.rect_of(send).is_none()
+            }
+            if stage != "staged" { w.input_with(mut s, .Up { x, y }, draw, handle_msg) }
+            inbox_msg(mut s, move stale)
+            assert s.note.intent.is_none()
+            let _ = note_pump(mut h, mut s, .AfterDrain)
+            assert s.outgoing.is_empty() && s.note.step == .Review && h.clip.is_some()
+            press_note(mut s, .Send)
+            assert !note_pump(mut h, mut s, .AfterInput)
+            assert note_pump(mut h, mut s, .AfterDrain)
+            assert h.clip.is_none() && s.outgoing.len() == 1
+        }
+    }
+}
+
+test "Gallery keeps arrow navigation after playing the focused voice message" {
+    provide { ui.WindowHost, atrium.voice.Native, std.sys.Host } {
+        let s = playable_note()
+        let h = NoteRuntime {}
+        defer cancel_note(mut h, mut s)
+        s.store.apply_sync(matrix.types.SyncResponse { next_batch: "more", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [gallery_event("other", .File, 0)] }
+        ] })
+        s.store_revision += 1
+        s.drawer_tab = .Gallery
+        s.drawer_w = ui.motion.Track.rest(356.0)
+        s.pending_focus = .Gallery
+        let w = ui.Scene.open<Msg>(2048, 1180.0, 640.0)
+        let sh = ui.Window.headless(.Dark)
+        w.prefer(.Instant)
+        keyboard_frame(mut s, mut w, mut sh)
+        assert s.gallery.anchor == "note" && w.focused() == gallery_focus_id(s)
+        press_key(mut s, mut w, mut sh, .Enter)
+        assert note_pump(mut h, mut s, .AfterInput) && s.note.step == .Loading
+        let _ = s.pending_worker_cmds.pop()?
+        w.invalidate()
+        keyboard_frame(mut s, mut w, mut sh)
+        if std.sys.Env.var("ATRIUM_VOICE_LOOPBACK") == .Some("1") {
+            let bytes = atrium.voice.playback_bytes()?
+            let ticket = h.serial
+            let gen = s.session_gen
+            deliver_note(mut h, mut s, gen, ticket, .Audio(move bytes)) { audio => atrium.voice.playback_fixture(audio) }
+            assert s.note.step == .Playing
+            assert note_pump(mut h, mut s, .AfterDrain)
+        } else { cancel_note(mut h, mut s) }
+        assert s.note.step == .Closed && s.toasts.is_empty()
+        w.invalidate()
+        keyboard_frame(mut s, mut w, mut sh)
+        assert w.focused() == gallery_focus_id(s)
+        press_key(mut s, mut w, mut sh, .Down)
+        assert s.gallery.anchor == "other" && w.focused() == gallery_focus_id(s)
+    }
+}
+
+test "Gallery explains the voice size limit without downloading oversized clips" {
+    provide { ui.WindowHost } {
+        for language in [Language.English, .French] {
+            let s = playable_note()
+            s.language = language
+            let index = s.store.find_event_index("!a:srv", "note") ?? std.u64.MAX
+            let rows = s.store.timelines.values_view_mut()
+            rows[0][index].media_info.size = atrium.voice.NOTE_LIMIT + 1
+            s.store_revision += 1
+            s.drawer_tab = .Gallery
+            s.drawer_w = ui.motion.Track.rest(356.0)
+            s.pending_focus = .Gallery
+            let w = ui.Scene.open<Msg>(2048, 1180.0, 640.0)
+            let sh = ui.Window.headless(.Dark)
+            w.prefer(.Instant)
+            keyboard_frame(mut s, mut w, mut sh)
+            let limit = if language == .French { "4 Mio" } else { "4 MiB" }
+            assert w.a11y.speak(w.focused()).contains(limit)
+            press_key(mut s, mut w, mut sh, .Enter)
+            assert s.toasts.len() == 1 && s.toasts[0].message.contains(limit)
+            assert s.note.intent.is_none() && s.pending_worker_cmds.is_empty()
+        }
     }
 }
