@@ -1,0 +1,73 @@
+namespace atrium.worker
+
+// Read the protected, device-bound expectation again before each QR action.
+// A previous comparison and a fresh server query cannot supply these pins.
+priv fn qr_expectations(
+    st: WorkerState, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount
+) -> Option<matrix.api.CrossSigningIdentity> needs { std.sys.Fs } {
+    if st.storage_blocked || st.keys_dirty { return .None }
+    let .Some(a) = st.account else { return .None }
+    if !a.ready { return .None }
+    let .Ok(.Some(saved)) = try atrium.local.load_recovery_identity(a, sess, olm) else { return .None }
+    .Some(saved.identity.clone())
+}
+
+priv fn check_recovery_pins(
+    st: WorkerState, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, input: std.Redacted<str>
+) -> matrix.api.CrossSigningIdentity needs { http.Client, std.sys.Random, std.sys.Fs }
+    fails { matrix.api.SecretStorageError } {
+    let .Some(a) = st.account else { fail .Checkpoint }
+    if !a.ready { fail .Checkpoint }
+    let prior = atrium.local.load_recovery_identity(a, sess, olm) catch { _ => fail .Checkpoint }
+    let expected: Option<matrix.api.CrossSigningIdentity> = .None
+    if prior is .Some(saved) { expected = .Some(saved.identity.clone()) }
+    let verified = matrix.api.verify_recovery(sess, olm, input, expected)?
+    let .Some(backup) = verified.backup() else { fail .Backup { reason: .Missing } }
+    if prior is .Some(saved) && (backup.id() != saved.version || backup.public_key() != saved.recipient) {
+        fail .Conflict
+    }
+    let identity = verified.identity()
+    atrium.local.save_recovery_identity(a, sess, olm, .Verified { identity: identity.clone(), backup }) catch {
+        _ => fail .Checkpoint
+    }
+    move identity
+}
+
+priv fn qr_check_recovery(
+    mut st: WorkerState, req: atrium.CompareRequest, move input: std.Redacted<str>,
+    sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
+) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    if req.session_gen != st.active_session_gen || !st.comparisons.panel.current(req) { return }
+    let c = std.mem.replace(mut st.comparisons, Comparisons {})
+    if req.action is .CheckRecovery(_) && c.live.is_none() && c.qr.is_none() && !c.panel.choices.is_empty()
+        && !st.storage_blocked && !st.keys_dirty && !bearer_blocked(st, atrium.overlays.wall_time_ms())
+        && st.session is .Some(sess) && st.crypto is .Some(cm) {
+        match try check_recovery_pins(st, sess, cm.account, input) {
+            .Ok(pins) => {
+                c.authenticated = .Some(move pins)
+                c.panel.notice = "Recovery checked. Show the QR code on a signed device."
+            }
+            .Err(e) => {
+                c.authenticated = .None
+                c.panel.notice = match e {
+                    .Checkpoint => "Could not read or save this device’s recovery settings."
+                    .Authentication => {
+                        // These read-only endpoints have no password challenge.
+                        // Sync distinguishes an expired bearer from other 401s.
+                        // Never enqueue the submitted recovery input for retry.
+                        st.force_sync_now = true
+                        "Check your sign-in and enter the recovery key again."
+                    }
+                    .SigningMismatch | .Conflict => "Recovery data changed. Check it on a trusted device."
+                    .Backup { .. } => "QR setup requires a matching encrypted backup."
+                    _ => "Could not check recovery. Check your key and connection."
+                }
+            }
+        }
+    } else {
+        c.authenticated = .None
+        c.panel.notice = "Check your sign-in and protected storage, then try again."
+    }
+    publish_comparison(mut c, st.active_session_gen, sink, wake)
+    st.comparisons = move c
+}
