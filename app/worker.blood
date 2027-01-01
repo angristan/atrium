@@ -2079,7 +2079,7 @@ priv fn ensure_room_keys_shared(
         if !joined.contains_str(sess.user_id) || sess.user_id != st.store.me_user_id {
             fail .Crypto { message: "Could not verify room membership" }
         }
-        let _ = reconcile_recipients(mut st, room_id, joined)
+        if reconcile_recipients(mut st, room_id, joined) { replay_sync(mut st) }
     }
     let members = st.store.room_members(room_id)
     let member_ids: Vec<str> = []
@@ -3651,9 +3651,14 @@ priv fn handle_cmd_http(
                         session_gen: st.active_session_gen
                     })
                 }
-                .Err(err) => emit_event(ev_sink, wake_tx, .SessionError {
-                    message: "Megolm key rotation failed: ${err}", session_gen: st.active_session_gen,
-                })
+                .Err(err) => {
+                    if err is .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } {
+                        reject_capture_bearer(mut st, ev_sink, wake_tx)
+                    }
+                    emit_event(ev_sink, wake_tx, .SessionError {
+                        message: "Megolm key rotation failed: ${err}", session_gen: st.active_session_gen,
+                    })
+                }
             }
         }
 
@@ -4637,6 +4642,13 @@ priv fn apply_sync_done_gated(
             for room in st.store.interrupted_joins(dec_resp) { retire_join(mut st, room) }
             for left in dec_resp.left_room_ids { retire_join(mut st, left) }
             for jr in dec_resp.joined_rooms {
+                // A poll can predate the latest /state snapshot, even for
+                // a join that was never present in our local member cache.
+                if st.loaded_member_rooms.contains_str(jr.room_id)
+                    && ((jr.state_events.any { ev => ev.event_type == "m.room.member" })
+                        || (jr.timeline_events.any { ev => ev.event_type == "m.room.member" })) {
+                    let _ = st.loaded_member_rooms.remove(jr.room_id)
+                }
                 if jr.replaces_timeline() { invalidate_thread_window(mut st, jr.room_id) }
             }
             st.store.apply_sync(dec_resp, done.received_wall_ms)
@@ -4872,6 +4884,20 @@ priv fn drain_priority_inputs(
         if !syncs.is_empty() && (cmd is .DownloadNote { .. } || atrium.transfer_ticket(cmd).is_some()) {
             downloads.push(move cmd)
             continue
+        }
+        // A previous command may have blocked on HTTP while a poll arrived.
+        // Inspect only new input, leaving it in order for the next turn so
+        // a busy producer cannot extend this drain indefinitely.
+        if !st.recheck_sends && is_sync_in_flight_for_current(st)
+            && (cmd is .SendComposed { .. } | .SendThreadReply { .. } | .SendSticker { .. } | .ToggleReaction { .. }) {
+            let start = batch.len()
+            let _ = cmd_ch.drain(mut batch)
+            for i in start..batch.len() {
+                if batch[i] is .SyncDone(done) && done.session_gen == st.active_session_gen {
+                    st.recheck_sends = true
+                    break
+                }
+            }
         }
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
         if st.should_stop { return }
@@ -5540,6 +5566,9 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                 continue
             }
             publish_sharing(mut sharing, ev_sink, wake_tx)
+            // Browser login only checks newly received cancellations.
+            // Process any already buffered during urgent sends first.
+            if st.browser_login.is_some() && !batch.is_empty() { continue }
             if move st.browser_login.take() is .Some(req) {
                 run_browser_login(login_gate, mut st, req, cmd_ch, mut batch, ev_sink, wake_tx)
                 continue
@@ -5591,6 +5620,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                 maybe_launch_sync(mut st, sync_req_sink)
             }
 
+            if !batch.is_empty() { continue }
             // 4. A command or completion interrupts backoff just like any other deadline.
             if input_wait_ns(st, sharing, retry) is .Some(wait_ns) {
                 wait_for_input(cmd_ch, wait_ns, mut batch)

@@ -82,3 +82,132 @@ test "manual key rotation checks current recipients before any new sharing" {
         assert st.shared_sessions.is_empty()
     }
 }
+
+priv fn live_encrypted_send(txn: str) -> atrium.WorkerCmd {
+    .SendComposed {
+        room_id: "room", txn_id: txn.clone(), mode: .Normal, encrypted: true
+        composed: matrix.format.ComposedMessage { body: "hello", formatted_body: "" }
+        content_json: matrix.api.message_content("hello")
+    }
+}
+
+test "a stale join cannot authorize sharing after rotation or an initial encrypted send" {
+    for rotation in [true, false] {
+        for held in [true, false] {
+            provide { std.sys.Host, http.Client.Stub(.empty()) } {
+                let st = signed_in_worker()
+                st.has_initial_sync = true
+                st.sync_in_flight_gen = .Some(7)
+                let rooms = st.store.rooms.values_view_mut()
+                rooms[0].is_encrypted = true
+                st.crypto = .Some(fixture_identity(storage_session()))
+                st.peer_keys.insert("@alice:srv", [])
+                stub_send_state(true)
+                http.ClientStubCtrl.on(.Put, .Any, 200, r#"{"event_id":"$sent"}"#)
+                let cmd = if rotation {
+                    st.store.apply_member_events("room", [historical_join()])
+                    let _ = st.loaded_member_rooms.insert("room")
+                    atrium.WorkerCmd.RotateRoomMegolmSession { room_id: "room" }
+                } else { live_encrypted_send("initial") }
+                let room = matrix.types.JoinedRoomSync { room_id: "room" }
+                if held { room.timeline_events.push(historical_join()) }
+                else { room.state_events.push(historical_join()) }
+                let done = SyncDone { session_gen: 7, is_initial: false, was_manual: false, outcome: .Ok {
+                    resp: matrix.types.SyncResponse { next_batch: "older", joined_rooms: [move room] }, filter_id: ""
+                } }
+                let events = if held {
+                    st.sync_barrier = .Held
+                    let result = dispatch_stubbed(mut st, move cmd)
+                    let _ = finish_sync_reply(mut st, move done)
+                    move result
+                } else { drain_voice_events(mut st, [move cmd], .Some(move done)) }
+                if rotation { assert events[0] is .MegolmRotated { .. } }
+                else { assert events[0] is .SendConfirmed { .. } }
+                if rotation { assert st.sync_barrier == .Replay && st.store.next_batch != "older" }
+                else {
+                    assert st.store.next_batch == "older" && !st.loaded_member_rooms.contains_str("room")
+                    assert st.store.members.get("room")?.get("@former:srv")?.membership == "join"
+                }
+                let before = http.ClientStubCtrl.request_count()
+                let _ = dispatch_stubbed(mut st, live_encrypted_send("later"))
+                let requests = http.ClientStubCtrl.requests()
+                assert requests[before].url.ends_with("/state")
+                for req in requests { assert !req.url.contains("/keys/query") && !req.url.contains("/sendToDevice/") }
+                assert st.store.members.get("room")?.get("@former:srv")?.membership != "join"
+            }
+        }
+    }
+}
+
+test "manual rotation stops capture on rejected state and never queues a retry" {
+    for grant in [true, false] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = offering_without_refresh()?
+            let before = http.ClientStubCtrl.request_count()
+            if grant { st.session = .Some(renewable()) }
+            let rooms = st.store.rooms.values_view_mut()
+            rooms[0].is_encrypted = true
+            st.crypto = .Some(fixture_identity(storage_session()))
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/room/state", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+            let events = dispatch_stubbed(mut st, .RotateRoomMegolmSession { room_id: "room" })
+            assert st.call.is_none() && events[0] is .CallUpdate { update, .. } && update.phase == .Invalid
+            assert events[1] is .CaptureInterrupted { session_gen: 7 }
+            assert events[2] is .SessionError { .. } && st.capture == .Blocked
+            assert st.force_sync_now && st.refresh_required == grant
+            assert finish_sync(mut st, 7)
+            assert begin_refresh(mut st, 0).is_some() == grant
+            assert st.after_refresh.is_empty() && st.rejected_put.is_none()
+            assert http.ClientStubCtrl.request_count() == before + 1
+        }
+    }
+}
+
+priv layer PollDuringPut(input: std.sync.Sink<WorkerInput>, current: bool): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url.ends_with("/send/m.room.message/first") {
+            let done = encryption_change_sync()
+            if !current { done.session_gen = 6 }
+            assert input.send(.SyncDone(move done)).is_ok()
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "a poll arriving inside an urgent PUT fences the next send without extending the drain" {
+    for current in [true, false] {
+        provide { std.sys.Host, tls.Unaudited, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            st.has_initial_sync = true
+            st.sync_in_flight_gen = .Some(7)
+            stub_send_state(true)
+            http.ClientStubCtrl.on(.Put, .Any, 200, r#"{"event_id":"$sent"}"#)
+            let gate = new_login_gate()
+            let sharing = SharingLane {}
+            let cache = matrix.store.ProtectedWriter.new()
+            let input = std.sync.Channel.unbounded<WorkerInput>()
+            let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+            let wake = std.sync.Channel.unbounded<u8>()
+            let tx = events.sink()
+            let pulse = wake.sink()
+            let sink = input.sink()
+            defer {
+                sink.release(); input.release(); tx.release(); pulse.release()
+                events.release(); wake.release(); cache.close()
+                close_sharing(move sharing)
+                release_login_gate(move gate)
+            }
+            let batch: Vec<WorkerInput> = [.Cmd(held_send("first")), .Cmd(held_send("second"))]
+            provide { PollDuringPut(sink, current) } {
+                drain_priority_inputs(gate, mut sharing, mut st, mut cache, input, tx, pulse, mut batch)
+            }
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 2 && requests[0].url.ends_with("/first")
+            assert requests[1].url.ends_with(if current { "/state" } else { "/second" })
+            assert is_sync_in_flight_for_current(st)
+            drain_priority_inputs(gate, mut sharing, mut st, mut cache, input, tx, pulse, mut batch)
+            assert is_sync_in_flight_for_current(st) != current
+            assert batch.is_empty() && input.len() == 0
+        }
+    }
+}
