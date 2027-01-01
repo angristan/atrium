@@ -1,7 +1,8 @@
 """Independent Matrix client for test-synapse.py --interop (stdlib only)."""
 
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from contextlib import closing
+import hashlib
 import http.client
 import json
 import secrets
@@ -20,6 +21,10 @@ STICKER_INFO = {"mimetype": "image/png", "w": 1, "h": 1, "size": 68}
 def require(condition, stage):
     if not condition:
         sys.exit(f"Interop failed: {stage}.")
+
+
+def unpadded(data):
+    return b64encode(data).decode("ascii").rstrip("=")
 
 
 class Client:
@@ -62,20 +67,53 @@ class Peer(Client):
         self.worker_url = self.upload_sticker()
         require(self.peer_url != self.worker_url, "distinct sticker uploads")
 
+        # Opaque test bytes stand in for ciphertext in encrypted rooms.
+        self.files = []
+        self.urls = []
+        for n in (1, 2, 3):
+            data = bytes([n]) * n
+            url = self.upload(data, "application/octet-stream")
+            content = {"msgtype": "m.file", "body": f"version {n}", "filename": f"report-{n}.bin",
+                       "info": {"mimetype": "application/octet-stream", "size": n}}
+            if self.crypto:
+                content["file"] = {
+                    "url": url, "v": "v2", "iv": unpadded(bytes([n]) * 8 + bytes(8)),
+                    "key": {"kty": "oct", "alg": "A256CTR", "ext": True,
+                            "key_ops": ["encrypt", "decrypt"], "k": unpadded(bytes([n]) * 32)},
+                    "hashes": {"sha256": unpadded(hashlib.sha256(data).digest())},
+                }
+            else:
+                content["url"] = url
+            self.files.append(content)
+            self.urls.append(url)
+        require(len(set(self.urls)) == 3, "distinct file uploads")
+
+    def replace_file(self, txn, target, content, outer):
+        # The outer fallback deliberately points at a different file.
+        self.send(txn, {
+            **outer, "body": "* fallback", "filename": "fallback.bin",
+            "m.new_content": content,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": target},
+        })
+
     def upload_sticker(self):
         # A one-pixel PNG. Upload twice so reusing the other sender's URL fails.
         png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        return self.upload(png, "image/png")
+
+    def upload(self, data, mime):
         with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)) as conn:
-            conn.request("POST", "/_matrix/media/v3/upload", png,
-                         {"Content-Type": "image/png", "Authorization": f"Bearer {self.token}"})
+            conn.request("POST", "/_matrix/media/v3/upload", data,
+                         {"Content-Type": mime, "Authorization": f"Bearer {self.token}"})
             response = conn.getresponse()
-            require(response.status == 200, "sticker upload")
+            require(response.status == 200, "media upload")
             url = json.load(response)["content_uri"]
-            require(url.startswith("mxc://atrium.test/"), "sticker MXC")
+            require(url.startswith("mxc://atrium.test/"), "media MXC")
             return url
 
     def sync(self):
-        params = {"timeout": 500}
+        # Include the whole burst of edits and replies between peer syncs.
+        params = {"timeout": 500, "filter": json.dumps({"room": {"timeline": {"limit": 25}}})}
         if self.since:
             params["since"] = self.since
         data = self.request("GET", "/sync?" + urlencode(params))
@@ -135,6 +173,10 @@ class Peer(Client):
         })
 
     def respond_to_edit(self):
+        self.file_id = self.send("file", self.files[0])
+        self.replace_file("file-edit", self.file_id, self.files[1], self.files[2])
+        missing = self.send("missing", self.files[0])
+        self.replace_file("missing-edit", missing, {"msgtype": "m.file", "body": "missing source"}, self.files[2])
         self.send_fallbacks()
         self.send("sticker", {
             "body": "雪 <b>flocon</b> ❄️", "url": self.peer_url, "info": STICKER_INFO,
@@ -232,8 +274,8 @@ def exchange(directory, binary, port, homeserver, register, device):
             )
             with client.stdin:
                 mode = "encrypted" if device else "plain"
-                client.stdin.write(f"{port}\n{alice}\n{peer.room}\n{mode}\n"
-                                   f"{peer.peer_url}\n{peer.worker_url}".encode())
+                fields = [str(port), alice, peer.room, mode, peer.peer_url, peer.worker_url, *peer.urls]
+                client.stdin.write("\n".join(fields).encode())
             deadline = time.monotonic() + 100
             tablet = None
             hello = None
@@ -268,6 +310,7 @@ def exchange(directory, binary, port, homeserver, register, device):
             running(client, deadline)
             time.sleep(0.05)
         with homeserver():
+            peer.replace_file("resume-file", peer.file_id, peer.files[2], peer.files[0])
             event_id = peer.send("resume", text("after restart"))
             with (root / "event").open("x") as event:
                 event.write(event_id)
