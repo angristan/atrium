@@ -63,6 +63,27 @@ def register(port, name, password):
             sys.exit("Unexpected local account.")
 
 
+EPHEMERAL_STAGES = (
+    b"presence-private", b"presence-online", b"presence-away", b"presence-withdraw",
+    b"presence-verified", b"typing-start", b"typing-stop", b"typing-refresh", b"typing-control",
+    b"typing-renew", b"typing-extended", b"typing-expiry",
+)
+
+
+def check_ephemeral(stdout):
+    lines = stdout.splitlines()
+    if [line for line in lines if line in EPHEMERAL_STAGES] != list(EPHEMERAL_STAGES):
+        sys.exit("Missing, repeated or out-of-order presence or typing check.")
+    timings = [line.split() for line in lines if line.startswith(b"typing-ms ")]
+    if len(timings) != 1 or len(timings[0]) != 4 or not all(
+        v.isdigit() and len(v) <= 6 for v in timings[0][1:]
+    ):
+        sys.exit("Missing or invalid typing completion.")
+    start, stop, expiry = map(int, timings[0][1:])
+    print(f"Typing observed on loopback: start {start} ms, stop {stop} ms, "
+          f"expiry after refresh {expiry} ms.")
+
+
 def run(directory, interop):
     entry = "atrium.interop.main" if interop else "atrium.worker.main"
     if interop == "--sliding":
@@ -154,8 +175,7 @@ def run(directory, interop):
                               b"origin membership", b"tablet sync", b"joining device sync", b"joined room",
                               b"joining device membership", b"joined encryption", b"direct echo",
                               b"origin roster", b"exchange", b"restore",
-                              b"presence-private", b"presence-online", b"presence-away", b"presence-withdraw",
-                              b"typing-start", b"typing-stop", b"typing-refresh", b"typing-expiry",
+                              *EPHEMERAL_STAGES,
                               b"receipts-main", b"receipts-thread", b"receipts-private", b"receipts-local",
                               b"receipts-flag", b"receipts-public",
                               b"pin encrypted message", b"concurrent pins", b"unpin after sync",
@@ -169,14 +189,8 @@ def run(directory, interop):
                               b"logout", b"refresh-login", b"refresh-rotation", b"refresh-expiry"):
                     stage = marker.decode()
             sys.exit(f"Synapse scenario failed during {stage}.")
-        for line in result.stdout.splitlines():
-            fields = line.split()
-            if len(fields) == 4 and fields[0] == b"typing-ms" and all(
-                v.isdigit() and len(v) <= 6 for v in fields[1:]
-            ):
-                start, stop, expiry = map(int, fields[1:])
-                print(f"Typing observed on loopback: start {start} ms, stop {stop} ms, "
-                      f"expiry after refresh {expiry} ms.")
+        if not interop:
+            check_ephemeral(result.stdout)
 
     if not interop:
         # Synapse acknowledges presence PUTs even when publication is disabled.

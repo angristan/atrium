@@ -28,8 +28,8 @@ HOST = "127.0.0.1"
 # Room ACLs match hosts without ports. Keep both identities on loopback.
 PEER_HOST = "127.0.0.2"
 QUIET = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-# Reuse the single-server suite's Linux listener ownership check.
-listening = runpy.run_path(str(ROOT / "scripts/test-synapse.py"))["listening"]
+local = runpy.run_path(str(ROOT / "scripts/test-synapse.py"))
+listening = local["listening"]
 
 
 def register(port, server_name, name):
@@ -74,8 +74,8 @@ def synapse(directory, client, federation, peer, peer_directory):
         "server_name": f"{host}:{tls_port}",
         "report_stats": False,
         "presence": {"enabled": True},
-        # Permit the opt-in and withdrawal back to back (default burst: one).
-        "rc_presence": {"per_user": {"per_second": 0.1, "burst_count": 2}},
+        # Permit Online, Away and withdrawal back to back (default burst: one).
+        "rc_presence": {"per_user": {"per_second": 0.1, "burst_count": 3}},
         "default_room_version": "12",
         "trusted_key_servers": [],
         "federation_domain_whitelist": [peer],
@@ -152,7 +152,7 @@ def run(directory):
                 if marker in (b"login", b"routing", b"join", b"remote invite", b"remote join",
                               b"origin membership", b"tablet sync", b"joining device sync", b"joined room",
                               b"joining device membership", b"joined encryption", b"origin roster", b"exchange", b"restore",
-                              b"presence-private", b"presence-online", b"presence-withdraw",
+                              *local["EPHEMERAL_STAGES"],
                               b"receipts-main", b"receipts-thread", b"receipts-private", b"receipts-local",
                               b"receipts-flag", b"receipts-public",
                               b"pin encrypted message", b"concurrent pins", b"unpin after sync", b"poll",
@@ -164,6 +164,7 @@ def run(directory):
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke", b"logout"):
                     stage = marker.decode()
             sys.exit(f"Federation scenario failed during {stage}.")
+        local["check_ephemeral"](result.stdout)
         if result.stdout.splitlines().count(b"upgrade-v11-v12-alias-verified") != 1:
             sys.exit("Missing or repeated federated upgrade and alias verification.")
         if result.stdout.splitlines().count(b"acl-verified") != 1:
