@@ -87,7 +87,9 @@ Choose **Preview link…** from a message’s menu. Review the full URL and home
 
 In a joined room, choose **Room media and files** or press `⌘⇧G`. The gallery lists attachments in locally loaded history, including thread replies. Use **←** and **→** to filter by type, **↑** and **↓** to select, **Enter** to open and **Shift+Enter** to jump to the source message.
 
-Atrium can fetch image previews as you browse. Open audio and files explicitly. Voice messages require the [Linux voice build](development.md#voice-messages-on-linux). Opening an attachment can leave a [decrypted copy on disk](#what-stays-on-disk).
+Atrium can fetch image previews as you browse. If the full image fails to load, its thumbnail can stay on screen. Choose **Retry** (`Ctrl/Cmd+R`) at the top or press **Esc** to close the preview.
+
+Open audio and files explicitly. Voice messages require the [Linux voice build](development.md#voice-messages-on-linux). Opening an attachment can leave a [decrypted copy on disk](#what-stays-on-disk).
 
 An edit can replace an attachment even if its name stays the same. Reopen the current message to download the replacement. If Atrium lacks the new file details, the attachment is unavailable until it can load them.
 
@@ -99,7 +101,7 @@ The [download limit](../app/transfer_worker.blood) is 256 MiB for unencrypted fi
 
 In an empty room composer, choose **Share a location** and enter a latitude and longitude, for example `48.8566, 2.3522`. A plain `geo:` URI also works. Choose **Preview**, check the room, encryption status and coordinates, then choose **Send location**. Atrium does not look up your location or contact a map service.
 
-The optional [Linux voice package](development.md#optional-linux-voice-calls) supports one-to-one voice calls and [voice messages](development.md#voice-messages-on-linux). In a two-person, invite-only room, use **Voice** to check the other person’s Matrix ID before calling or listening for an invitation.
+The optional [Linux voice package](development.md#optional-linux-voice-calls) supports one-to-one voice calls and [voice messages](development.md#voice-messages-on-linux). In a two-person, invite-only room, use **Voice** to check the other person’s Matrix ID before calling or listening for an invitation. The system routes audio by default. Choose **List audio devices** to [select a microphone or output](voice-devices.md) for this call.
 
 ### Call history
 

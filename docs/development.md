@@ -133,6 +133,8 @@ Offline builds require the pinned inputs in the Nix store. Run the wrapper in `b
 
 In an invite-only room with two joined members, choose **Voice** and check the full Matrix ID and encryption status. **Listen for calls** watches only that room while it stays open. **Call** or **Accept** permits a peer connection and microphone use. A connection can expose your IP address. In a plaintext room, homeservers can read call details. Encrypted rooms do not establish that the other device is trusted.
 
+The [audio device picker](voice-devices.md) lists direct ALSA endpoints on request. [Synthetic device tests](../app/voice_tests.blood) exercise removal, cancellation and muting while a microphone or output opens. They leave physical driver behavior untested.
+
 The voice package uses GStreamer 1.28.9, the base, good and bad plugin sets, and libnice. Its check phase enables the [two-peer Opus test](../app/voice_tests.blood). To repeat just that test in a media-enabled build environment with an isolated loopback interface:
 
 ```sh
@@ -205,6 +207,7 @@ binary="$(nix build --no-link --print-out-paths -f .)/bin/atrium"
 | `python3 -IB scripts/test-graphics.py "$binary"` | Offscreen scenes, including English and French at 160% zoom in a 960×640 window, and X11 and Wayland presentation. Add `--offscreen-only` for snapshots alone. |
 | `python3 -IB scripts/test-clipboard.py "$binary"` | External owners, Unicode, copy, cut, PNG attachments and file confirmation on X11 and Wayland. |
 | `python3 -IB scripts/test-zoom.py "$binary"` | Interface zoom and saved display settings. |
+| `ATRIUM_MEDIA_RENDER=1 BLOOD_NO_VERDICT_CACHE=1 ./scripts/test.sh app/inline_cache_tests.blood app/avatar_gpu_tests.blood` | Offscreen texture uploads: distinguish square avatars, ordinary images and encrypted attachments sharing one URL. |
 | `python3 -IB scripts/test-keyring.py` | Save, restore and remove binary credentials with an isolated GNOME Keyring. |
 | `python3 -PB scripts/test-keyring-bus.py` | Dismissed and stalled prompts on a private D-Bus. |
 | `python3 -PB scripts/test-services.py` | Desktop portals and notifications with test services on a private D-Bus. |
