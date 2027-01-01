@@ -1,0 +1,134 @@
+namespace atrium.local
+
+priv const SHARED_FILE: str = "shared-backup-v1"
+priv const REPLAY_FILE: str = "sharing-requests-v1"
+priv const REPLAY_MARKER: str = "sharing-started-v1"
+priv const REPLAY_COUNT: u64 = 1024
+priv const REPLAY_BYTES: u64 = 70000
+priv const SHARING_ERROR: str = "Cannot verify protected backup sharing data."
+priv const SHARING_FULL: str = "Backup sharing request history is full. No new requests can be accepted."
+
+priv fn sharing_file_present(a: Account, name: str) -> bool needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    match try std.sys.Fs.lstat(a.path(name)) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Ok(_) => true
+        _ => fail .Store { message: SHARING_ERROR }
+    }
+}
+
+// Account.read/write authenticate the account ID and purpose. Include the
+// validated device keys and public recovery pins inside both records as well.
+priv fn sharing_binding(
+    a: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+) -> ([u8; 32], [u8; 32]) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let .Some(pins) = load_recovery_identity(a, sess, olm)? else { fail .Store { message: SHARING_ERROR } }
+    let binding = RecoveryBinding {
+        identity: pins.identity.clone(), version: pins.version.clone()
+        recipient: std.enc.base64_str(pins.recipient, .StandardNoPad)
+        device: sess.device_id.clone(), ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
+    }
+    (std.crypto.sha256(std.json.encode(binding)), pins.recipient)
+}
+
+priv fn check_shared_key(secret: [u8; 32], recipient: [u8; 32]) fails { matrix.types.MatrixError } {
+    if !std.crypto.ct_eq(std.crypto.x25519_public(secret), recipient) { fail .Store { message: SHARING_ERROR } }
+}
+
+priv fn read_shared_key(a: Account, binding: [u8; 32], recipient: [u8; 32]) -> std.Redacted<[u8; 32]>
+    needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    let raw = a.read(SHARED_FILE, 64)?
+    defer std.Vec.zeroize(mut raw)
+    if raw.len() != 64 || !std.crypto.ct_eq(raw.view_of()[0..32], binding) { fail .Store { message: SHARING_ERROR } }
+    let key = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    for i in 0..32 { key[i] = raw[32 + i] }
+    check_shared_key(key, recipient)?
+    std.Redacted.new(key)
+}
+
+/// Call only after explicit consent to retain the verified BackupSharing.receive
+/// result. Never silently replace a different or unreadable local key.
+pub fn save_shared_backup(
+    a: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, secret: std.Redacted<[u8; 32]>,
+) needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let (binding, recipient) = sharing_binding(a, sess, olm)?
+    check_shared_key(secret.expose(), recipient)?
+    if sharing_file_present(a, SHARED_FILE)? {
+        let saved = read_shared_key(a, binding, recipient)?.into_inner()
+        defer std.mem.volatile_zero(mut saved)
+        if !secret.eq_bytes(saved) { fail .Store { message: SHARING_ERROR } }
+        return
+    }
+    let raw = [0u8; 64]
+    defer std.mem.volatile_zero(mut raw)
+    for i in 0..32 {
+        raw[i] = binding[i]
+        raw[32 + i] = secret.expose()[i]
+    }
+    a.write(SHARED_FILE, raw, 64)?
+}
+
+pub fn load_shared_backup(
+    a: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+) -> Option<std.Redacted<[u8; 32]>> needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    if !sharing_file_present(a, SHARED_FILE)? { return .None }
+    let (binding, recipient) = sharing_binding(a, sess, olm)?
+    .Some(read_shared_key(a, binding, recipient)?)
+}
+
+/// Forgetting the key must leave all request and cancellation IDs retired.
+pub fn forget_shared_backup(a: Account) needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    if sharing_file_present(a, SHARED_FILE)? {
+        std.sys.Fs.remove(a.path(SHARED_FILE)) catch { _ => fail .Store { message: IO_ERROR } }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(a.dir)) catch { _ => fail .Store { message: IO_ERROR } }
+}
+
+@derive(std.Json)
+priv struct SharingHistory {
+    priv binding: str
+    priv ids: Vec<str>
+}
+
+priv fn sharing_history(a: Account, binding: str) -> SharingHistory needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    // Once a prompt was possible, a missing history is a storage failure.
+    // The marker is written after the first history flush and before prompting.
+    let started = sharing_file_present(a, REPLAY_MARKER)?
+    if started && a.read_text(REPLAY_MARKER, 64)? != binding { fail .Store { message: SHARING_ERROR } }
+    if !sharing_file_present(a, REPLAY_FILE)? {
+        if started { fail .Store { message: SHARING_ERROR } }
+        return SharingHistory { binding: binding.clone(), ids: [] }
+    }
+    let raw = a.read_text(REPLAY_FILE, REPLAY_BYTES)?
+    let history = std.json.decode<SharingHistory>(raw) catch { _ => fail .Store { message: SHARING_ERROR } }
+    if history.binding != binding || history.ids.is_empty() || history.ids.len() > REPLAY_COUNT
+        || std.json.encode(history) != raw { fail .Store { message: SHARING_ERROR } }
+    let seen = Set.new<str>()
+    for id in history.ids {
+        if id.len() != 64 || (try std.enc.hex_decode_vec(id)).is_err()
+            || std.text.ascii_lower_str(id) != id || !seen.insert(id.clone()) { fail .Store { message: SHARING_ERROR } }
+    }
+    move history
+}
+
+/// Single account worker: call for requests and cancellations before prompting.
+/// Only a fresh request returning true may prompt. Always honor cancellation,
+/// even if the request was already retired. Never evict older IDs.
+pub fn remember_share_request(
+    a: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, peer: matrix.crypto.SasDevice, id: str,
+) -> bool needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    if peer.user_id != sess.user_id || peer.device_id == sess.device_id || peer.device_id == "*"
+        || peer.device_id.trim().is_empty() || id.len() > 128 || id.trim().is_empty() { fail .Store { message: SHARING_ERROR } }
+    let (binding, _) = sharing_binding(a, sess, olm)?
+    let history = sharing_history(a, std.enc.hex_32(binding))?
+    // Device ID is the peer scope in m.secret.request. A key rotation must
+    // not make an old ID fresh. Encode both fields to avoid delimiter aliases.
+    let fields: Vec<str> = [peer.device_id.clone(), id.clone()]
+    let token = std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
+    if history.ids.contains(token) { return false }
+    if history.ids.len() >= REPLAY_COUNT { fail .Store { message: SHARING_FULL } }
+    history.ids.push(move token)
+    a.write(REPLAY_FILE, std.json.encode(history), REPLAY_BYTES)?
+    if !sharing_file_present(a, REPLAY_MARKER)? { a.write(REPLAY_MARKER, history.binding, 64)? }
+    true
+}
