@@ -105,8 +105,9 @@ def run(directory, interop):
             config["rc_registration"] = {"per_second": 1, "burst_count": 5}
             config["rc_login"] = {"address": {"per_second": 1, "burst_count": 10}}
             config.update(refreshable_access_token_lifetime="1s", refresh_token_lifetime="2s")
-        if interop == "--interop":
-            # Seed a full page of history without waiting on the default send limit.
+        if interop in ("--interop", "--vodozemac"):
+            # Allow the peer's burst of messages, edits, reaction and sticker,
+            # plus the seeded history in the clear room.
             config["rc_message"] = {"per_second": 10, "burst_count": 50}
         (directory / "homeserver.yaml").write_text(json.dumps(config))
         command = ["synapse_homeserver", "-c", "homeserver.yaml"]
