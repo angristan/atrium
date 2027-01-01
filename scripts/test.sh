@@ -4,6 +4,39 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export BLOOD_OFFLINE=1
 
+# Opt in to just the edited test files. Never turn an empty selection into
+# Blood's bare `test` (the entire workspace).
+if [[ ${1-} == --changed-tests ]]; then
+    shift
+    base=${1-HEAD}
+    if (( $# > 1 )) || [[ -z $base || $base == -?* ]]; then
+        echo "Usage: $0 --changed-tests [commit|-]" >&2
+        exit 2
+    fi
+    if [[ $base == - ]]; then
+        paths=$(cat)
+    else
+        commit=$(git rev-parse --verify "$base^{commit}")
+        paths=$(git diff --name-only --no-renames "$commit" -- '*_tests.blood' &&
+            git ls-files --others --exclude-standard -- '*_tests.blood')
+    fi
+    set --
+    while IFS= read -r path; do
+        [[ -n $path ]] || continue
+        if [[ ! $path =~ ^(app|sdk|bench)/[a-zA-Z0-9_]+_tests\.blood$ || ! -f $path || -L $path ]]; then
+            echo "Missing or unsupported test file: $path" >&2
+            exit 2
+        fi
+        set -- "$@" "$path"
+    done <<< "$paths"
+    if (( ! $# )); then
+        echo "No *_tests.blood files selected. Specify a test file or --all." >&2
+        exit 2
+    fi
+    printf 'Testing only %s\n' "$@" >&2
+    exec blood --frozen test "$@"
+fi
+
 # Pass explicit filters and paths straight to Blood, even outside a checkout.
 if (( $# )); then
     if [[ $1 == --all ]]; then shift; fi

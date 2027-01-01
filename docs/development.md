@@ -9,6 +9,8 @@ Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Cla
 ```sh
 blood --frozen check                       # Type-check all packages
 ./scripts/test.sh                          # Select tests for local edits
+./scripts/test.sh --changed-tests          # Only edited *_tests.blood files
+./scripts/test.sh --changed-tests HEAD^    # Include the latest commit
 ./scripts/test.sh app/dispatch_tests.blood -k 'late Megolm'
 ./scripts/test.sh sdk/store.blood -k 'bounded message search'
 ./scripts/test.sh sdk/store.blood --list
@@ -23,7 +25,16 @@ With no arguments, [test.sh](../scripts/test.sh) selects staged, unstaged and un
 
 Explicit arguments override Git selection. A source file selects sibling tests and direct callers. Add `--all-reaching` for indirect callers or `--list` to preview the selection. A filter that matches nothing exits with status 2.
 
-For quick feedback, keep the same checkout and Blood cache. Use `-k` with part of a test name. Selecting a widely used file can take as long as running the full suite.
+For quick feedback, keep the same checkout and Blood cache. Pass a test file directly and add `-k` with part of a test name if needed. This also works without Git. Selecting a widely used source file can take as long as running the full suite.
+
+`--changed-tests` compares the current checkout with a commit (default `HEAD`) and includes untracked test files. It prints each selected path and fails on an empty selection, a missing file or a Git error. It skips caller discovery and tests embedded in production files. Use `./scripts/check.sh` before pushing.
+
+If a sandbox hides `.git`, pass it a fresh list of tracked test edits from the same checkout. Replace `sandbox` with your launcher. The `-` reads one workspace-relative path per line.
+
+```sh
+paths=$(git diff --name-only --no-renames HEAD^ -- '*_tests.blood') &&
+  printf '%s\n' "$paths" | sandbox ./scripts/test.sh --changed-tests -
+```
 
 ### Focused desktop checks
 
