@@ -16,7 +16,8 @@
 uint64_t atrium_voice_list(uint32_t synthetic) { return 0; }
 int32_t atrium_voice_row(uint64_t id, uint32_t side, uint32_t index, char *out, size_t cap) { return -1; }
 void atrium_voice_forget(uint64_t id) {}
-void atrium_voice_test_remove(uint64_t id, uint32_t side, uint32_t index) {}
+void atrium_voice_test_remove(uint64_t id, uint32_t side, uint32_t index, uint32_t on_open) {}
+int32_t atrium_voice_test_state(uint64_t id, uint32_t field) { return -1; }
 uint64_t atrium_voice_open_selected(uint32_t synthetic, uint64_t list, uint32_t input, uint32_t output) { return 0; }
 int32_t atrium_voice_available(void) { return 0; }
 uint64_t atrium_voice_open(uint32_t synthetic) { return 0; }
@@ -56,6 +57,7 @@ typedef struct {
     Endpoint *input, *output;
     GAsyncQueue *commands, *events;
     gint stopped, failed, devices, frames;
+    gint applied, starts;
     // Owned by the session thread. Signal handlers only touch atomic fields,
     // the event queue and the element passed to them.
     GstElement *pipe, *peer, *mic, *speaker, *receive;
@@ -104,7 +106,15 @@ static gboolean live(Voice *v) {
     return !g_atomic_int_get(&v->stopped) && !g_atomic_int_get(&v->failed);
 }
 
-static void fail(Voice *v) { g_atomic_int_set(&v->failed, 1); }
+enum { GENERAL_FAILURE = 1, INPUT_LOST, OUTPUT_LOST, IDENTITY_FAILURE };
+
+static void fail(Voice *v) { g_atomic_int_compare_and_exchange(&v->failed, 0, GENERAL_FAILURE); }
+
+static gboolean endpoints_live(Voice *v) {
+    if (!present(v->input)) g_atomic_int_compare_and_exchange(&v->failed, 0, INPUT_LOST);
+    if (!present(v->output)) g_atomic_int_compare_and_exchange(&v->failed, 0, OUTPUT_LOST);
+    return live(v);
+}
 
 static void enqueue(GAsyncQueue *queue, int kind, char *text) {
     Message *m = g_new(Message, 1);
@@ -242,8 +252,7 @@ static GstWebRTCSessionDescription *remote(Voice *v, const char *text, gboolean 
 static GstPadProbeReturn allow_audio(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
     Voice *v = data;
     int bit = GST_PAD_DIRECTION(pad) == GST_PAD_SRC ? 1 : 2;
-    if (!present(v->input) || !present(v->output)) fail(v);
-    return live(v) && (g_atomic_int_get(&v->devices) & bit) ? GST_PAD_PROBE_OK : GST_PAD_PROBE_DROP;
+    return endpoints_live(v) && (g_atomic_int_get(&v->devices) & bit) ? GST_PAD_PROBE_OK : GST_PAD_PROBE_DROP;
 }
 
 static void release_probe(gpointer data) { release(data); }
@@ -344,19 +353,37 @@ static gboolean real_device(GstElement *device) {
     return real;
 }
 
-static gboolean devices(Voice *v, int flags) {
-    if (!present(v->input) || !present(v->output)) return FALSE;
+// In 1.28.9 alsasrc and alsasink open synchronously at NULL -> READY.
+// The source can prepare its ring buffer in PAUSED. Keep both elements
+// locked, verify the open at READY and repeat on every NULL -> PLAYING.
+static gboolean activate(Voice *v, GstElement *element, Endpoint *e, int bit) {
+    if (e) {
+        if (!pcm_state(e, FALSE) ||
+            gst_element_set_state(element, GST_STATE_READY) != GST_STATE_CHANGE_SUCCESS ||
+            !pcm_state(e, TRUE)) {
+            g_atomic_int_compare_and_exchange(&v->failed, 0, IDENTITY_FAILURE);
+            return FALSE;
+        }
+    }
+    if (!endpoints_live(v) || !(g_atomic_int_get(&v->devices) & bit)) return FALSE;
+    if (v->synthetic && bit == 1) g_atomic_int_inc(&v->starts);
+    return gst_element_set_state(element, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE;
+}
+
+static gboolean devices(Voice *v, int before, int flags) {
+    if (!endpoints_live(v)) return FALSE;
     gboolean capture = flags & 1;
     gboolean playback = flags & 2;
     if (!playback) g_object_set(v->receive, "drop", TRUE, NULL);
-    if (gst_element_set_state(v->mic, capture ? GST_STATE_PLAYING : GST_STATE_NULL) == GST_STATE_CHANGE_FAILURE)
-        return FALSE;
-    if (gst_element_set_state(v->speaker, playback ? GST_STATE_PLAYING : GST_STATE_NULL) == GST_STATE_CHANGE_FAILURE)
-        return FALSE;
+    if (!capture && gst_element_set_state(v->mic, GST_STATE_NULL) != GST_STATE_CHANGE_SUCCESS) return FALSE;
+    if (!playback && gst_element_set_state(v->speaker, GST_STATE_NULL) != GST_STATE_CHANGE_SUCCESS) return FALSE;
+    if (playback && !(before & 2) && !activate(v, v->speaker, v->output, 2)) return FALSE;
+    if (capture && !(before & 1) && !activate(v, v->mic, v->input, 1)) return FALSE;
     if (!v->synthetic && ((capture && !v->input && !real_device(v->mic)) ||
                           (playback && !v->output && !real_device(v->speaker)))) return FALSE;
-    if (!present(v->input) || !present(v->output)) return FALSE;
+    if (!endpoints_live(v)) return FALSE;
     if (playback) g_object_set(v->receive, "drop", FALSE, NULL);
+    if (v->synthetic) g_atomic_int_set(&v->applied, flags);
     return TRUE;
 }
 
@@ -365,8 +392,7 @@ static gpointer run(gpointer data) {
     GstBus *bus = NULL;
     int flags = 0;
     gint64 deadline = g_get_monotonic_time() + 120 * G_TIME_SPAN_SECOND;
-    while (live(v)) {
-        if (!present(v->input) || !present(v->output)) { fail(v); break; }
+    while (endpoints_live(v)) {
         Message *m = g_async_queue_timeout_pop(v->commands, 10000);
         if (m) {
             if (m->kind == TURN && !v->pipe && v->turns.length < 16) {
@@ -398,7 +424,7 @@ static gpointer run(gpointer data) {
             else deadline = MIN(deadline, g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND);
         }
         int desired = g_atomic_int_get(&v->devices);
-        if (flags != desired && !devices(v, desired)) fail(v);
+        if (flags != desired && !devices(v, flags, desired)) fail(v);
         flags = desired;
         GstMessage *notice;
         while ((notice = gst_bus_pop(bus))) {
@@ -601,6 +627,20 @@ void atrium_voice_close(uint64_t id) {
         release(v);
     }
     g_mutex_unlock(&lock);
+}
+
+// Test-only: applied device flags, first failure and microphone starts.
+int32_t atrium_voice_test_state(uint64_t id, uint32_t field) {
+    int result = -1;
+    g_mutex_lock(&lock);
+    Voice *v = lookup(id);
+    if (v && v->synthetic) {
+        if (field == 0) result = g_atomic_int_get(&v->applied);
+        if (field == 1) result = g_atomic_int_get(&v->failed);
+        if (field == 2) result = g_atomic_int_get(&v->starts);
+    }
+    g_mutex_unlock(&lock);
+    return result;
 }
 
 // Test-only wait: never blocks a physical session. Zero waits for the bounded

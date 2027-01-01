@@ -2,15 +2,19 @@
 // kernel metadata, never open an audio stream to identify a device. Pulse
 // server streams can move to another source; only expose direct ALSA PCMs.
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #define VOICE_ROWS 12
 typedef struct {
-    char label[96], node[64], address[32];
-    int pin;
-    gint removed; // Synthetic fixture only.
+    char label[96], node[64], address[32], status[96];
+    int pin, generation;
+    char *registration;
+    char *fixture;
+    gint removed, open_fault; // Synthetic fixtures only.
 } Endpoint;
 
 typedef struct {
@@ -25,25 +29,79 @@ static uint64_t list_serial, requested;
 static gboolean scanning;
 static DeviceList *listed;
 
+static void release_endpoint(Endpoint *e) {
+    if (e->pin >= 0) close(e->pin);
+    if (e->generation >= 0) close(e->generation);
+    if (e->fixture) {
+        rmdir(e->registration);
+        rmdir(e->fixture);
+    }
+    g_free(e->registration);
+    g_free(e->fixture);
+}
+
 static void free_list(gpointer data) {
     DeviceList *list = data;
     for (unsigned side = 0; side < 2; side++)
         for (unsigned i = 0; i < list->count[side]; i++)
-            if (list->rows[side][i].pin >= 0) close(list->rows[side][i].pin);
+            release_endpoint(&list->rows[side][i]);
 }
 
 static void drop_list(DeviceList *list) {
     if (list) g_atomic_rc_box_release_full(list, free_list);
 }
 
-// Keep the original node alive without opening it for I/O. A card number
-// may be reused after unplug, even while the call is muted or still ringing.
+static gboolean same_object(int fd, const char *path) {
+    struct stat pinned, current;
+    return !fstat(fd, &pinned) && pinned.st_nlink && !stat(path, &current) &&
+        current.st_dev == pinned.st_dev && current.st_ino == pinned.st_ino;
+}
+
+// A static /dev node can survive unplug. Also pin the live kernel PCM
+// registration, which is retired even when the same card number returns.
 static gboolean present(Endpoint *e) {
     if (!e) return TRUE;
-    if (e->pin < 0) return !g_atomic_int_get(&e->removed);
-    struct stat pinned, current;
-    return !fstat(e->pin, &pinned) && pinned.st_nlink && S_ISCHR(pinned.st_mode) &&
-        !lstat(e->node, &current) && current.st_dev == pinned.st_dev && current.st_ino == pinned.st_ino;
+    return !g_atomic_int_get(&e->removed) && same_object(e->pin, e->fixture ? e->fixture : e->node) &&
+        same_object(e->generation, e->registration);
+}
+
+static gboolean kernel_fs(int fd, long magic) {
+    struct statfs fs;
+    return !fstatfs(fd, &fs) && fs.f_type == magic;
+}
+
+// Read one bounded kernel record. Never wait for a pipe or follow a
+// substituted final symlink in place of ALSA metadata.
+static gboolean read_pcm_info(const char *path, char *out, size_t capacity) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return FALSE;
+    ssize_t n = kernel_fs(fd, PROC_SUPER_MAGIC) ? read(fd, out, capacity - 1) : -1;
+    close(fd);
+    if (n <= 0) return FALSE;
+    out[n] = 0;
+    return TRUE;
+}
+
+// Require the selected hardware substream itself to change from closed to
+// OPEN under this worker's TID. Reading the "device" property only proves
+// what was requested. Do not advance to PAUSED without kernel confirmation.
+static gboolean pcm_state(Endpoint *e, gboolean opened) {
+    char status[512], owner[64];
+    int tid = gettid();
+    g_snprintf(owner, sizeof(owner), "owner_pid   : %d\n", tid);
+    if (e->fixture) {
+        int fault = g_atomic_int_get(&e->open_fault);
+        if (opened && fault == 1) {
+            // Same address and static node; a different registration at READY.
+            if (rmdir(e->registration) || mkdir(e->registration, 0700)) return FALSE;
+        }
+        if (opened) g_snprintf(status, sizeof(status), "state: OPEN\nowner_pid   : %d\n", fault == 2 ? 0 : tid);
+        else g_strlcpy(status, "closed\n", sizeof(status));
+    } else if (!read_pcm_info(e->status, status, sizeof(status))) return FALSE;
+    if (!present(e)) return FALSE;
+    if (!opened) return !strcmp(status, "closed\n");
+    return g_str_has_prefix(status, "state: OPEN\n") &&
+        g_str_has_prefix(status + strlen("state: OPEN\n"), owner);
 }
 
 // Only plain, bounded text crosses into the UI. Never treat a label as
@@ -71,22 +129,26 @@ static void list_pcm(DeviceList *list, const char *file) {
     if (strcmp(file, e->node + strlen("/dev/snd/"))) return;
     e->pin = open(e->node, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (e->pin < 0) return;
-    if (!present(e)) { close(e->pin); return; }
-    g_snprintf(e->address, sizeof(e->address), "hw:%u,%u", card, pcm);
-    char path[80], name[64] = "", label[192], info[128] = "";
+    e->registration = g_strdup_printf("/sys/class/sound/%s", file);
+    e->generation = open(e->registration, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    g_snprintf(e->status, sizeof(e->status), "/proc/asound/card%u/pcm%u%c/sub0/status", card, pcm, direction);
+    struct stat node;
+    if (e->generation < 0 || !kernel_fs(e->generation, SYSFS_MAGIC) || fstat(e->pin, &node) ||
+        !S_ISCHR(node.st_mode) || !present(e) || access(e->status, R_OK)) {
+        release_endpoint(e);
+        return;
+    }
+    g_snprintf(e->address, sizeof(e->address), "hw:%u,%u,0", card, pcm);
+    char path[80], name[64] = "", label[192], info[512];
     g_snprintf(path, sizeof(path), "/proc/asound/card%u/id", card);
-    FILE *f = fopen(path, "re");
-    if (f) {
-        if (!fgets(name, sizeof(name), f)) name[0] = 0;
-        fclose(f);
-    }
+    read_pcm_info(path, name, sizeof(name));
     g_snprintf(path, sizeof(path), "/proc/asound/card%u/pcm%u%c/info", card, pcm, direction);
-    f = fopen(path, "re");
-    if (f) {
-        while (fgets(info, sizeof(info), f) && !g_str_has_prefix(info, "name: ")) info[0] = 0;
-        fclose(f);
+    char *title = read_pcm_info(path, info, sizeof(info)) ? strstr(info, "\nname: ") : NULL;
+    if (title) {
+        title += 7;
+        title[strcspn(title, "\r\n")] = 0;
     }
-    g_snprintf(label, sizeof(label), "%u:%u %s %s", card, pcm, name, *info ? info + 6 : "");
+    g_snprintf(label, sizeof(label), "%u:%u %s %s", card, pcm, name, title ? title : "");
     label_device(e, label);
     list->count[side]++;
 }
@@ -97,7 +159,13 @@ static gpointer discover(gpointer data) {
         for (unsigned side = 0; side < 2; side++) {
             for (unsigned i = 0; i < 2; i++) {
                 Endpoint *e = &list->rows[side][i];
-                e->pin = -1;
+                e->fixture = g_dir_make_tmp("atrium-voice-XXXXXX", NULL);
+                if (!e->fixture) continue;
+                e->registration = g_build_filename(e->fixture, "pcm", NULL);
+                e->pin = open(e->fixture, O_PATH | O_DIRECTORY | O_CLOEXEC);
+                e->generation = mkdir(e->registration, 0700) ? -1 :
+                    open(e->registration, O_PATH | O_DIRECTORY | O_CLOEXEC);
+                if (!present(e)) { release_endpoint(e); continue; }
                 label_device(e, i ? "Studio\n! \xe2\x80\xae\"USB\"" : "Studio");
                 list->count[side]++;
             }
@@ -198,9 +266,12 @@ static gboolean bind_pcm(GstElement *element, Endpoint *e) {
     return ok;
 }
 
-void atrium_voice_test_remove(uint64_t id, uint32_t side, uint32_t index) {
+void atrium_voice_test_remove(uint64_t id, uint32_t side, uint32_t index, uint32_t on_open) {
     g_mutex_lock(&list_lock);
-    if (listed && listed->id == id && listed->synthetic && side < 2 && index && index <= listed->count[side])
-        g_atomic_int_set(&listed->rows[side][index - 1].removed, 1);
+    if (listed && listed->id == id && listed->synthetic && side < 2 && index && index <= listed->count[side]) {
+        Endpoint *e = &listed->rows[side][index - 1];
+        if (on_open) g_atomic_int_set(&e->open_fault, on_open);
+        else g_atomic_int_set(&e->removed, 1);
+    }
     g_mutex_unlock(&list_lock);
 }
