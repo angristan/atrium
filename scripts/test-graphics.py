@@ -163,18 +163,20 @@ def check_search_digits(capture):
     # Change one tabular digit per frame. Its changed pixels give the physical
     # position of that logical digit without a font-specific reference image.
     box = (610, 65, 910, 98)
-    digits = "12345"
+    failures = []
 
     def field(tag, prefix, value):
         image = capture(f"search-{tag}-{value}", "--demo", "--dark",
                         "--search-query", prefix + value)
         return region(image, box)
 
-    for tag, prefix in (("ltr", "hello "), ("rtl", "مرحبا ")):
+    for tag, prefix, digits in (("ltr", "hello ", "12345"), ("rtl", "مرحبا ", "12345"),
+                                ("indic", "مرحبا ", "١٢٣٤٥"), ("persian", "مرحبا ", "۱۲۳۴۵")):
+        zero = chr(ord(digits[0]) - 1)
         original = field(tag, prefix, digits)
         positions = []
         for i, digit in enumerate(digits):
-            edited = field(tag, prefix, digits[:i] + "0" + digits[i + 1:])
+            edited = field(tag, prefix, digits[:i] + zero + digits[i + 1:])
             pairs = zip(original, edited, strict=True)
             columns = [j % (box[2] - box[0]) for j, (a, b) in enumerate(pairs) if abs(a - b) > 50]
             if len(columns) < 5 or max(columns) - min(columns) > 14:
@@ -186,7 +188,9 @@ def check_search_digits(capture):
         order = "".join(digit for _, digit in sorted(zip(positions, digits)))
         print(f"Room search ({tag}): {digits} rendered as {order}, digit centers {positions}")
         if order != digits:
-            raise RuntimeError(f"Unexpected {tag} search digit order: {order}")
+            failures.append(f"Unexpected {tag} search digit order: {order}")
+    if failures:
+        raise RuntimeError("; ".join(failures))
 
 
 def render(binary):

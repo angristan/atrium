@@ -216,10 +216,42 @@ def exercise(binary, wayland):
         wait_for(app, lambda: read(wayland, mime) == b"2", "Search selected the wrong digit")
         key("ctrl+a", "ctrl+c")
         wait_for(app, lambda: read(wayland, mime) == search, "Search copy changed logical text")
+        # Identical suffixes must paint identically at the scrolled end.
+        # 5000 bytes exceeds the toolkit's single-measurement limit. Compare
+        # the final 90 pixels (including the caret) to a short scrolled line.
+        def tail():
+            return region("90x24+1098+70")
+
+        for letter in (b"i", b"W"):
+            reference = selected = None
+            for count in (136, 5000):
+                key("ctrl+a", "BackSpace")
+                wait_for(app, lambda: not search_ink(), "Search did not clear")
+                value = b"prefix " + letter * count + b"12345"
+                with selection(wayland, mime, value) as owner:
+                    key("ctrl+v")
+                    wait_for(app, search_ink, "Long paste not visible")
+                    if reference is None:
+                        reference = tail()
+                    else:
+                        wait_for(app, lambda: tail() == reference,
+                                 f"Scrolled search suffix moved after 5000 {letter!r} characters")
+                    key("shift+Left")
+                    if selected is None:
+                        selected = wait_for(app, lambda: (image := tail()) != reference and image,
+                                            "Search selection was not painted")
+                    else:
+                        wait_for(app, lambda: tail() == selected, "Long search selection moved")
+                    key("ctrl+c")
+                    wait_for(app, lambda: owner.poll() is not None, "Long selection was not copied")
+                    if read(wayland, mime) != b"5":
+                        raise RuntimeError("Long selection missed the last digit")
+                    key("ctrl+a", "ctrl+c")
+                    wait_for(app, lambda: read(wayland, mime) == value, "Paste changed the prefix or text")
         key("ctrl+q")
         if app.wait(timeout=5) != 0:
             raise RuntimeError("Unclean exit")
-    print(f"{'Wayland' if wayland else 'X11'}: UTF-8 paste, external copy/cut, self-paste, mixed search selection, file review/cancel/send and thread/room PNG attachments")
+    print(f"{'Wayland' if wayland else 'X11'}: UTF-8 paste, external copy/cut, self-paste, mixed search selection, 5000-character pastes, file review/cancel/send and thread/room PNG attachments")
 
 
 def main():

@@ -1,5 +1,43 @@
 namespace atrium.timeline
 
+// Split after bidi reordering, preserving grapheme boundaries and visual order.
+// HarfBuzz guesses RTL for Arabic-script digits even in an LTR number. Give
+// each such digit its own buffer. Very long lines also need bounded buffers:
+// View.measure_bytes substitutes a fixed advance above 4096 bytes.
+priv fn search_runs(line: EdLine, bytes: [u8], runs: [ui.tokens.BidiRun]) -> Vec<ui.tokens.BidiRun> {
+    let out: Vec<ui.tokens.BidiRun> = []
+    for run in runs {
+        let start = run.start
+        let end = start + run.len
+        let long = run.len > 256 || line.stops[end] - line.stops[start] > 4096
+        let before = out.len()
+        let first = start
+        while first < end {
+            let last = first
+            while last < end {
+                let p = line.stops[last]
+                let (cp, _) = ui.utf8_scalar(bytes, p, line.stops[last + 1])
+                let digit = !run.is_rtl() && ((cp >= 0x660 && cp <= 0x669) || (cp >= 0x6F0 && cp <= 0x6F9))
+                if last > first && (digit || (long && last - first >= 128)
+                    || line.stops[last + 1] - line.stops[first] > 4096) { break }
+                last += 1
+                if digit { break }
+            }
+            out.push(ui.tokens.BidiRun { start: first, len: last - first, level: run.level })
+            first = last
+        }
+        if run.is_rtl() {
+            for i in 0..(out.len() - before) / 2 {
+                let j = out.len() - 1 - i
+                let temp = out[before + i]
+                out[before + i] = out[j]
+                out[j] = temp
+            }
+        }
+    }
+    out
+}
+
 // Use the composer's directional runs without wrapping or right-aligning
 // against an artificial document width. All stops stay in logical bytes.
 priv fn search_line(mut v: ui.View<atrium.Msg>, text: str, font: ui.Font) -> EdLine {
@@ -16,14 +54,13 @@ priv fn search_line(mut v: ui.View<atrium.Msg>, text: str, font: ui.Font) -> EdL
     }
     let order = reading_order(bytes.view_of())
     let levels = paragraph_levels(text, bytes.view_of(), 0, text.len(), order.rtl)
-    place_runs(mut v, mut line, bytes.view_of(), font, 0.0, levels.view_of(), order.rtl)
+    place_runs(mut v, mut line, bytes.view_of(), font, 0.0, levels.view_of(), order.rtl, true)
     move line
 }
 
-priv fn search_scroll(line: EdLine, caret: u64, previous: f32, width: f32) -> f32 {
+priv fn search_scroll(line: EdLine, x: f32, previous: f32, width: f32) -> f32 {
     let room = std.f32.max(0.0, width - 1.5)
     let end = std.f32.max(0.0, x_of(line, if line.rtl { 0 } else { line.end }) - room)
-    let x = x_of(line, caret)
     let margin = std.f32.min(room * 0.2, 14.0)
     let offset = std.f32.min(previous, end)
     if x < offset { offset = x - margin }
@@ -31,11 +68,38 @@ priv fn search_scroll(line: EdLine, caret: u64, previous: f32, width: f32) -> f3
     std.f32.clamp(offset, 0.0, end)
 }
 
-priv fn search_hit(line: EdLine, x: f32, field: ui.TextField) -> u64 {
-    let at = stop_at_x(line, x)
-    if field.marked_line.is_empty() || at <= field.marked.anchor { return at }
-    if at < field.marked.caret { return std.num.min(field.selection.anchor, field.selection.caret) }
-    at - field.marked.caret + std.num.max(field.selection.anchor, field.selection.caret)
+// The same byte offset can have two visual positions. Retain the clicked
+// run for the caret; clipboard and editing always use the logical offset.
+priv fn search_x(line: EdLine, at: u64, affinity: Option<u64>) -> f32 {
+    if affinity is .Some(i) && i < line.runs.len() {
+        let r = line.runs[i]
+        if at == line.stops[r.first] { return r.left + (if r.rtl { r.width } else { 0.0 }) }
+        if at == line.stops[r.last] { return r.left + (if r.rtl { 0.0 } else { r.width }) }
+    }
+    x_of(line, at)
+}
+
+priv fn search_hit(line: EdLine, x: f32, field: ui.TextField) -> atrium.SearchHit {
+    for i in 0..line.runs.len() {
+        let r = line.runs[i]
+        // Pointer coordinates round to physical pixels at a shared edge.
+        if x > r.left + r.width + 0.5 && i + 1 < line.runs.len() { continue }
+        let best = r.first
+        let distance = std.f32.abs(x - search_x(line, line.stops[best], .Some(i)))
+        for j in r.first + 1..=r.last {
+            let pos = if j == r.last { r.left + (if r.rtl { 0.0 } else { r.width }) } else { line.xs[j] }
+            let d = std.f32.abs(x - pos)
+            if d < distance { best = j; distance = d }
+        }
+        let at = line.stops[best]
+        if field.marked_line.is_empty() { return atrium.SearchHit { at, run: .Some(i) } }
+        if at > field.marked.anchor {
+            at = if at < field.marked.caret { std.num.min(field.selection.anchor, field.selection.caret) }
+                else { at - field.marked.caret + std.num.max(field.selection.anchor, field.selection.caret) }
+        }
+        return atrium.SearchHit { at }
+    }
+    atrium.SearchHit { at: 0 }
 }
 
 priv fn search_event(s: atrium.AppState, field: ui.TextField, line: EdLine, scroll: f32, move e: ui.InputEvent) -> ui.Reply<atrium.Msg> {
@@ -43,24 +107,25 @@ priv fn search_event(s: atrium.AppState, field: ui.TextField, line: EdLine, scro
     let input: atrium.SearchInput = match move e.kind {
         .Focus => .Focus(true)
         .Blur => .Focus(false)
-        .Composing { text, caret } => .Mark { text: move text, caret }
         .Down { button: .Left, .. } => .Press {
-            at: search_hit(line, e.x + scroll - ED_PAD_X, field), x: e.x, extend: e.mods.shift, ns: e.time_ns
+            hit: search_hit(line, e.x + scroll - ED_PAD_X, field), x: e.x, extend: e.mods.shift, ns: e.time_ns
         }
         .Move if s.search_editor.dragging => .Drag(search_hit(line, e.x + scroll - ED_PAD_X, field))
         .Up { .. } | .Cancel => .Release
         .Key { key, .. } => {
-            if key is .Escape && !s.search_editor.preedit.is_empty() { .Mark { text: "", caret: 0 } }
-            else if key is .Escape && sel.anchor != sel.caret { .Select(atrium.DraftSel.at(sel.caret)) }
+            if key is .Escape && e.mods == (ui.Mods {}) && !s.search_editor.preedit.is_empty() { .CancelIme }
+            else if key is .Escape && e.mods == (ui.Mods {}) && sel.anchor != sel.caret { .Select(atrium.DraftSel.at(sel.caret)) }
             else {
                 let .Move { unit, right, extend } = ui.edit_key(key, e.mods) else { return .Pass }
                 if !field.marked_line.is_empty() { return .Take }
                 // Shift extends a logical range. Plain arrows follow visual
                 // grapheme stops, including transitions into numeric runs.
+                let x = search_x(line, sel.caret, s.search_editor.affinity)
                 let at = if !extend && unit is .Grapheme && sel.anchor != sel.caret {
-                    if right == (x_of(line, sel.anchor) < x_of(line, sel.caret)) { sel.caret } else { sel.anchor }
+                    if right == (search_x(line, sel.anchor, s.search_editor.affinity) < x) { sel.caret } else { sel.anchor }
                 } else if !extend && unit is .Grapheme && !line.runs.is_empty() {
-                    next_visual_stop(line, sel.caret, right) ?? sel.caret
+                    let .Some(next) = next_visual_stop(line, sel.caret, right, .Some(x)) else { return .Take }
+                    next
                 } else { ui.edit_step(field.value, 0, field.value.len(), sel.caret, right, unit) }
                 .Select(atrium.DraftSel { anchor: if extend { sel.anchor } else { at }, caret: at })
             }
@@ -88,24 +153,8 @@ priv fn paint_search(mut v: ui.View<atrium.Msg>, line: EdLine, text: str, font: 
                     fill: if composing { pal.ink_muted } else { pal.accent_soft }
                 })
             }
-            // Large pastes can exceed the host width cache and the glyph
-            // budget for a frame. Keep shaping context outside the clip.
-            let first = run.first
-            let last = run.last
-            if last - first > 256 {
-                while first + 12 < last {
-                    let x = line.xs[first + 12]
-                    if (if run.rtl { x <= scroll + width } else { x >= scroll }) { break }
-                    first += 1
-                }
-                while last > first + 12 {
-                    let x = line.xs[last - 12]
-                    if (if run.rtl { x >= scroll } else { x <= scroll + width }) { break }
-                    last -= 1
-                }
-            }
-            let edge = if first == run.first { run.left + (if run.rtl { run.width } else { 0.0 }) } else { line.xs[first] }
-            atrium.theme.paint_runs(mut v, text[line.stops[first]..line.stops[last]], font, pal.ink_primary,
+            let edge = run.left + (if run.rtl { run.width } else { 0.0 })
+            atrium.theme.paint_runs(mut v, text[start..end], font, pal.ink_primary,
                 ED_PAD_X + edge - scroll, h, run.rtl)
         }
         if caret is .Some(x) {
@@ -133,7 +182,8 @@ pub fn search_field(mut v: ui.View<atrium.Msg>, s: atrium.AppState, pal: atrium.
     let display = if composing { f.marked_line } else { f.value }
     let line = search_line(mut v, display, font)
     let at = if composing { f.clause.caret } else { f.selection.caret }
-    let scroll = if focused { search_scroll(line, at, editor.scroll, width) } else { 0.0 }
+    let x = search_x(line, at, if composing { .None } else { editor.affinity })
+    let scroll = if focused { search_scroll(line, x, editor.scroll, width) } else { 0.0 }
     let stamp = s.search_stamp()
     let ink = if display.is_empty() { spec.style } else {
         v.style(ui.Style { color: .Some(ui.Color.clear()), caret_ink: .Some(ui.Color.clear()), ..v.lookup_style(spec.style) })
@@ -150,7 +200,7 @@ pub fn search_field(mut v: ui.View<atrium.Msg>, s: atrium.AppState, pal: atrium.
     if !display.is_empty() {
         let span = if composing { f.marked } else { f.selection }
         let selection = if focused { atrium.DraftSel { anchor: span.anchor, caret: span.caret } } else { atrium.DraftSel {} }
-        let caret: Option<f32> = if focused { .Some(x_of(line, at)) } else { .None }
+        let caret: Option<f32> = if focused { .Some(x) } else { .None }
         paint_search(mut v, line, display, font, pal, scroll, width, selection, composing, caret)
     }
 }

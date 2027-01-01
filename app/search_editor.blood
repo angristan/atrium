@@ -6,6 +6,7 @@ pub struct SearchEditor {
     pub field: ui.TextField = ui.TextField {}
     pub focused: bool = false
     pub dragging: bool = false
+    pub affinity: Option<u64> = .None
     pub scroll: f32 = 0.0
     pub preedit: str = ""
     pub clause: u64 = 0
@@ -26,7 +27,65 @@ pub fn AppState.search_stamp(s: AppState) -> SearchStamp {
     SearchStamp { gen: s.session_gen, request: s.search_request_id, device: s.device_search(), serial: s.search_editor.serial }
 }
 
+// The scene owns marked text and cancellation. Mirror only the marked span
+// for directional painting. Keep ownership through a clear-before-commit;
+// a queued composed commit carries no field ID once focus has changed.
+@derive(Copy)
+priv enum SearchIme {
+    Idle
+    Active(ui.Id)
+    Cleared(ui.Id)
+    Cancelled(ui.Id)
+}
+
+priv fn cancel_search_ime(mut s: AppState) {
+    match s.search_ime {
+        .Active(id) | .Cleared(id) => s.search_ime = .Cancelled(id)
+        _ => {}
+    }
+    s.search_editor.preedit = ""
+}
+
+priv fn reconcile_search_ime(mut s: AppState, mut w: ui.Scene<Msg>) {
+    let id = match s.search_ime {
+        .Active(id) | .Cleared(id) | .Cancelled(id) => id
+        .Idle => return
+    }
+    if w.focused() != id || !s.search_editor.focused || !s.search_controls_active()
+        || !s.window_focused || s.window_hidden || id != focus_target_id(.RoomSearch, s.search_field_key()) {
+        cancel_search_ime(mut s)
+    }
+    if s.search_ime is .Cancelled(_) && w.eph.preedit is .Some(mark) && mark.field == id {
+        let _ = w.eph.cancel_preedit()
+        w.invalidate()
+    }
+}
+
+priv fn search_preedit(mut s: AppState, mut w: ui.Scene<Msg>, nonempty: bool) {
+    if !(std.os.target() is .Linux) { return }
+    // Custom composers handle their own preedit without a toolkit field.
+    if w.focused() != focus_target_id(.RoomSearch, s.search_field_key()) {
+        if nonempty { s.search_ime = .Idle }
+        return
+    }
+    if w.eph.preedit is .Some(mark) && mark.field == w.focused() {
+        s.search_ime = .Active(mark.field)
+        s.search_editor.preedit = std.text.from_utf8_lossy(w.eph.preedit_text())
+        s.search_editor.clause = mark.cursor_end.to_u64()
+    } else if s.search_ime is .Active(id) {
+        s.search_ime = .Cleared(id)
+        s.search_editor.preedit = ""
+    } else { return }
+    s.search_editor.serial += 1
+    w.invalidate()
+}
+
+priv fn stale_search_commit(s: AppState, e: ui.engine.HostEvent) -> bool {
+    s.search_ime is .Cancelled(_) && e.kind == ui.engine.EV_COMMIT && (e.mods & ui.engine.COMMIT_COMPOSED) != 0
+}
+
 priv fn reset_search_editor(mut s: AppState) {
+    cancel_search_ime(mut s)
     let n = s.room_search_query.len()
     if s.device_search() && s.room_search_query.starts_with("/local ") { n -= 7 }
     let field = ui.TextField { rev: s.search_editor.field.rev + 1 }
@@ -35,17 +94,23 @@ priv fn reset_search_editor(mut s: AppState) {
     s.search_editor = SearchEditor { field: move field, serial: s.search_editor.serial + 1, focused: s.search_editor.focused && s.search_controls_active() }
 }
 
+@derive(Copy, Eq, Show)
+pub struct SearchHit {
+    pub at: u64
+    pub run: Option<u64> = .None
+}
+
 @derive(Eq, Show)
 pub enum SearchInput {
     Focus(bool)
-    Mark { text: str, caret: u64 }
-    Press { at: u64, x: f32, extend: bool, ns: u64 }
-    Drag(u64)
+    CancelIme
+    Press { hit: SearchHit, x: f32, extend: bool, ns: u64 }
+    Drag(SearchHit)
     Release
     Select(DraftSel)
     Insert { text: str, ns: u64, composed: bool }
     Paste(str)
-    Delete(bool)
+    Delete { forward: bool, ns: u64 }
     Cut
     History(bool)
 }
@@ -58,7 +123,7 @@ pub fn search_change(stamp: SearchStamp, move c: ui.FieldChange, scroll: f32) ->
         .Select => .Select(selection)
         .Type | .Commit => .Insert { text: move c.text, ns: c.time_ns, composed: c.operation is .Commit }
         .Paste => .Paste(move c.text)
-        .Backspace | .ForwardDelete => .Delete(c.operation is .ForwardDelete)
+        .Backspace | .ForwardDelete => .Delete { forward: c.operation is .ForwardDelete, ns: c.time_ns }
         .Cut => .Cut
         .Undo | .Redo => .History(c.operation is .Redo)
     }
@@ -74,7 +139,7 @@ priv fn search_paste_current(s: AppState, stamp: SearchStamp) -> bool {
 priv fn blur_search(mut s: AppState) {
     s.search_editor.focused = false
     s.search_editor.field.blur()
-    s.search_editor.preedit = ""
+    cancel_search_ime(mut s)
     s.search_editor.dragging = false
     s.search_editor.scroll = 0.0
     s.search_editor.serial += 1
@@ -95,37 +160,39 @@ priv fn search_input(mut s: AppState, stamp: SearchStamp, move input: SearchInpu
         s.search_editor.dragging = false
         return
     }
-    if input is .Mark { text, caret } {
-        let clean = ui.field_single_line(text)
-        s.search_editor.clause = std.num.min(caret, clean.len())
-        s.search_editor.preedit = move clean
-        return
-    }
+    if input is .CancelIme { cancel_search_ime(mut s); return }
     if stamp.device && !s.room_search_query.starts_with("/local ") { return }
     let composing = !s.search_editor.preedit.is_empty()
-    s.search_editor.preedit = ""
+    if input is .Insert { composed: true, .. } && s.search_ime is .Cancelled(_) { return }
+    if input is .Insert { .. } && !(s.search_ime is .Cancelled(_)) { s.search_ime = .Idle }
+    cancel_search_ime(mut s)
     let f = std.mem.replace(mut s.search_editor.field, ui.TextField {})
     f.value = if stamp.device { s.room_search_query[7..s.room_search_query.len()].clone() } else { std.mem.take(mut s.room_search_query) }
     if selection is .Some(sel) && (sel.anchor != f.selection.anchor || sel.caret != f.selection.caret) { f.select(sel.anchor, sel.caret) }
+    s.search_editor.affinity = .None
     let rev = f.rev
     match move input {
-        .Press { at, x, extend, ns } => { f.press(at, x, extend, ns); s.search_editor.dragging = true }
-        .Drag(at) => f.drag(at)
+        .Press { hit, x, extend, ns } => {
+            f.press(hit.at, x, extend, ns)
+            s.search_editor.affinity = hit.run
+            s.search_editor.dragging = true
+        }
+        .Drag(hit) => { f.drag(hit.at); s.search_editor.affinity = hit.run }
         .Select(sel) => f.select(sel.anchor, sel.caret)
         .Insert { text, ns, composed } => {
             if composed || composing { let _ = f.commit_ime(text, ns) } else { let _ = f.commit(text, ns) }
         }
         .Paste(text) => { let _ = f.paste(text) }
         .Cut => { let _ = f.cut() }
-        .Delete(forward) => {
-            let change = ui.FieldChange { operation: if forward { .ForwardDelete } else { .Backspace }, selection: f.selection }
+        .Delete { forward, ns } => {
+            let change = ui.FieldChange { operation: if forward { .ForwardDelete } else { .Backspace }, time_ns: ns, selection: f.selection }
             let _ = f.apply_change(change)
         }
         .History(redo) => {
             let change = ui.FieldChange { operation: if redo { .Redo } else { .Undo }, selection: f.selection }
             let _ = f.apply_change(change)
         }
-        .Focus(_) | .Release | .Mark { .. } => {}
+        .Focus(_) | .Release | .CancelIme => {}
     }
     let changed = f.rev != rev
     if stamp.device {
