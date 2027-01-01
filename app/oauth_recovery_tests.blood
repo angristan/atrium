@@ -27,7 +27,7 @@ test "manual OAuth verification after an outage recovers an expired replacement 
             http.ClientStubCtrl.on_post("/token", 200,
                 r#"{"access_token":"next","refresh_token":"latest","expires_in":300,"token_type":"Bearer"}"#)
             let _ = dispatch_with_storage(mut st, .ManualSync)
-            assert retry_oauth_check(mut st).is_empty()
+            assert retry_oauth_check(mut st)[0] is .CaptureInterrupted { session_gen: 7 }
             assert st.refresh_required && st.after_refresh.len() == 1
             let .Some(due) = begin_refresh(mut st, atrium.overlays.wall_time_ms()) else { assert false; return }
             let renewed = finish_poll(mut st, due.outcome)
@@ -65,9 +65,10 @@ test "OAuth expiry recovery pauses if another replacement expires during storage
                 std.sys.Clock.Test.advance(std.time.millis(1000))
                 let result = dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial })
                 if i == 0 {
-                    assert result.is_empty() && begin_refresh(mut st, 1000).is_some()
+                    assert result.len() == 1 && result[0] is .CaptureInterrupted { session_gen: 7 }
+                    assert st.capture == .Blocked && begin_refresh(mut st, 1000).is_some()
                 } else {
-                    assert result[0] is .SyncErr { retry_after_ms: 0, .. }
+                    assert result.len() == 1 && result[0] is .SyncErr { retry_after_ms: 0, .. }
                     assert st.session.is_some() && begin_refresh(mut st, 2000).is_none()
                     assert retry_oauth_check(mut st).is_empty() && http.ClientStubCtrl.request_count() == 4
                 }
@@ -76,6 +77,14 @@ test "OAuth expiry recovery pauses if another replacement expires during storage
             assert retry_oauth_check(mut st).is_empty() && begin_refresh(mut st, 2000).is_some()
         }
     }
+}
+
+priv layer CheckRevocation(events: std.sync.Channel<atrium.WorkerEvent>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url.ends_with("/revoke") { assert events.len() == 1 }
+        http.Client.open(req)?
+    }
+    ..
 }
 
 test "OAuth rejection inside the refresh lead time still retires an unexpired replacement" {
@@ -90,8 +99,23 @@ test "OAuth rejection inside the refresh lead time still retires an unexpired re
             let .RefreshReady { serial, replacement, .. } = ready[0] else { assert false; return }
             std.sys.Clock.Test.advance(std.time.millis(999))
             assert refresh_due(replacement, atrium.overlays.wall_time_ms())
-            let result = dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial })
-            assert result[0] is .SessionExpired { soft_logout: true, .. }
+            let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+            let wake = std.sync.Channel.unbounded<u8>()
+            let tx = events.sink()
+            let pulse = wake.sink()
+            let gate = new_login_gate()
+            let cache = matrix.store.ProtectedWriter.new()
+            defer {
+                release_login_gate(move gate); cache.close()
+                tx.release(); pulse.release(); events.release(); wake.release()
+            }
+            assert st.capture == .Allowed && http.ClientStubCtrl.request_count() == 1
+            provide { CheckRevocation(events) } {
+                handle_cmd_http(gate, mut st, mut cache, tx, pulse, .RefreshSaved { session_gen: 7, serial }, false)
+            }
+            assert events.try_recv() is .Ok(.CaptureInterrupted { session_gen: 7 })
+            assert events.try_recv() is .Ok(.SessionExpired { soft_logout: true, .. }) && events.try_recv().is_err()
+            assert http.ClientStubCtrl.request_count() == 4
             assert st.session.is_none() && begin_refresh(mut st, 999).is_none()
         }
     }
@@ -120,7 +144,8 @@ test "OAuth replacement expiring during whoami retains its grant for bounded rec
             provide { DelayedWhoami } {
                 let result = dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial })
                 assert atrium.overlays.wall_time_ms() == 1001
-                assert result.is_empty() && st.session is .Some(saved) && saved == replacement
+                assert result.len() == 1 && result[0] is .CaptureInterrupted { session_gen: 7 }
+                assert st.capture == .Blocked && st.session is .Some(saved) && saved == replacement
             }
             assert http.ClientStubCtrl.request_count() == 2 && st.oauth_expiry_retried
             assert st.refresh_required && begin_refresh(mut st, 1001).is_some()
