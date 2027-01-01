@@ -1,0 +1,269 @@
+namespace atrium.worker
+
+// The account actor owns the only live exchange. The UI gets public device
+// keys, deadlines and one-use action revisions, never the prepared envelope.
+priv struct SharingSubmission {
+    control: atrium.SharingControl
+    input: Option<std.Redacted<str>>
+}
+
+priv struct SharingHint {
+    event: matrix.types.ToDeviceEvent
+    route: matrix.api.SharingRoute
+    peer: matrix.crypto.SasDevice
+    revision: str
+    received: u64
+    retry_at: u64 = 0
+    attempts: u64 = 0
+}
+
+priv struct HeldSharingSync {
+    done: SyncDone
+    retry_at: u64
+    attempts: u64
+}
+
+priv linear struct SharingLane {
+    generation: u64 = 0
+    refresh: u64 = 0
+    panel: atrium.SharingPanel = atrium.SharingPanel {}
+    live: Option<matrix.api.BackupSharing> = .None
+    waiting: Vec<SharingHint> = []
+    held: Option<HeldSharingSync> = .None
+    cooldown: u64 = 0
+    changed: bool = false
+}
+
+priv fn close_sharing(move lane: SharingLane) {
+    let SharingLane { live, .. } = move lane
+    if move live is .Some(flow) { flow.close() }
+}
+
+priv fn put_sharing(mut lane: SharingLane, move flow: matrix.api.BackupSharing) {
+    if move std.mem.replace(mut lane.live, .Some(move flow)) is .Some(old) { old.close() }
+}
+
+priv fn observe_live(mut lane: SharingLane, ev: matrix.types.ToDeviceEvent, received: u64) -> matrix.api.SharingObservation
+    needs { std.sys.Clock } {
+    let .Some(flow) = move std.mem.replace(mut lane.live, .None) else { return .Closed }
+    let result = flow.observe_at(ev, received)
+    put_sharing(mut lane, move flow)
+    result
+}
+
+priv fn retire_sharing(mut lane: SharingLane) {
+    if move std.mem.replace(mut lane.live, .None) is .Some(flow) { flow.close() }
+    lane.panel.incoming = .None
+    lane.panel.outgoing = .None
+    lane.panel.peer = .None
+    lane.cooldown = 0
+}
+
+priv fn sharing_status(mut lane: SharingLane) {
+    let .Some(flow) = lane.live else { return }
+    let status = flow.status()
+    if status.closed || (status.incoming.is_none() && status.outgoing.is_none()) {
+        retire_sharing(mut lane)
+        return
+    }
+    lane.panel.incoming = move status.incoming
+    lane.panel.outgoing = move status.outgoing
+}
+
+priv fn sharing_message(mut lane: SharingLane, move notice: str) {
+    lane.panel.notice = move notice
+    lane.changed = true
+}
+
+priv fn publish_sharing(mut lane: SharingLane, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>) {
+    if !lane.changed { return }
+    lane.changed = false
+    sharing_status(mut lane)
+    lane.panel.revision += 1
+    emit_event(events, wake, .Sharing { session_gen: lane.generation, panel: lane.panel.clone() })
+}
+
+priv fn sharing_stops(cmd: atrium.WorkerCmd) -> bool {
+    cmd is .SignOut { .. } | .StopSession { .. } | .StartSession { .. } | .Shutdown | .Login { .. } | .BrowserLogin { .. }
+        || cmd is .Devices { request: .Delete { .. }, .. } | .Devices { request: .Forget { .. }, .. }
+        || (cmd is .Sharing { control, .. } && control.action is .Revoke(_) | .Decline | .Cancel | .Dismiss | .ForgetKey)
+}
+
+priv fn sharing_allowed(g: LoginGate, epoch: u64) -> bool {
+    g.state.with_mutex { mut s => !s.closing && s.sharing_epoch == epoch }
+}
+
+priv fn sharing_peer(peers: [matrix.crypto.SasDevice], id: str) -> Option<matrix.crypto.SasDevice> {
+    for peer in peers { if peer.device_id == id { return .Some(peer.clone()) } }
+    .None
+}
+
+// Local operations (inspect, withdraw consent, revoke and forget) remain
+// available offline and during renewal. Fail closed on an unreadable vault.
+priv fn sharing_local(st: WorkerState) -> bool {
+    let .Some(sess) = st.session else { return false }
+    let .Some(a) = st.account else { return false }
+    let .Some(cm) = st.crypto else { return false }
+    a.ready && a.id == atrium.local.account_id(sess) && cm.account.user_id == sess.user_id
+        && cm.account.device_id == sess.device_id && st.pending_session.is_none() && st.uncommitted_login.is_none()
+}
+
+priv fn sharing_blocked(st: WorkerState) -> bool needs { std.sys.Clock } {
+    let .Some(sess) = st.session else { return true }
+    let now = atrium.overlays.wall_time_ms()
+    bearer_blocked(st, now) || st.reauthenticating || st.refreshed_since_sync || st.identity_mismatch_warned
+        || st.repeat_in_flight_sync || st.wait_for_note_sync || st.capture != .Allowed
+        || (sess.expires_at_ms is .Some(end) && end <= std.num.max(0i64, now).to_u64())
+}
+
+priv fn sharing_online(st: WorkerState) -> bool needs { std.sys.Clock } {
+    st.has_initial_sync && !st.keys_dirty && !st.storage_blocked && sharing_local(st) && !sharing_blocked(st)
+}
+
+priv fn sharing_saved(st: WorkerState) -> (str, Vec<matrix.crypto.SasDevice>)
+    needs { std.sys.Fs } fails { matrix.api.SharingError } {
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    let .Some(store) = sharing_store(a, sess) catch { _ => fail .Encryption } else { return ("", []) }
+    let peers = store.saved_peers(a.key, sess, cm.account) catch { _ => fail .Encryption }
+    (store.revision.clone(), move peers)
+}
+
+priv fn inspect_sharing(mut lane: SharingLane, st: WorkerState) needs { std.sys.Fs } fails { matrix.api.SharingError } {
+    lane.panel.allowed.clear()
+    lane.panel.retained = false
+    lane.panel.unreadable = false
+    if !sharing_local(st) { fail .Inactive }
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    match move (try atrium.local.load_shared_backup(a, sess, cm.account)) {
+        .Ok(.Some(secret)) => {
+            let raw = secret.into_inner()
+            std.mem.volatile_zero(mut raw)
+            lane.panel.retained = true
+        }
+        .Ok(.None) => {}
+        .Err(_) => lane.panel.unreadable = true
+    }
+    let (_, allowed) = sharing_saved(st)?
+    lane.panel.allowed = move allowed
+}
+
+priv fn stop_sharing(mut lane: SharingLane, move notice: str) {
+    retire_sharing(mut lane)
+    lane.waiting.clear()
+    lane.panel.choices.clear()
+    sharing_message(mut lane, move notice)
+}
+
+priv fn bind_sharing(mut lane: SharingLane, mut st: WorkerState) needs { std.sys.Fs, std.sys.Clock } {
+    let invalidated = std.mem.replace(mut st.sharing_invalidated, false)
+    if lane.generation != st.active_session_gen || st.session.is_none() {
+        retire_sharing(mut lane)
+        lane.waiting.clear()
+        lane.held = .None
+        lane.panel = atrium.SharingPanel {}
+        lane.generation = st.active_session_gen
+        lane.refresh = st.refresh_serial
+        lane.changed = false
+        return
+    }
+    if invalidated || st.refresh_serial != lane.refresh || sharing_blocked(st) {
+        lane.refresh = st.refresh_serial
+        if lane.live.is_some() || !lane.waiting.is_empty() || !lane.panel.choices.is_empty() || invalidated {
+            stop_sharing(mut lane, "Session or devices changed. Check sharing again.")
+            let _ = try inspect_sharing(mut lane, st)
+        }
+    }
+}
+
+priv fn expire_sharing(mut lane: SharingLane, now: u64) {
+    let .Some(flow) = move std.mem.replace(mut lane.live, .None) else { return }
+    let status = flow.status()
+    let expired = false
+    for slot in [status.incoming, status.outgoing] {
+        if slot is .Some(pending) && now >= pending.deadline_ns {
+            let _ = flow.discard(pending)
+            expired = true
+        }
+    }
+    put_sharing(mut lane, move flow)
+    if expired {
+        sharing_status(mut lane)
+        sharing_message(mut lane, "Request expired. Ask again if you still need the key.")
+    }
+}
+
+priv fn sharing_wait_ns(lane: SharingLane, wait: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let due = std.u64.MAX
+    if lane.panel.incoming is .Some(p) { due = p.deadline_ns }
+    if lane.panel.outgoing is .Some(p) { due = std.num.min(due, p.deadline_ns) }
+    if lane.held is .Some(held) { due = std.num.min(due, held.retry_at) }
+    for hint in lane.waiting {
+        if sharing_hint_ready(lane, hint) { due = std.num.min(due, hint.retry_at) }
+    }
+    if due == std.u64.MAX { return wait }
+    let ns = if due <= now { 0u64 } else { due - now }
+    .Some(std.num.min(ns, wait ?? ns))
+}
+
+priv fn sharing_retry_ms(e: matrix.api.SharingError, failures: u64) -> Option<u64> {
+    if failures >= 2 { return .None }
+    let delay = if failures == 0 { 1000u64 } else { 3000u64 }
+    let hint = match e {
+        .Transport | .Timeout | .Encryption => 0u64
+        .RateLimited { retry_after_ms } => retry_after_ms
+        .Http { status, retry_after_ms, .. } if status >= 500 || status == 408 => retry_after_ms
+        _ => return .None
+    }
+    // Never hold the account's live cursor through a long rate limit.
+    if hint > 8000 { return .None }
+    .Some(std.num.max(delay, hint))
+}
+
+priv fn sharing_error(
+    mut lane: SharingLane, mut st: WorkerState, err: matrix.api.SharingError,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) needs { std.sys.Clock } {
+    let message = match err {
+        .Untrusted | .Closed => {
+            retire_sharing(mut lane)
+            lane.panel.choices.clear()
+            "Check both signed devices and your recovery settings."
+        }
+        .BackupChanged => {
+            retire_sharing(mut lane)
+            "The backup changed. Check recovery on a trusted device."
+        }
+        .Expired => "The request expired. Start a new request."
+        .Inactive => "Wait for sign-in and sync, then try again."
+        .Malformed => "Could not read the backup response."
+        .Missing => "No saved backup key was found."
+        .Rejected => "Check your recovery key and backup data."
+        .Encryption => "Check protected storage and device keys before retrying."
+        .Obsolete => "The session changed. Ask for a new request and approve it again."
+        .Http { status: 401, unknown_token, .. } => {
+            stop_sharing(mut lane, "")
+            if unknown_token {
+                st.capture = .Blocked
+                interrupt_call(mut st, events, wake)
+                emit_event(events, wake, .CaptureInterrupted { session_gen: st.active_session_gen })
+                if !st.refreshed_since_sync && st.session is .Some(sess) && sess.refresh_token.is_some() {
+                    st.refresh_required = true
+                }
+            }
+            st.force_sync_now = true
+            "Check your sign-in and start sharing again."
+        }
+        .RateLimited { retry_after_ms } | .Http { retry_after_ms, .. } if retry_after_ms > 0 => {
+            let ms = std.num.min(retry_after_ms, 300_000u64)
+            lane.cooldown = std.sys.Clock.now() + ms * 1_000_000
+            "Try again in ${(ms + 999) / 1000} seconds."
+        }
+        _ => "Could not confirm delivery. Check your connection."
+    }
+    sharing_message(mut lane, move message)
+}

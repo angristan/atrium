@@ -1,0 +1,200 @@
+namespace atrium.worker
+
+priv fn sharing_binding(
+    st: WorkerState, flow: matrix.api.BackupSharing, peer: matrix.crypto.SasDevice,
+) -> matrix.api.PeerTrust needs { std.sys.Fs } fails { matrix.api.SharingError } {
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    let .Some(pins) = atrium.local.load_recovery_identity(a, sess, cm.account) catch { _ => fail .Encryption } else {
+        fail .Untrusted
+    }
+    let .Some(store) = sharing_store(a, sess) catch { _ => fail .Encryption } else { fail .Untrusted }
+    if !flow.bound_to(store, peer, pins.identity, pins.recipient, pins.version) { fail .Untrusted }
+    store.clone()
+}
+
+priv fn open_sharing(
+    mut lane: SharingLane, st: WorkerState, peer: matrix.crypto.SasDevice,
+) needs { std.sys.Fs, http.Client } fails { matrix.api.SharingError } {
+    if lane.live.is_some() { fail .Inactive }
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    let .Some(pins) = atrium.local.load_recovery_identity(a, sess, cm.account) catch { _ => fail .Encryption } else {
+        fail .Untrusted
+    }
+    let .Some(store) = sharing_store(a, sess) catch { _ => fail .Encryption } else { fail .Untrusted }
+    let flow = matrix.api.BackupSharing.open(store, a.key, sess, cm.account, peer, pins.recipient, pins.version)?
+    if !flow.bound_to(store, peer, pins.identity, pins.recipient, pins.version) {
+        flow.close()
+        fail .Untrusted
+    }
+    put_sharing(mut lane, move flow)
+    lane.panel.peer = .Some(peer.clone())
+}
+
+priv fn sharing_choices(mut lane: SharingLane, st: WorkerState) needs { http.Client } fails { matrix.api.SharingError } {
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    let records = checked_records(make_client_cfg(sess, 12_000), cm.account) catch {
+        ComparisonQueryError.Unauthorized => fail .Http { status: 401, unknown_token: true, retry_after_ms: 0, soft_logout: false }
+        _ => fail .Transport
+    }
+    for id in records.keys_view() {
+        if id == sess.device_id || id == "*" || id.trim().is_empty() || id.len() > 255 { continue }
+        if records.get_view(id) is .Some(target) && (try target.checked_device()) is .Ok(device) {
+            lane.panel.choices.push(move device)
+        }
+    }
+}
+
+priv fn request_sharing(
+    g: LoginGate, mut lane: SharingLane, st: WorkerState, peer: matrix.crypto.SasDevice,
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { matrix.api.SharingError } {
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    inspect_sharing(mut lane, st)?
+    if lane.panel.retained || lane.panel.unreadable || !lane.panel.allowed.contains(peer) { fail .Untrusted }
+    open_sharing(mut lane, st, peer)?
+    let .Some(flow) = move std.mem.replace(mut lane.live, .None) else { fail .Inactive }
+    defer put_sharing(mut lane, move flow)
+    let store = sharing_binding(st, flow, peer)?
+    let epoch = st.sharing_epoch
+    let _ = flow.request_if(store, a.key, sess, cm.account, || -> bool { sharing_allowed(g, epoch) })?
+}
+
+priv fn sharing_outgoing(
+    g: LoginGate, mut lane: SharingLane, st: WorkerState, action: atrium.SharingAction,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { matrix.api.SharingError } {
+    let .Some(pending) = lane.panel.outgoing else { fail .Inactive }
+    let .Some(peer) = lane.panel.peer else { fail .Inactive }
+    let .Some(flow) = move std.mem.replace(mut lane.live, .None) else { fail .Inactive }
+    defer put_sharing(mut lane, move flow)
+    if action is .Dismiss && pending.phase == .Cancel {
+        let _ = flow.discard(pending)
+        return "Stopped locally. The other device may still see the request."
+    }
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    if action is .Cancel && pending.phase != .Cancel {
+        if !sharing_online(st) || (try sharing_binding(st, flow, peer)).is_err() {
+            let _ = flow.discard(pending)
+            return "Stopped locally. The other device may still see the request."
+        }
+        let store = sharing_binding(st, flow, peer)?
+        flow.cancel(store, a.key, sess, cm.account, pending.id)?
+        return "Request cancelled."
+    }
+    if !(action is .RetryRequest) || !(pending.phase is .Request | .Cancel) { fail .Inactive }
+    let store = sharing_binding(st, flow, peer)?
+    let epoch = st.sharing_epoch
+    flow.retry_if(store, a.key, sess, cm, pending, || -> bool { sharing_allowed(g, epoch) })?
+    if pending.phase == .Cancel { "Request cancelled." } else { "Waiting for the other device." }
+}
+
+priv fn sharing_incoming(
+    g: LoginGate, mut lane: SharingLane, mut st: WorkerState, action: atrium.SharingAction, move input: Option<std.Redacted<str>>,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { matrix.api.SharingError } {
+    let .Some(pending) = lane.panel.incoming.clone() else { fail .Inactive }
+    let .Some(peer) = lane.panel.peer else { fail .Inactive }
+    let .Some(flow) = move std.mem.replace(mut lane.live, .None) else { fail .Inactive }
+    defer put_sharing(mut lane, move flow)
+    if action is .Decline {
+        let _ = flow.discard(pending)
+        return if pending.attempted { "Stopped retries. A previous reply may have reached the device." } else { "Request declined." }
+    }
+    let _ = sharing_binding(st, flow, peer)?
+    let ready = if action is .Approve && pending.phase == .Consent {
+        let .Some(key) = move input else { fail .Rejected }
+        prepare_sharing_reply(mut st, mut flow, peer, pending, move key)?
+    } else if action is .RetrySend && pending.phase == .Send {
+        move pending
+    } else { fail .Inactive }
+    let epoch = st.sharing_epoch
+    if !sharing_allowed(g, epoch) { fail .Inactive }
+    retry_sharing_reply(mut st, mut flow, peer, ready, || -> bool { sharing_allowed(g, epoch) })?
+    "Sent the encrypted backup key."
+}
+
+priv fn run_sharing(
+    g: LoginGate, mut lane: SharingLane, mut st: WorkerState, mut cache: matrix.store.ProtectedWriter,
+    move submission: SharingSubmission, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { matrix.api.SharingError } {
+    if !sharing_local(st) { fail .Inactive }
+    let action = move submission.control.action
+    let offline = action is .Inspect | .Revoke(_) | .Decline | .Cancel | .Dismiss | .ForgetKey
+    if !offline && (!sharing_online(st) || !sharing_allowed(g, st.sharing_epoch)) { fail .Inactive }
+    let now = std.sys.Clock.now()
+    if !offline && now < lane.cooldown { fail .RateLimited { retry_after_ms: (lane.cooldown - now) / 1_000_000 + 1 } }
+    match action {
+        .Inspect | .List if !lane.panel.active() => {
+            lane.panel.choices.clear()
+            inspect_sharing(mut lane, st)?
+            if action is .List { sharing_choices(mut lane, st)? }
+            if lane.panel.unreadable { "Check protected storage. The saved key cannot be read." }
+            else if lane.panel.choices.is_empty() && action is .List { "No other devices with signed keys found." }
+            else if lane.panel.allowed.is_empty() && action is .Inspect { "No devices are allowed yet." }
+            else { "" }
+        }
+        .Allow(id) if !lane.panel.active() => {
+            let .Some(peer) = sharing_peer(lane.panel.choices, id) else { fail .Inactive }
+            if sharing_peer(lane.panel.allowed, id).is_some() { fail .Inactive }
+            authorize_sharing_peer(st, id, .Some(move peer)) catch {
+                matrix.types.MatrixError.Store { .. } => fail .Encryption
+                _ => fail .Untrusted
+            }
+            inspect_sharing(mut lane, st)?
+            "Allowed this device. Each reply still needs approval."
+        }
+        .Revoke(id) => {
+            if sharing_peer(lane.panel.allowed, id).is_none() { fail .Inactive }
+            stop_sharing(mut lane, "")
+            revoke_sharing_peer(st, id) catch { _ => fail .Encryption }
+            inspect_sharing(mut lane, st)?
+            "Sharing permission removed on this device."
+        }
+        .Request(id) if !lane.panel.active() => {
+            let .Some(peer) = sharing_peer(lane.panel.allowed, id) else { fail .Inactive }
+            request_sharing(g, mut lane, st, peer)?
+            "Waiting for the other device."
+        }
+        .Approve | .RetrySend | .Decline => sharing_incoming(g, mut lane, mut st, action, move submission.input)?
+        .RetryRequest | .Cancel | .Dismiss => sharing_outgoing(g, mut lane, st, action)?
+        .ForgetKey if !lane.panel.active() && (lane.panel.retained || lane.panel.unreadable) => {
+            let .Some(a) = st.account else { fail .Inactive }
+            atrium.local.forget_shared_backup(a) catch { _ => fail .Encryption }
+            inspect_sharing(mut lane, st)?
+            "Removed the saved key. Already restored messages remain."
+        }
+        .Restore if !lane.panel.active() && lane.panel.retained => {
+            let count = restore_shared_history(mut st, mut cache, events, wake)?
+            if count == 0 { "No additional history keys found." }
+            else if count == 1 { "Restored one history key." }
+            else { "Restored $count history keys." }
+        }
+        _ => fail .Inactive
+    }
+}
+
+priv fn pump_sharing(
+    g: LoginGate, mut lane: SharingLane, mut st: WorkerState, mut cache: matrix.store.ProtectedWriter,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    bind_sharing(mut lane, mut st)
+    expire_sharing(mut lane, std.sys.Clock.now())
+    pump_sharing_hints(mut lane, mut st, events, wake)
+    publish_sharing(mut lane, events, wake)
+    let .Some(submission) = move st.sharing_action.take() else { return }
+    let control = submission.control
+    if lane.generation != control.session_gen || lane.panel.revision != control.revision { return }
+    match move (try run_sharing(g, mut lane, mut st, mut cache, move submission, events, wake)) {
+        .Ok(notice) => sharing_message(mut lane, move notice)
+        .Err(err) => sharing_error(mut lane, mut st, err, events, wake)
+    }
+    sharing_status(mut lane)
+    expire_sharing(mut lane, std.sys.Clock.now())
+    publish_sharing(mut lane, events, wake)
+}

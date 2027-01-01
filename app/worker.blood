@@ -155,6 +155,9 @@ priv struct WorkerState {
     // Number of cancellation commands consumed. A cancellation published
     // during this drain must also veto a job prepared just after the drain.
     priv backup_epoch: u64 = 0
+    priv sharing_epoch: u64 = 0
+    priv sharing_invalidated: bool = false
+    priv sharing_action: Option<SharingSubmission> = .None
     priv backup: AutoBackup = AutoBackup {}
     priv known_recovery: bool = false
     priv enrollment: Option<(u64, u64, atrium.EnrollmentRequest)> = .None
@@ -478,6 +481,7 @@ priv fn enqueue_worker_cmd(gate: LoginGate, commands: std.sync.Sink<WorkerInput>
     if cancels_backup(cmd) {
         gate.state.with_mutex { mut s => s.backup_epoch += 1 }
     }
+    if sharing_stops(cmd) { gate.state.with_mutex { mut s => s.sharing_epoch += 1 } }
     record_call_release(gate, cmd)
     record_note_cancel(gate, cmd)
     commands.send(.Cmd(move cmd)).is_ok()
@@ -3073,6 +3077,13 @@ priv fn handle_cmd_http(
             let result = presence_request(mut st, move update, requested_ms)
             emit_event(ev_sink, wake_tx, .PresenceResult { session_gen, result })
         }
+        .Sharing { control, input } => {
+            // Defer consent until the actor has processed every cancellation
+            // and device-list change already present in this drain.
+            if control.session_gen == st.active_session_gen {
+                st.sharing_action = .Some(SharingSubmission { control, input })
+            }
+        }
         .Enroll { session_gen, serial, request } => {
             if session_gen == st.active_session_gen {
                 if st.enrollment is .Some((_, newer, _)) && newer >= serial { return }
@@ -3081,6 +3092,7 @@ priv fn handle_cmd_http(
         }
         .Devices { session_gen, serial, request } => {
             if session_gen != st.active_session_gen { return }
+            if request is .Delete { .. } | .Forget { .. } { st.sharing_invalidated = true }
             let reading = request is .Read(_)
             let target = match request {
                 .Forget { id, .. } | .Delete { id, .. } | .Read(id) => id.clone()
@@ -3931,6 +3943,8 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     st.capture = .Allowed
     st.known_recovery = false
     st.enrollment = .None
+    st.sharing_action = .None
+    st.sharing_invalidated = true
     st.sync_presence = .Offline
     st.browser_login = .None
     clear_qr(mut st.comparisons)
@@ -4531,6 +4545,7 @@ priv fn retry_profile(mut st: WorkerState, session_gen: u64, retry_at_ns: u64) {
 /// `st.deferred_media` so avatars and emotes never head-of-line block sends, history, or shutdown.
 priv fn drain_priority_inputs(
     login_gate: LoginGate,
+    mut sharing: SharingLane,
     mut st: WorkerState,
     mut cache: matrix.store.ProtectedWriter,
     cmd_ch: std.sync.Channel<WorkerInput>,
@@ -4556,6 +4571,7 @@ priv fn drain_priority_inputs(
         match move item {
             .Cmd(cmd) => {
                 if cancels_backup(cmd) { st.backup_epoch += 1 }
+                if sharing_stops(cmd) { st.sharing_epoch += 1 }
                 if cmd is .DownloadMedia { .. } { st.deferred_media.push(move cmd) }
                 else if cmd is .CancelNoteDownload { session_gen, ticket } {
                     // RefreshSaved can replay held work immediately. Withdraw
@@ -4625,8 +4641,13 @@ priv fn drain_priority_inputs(
     for cmd in move watches {
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
     }
+    if st.sharing_action is .Some(queued) && queued.control.action is .Revoke(_) | .Cancel | .Decline | .Dismiss | .ForgetKey {
+        pump_sharing(login_gate, mut sharing, mut st, mut cache, ev_sink, wake_tx)
+    }
     for done in move syncs {
-        apply_sync_done(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
+        if move stage_sharing_sync(login_gate, mut sharing, mut st, move done, ev_sink, wake_tx) is .Some(ready) {
+            apply_sync_done(login_gate, mut st, mut cache, move ready, ev_sink, wake_tx)
+        }
         if st.should_stop { return }
     }
     for cmd in move downloads {
@@ -5191,6 +5212,8 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     let cache = matrix.store.ProtectedWriter.new()
     let enrollment = EnrollmentLane {}
     defer close_enrollment(move enrollment)
+    let sharing = SharingLane {}
+    defer close_sharing(move sharing)
     let st = WorkerState {}
     if (try random_32()) is .Ok(nb) {
         st.txn_nonce = std.enc.hex_32(nb)[0u64..32u64].clone()
@@ -5213,7 +5236,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     } {
         while !st.should_stop {
             // 1. Drain commands and completed `/sync` responses in priority order.
-            drain_priority_inputs(login_gate, mut st, mut cache, cmd_ch, ev_sink, wake_tx, mut batch)
+            drain_priority_inputs(login_gate, mut sharing, mut st, mut cache, cmd_ch, ev_sink, wake_tx, mut batch)
             if st.should_stop { break }
             if cmd_ch.is_closed() {
                 st.should_stop = true
@@ -5221,6 +5244,13 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
 
             pump_enrollment(mut enrollment, mut st, ev_sink, wake_tx)
+            pump_sharing(login_gate, mut sharing, mut st, mut cache, ev_sink, wake_tx)
+            if move retry_sharing_sync(login_gate, mut sharing, mut st, ev_sink, wake_tx) is .Some(ready) {
+                apply_sync_done(login_gate, mut st, mut cache, move ready, ev_sink, wake_tx)
+                publish_sharing(mut sharing, ev_sink, wake_tx)
+                continue
+            }
+            publish_sharing(mut sharing, ev_sink, wake_tx)
             if move st.browser_login.take() is .Some(req) {
                 run_browser_login(login_gate, mut st, req, cmd_ch, mut batch, ev_sink, wake_tx)
                 continue
@@ -5280,7 +5310,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
 
             // 4. Block at 0% CPU until either the UI sends an interactive command or `atrium-sync`
             //    posts a completed `/sync` response.
-            if worker_wait_ns(st) is .Some(wait_ns) {
+            if sharing_wait_ns(sharing, worker_wait_ns(st)) is .Some(wait_ns) {
                 if wait_ns > 0 && cmd_ch.recv_timeout(wait_ns) is .Ok(item) {
                     batch.push(move item)
                 }
