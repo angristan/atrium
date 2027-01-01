@@ -127,6 +127,14 @@ ATRIUM_VOICE_LOOPBACK=1 BLOOD_NO_VERDICT_CACHE=1 \
 
 The test exchanges audio in both directions using synthetic sources and fake sinks. It needs no account, homeserver or audio device. [Worker tests](../app/call_worker_tests.blood) exercise Matrix signalling separately.
 
+To run both together, add Synapse and Python to the isolated voice build environment:
+
+```sh
+ATRIUM_VOICE_LOOPBACK=1 python3 -IB scripts/test-voice-synapse.py
+```
+
+The [call scenario](../scripts/test-voice-synapse.py) creates two accounts on a temporary Synapse server. It repeats a call in a plaintext room and a Megolm room, checking consent, early and late ICE candidates, decoded Opus audio in both directions, hangup and the event types stored by Synapse. It drives the [two workers](../app/synapse_voice_worker.blood) one poll at a time and uses [synthetic audio](../app/synapse_voice_media.blood). The desktop controls and concurrent polling need separate tests.
+
 [Call history tests](../app/call_history_tests.blood) cover missed calls, interrupted saves and ignore changes. [Membership tests](../app/call_membership_tests.blood) check that a detected rejoin invalidates old entries and active controls. Real devices, TURN traversal and calls with another client still need independent testing.
 
 ## Voice messages on Linux
@@ -179,7 +187,7 @@ binary="$(nix build --no-link --print-out-paths -f .)/bin/atrium"
 
 | Command | What it checks |
 | --- | --- |
-| `python3 -IB scripts/test-graphics.py "$binary"` | Offscreen scenes and X11 and Wayland presentation. Add `--offscreen-only` for snapshots alone. |
+| `python3 -IB scripts/test-graphics.py "$binary"` | Offscreen scenes, including English and French at 160% zoom in a 960×640 window, and X11 and Wayland presentation. Add `--offscreen-only` for snapshots alone. |
 | `python3 -IB scripts/test-clipboard.py "$binary"` | External owners, Unicode, copy, cut, PNG attachments and file confirmation on X11 and Wayland. |
 | `python3 -IB scripts/test-zoom.py "$binary"` | Interface zoom and saved display settings. |
 | `python3 -IB scripts/test-keyring.py` | Save, restore and remove binary credentials with an isolated GNOME Keyring. |
