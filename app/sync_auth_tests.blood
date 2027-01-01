@@ -1,0 +1,176 @@
+namespace atrium.worker
+
+priv const SYNC_DENIED: str = r#"{"errcode":"M_UNKNOWN_TOKEN","soft_logout":true}"#
+
+test "filter rejection stops before sync and only the active poll can rotate credentials" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.session = .Some(renewable())
+        st.sync_in_flight_gen = .Some(7)
+        st.store.next_batch = "old"
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/user/%40alice%3Asrv/filter", 401, SYNC_DENIED)
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200, r#"{"next_batch":"wrong"}"#)
+        let req = SyncReq {
+            session_gen: 6, sess: renewable(), allow_local_http: false, since: "old", timeout_ms: 0,
+            filter_id: "", need_filter: true, is_initial: true, was_manual: true
+        }
+        let stale = exec_sync_req_http(req)
+        assert http.ClientStubCtrl.request_count() == 1
+        assert stale.outcome is .UnknownToken { soft_logout: true } && stale.was_manual && stale.is_initial
+        assert finish_sync_reply(mut st, move stale).is_empty() && st.capture == .Allowed
+        assert st.sync_in_flight_gen == .Some(7) && !st.refresh_required
+        req.session_gen = 7
+        let live = exec_sync_req_http(req)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"replacement"}"#)
+        let out = drain_voice_events(mut st, [queued_dial()], .Some(move live))
+        assert st.capture == .Blocked && st.pending_refresh.is_some() && st.store.next_batch == "old"
+        assert !st.filter_attempted && !st.has_initial_sync && st.after_refresh.is_empty()
+        assert out.any { e => e is .CaptureInterrupted { session_gen: 7 } }
+        assert out.any { e => e is .RefreshReady { session_gen: 7, .. } }
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3 && calls[1].headers.get("Authorization") == .Some("Bearer first")
+        assert calls[2].url.ends_with("/refresh") && calls[2].headers.get("Authorization").is_none()
+    }
+}
+
+test "ordinary filter failures still run the manual poll without a filter" {
+    for status in [401u16, 403u16, 503u16] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let body = if status == 401 { r#"{"errcode":"M_FORBIDDEN"}"# } else { SYNC_DENIED }
+            http.ClientStubCtrl.on(.Post, .Any, status, body)
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200, r#"{"next_batch":"live"}"#)
+            let done = exec_sync_req_http(SyncReq {
+                session_gen: 7, sess: renewable(), allow_local_http: false, since: "old", timeout_ms: 0,
+                filter_id: "", need_filter: true, is_initial: false, was_manual: true
+            })
+            assert done.was_manual && done.outcome is .Ok { filter_id: "", resp } && resp.next_batch == "live"
+            let calls = http.ClientStubCtrl.requests()
+            assert calls.len() == 2 && !calls[1].url.contains("filter=") && calls[1].url.contains("since=old")
+        }
+    }
+}
+
+priv fn maintenance_sync() -> matrix.types.SyncResponse {
+    let resp = matrix.types.SyncResponse { next_batch: "saved" }
+    let room = matrix.types.JoinedRoomSync { room_id: "room" }
+    for id in ["one", "two"] {
+        room.timeline_events.push(matrix.types.TimelineEvent {
+            room_id: "room", event_id: id.clone(), sender: "@bob:srv", event_type: "m.room.encrypted",
+            is_encrypted: true, decrypted_ok: false, msgtype: .Encrypted,
+            raw_content: "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"sender_key\":\"peer\",\"session_id\":\"$id\",\"ciphertext\":\"missing\"}"
+        })
+    }
+    resp.joined_rooms.push(move room)
+    resp.one_time_keys_count.insert("signed_curve25519", 1)
+    resp
+}
+
+test "a rejected incoming peer query claim or dummy stops subsequent work but retains the poll" {
+    for stage in ["query", "claim", "dummy"] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = compare_worker_fixture()
+            st.sync_in_flight_gen = .Some(7)
+            let peer = compare_account("B", 20)
+            peer.add_one_time_key("one", [5u8; 32])
+            let resp = maintenance_sync()
+            let key = peer.curve25519_key_b64()
+            resp.to_device_events.push(matrix.types.ToDeviceEvent {
+                sender: "@alice:srv", event_type: "m.room.encrypted",
+                content_json: "{\"algorithm\":\"m.olm.v1.curve25519-aes-sha2\",\"sender_key\":\"$key\"}"
+            })
+            let query = compare_query_fixture("{}", compare_record(peer)?)
+            let data = std.bytes.of_str(peer.build_keys_upload_json()?)
+            let keys = std.text.from_utf8_slice(std.json.Cursor.new(data.view_of()).field("one_time_keys")?.raw()?)?
+            let claim = "{\"one_time_keys\":{\"@alice:srv\":{\"B\":$keys}}}"
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", if stage == "query" { 401u16 } else { 200u16 },
+                if stage == "query" { SYNC_DENIED } else { query })
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/claim", if stage == "claim" { 401u16 } else { 200u16 },
+                if stage == "claim" { SYNC_DENIED } else { claim })
+            http.ClientStubCtrl.on(.Put, .Any, 401, SYNC_DENIED)
+            let out = finish_poll(mut st, .Ok { resp: move resp, filter_id: "f" })
+            assert st.capture == .Blocked && st.force_sync_now && !st.refresh_required
+            assert st.store.next_batch == "saved" && st.crypto.is_some() && st.filter_id == "f"
+            assert st.unwedged_olm_peers.is_empty() && st.crypto is .Some(cm) && cm.pending_key_requests.is_empty()
+            assert st.store.find_event_index("room", "two").is_some() && st.requested_room_keys.is_empty()
+            let calls = http.ClientStubCtrl.requests()
+            assert calls.len() == (if stage == "query" { 1u64 } else if stage == "claim" { 2u64 } else { 3u64 })
+            if stage == "dummy" { assert calls[2].url.contains("/sendToDevice/m.room.encrypted/") }
+            for req in calls { assert req.headers.get("Authorization") == .Some("Bearer test") }
+            assert out.any { e => e is .CaptureInterrupted { session_gen: 7 } }
+            assert out.any { e => e is .SyncOk { session_gen: 7, .. } }
+        }
+    }
+}
+
+test "a rejected room key request stops the batch while ordinary failures allow the next request" {
+    for status in [401u16, 403u16] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = compare_worker_fixture()
+            st.session = .Some(renewable())
+            st.sync_in_flight_gen = .Some(7)
+            http.ClientStubCtrl.on(.Put, .Any, status, SYNC_DENIED)
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/upload", 503, "{}")
+            let out = finish_poll(mut st, .Ok { resp: maintenance_sync(), filter_id: "" })
+            let rejected = status == 401
+            assert st.refresh_required == rejected && (st.capture == .Blocked) == rejected
+            assert st.store.next_batch == "saved" && st.requested_room_keys.is_empty()
+            let calls = http.ClientStubCtrl.requests()
+            assert calls.len() == (if rejected { 1u64 } else { 3u64 })
+            assert calls[0].url.contains("/sendToDevice/m.room_key_request/")
+            assert out.any { e => e is .SyncOk { session_gen: 7, .. } }
+        }
+    }
+}
+
+test "a rejected sync key upload keeps unpublished keys and cannot confirm capture or start backup discovery" {
+    for initial in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = compare_worker_fixture()
+            st.capture = if initial { .Rotated } else { .Confirming }
+            st.sync_in_flight_gen = .Some(7)
+            let resp = matrix.types.SyncResponse { next_batch: "saved" }
+            resp.one_time_keys_count.insert("signed_curve25519", 1)
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/upload", 401, SYNC_DENIED)
+            let out = finish_sync_reply(mut st, SyncDone {
+                session_gen: 7, is_initial: initial, was_manual: true, outcome: .Ok { resp: move resp, filter_id: "" }
+            })
+            assert st.capture == .Blocked && st.store.next_batch == "saved" && st.retry_keys_at_ns.is_some()
+            assert st.crypto is .Some(c) && c.account.unpublished_one_time_key_count() > 0
+            assert http.ClientStubCtrl.request_count() == 1
+            assert !out.any { e => e is .CaptureConfirmed { .. } }
+            assert out.any { e => e is .SyncOk { session_gen: 7, .. } }
+        }
+    }
+}
+
+test "missing sync credentials never turn anonymous failures into session expiry" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let session = renewable()
+        session.access_token = ""
+        for tags in [false, true] {
+            let done = exec_sync_req_http(SyncReq {
+                session_gen: 7, sess: session.clone(), allow_local_http: false, since: "old", timeout_ms: 0,
+                filter_id: "", need_filter: true, is_initial: false, was_manual: true, fetch_notice_tags: tags
+            })
+            assert done.was_manual && done.outcome is .Err { .. }
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "initial backup probe rejection cannot briefly confirm capture on an otherwise successful poll" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.capture = .Confirming
+        st.sync_in_flight_gen = .Some(7)
+        probe_routes(PROBE_VERSION)
+        let out = finish_sync_reply(mut st, SyncDone {
+            session_gen: 7, is_initial: true, was_manual: false,
+            outcome: .Ok { resp: matrix.types.SyncResponse { next_batch: "saved" }, filter_id: "" }
+        })
+        assert st.capture == .Blocked && st.store.next_batch == "saved"
+        assert out.any { e => e is .SyncOk { .. } }
+        assert !out.any { e => e is .CaptureConfirmed { .. } }
+        assert out.any { e => e is .DeviceVerificationFailed { session_gen: 7 } }
+    }
+}

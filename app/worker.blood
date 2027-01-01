@@ -1518,8 +1518,8 @@ priv fn maybe_replenish_otks(
         payload = (try crypto.account.build_keys_upload_json()).ok()
     }
     st.crypto = .Some(move crypto)
-    publish_keys(mut st, sess, payload)
-    if st.retry_keys_at_ns.is_some() {
+    let upload = try upload_prepared_keys(mut st, sess, payload)
+    if observe_bearer(mut st, ev_sink, wake_tx, move upload).is_err() || st.retry_keys_at_ns.is_some() {
         // A busy room can generate hundreds of syncs during a server outage.
         st.retry_keys_at_ns = .Some(std.sys.Clock.now() + 30_000_000_000u64)
     }
@@ -1725,15 +1725,16 @@ priv fn maybe_unwedge_olm_peer(
     sess: matrix.types.Session,
     sender_user_id: str,
     sender_key: str,
-) needs { http.Client, std.sys.Random, std.sys.Fs } {
+) needs { http.Client, std.sys.Random, std.sys.Fs } fails { InteractionBearerRejected } {
     if sender_user_id.is_empty() || sender_key.is_empty() { return }
     let peer_tag = "${sender_user_id}|${sender_key}"
     if st.unwedged_olm_peers.contains(peer_tag) { return }
-    let _ = st.unwedged_olm_peers.insert(move peer_tag)
+    let _ = st.unwedged_olm_peers.insert(peer_tag.clone())
+    errdefer { let _ = st.unwedged_olm_peers.remove(peer_tag) }
 
     let cfg = make_client_cfg(sess, 10_000u64)
     let _ = st.peer_keys.remove(sender_user_id)
-    if (try fetch_missing_peer_keys(mut st, cfg, [sender_user_id.clone()])).is_err() { return }
+    if checked_interaction(try fetch_missing_peer_keys(mut st, cfg, [sender_user_id.clone()]))?.is_err() { return }
     let target_dev: Option<PeerDevice> = .None
     if st.peer_keys.get_view(sender_user_id) is .Some(devs) {
         for d in devs {
@@ -1756,7 +1757,7 @@ priv fn maybe_unwedge_olm_peer(
     cw.end_object()
     cw.end_object()
 
-    let .Ok(cres) = try matrix.api.claim_keys(cfg, cw.finish()) else { return }
+    let .Ok(cres) = checked_interaction(try matrix.api.claim_keys(cfg, cw.finish()))? else { return }
     let otk_b64 = ""
     let otk_bytes = std.bytes.of_str(cres.one_time_keys_json)
     let otk_root = std.json.Cursor.new(otk_bytes.view_of())
@@ -1792,7 +1793,10 @@ priv fn maybe_unwedge_olm_peer(
             tdw.end_object()
             let td_txn = alloc_worker_txn(mut st, "dummy")
             if (try persist_keys(mut st, crypto, .Olm)).is_ok() {
-                let _ = try matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())
+                let sent = try matrix.api.send_to_device(cfg, "m.room.encrypted", td_txn, tdw.finish())
+                st.crypto = .Some(move crypto)
+                let _ = checked_interaction(move sent)?
+                return
             }
         }
     }
@@ -1805,7 +1809,7 @@ priv fn maybe_request_missing_room_keys(
     mut st: WorkerState,
     sess: matrix.types.Session,
     missing: Vec<(str, str, str)>,
-) needs { http.Client } {
+) needs { http.Client } fails { InteractionBearerRejected } {
     if missing.is_empty() || sess.user_id.is_empty() || sess.device_id.is_empty() { return }
     let cfg = make_client_cfg(sess, 8_000u64)
     for (room_id, sender_key, session_id) in missing {
@@ -1824,10 +1828,14 @@ priv fn maybe_request_missing_room_keys(
             },
         )
         let txn_id = alloc_worker_txn(mut st, "rkreq_td")
-        match try matrix.api.send_to_device(cfg, "m.room_key_request", txn_id, body) {
-            .Ok(_) => {}
-            .Err(_) => { let _ = st.requested_room_keys.remove(dedup) }
-        }
+        // A previous rejection may have stopped this batch. Register
+        // only requests that actually reach the send step.
+        let .Some(crypto) = move st.crypto.take() else { return }
+        crypto.register_key_request(room_id, sender_key, session_id)
+        st.crypto = .Some(move crypto)
+        let result = try matrix.api.send_to_device(cfg, "m.room_key_request", txn_id, body)
+        if result.is_err() { let _ = st.requested_room_keys.remove(dedup) }
+        let _ = checked_interaction(move result)?
     }
 }
 
@@ -1916,7 +1924,7 @@ priv fn process_sync_e2ee_gated(
         }
     }
     let got_new_keys = crypto.inbound_sessions.len() > prev_in
-    let allow_requests = !bearer_rejected(st)
+    let allow_requests = !sess.access_token.is_empty() && !interaction_blocked(st, atrium.overlays.wall_time_ms())
     let missing_room_keys: Vec<(str, str, str)> = []
     let missing_seen: Set<str> = Set.new()
     for i in 0u64..resp.joined_rooms.len() {
@@ -1933,8 +1941,6 @@ priv fn process_sync_e2ee_gated(
                             let tag = "${rid}|${sid}"
                             if !missing_seen.contains(tag) && !st.requested_room_keys.contains(tag) {
                                 let _ = missing_seen.insert(move tag)
-                                // Register before sending so CVE-2022-39250 validation accepts the forwarded key.
-                                crypto.register_key_request(rid, sk, sid)
                                 missing_room_keys.push((rid.clone(), move sk, move sid))
                             }
                         }
@@ -1961,14 +1967,15 @@ priv fn process_sync_e2ee_gated(
     // Keep local sync progress, but do not follow a rejected comparison
     // with more authenticated key requests.
     if !allow_requests { return (move resp, megolm_in, megolm_out, got_new_keys) }
-    for (sender_uid, sender_key) in failed_olm_peers {
-        maybe_unwedge_olm_peer(mut st, sess, sender_uid, sender_key)
+    let work = try {
+        for (sender_uid, sender_key) in failed_olm_peers {
+            maybe_unwedge_olm_peer(mut st, sess, sender_uid, sender_key)?
+        }
+        maybe_request_missing_room_keys(mut st, sess, missing_room_keys)?
     }
-    if !missing_room_keys.is_empty() {
-        maybe_request_missing_room_keys(mut st, sess, missing_room_keys)
-    }
-
-    if st.retry_keys_at_ns.is_some() || !resp.one_time_keys_count.is_empty() {
+    if work.is_err() {
+        reject_capture_bearer(mut st, ev_sink, wake_tx)
+    } else if st.retry_keys_at_ns.is_some() || !resp.one_time_keys_count.is_empty() {
         maybe_replenish_otks(mut st, sess, resp.one_time_keys_count, ev_sink, wake_tx)
     }
     (move resp, megolm_in, megolm_out, got_new_keys)
@@ -4517,8 +4524,26 @@ priv fn fetch_notice_tags(req: SyncReq) -> SyncOutcome needs { http.Client } {
     .NoticeTags(.Some(move tags))
 }
 
+// Filter support is optional. Only a rejected bearer prevents falling
+// back to an unfiltered poll.
+priv fn sync_filter(req: SyncReq) -> str needs { http.Client } fails { matrix.types.MatrixError } {
+    if !req.need_filter || !req.filter_id.is_empty() { return req.filter_id.clone() }
+    let cfg = make_client_cfg(req.sess, 8_000u64)
+    let json = r#"{"room":{"state":{"lazy_load_members":true},"timeline":{"lazy_load_members":true,"limit":25}}}"#
+    matrix.api.create_filter(cfg, req.sess.user_id, json) catch { err => {
+        if err is .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } { fail err }
+        ""
+    } }
+}
+
 /// Executes a single stateless `/sync` HTTP long-poll on the dedicated `atrium-sync` thread.
 priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client, std.sys.Clock } {
+    if req.sess.access_token.is_empty() {
+        return SyncDone {
+            session_gen: req.session_gen, is_initial: req.is_initial, was_manual: req.was_manual,
+            outcome: .Err { message: "Missing sync credentials", retry_after_ms: 0 }
+        }
+    }
     if req.fetch_notice_tags {
         return SyncDone {
             session_gen: req.session_gen, is_initial: req.is_initial, was_manual: req.was_manual,
@@ -4532,14 +4557,12 @@ priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client, std.sy
         }
     }
 
-    let fid = req.filter_id.clone()
-    if req.need_filter && fid.is_empty() {
-        let f_cfg = make_client_cfg(req.sess, 8_000u64)
-        let f_json = r#"{"room":{"state":{"lazy_load_members":true},"timeline":{"lazy_load_members":true,"limit":25}}}"#
-        if (try matrix.api.create_filter(f_cfg, req.sess.user_id, f_json)) is .Ok(created) {
-            fid = move created
+    let fid = sync_filter(req) catch { err => {
+        return SyncDone {
+            session_gen: req.session_gen, is_initial: req.is_initial, was_manual: req.was_manual,
+            detected_auth_media, outcome: sync_failure(err)
         }
-    }
+    } }
 
     let cfg = make_client_cfg(req.sess, req.timeout_ms + 15_000u64)
     let outcome: SyncOutcome = match try matrix.sync(cfg, req.since, req.timeout_ms, fid, req.full_state, .Some(req.sync_presence)) {
@@ -4714,6 +4737,15 @@ priv fn apply_sync_done_http(
     apply_sync_done_gated(gate, mut st, mut cache, move done, ev_sink, wake_tx)
 }
 
+priv fn confirm_sync_capture(
+    mut st: WorkerState, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) needs { std.sys.Clock } {
+    if st.capture != .Rotated || bearer_blocked(st, atrium.overlays.wall_time_ms()) { return }
+    st.capture = .Allowed
+    emit_event(events, wake, .CaptureConfirmed { session_gen: st.active_session_gen })
+    if st.backup.status == .SignInPending { report_backup(mut st, .Off, events, wake) }
+}
+
 priv fn apply_sync_done_gated(
     login_gate: LoginGate,
     mut st: WorkerState,
@@ -4807,12 +4839,11 @@ priv fn apply_sync_done_gated(
                 st.profile = .Queued
             }
 
-            // Rotation owns the sync slot until acknowledgement, so no
-            // pre-rotation poll can be accepted for the replacement.
-            if (st.capture is .Confirming | .Rotated) && !bearer_blocked(st, atrium.overlays.wall_time_ms()) {
-                st.capture = .Allowed
-                emit_event(ev_sink, wake_tx, .CaptureConfirmed { session_gen: done.session_gen })
-                if st.backup.status == .SignInPending { report_backup(mut st, .Off, ev_sink, wake_tx) }
+            // A live poll allows maintenance to run, but its own requests
+            // can still reject the bearer. Keep capture closed until they
+            // finish, including the initial backup probe and the idle path.
+            if st.capture == .Confirming && !bearer_blocked(st, atrium.overlays.wall_time_ms()) {
+                st.capture = .Rotated
             }
 
             // Fast path: an empty incremental `/sync` carries no state, timeline, receipt, or E2EE
@@ -4821,6 +4852,7 @@ priv fn apply_sync_done_gated(
                 if !resp.next_batch.is_empty() {
                     st.store.next_batch = move resp.next_batch
                 }
+                confirm_sync_capture(mut st, ev_sink, wake_tx)
                 return
             }
 
@@ -4865,6 +4897,7 @@ priv fn apply_sync_done_gated(
             let _ = reconcile_unread_counts(mut st.store)
             save_store_wal(mut st, mut cache, ev_sink, wake_tx)
             st.has_initial_sync = true
+            if !is_initial { confirm_sync_capture(mut st, ev_sink, wake_tx) }
             emit_event(ev_sink, wake_tx, .SyncOk {
                 received_wall_ms: done.received_wall_ms
                 sync: move dec_resp
@@ -4885,6 +4918,7 @@ priv fn apply_sync_done_gated(
             if is_initial {
                 probe_key_backup_http(mut st, ev_sink, wake_tx)
                 publish_backup_cancel(login_gate, mut st)
+                confirm_sync_capture(mut st, ev_sink, wake_tx)
             }
         }
         .Err { message, retry_after_ms, recovery_failed } => {
