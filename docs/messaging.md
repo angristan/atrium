@@ -47,7 +47,7 @@ From a joined room, press `⌘⇧B` or choose **Open in Split View** in the Comm
 The read-only pane shows up to 48 cached messages from the second room’s main timeline, newest first. It updates during sync and can show decrypted text. It hides the text of messages marked with Matrix spoilers and skips ignored senders and thread replies. Browsing here leaves read positions unchanged and requests no media, reply previews or older history.
 
 - **Swap rooms** opens the second room normally and clears its marked-unread flag.
-- Click a message or use **↓** and **Enter** to swap and jump to that message, leaving newer messages unread.
+- Click a message or use **↓** and **Enter** to swap and jump to that message. Newer messages stay unread even if the whole conversation fits. To catch up, scroll back down or choose **Jump to latest** (`⌘⇧J`).
 
 Each room keeps its draft. Only the main pane has a composer. Press **Esc** in the side pane to close it.
 
