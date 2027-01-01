@@ -1,0 +1,110 @@
+namespace atrium.worker
+
+priv fn visibility_window(st: WorkerState, room: str) -> atrium.AppState {
+    atrium.AppState {
+        active_room_id: room.clone(), session_gen: st.active_session_gen, session: st.session.clone()
+        demo_mode: false, screen: .Workspace, store: st.store.clone()
+        sync_phase: .Live { megolm_in: 0, megolm_out: 0 }
+    }
+}
+
+priv fn synapse_confirm_visibility(
+    mut app: atrium.AppState, before: str, choice: matrix.types.HistoryVisibility,
+) fails { matrix.types.MatrixError } {
+    let room = app.active_room_id.clone()
+    synapse_check(app.store.rooms.get_view_str(room) is .Some(r) && r.policy.history_id == before)?
+    // Sync may have queued receipts or media downloads.
+    let queued = app.pending_worker_cmds.len()
+    for cmd in app.pending_worker_cmds { synapse_check(!(cmd is .ApplyPolicy(_)))? }
+    let actions: Vec<atrium.PolicyAction> = [.History, .Choose(choice), .Save(choice)]
+    for action in actions {
+        synapse_check(app.pending_worker_cmds.len() == queued && app.pending_visibility.is_empty())?
+        let _ = atrium.handle_msg(mut app, .RoomPolicy(atrium.PolicyRequest {
+            room_id: room.clone(), session_gen: app.session_gen, history_id: before.clone(), action: action.clone()
+        }), ui.Cmds.new<atrium.Msg>())
+        if !(action is .Save(_)) {
+            synapse_check(app.policy_panel.review is .Some(req) && req.action == action)?
+        }
+    }
+    synapse_check(app.policy_panel.review.is_none() && app.pending_worker_cmds.len() == queued + 1
+        && app.pending_worker_cmds[queued] is .ApplyPolicy(saved) && saved.action == .Save(choice) && saved.history_id == before
+        && app.pending_visibility.get_view_str(room) is .Some(p) && p.requested == choice && p.event_id.is_empty())?
+}
+
+priv fn synapse_submit_visibility(
+    mut st: WorkerState, mut app: atrium.AppState, rejection: str,
+) -> str needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    let cmd = app.pending_worker_cmds.pop() catch { _ => fail .Store { message: "Missing visibility command" } }
+    let result = synapse_dispatch(mut st, move cmd)?
+    let .PolicyResult { req, error, event_id } = result else { fail .Store { message: "Missing visibility result" } }
+    synapse_check(req.current(st.store) && req.current(app.store))?
+    synapse_apply(mut app, result.clone())
+    if rejection.is_empty() {
+        synapse_check(error.is_empty() && !event_id.is_empty() && event_id != req.history_id
+            && app.pending_visibility.get_view_str(req.room_id) is .Some(p) && p.event_id == event_id
+            && req.current(app.store))?
+    } else {
+        synapse_check(error.contains(rejection) && event_id.is_empty() && app.pending_visibility.is_empty()
+            && app.toasts.len() == 1 && app.toasts[0].is_error && app.toasts[0].message.contains(error))?
+    }
+    event_id.clone()
+}
+
+priv fn synapse_wait_visibility(
+    mut st: WorkerState, mut app: atrium.AppState, sess: matrix.types.Session, room: str,
+    id: str, audience: matrix.types.HistoryVisibility, tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    let deadline = std.sys.Clock.now() + 15_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let sync = synapse_sync(mut st, sess, tx, pulse)?
+        for jr in sync.joined_rooms {
+            if jr.room_id != room { continue }
+            for ev in jr.timeline_events {
+                if ev.event_type == "m.room.history_visibility" { synapse_check(ev.event_id == id)? }
+            }
+        }
+        synapse_apply(mut app, .SyncOk { sync, is_initial: false, session_gen: st.active_session_gen })
+        if st.store.rooms.get_view_str(room) is .Some(r) && r.policy.history_id == id {
+            synapse_check(r.policy.history == audience.wire() && app.pending_visibility.is_empty()
+                && app.store.rooms.get_view_str(room) is .Some(viewed)
+                && viewed.policy.history_id == id && viewed.policy.history == audience.wire())?
+            return
+        }
+    }
+    fail .Store { message: "Missing visibility sync" }
+}
+
+priv fn synapse_visibility(
+    mut a: WorkerState, alice: matrix.types.Session, mut t: WorkerState, tablet: matrix.types.Session,
+    mut b: WorkerState, bob: matrix.types.Session, room: str,
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { matrix.types.MatrixError } {
+    synapse_check((try std.sys.Stdio.write_out("visibility-review\n")).is_ok())?
+    let .Some(summary) = a.store.rooms.get_view_str(room) else { fail .Store { message: "Missing visibility room" } }
+    let initial = summary.policy.history_id.clone()
+    synapse_check(!initial.is_empty() && summary.policy.history == "shared")?
+    let primary = visibility_window(a, room)
+    let other = visibility_window(t, room)
+    let peer = visibility_window(b, room)
+    // Both editors confirm against the same snapshot. Dispatch the tablet
+    // first while the primary's public change is still queued.
+    synapse_confirm_visibility(mut primary, initial, .WorldReadable)?
+    synapse_confirm_visibility(mut other, initial, .Invited)?
+    let invited = synapse_submit_visibility(mut t, mut other, "")?
+    synapse_check((try std.sys.Stdio.write_out("visibility-stale\n")).is_ok())?
+    let _ = synapse_submit_visibility(mut a, mut primary, "changed")?
+    synapse_wait_visibility(mut a, mut primary, alice, room, invited, .Invited, tx, pulse)?
+    synapse_wait_visibility(mut t, mut other, tablet, room, invited, .Invited, tx, pulse)?
+    synapse_wait_visibility(mut b, mut peer, bob, room, invited, .Invited, tx, pulse)?
+
+    synapse_check((try std.sys.Stdio.write_out("visibility-permission\n")).is_ok())?
+    synapse_confirm_visibility(mut peer, invited, .WorldReadable)?
+    let _ = synapse_submit_visibility(mut b, mut peer, "permission")?
+    synapse_check((try std.sys.Stdio.write_out("visibility-fresh\n")).is_ok())?
+    synapse_confirm_visibility(mut primary, invited, .Joined)?
+    let joined = synapse_submit_visibility(mut a, mut primary, "")?
+    synapse_wait_visibility(mut a, mut primary, alice, room, joined, .Joined, tx, pulse)?
+    synapse_wait_visibility(mut t, mut other, tablet, room, joined, .Joined, tx, pulse)?
+    synapse_wait_visibility(mut b, mut peer, bob, room, joined, .Joined, tx, pulse)?
+}

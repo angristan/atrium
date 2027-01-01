@@ -157,6 +157,7 @@ def run(directory, interop):
                               b"receipts-main", b"receipts-thread", b"receipts-private", b"receipts-local",
                               b"receipts-flag", b"receipts-public",
                               b"pin encrypted message", b"concurrent pins", b"unpin after sync",
+                              b"visibility-review", b"visibility-stale", b"visibility-permission", b"visibility-fresh",
                               b"receipts-final", b"poll",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke",
                               b"guest-register", b"guest-preview", b"guest-history", b"guest-poll",
