@@ -9,12 +9,13 @@ pub enum ProfileQueryAction { Prepare, Choose(str), Send, Inspect, Accept, Decli
 pub enum QueryMove { Reset, Previous, Next, First, Last, PageUp, PageDown }
 
 @derive(Eq, Show)
-pub enum QueryStep { Pick, Confirm(str), Receive(str) }
+pub enum QueryStep { Pick, Confirm(str), Receive(str), Expired }
 
 pub struct QueryReview {
     pub step: QueryStep
     pub body: str
     priv expires: u64 = 0
+    priv opened_ms: i64 = 0
     priv room: str = ""
     priv stamp: Option<str> = .None
 }
@@ -29,6 +30,7 @@ priv struct ProfileQuery {
 priv struct PendingQuery {
     gen: u64
     expires: u64
+    opened_ms: i64 = 0
     query: ProfileQuery
     room: str = ""
     stamp: Option<str> = .None
@@ -44,6 +46,12 @@ pub struct SearchHandoff {
 
 priv const SEARCH_PREFIX: str = "atrium-search-v1\n"
 priv const REVIEW_NS: u64 = 60_000_000_000
+
+// Neither native animation clock counts system suspend. Bound consent by
+// both elapsed clocks, also expiring on a backward wall-clock adjustment.
+priv fn recent_search(now: i64, start: i64, limit_ms: i64) -> bool {
+    start >= 0 && now >= start && now - start < limit_ms
+}
 
 priv fn valid_search_body(body: str) -> bool {
     if body.is_empty() || body.len() > 3840 || body.trim() != body { return false }
@@ -86,6 +94,7 @@ pub fn AppState.can_forward_search(s: AppState) -> bool {
 
 pub fn AppState.waiting_search(s: AppState) -> bool {
     s.handoff.incoming is .Some(p) && p.gen == s.session_gen && p.expires > s.clock.now_ns()
+        && recent_search(s.wall_time_ms, p.opened_ms, 60_000)
         && p.query.target == s.profiles.current.name() && profile_can_search(s)
 }
 
@@ -103,7 +112,7 @@ priv fn stage_profile_query(mut s: AppState, frame: str, since_ns: u64, host_ns:
     s.handoff.latest = query.sent_ns
     s.handoff.serial += 1
     s.handoff.incoming = .Some(PendingQuery {
-        gen: s.session_gen, expires: std.u64.saturating_add(s.clock.now_ns(), REVIEW_NS), query
+        gen: s.session_gen, expires: std.u64.saturating_add(s.clock.now_ns(), REVIEW_NS), opened_ms: s.wall_time_ms, query
     })
     true
 }
@@ -119,12 +128,22 @@ priv fn expire_profile_query(mut s: AppState) -> bool {
         s.handoff.serial += 1
         changed = true
     }
-    if s.profiles.review is .Some(r) && (!(s.modal is .Profiles) || r.expires <= s.clock.now_ns()
-        || !profile_can_search(s) || s.profiles.generation != s.session_gen
-        || (r.step is .Receive(_) && s.handoff.incoming.is_none())) {
-        if s.modal is .Profiles { close_query_review(mut s) }
+    let .Some(r) = s.profiles.review else { return changed }
+    if !(s.modal is .Profiles) || !profile_can_search(s) || s.profiles.generation != s.session_gen {
         s.profiles.review = .None
-        changed = true
+        s.handoff.serial += 1
+        return true
+    }
+    if r.step != .Expired && (r.expires <= s.clock.now_ns() || !recent_search(s.wall_time_ms, r.opened_ms, 60_000)
+        || (r.step is .Receive(_) && s.handoff.incoming.is_none())) {
+        // A timed dismissal would resume reading and acknowledge messages
+        // that arrived behind the modal. Wait for an explicit dismissal.
+        s.profiles.review = .Some(QueryReview { step: .Expired, body: "", expires: std.u64.MAX })
+        s.profiles.error = ""
+        s.profiles.refresh = false
+        s.handoff.serial += 1
+        s.pending_focus = .QueryReview(.Reset)
+        return true
     }
     changed
 }
@@ -141,7 +160,9 @@ priv fn profile_query_action(mut s: AppState, gen: u64, serial: u64, move action
         profile_action(mut s, .Show, now)
         if !(s.modal is .Profiles) { return }
         s.handoff.serial += 1
-        s.profiles.review = .Some(QueryReview { step: .Pick, body, room, stamp, expires: std.u64.saturating_add(now, REVIEW_NS) })
+        s.profiles.review = .Some(QueryReview {
+            step: .Pick, body, room, stamp, expires: std.u64.saturating_add(now, REVIEW_NS), opened_ms: s.wall_time_ms
+        })
         s.pending_focus = .QueryReview(.Reset)
         return
     }
@@ -150,7 +171,7 @@ priv fn profile_query_action(mut s: AppState, gen: u64, serial: u64, move action
         if s.profiles.review.is_some() || !s.waiting_search() { return }
         let .Some(p) = s.handoff.incoming else { return }
         s.profiles.review = .Some(QueryReview {
-            step: .Receive(p.query.source.clone()), body: p.query.body.clone(), expires: p.expires
+            step: .Receive(p.query.source.clone()), body: p.query.body.clone(), expires: p.expires, opened_ms: p.opened_ms
         })
         s.profiles.error = ""
         s.handoff.serial += 1
@@ -158,7 +179,11 @@ priv fn profile_query_action(mut s: AppState, gen: u64, serial: u64, move action
         return
     }
     let .Some(review) = s.profiles.review else { return }
-    if review.expires <= now { let _ = expire_profile_query(mut s); return }
+    if review.step == .Expired { return }
+    if review.expires <= now || !recent_search(s.wall_time_ms, review.opened_ms, 60_000) {
+        let _ = expire_profile_query(mut s)
+        return
+    }
     let use_query = action is .Accept
     match move action {
         .Prepare | .Inspect => return
@@ -181,7 +206,7 @@ priv fn profile_query_action(mut s: AppState, gen: u64, serial: u64, move action
                 source: s.profiles.current.name(), target: target.clone(), body: review.body.clone(), sent_ns: 0
             }
             s.handoff.outgoing = .Some(PendingQuery {
-                gen, expires: profile_deadline(now), query, room: review.room.clone(), stamp: review.stamp.clone()
+                gen, expires: profile_deadline(now), opened_ms: s.wall_time_ms, query, room: review.room.clone(), stamp: review.stamp.clone()
             })
             close_query_review(mut s)
         }
