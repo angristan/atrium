@@ -201,3 +201,173 @@ test "call history keyboard opens only the selected room and forgets actions on 
         assert s.journal.calls.is_none() && history_entries(s).is_empty() && s.session.is_none()
     }
 }
+
+test "call history reconciles interrupted cleanup with the persisted device cache before sync" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-calls-")?
+        defer tmp.close_quiet()
+        let sess = journal_session()
+        let a = atrium.local.unlock(sess, tmp.join("profile.sqlite")?)?
+        let saved = load_journal(a, sess.user_id)?
+        a.commit()?
+        let s = voice_fixture()
+        restore_journal(mut s, a.clone(), move saved)
+        s.wall_time_ms = 1_767_268_800_000
+        s.voice = VoicePanel { step: .Ready, ticket: 4, room: "!a:srv", peer: "@other:srv" }
+        enable_history(mut s)
+        begin_record(mut s, false)
+        finish_record(mut s, .Missed)
+        s.draft = "unsent"
+        save_test_journal(mut s)?
+        let cache = matrix.store.MatrixStore.new(sess.user_id)
+        assert load_device_journal(a, cache)?.calls is .Some(kept) && kept.entries.len() == 1
+        for reason in ["leave", "ignore", "knock"] {
+            s.journal.dirty = true
+            save_test_journal(mut s)?
+            cache.apply_sync(matrix.types.SyncResponse { next_batch: "joined",
+                joined_rooms: [matrix.types.JoinedRoomSync { room_id: "!a:srv" }] })
+            cache.set_ignored_users(Set.new())
+            matrix.store.save_protected_sqlite(mut cache, a.database(), a.key)?
+            if reason == "leave" { cache.remove_room("!a:srv") }
+            else if reason == "knock" {
+                cache.apply_sync(matrix.types.SyncResponse { next_batch: "knock", knocked_room_ids: ["!a:srv"] })
+            } else {
+                let ignored: Set<str> = Set.new()
+                let _ = ignored.insert("@other:srv")
+                cache.set_ignored_users(move ignored)
+            }
+            matrix.store.save_protected_sqlite(mut cache, a.database(), a.key)?
+            let restored = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+            let clean = load_device_journal(a, restored)?
+            assert clean.calls is .Some(log) && log.entries.is_empty() && clean.drafts.active.text == "unsent"
+            // Even another crash before the first UI save cannot revive it.
+            assert load_journal(a, sess.user_id)?.calls is .Some(log) && log.entries.is_empty()
+        }
+    }
+}
+
+test "call history classifies expired offers in both runtime paths and keeps preparation failures separate" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs, atrium.voice.Native, std.sys.Clock.Test } {
+        let s = history_fixture()?
+        enable_history(mut s)
+        for mode in ["tick", "event", "preparation"] {
+            let u = room_update()
+            u.target.call_id = "outgoing"
+            u.phase = .Offering
+            u.polite = false
+            let h = VoiceRuntime { generation: 7, serial: 4, armed: true, dialing: true, deadline_ms: 10 }
+            if mode != "preparation" { h.target = .Some(u.target.clone()) }
+            s.voice = VoicePanel { step: .Dialing, ticket: 4, room: "!a:srv", peer: "@other:srv" }
+            begin_record(mut s, true)
+            std.sys.Clock.Test.advance(std.time.millis(10))
+            if mode == "event" { voice_update(mut h, mut s, 7, u)? }
+            else { assert voice_tick(mut h, mut s, false)? }
+            assert s.voice.step == .Closed && h.media.is_none()
+        }
+        let .Some(log) = s.journal.calls else { assert false; return }
+        assert log.entries.len() == 3 && log.entries[0].outcome == .Unanswered
+        assert log.entries[1].outcome == .Unanswered && log.entries[2].outcome == .Failed
+    }
+}
+
+test "consecutive voice invites preserve outcomes and require fresh controls for the final ring" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs, atrium.voice.Native, std.sys.Clock.Test } {
+        let s = history_fixture()?
+        enable_history(mut s)
+        for mode in ["listening", "ringing", "answering", "all ended"] {
+            let h = VoiceRuntime { generation: 7, serial: 4, armed: true }
+            s.voice = VoicePanel { step: .Listening, ticket: 4, room: "!a:srv", peer: "@other:srv" }
+            let u = room_update()
+            u.phase = .Ringing
+            u.target.call_id = "first"
+            u.deadline_ms = 90000
+            if mode == "ringing" || mode == "answering" {
+                voice_update(mut h, mut s, 7, u)?
+                voice_choice(mut s, 4, .Accept)
+                if mode == "answering" { assert voice_tick(mut h, mut s, false)? }
+            }
+            u.earlier = [if mode == "answering" { .Finished } else { .Missed }, .Elsewhere]
+            u.target.call_id = "third"
+            if mode == "all ended" {
+                u.phase = .Ended
+                u.outcome = .Missed
+            }
+            voice_update(mut h, mut s, 7, u)?
+            assert h.media.is_none() && s.voice.intent.is_none()
+            if mode == "all ended" { assert s.voice.step == .Closed }
+            else {
+                assert s.voice.step == .Ringing && h.target is .Some(target) && target.call_id == "third"
+                palette_msg(mut s, .Voice { ticket: 4, invitation: 0, choice: .Accept })
+                assert !voice_tick(mut h, mut s, false)? && h.outgoing.is_empty()
+                palette_msg(mut s, .Voice { ticket: 4, invitation: 1, choice: .Reject })
+                assert voice_tick(mut h, mut s, false)?
+                assert h.outgoing[0] is .Call { action: .Reject { target }, .. } && target.call_id == "third"
+            }
+            let .Some(log) = s.journal.calls else { assert false; return }
+            let n = log.entries.len()
+            assert n >= 3 && log.entries[n - 2].outcome == .Elsewhere
+            if mode == "answering" { assert log.entries[n - 3].outcome == .Finished }
+            else { assert log.entries[n - 3].outcome == .Missed }
+            if mode == "all ended" { assert log.entries[n - 1].outcome == .Missed }
+            else { assert log.entries[n - 1].outcome == .Declined }
+        }
+        assert s.journal.calls is .Some(log) && log.entries.len() == 12
+    }
+}
+
+test "narrow keyboard opt-out closes on Enter and a failed save warns in both languages" {
+    for lang in [Language.English, Language.French] {
+        provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+            let s = history_fixture()?
+            enable_history(mut s)
+            begin_record(mut s, false)
+            finish_record(mut s, .Missed)
+            let .Some(old) = snapshot_journal(mut s)? else { assert false; return }
+            s.voice = VoicePanel {}
+            s.language = lang
+            s.refresh_derived_cache()
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<Msg>(2048, 640.0, 480.0)
+            w.prefer(.Instant)
+            let text = ui.OutlineText { advance: 7.5 }
+            palette_msg(mut s, .OpenCommandPalette)
+            let _ = w.step_with(s, mut sh, text, draw)
+            w.input_with(mut s, .Focus { id: focus_target_id(.Switcher) }, draw, handle_msg)
+            let _ = w.step_with(s, mut sh, text, draw)
+            w.input_with(mut s, .Commit { text: history_title(lang) }, draw, handle_msg)
+            for key in [ui.KeyIn.Enter, .Up, .Enter, .Up] {
+                let _ = w.step_with(s, mut sh, text, draw)
+                w.input_with(mut s, .Key { key }, draw, handle_msg)
+            }
+            let _ = w.step_with(s, mut sh, text, draw)
+            let off = history_control(s, .Disable)
+            assert s.palette.selected == .Some(off.clone())
+            let list = ui.Id.root().child("atrium-root").child("qs-overlay").child("qs-positioner").child("qs-modal").child("qs-results")
+            let .Some(row) = w.rect_of(list.child(atrium.sidebar.result_key(off))) else { assert false; return }
+            assert row.x >= 0.0 && row.x + row.w <= 640.0 && row.y + row.h <= 480.0
+            let stale = history_control(s, .Enable)
+            for _ in 0..2 {
+                w.input_with(mut s, .Key { key: .Enter }, draw, handle_msg)
+                let _ = w.step_with(s, mut sh, text, draw)
+                assert s.modal is .None && s.journal.calls.is_none()
+            }
+            palette_msg(mut s, .RunSwitcherAction(move stale))
+            old.write()?
+            finish_journal(mut s, true, 1)
+            assert s.journal.calls_cleanup.is_some()
+            let .Some(work) = snapshot_journal(mut s)? else { assert false; return }
+            work.account.dir = "/missing/dir"
+            assert (try work.write()).is_err()
+            finish_journal(mut s, false, 2)
+            let warning = call_save_warning(s)
+            if lang == .French { assert warning.contains("redémarrage") && warning.contains("activé") }
+            else { assert warning.contains("after restart") && warning.contains("enabled") }
+            assert s.toasts[s.toasts.len() - 1].message == warning && quit_warning(s, false).contains(warning)
+            assert open_test_journal()?.journal.calls is .Some(log) && log.entries.len() == 1
+            let .Some(retry) = snapshot_journal(mut s, true)? else { assert false; return }
+            retry.write()?
+            finish_journal(mut s, true, 3)
+            assert call_save_warning(s).is_empty() && open_test_journal()?.journal.calls.is_none()
+        }
+    }
+}

@@ -83,6 +83,7 @@ pub struct Journal {
     priv quiet_revision: u64 = 0
     priv calls: Option<RecentCalls> = .None
     priv calls_revision: u64 = 0
+    priv calls_cleanup: Option<u64> = .None
     priv recording_ticket: Option<u64> = .None
     // None: hybrid field. Empty: new device search. Otherwise the original query.
     priv editing_query: Option<str> = .None
@@ -207,6 +208,15 @@ priv fn unpack_send(
 
 pub fn load_journal(a: atrium.local.Account, me: str) -> RecoveredJournal
     needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    load_device_journal(a, matrix.store.MatrixStore.new(me))?
+}
+
+// The full protected cache is available before the worker can advance its
+// sync cursor. Commit interrupted cleanup before a rejoin or unignore could
+// erase the evidence. A caller without a cache supplies an empty store.
+pub fn load_device_journal(a: atrium.local.Account, cache: matrix.store.MatrixStore) -> RecoveredJournal
+    needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let me = cache.me_user_id
     if !a.ready && !a.exists("outbox")? {
         let empty = JournalFile { version: 1u64, drafts: Drafts {}, sends: [] }
         a.write("outbox", std.json.encode(empty), JOURNAL_LIMIT)?
@@ -234,6 +244,19 @@ pub fn load_journal(a: atrium.local.Account, me: str) -> RecoveredJournal
         })
         outgoing.insert(move txn, move item)
     }
+    let calls = decode_calls(record.calls, me)
+    if calls.take() is .Some(log) {
+        let n = log.entries.len()
+        log.entries.retain { item => !retired_call(cache, item, !cache.next_batch.is_empty()) }
+        if log.entries.len() != n {
+            // Recover the original sends, including their delivery state, from
+            // the same authenticated bytes after validating the whole index.
+            let cleaned = std.json.decode<JournalFile>(raw) catch { _ => fail .Store { message: BAD_JOURNAL } }
+            cleaned.calls = std.json.encode(log)
+            a.write("outbox", std.json.encode(cleaned), JOURNAL_LIMIT)?
+        }
+        calls = .Some(move log)
+    }
     // A crash between publishing the index and removing old blobs can leave
     // encrypted orphans. Only prune after the entire index authenticated.
     let files = std.sys.Fs.list(a.dir) catch { _ => fail .Store { message: "Cannot list protected account files." } }
@@ -244,7 +267,7 @@ pub fn load_journal(a: atrium.local.Account, me: str) -> RecoveredJournal
             let _ = try std.sys.Fs.remove(a.path(f.name))
         }
     }
-    RecoveredJournal { calls: decode_calls(record.calls, me), quiet_threads: load_quiet_threads(record.quiet_threads),
+    RecoveredJournal { calls: move calls, quiet_threads: load_quiet_threads(record.quiet_threads),
         enrollment_pending: pending, queries: record.queries, followups: record.followups,
         direct_chats: record.direct_chats, drafts: record.drafts, outgoing: move outgoing }
 }
@@ -334,6 +357,7 @@ priv fn finish_journal(mut s: AppState, ok: bool, now: u64) {
     s.journal.failed = !ok
     schedule_saved(mut s, ok, now)
     if ok {
+        if s.journal.calls_cleanup is .Some(serial) && serial <= s.journal.serial { s.journal.calls_cleanup = .None }
         let cancelled = false
         for room in s.journal.cancellations.keys_view().to_vec() {
             if s.journal.cancellations.lookup_str(room) is .Some(serial) && serial <= s.journal.serial {
@@ -362,6 +386,7 @@ priv fn finish_journal(mut s: AppState, ok: bool, now: u64) {
             "Cancellation not saved. Attachments may send on restart. Retry saving before quitting."
         }
         s.push_toast(warning, true, now)
+        if s.journal.calls_cleanup.is_some() { s.push_toast(call_save_warning(s), true, now) }
         bump_store_rev(mut s)
     }
 }
@@ -444,6 +469,7 @@ priv fn restore_journal(mut s: AppState, move a: atrium.local.Account, move save
     s.journal = Journal { calls: saved.calls, quiet_threads: saved.quiet_threads,
         account: .Some(move a), queries: saved.queries, followups: saved.followups, direct_chats: saved.direct_chats }
     reconcile_quiet_threads(mut s.journal, s.store)
+    prune_calls(mut s, "", true)
     invalidate_followups(mut s)
     s.draft_images = saved.drafts.images
     s.interrupted_edits = saved.drafts.edits
