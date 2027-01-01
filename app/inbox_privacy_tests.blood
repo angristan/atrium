@@ -1,0 +1,172 @@
+namespace atrium
+
+priv fn inbox_dm_batch(mut s: AppState, move events: Vec<matrix.types.TimelineEvent>) {
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "n", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!a:srv", timeline_events: move events, has_unread_counts: true, unread_count: 7,
+    }] })
+    s.store.apply_direct_rooms(r#"{"@other:srv":["!a:srv"]}"#)
+    bump_store_rev(mut s)
+    inbox_msg(mut s, .Inbox(.Open))
+}
+
+test "Inbox protects a created direct chat after a failed account data PUT, including saved messages and reboot" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        s.store.remove_room("!a:srv")
+        receive(mut s, .RoomCreated {
+            room_id: "!a:srv", name: "@other:srv", encrypted: true, is_direct: true, session_gen: 7,
+        })
+        let msg = inbox_event("$$private")
+        receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+            next_batch: "n", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv", timeline_events: [msg.clone()],
+            }],
+        } })
+        assert s.store.rooms.get("!a:srv")?.kind == .Room && !s.store.account_data.contains_str("m.direct")
+        inbox_msg(mut s, .Inbox(.Open))
+        assert s.inbox.rows.len() == 1 && !s.inbox.rows[0].detail.contains(msg.body)
+        let save = s.follow_msg("!a:srv", msg.event_id, .Save)
+        inbox_msg(mut s, move save)
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        restored.store = s.store.clone()
+        inbox_msg(mut restored, .Inbox(.Open))
+        for filter in [InboxFilter.Saved, .Directs, .Mentions] {
+            inbox_msg(mut restored, .Inbox(.Filter(filter)))
+            assert restored.inbox.rows.len() == 1 && !restored.inbox.rows[0].detail.contains(msg.body)
+        }
+        let other = journal_session()
+        other.user_id = "@else:srv"
+        let a = atrium.local.unlock(other, "/me.sqlite")?
+        let fresh = live_room()
+        fresh.store = s.store.clone()
+        fresh.store.me_user_id = other.user_id.clone()
+        restore_journal(mut fresh, a.clone(), load_journal(a, other.user_id)?)
+        receive(mut fresh, .RoomCreated { room_id: "!a:srv", name: "@other:srv", is_direct: true, session_gen: 6 })
+        inbox_msg(mut fresh, .Inbox(.Open))
+        inbox_msg(mut fresh, .Inbox(.Filter(.Directs)))
+        assert fresh.inbox.rows.is_empty()
+    }
+}
+
+test "Inbox keeps accepted direct invite private when registration failed" {
+    let s = live_room()
+    s.store.rooms.insert("!a:srv", matrix.types.RoomSummary {
+        room_id: "!a:srv", membership: "invite", kind: .Direct, direct_inviter: "@other:srv",
+    })
+    receive(mut s, .RoomJoined { room_id: "!a:srv", is_direct: true, direct_json: "", session_gen: 7 })
+    receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+        next_batch: "n", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!a:srv", timeline_events: [inbox_event("$$private")],
+        }],
+    } })
+    inbox_msg(mut s, .Inbox(.Open))
+    assert s.inbox.rows.len() == 1 && !s.inbox.rows[0].detail.contains("Are you there?")
+    inbox_msg(mut s, .Inbox(.Filter(.Directs)))
+    assert s.inbox.rows.len() == 1
+}
+
+test "Inbox retains room-level unread navigation for a newer thread or undecrypted direct message" {
+    for thread in [true, false] {
+        let s = live_room()
+        let older = inbox_event("$$older")
+        older.raw_content = "{}"
+        let newer = older.clone()
+        newer.event_id = "$$newer"
+        newer.origin_server_ts = 200
+        if thread {
+            newer.relation = matrix.types.EventRelation { kind: .Thread, event_id: "$$older" }
+        } else {
+            newer.event_type = "m.room.encrypted"
+            newer.is_encrypted = true
+            newer.decrypted_ok = false
+        }
+        inbox_dm_batch(mut s, [older, newer])
+        assert s.inbox.rows.len() == 2
+        for row in s.inbox.rows {
+            if row.event.is_empty() { assert row.timestamp == 200 && row.detail.contains("7 notifications") }
+            else { assert !row.detail.contains("notifications") }
+        }
+        inbox_msg(mut s, .Inbox(.Filter(.Directs)))
+        assert s.inbox.rows.len() == (if thread { 2u64 } else { 1u64 })
+        inbox_msg(mut s, .Inbox(.Filter(.Unread)))
+        assert s.inbox.rows.len() == 1 && s.inbox.rows[0].event.is_empty()
+        inbox_msg(mut s, .Inbox(.Filter(.All)))
+        inbox_msg(mut s, .Inbox(.Visit { room: "!a:srv", event: "" }))
+        assert s.main_pane is .Room && s.drawer_tab is .None
+    }
+}
+
+test "Inbox preserves fresh unread room at the All cutoff when a DM is pending decryption" {
+    let s = live_room()
+    for i in 0u64..100u64 {
+        let id = "!$i:srv"
+        s.store.rooms.insert(id.clone(), matrix.types.RoomSummary { room_id: id, marked_unread: true, last_message_ts: 100 + i.to_i64() })
+    }
+    let pending = inbox_event("$$new")
+    pending.event_type = "m.room.encrypted"
+    pending.is_encrypted = true
+    pending.decrypted_ok = false
+    pending.origin_server_ts = 500
+    inbox_dm_batch(mut s, [inbox_event("$$old"), pending])
+    assert s.inbox.rows.len() == 100 && s.inbox.limited
+    assert s.inbox.rows[0].room == "!a:srv" && s.inbox.rows[0].event.is_empty() && s.inbox.rows[0].timestamp == 500
+}
+
+test "Inbox includes the private poll start but no votes, end or question preview" {
+    let s = live_room()
+    let poll = inbox_event("$$poll")
+    poll.event_type = matrix.poll.START
+    poll.raw_content = matrix.poll.start("Question", ["Yes", "No"], true) ?? ""
+    poll.body = "Question"
+    let vote = poll.clone()
+    vote.event_type = matrix.poll.RESPONSE
+    vote.event_id = "$$vote"
+    let end = poll.clone()
+    end.event_type = matrix.poll.END
+    end.event_id = "$$end"
+    inbox_dm_batch(mut s, [poll, vote, end])
+    inbox_msg(mut s, .Inbox(.Filter(.Directs)))
+    assert s.inbox.rows.len() == 1 && s.inbox.rows[0].event == "$$poll" && !s.inbox.rows[0].detail.contains("Question")
+    s.store.record_redaction("!a:srv", "$$poll", "$$delete")
+    bump_store_rev(mut s)
+    refresh_inbox(mut s)
+    assert s.inbox.rows.is_empty()
+}
+
+test "Inbox does not transfer local DM privacy or thread subscriptions between rooms with the same event IDs" {
+    let s = live_room()
+    receive(mut s, .RoomCreated { room_id: "!a:srv", name: "@other:srv", is_direct: true, session_gen: 7 })
+    let reply = inbox_event("$$reply")
+    reply.raw_content = "{}"
+    reply.relation = matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+    let public = reply.clone()
+    public.room_id = "!b:srv"
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "n", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [reply] },
+        matrix.types.JoinedRoomSync { room_id: "!b:srv", timeline_events: [public] },
+    ] })
+    inbox_subscription(mut s, "!a:srv", .Unsubscribed)
+    inbox_subscription(mut s, "!b:srv", .Automatic)
+    bump_store_rev(mut s)
+    inbox_msg(mut s, .Inbox(.Open))
+    inbox_msg(mut s, .Inbox(.Filter(.Directs)))
+    assert s.inbox.rows.len() == 1 && s.inbox.rows[0].room == "!a:srv" && !s.inbox.rows[0].detail.contains("Are you there?")
+    inbox_msg(mut s, .Inbox(.Filter(.Followed)))
+    assert s.inbox.rows.len() == 1 && s.inbox.rows[0].room == "!b:srv" && s.inbox.rows[0].detail.contains("Are you there?")
+    inbox_subscription(mut s, "!a:srv", .Manual)
+    refresh_inbox(mut s)
+    assert s.inbox.rows.len() == 2 && s.inbox.rows[0].room == "!a:srv" && !s.inbox.rows[0].detail.contains("Are you there?")
+    s.store.record_redaction("!a:srv", "$$reply", "$$delete")
+    bump_store_rev(mut s)
+    refresh_inbox(mut s)
+    assert s.inbox.rows.len() == 1 && s.inbox.rows[0].room == "!b:srv"
+}
+
+test "Inbox merges room counts by ordered DM identity even when timestamps tie" {
+    let s = live_room()
+    inbox_dm_batch(mut s, [inbox_event("$$z"), inbox_event("$$a")])
+    assert s.inbox.rows.len() == 2
+    assert s.inbox.rows[0].event == "$$z" && !s.inbox.rows[0].detail.contains("notifications")
+    assert s.inbox.rows[1].event == "$$a" && s.inbox.rows[1].detail.contains("7 notifications")
+}
