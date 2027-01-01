@@ -89,6 +89,7 @@ The [receipt scenario](../app/synapse_receipts.blood) runs on one server and acr
 
 The single-server run also checks:
 
+- [Account lifecycle](../app/synapse_registration.blood): register a disposable local user, change the password and sign in again. The fixture checks the homeserver, user and device before calling the SDK’s account deactivation API once with `erase: false`. Synapse must acknowledge the change and reject the session’s next `/whoami` with `401 M_UNKNOWN_TOKEN`. Atrium has no desktop deactivation control.
 - [Typing](../app/synapse_typing.blood): a second account observes explicit start and stop. Both users then start typing and only one refreshes. The observer sees the other indicator expire first, then the refreshed indicator. Reported times include server scheduling and sync.
 - [Direct messages](../app/synapse_direct.blood): two devices create encrypted chats with the same person in sequence. The second device has yet to sync the first change. Both devices must receive the original room and both new associations in `m.direct`. Matrix replaces this whole account-data event, so truly concurrent writes can still lose updates.
 - [Search](../app/synapse_search.blood): typing queues no server request. An explicit submission fetches the first page, then the test requests a second page and opens an uncached hit through `/context`.
