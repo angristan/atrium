@@ -3,7 +3,8 @@
 
 Run python3 -IB scripts/test-desktop.py /path/to/atrium with the dependencies
 of test-synapse.py, test-keyring.py and the X11 parts of test-graphics.py
-and test-clipboard.py (xclip).
+and test-clipboard.py (xclip). Append --thread-window to run only the signed-in
+thread scenario.
 """
 
 from contextlib import closing, contextmanager, suppress
@@ -22,6 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 from urllib.parse import quote
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -207,11 +209,11 @@ class Desktop:
         self.x("key", "Return")
         self.wait(lambda: credentials(self.env, "dev.atrium.matrix") == 1, "Login failed")
 
-    def shows(self, pattern, dimmed=False, *, composer=False):
+    def shows(self, pattern, dimmed=False, *, composer=False, left=400):
         # Messages contain groups of full-block glyphs. Match their relative widths
         # on several scanlines, excluding the composer unless explicitly requested.
         # Nothing gets written to disk, and no OCR or reference font is needed.
-        pixels = self.region("540x70+330+640" if composer else "540x540+400+90")
+        pixels = self.region("540x70+330+640" if composer else f"540x540+{left}+90")
         matches = 0
         for off in range(0, len(pixels), 540):
             runs = re.findall(b"[\x80-\xff]{12,}", pixels[off:off + 540])
@@ -453,7 +455,70 @@ def reopen_saved_profile(binary, env, state, marker):
         launcher.quit()
 
 
-def scenario(binary, root, env):
+def thread_window(app, port, path, bob, alice_id, root_id, marker):
+    # Give Bob's root a reply so it appears in Room Threads.
+    request(port, "PUT", path + "send/m.room.message/seed", {
+        "msgtype": "m.text", "body": "first reply",
+        "m.relates_to": {"rel_type": "m.thread", "event_id": root_id,
+                         "is_falling_back": True, "m.in_reply_to": {"event_id": root_id}},
+    }, bob["access_token"])
+
+    def command(name):
+        app.x("key", "--delay", "60", "ctrl+shift+a")
+        app.type(name)
+        app.x("key", "Return")
+
+    def received(count):
+        result = request(port, "GET", path + "messages?dir=b", token=bob["access_token"])
+        messages = [e["content"] for e in reversed(result["chunk"])
+                    if e["sender"] == alice_id and e["type"] == "m.room.message"]
+        if len(messages) < count:
+            return False
+        if len(messages) != count:
+            raise RuntimeError("Unexpected extra desktop message")
+        return messages
+
+    room = "keep this room draft"
+    reply = "sent from thread"
+    app.click(560, 673)
+    app.type(room)
+    app.x("windowsize", "--sync", app.window, "1240", "720")
+    command("room threads")
+    app.wait(lambda: app.shows(marker, left=700), "Missing root in Room Threads")
+    app.click(1050, 130)
+    command("open thread in new window")
+    thread = Desktop(app.process, app.env, exclude=app.window)
+    app.wait(lambda: run("xdotool", "getwindowname", thread.window, env=app.env).decode().strip()
+             == "Atrium — Thread", "Missing native thread title")
+    thread.type(reply)
+    thread.x("key", "Return")
+    sent, = app.wait(lambda: received(1), "Bob did not receive the detached reply")
+    relation = sent.get("m.relates_to", {})
+    if (sent.get("body") != reply or sent.get("msgtype") != "m.text"
+            or relation.get("rel_type") != "m.thread" or relation.get("event_id") != root_id):
+        raise RuntimeError("Detached reply had the wrong body or thread relation")
+
+    # Bare Xvfb has no WM to handle xdotool windowquit. Use the benchmark's
+    # WM_DELETE_WINDOW sender on the same authenticated private display.
+    screen = runpy.run_path(str(SCRIPTS / "desktop-bench.py"))["Screen"]
+    with patch.dict(os.environ, DISPLAY=app.env["DISPLAY"], XAUTHORITY=app.env["XAUTHORITY"]):
+        display = screen(None, 0, None)
+        try:
+            display.close_window(int(thread.window))
+        finally:
+            display.x.XCloseDisplay(display.conn)
+    app.wait(lambda: run("xdotool", "search", "--onlyvisible", "--name", "^Atrium",
+                         env=app.env).splitlines() == [app.window], "Thread window did not close")
+    app.x("windowfocus", "--sync", app.window)
+    app.click(510, 673)
+    app.x("key", "Return")
+    _, sent = app.wait(lambda: received(2), "Bob did not receive the original room draft")
+    if sent.get("body") != room or "m.relates_to" in sent:
+        raise RuntimeError("Room draft changed or was sent as a reply")
+    app.quit()
+
+
+def scenario(binary, root, env, *, thread_only=False):
     directory = root / "synapse"
     directory.mkdir()
     port = configure(directory, env)
@@ -464,8 +529,8 @@ def scenario(binary, root, env):
 
         def post(path, txn, pattern):
             body = blocks(pattern)
-            request(port, "PUT", path + "send/m.room.message/" + txn,
-                    {"msgtype": "m.text", "body": body}, bob["access_token"])
+            return request(port, "PUT", path + "send/m.room.message/" + txn,
+                           {"msgtype": "m.text", "body": body}, bob["access_token"])
 
         rooms = {}
         links = {}
@@ -476,8 +541,8 @@ def scenario(binary, root, env):
             }, bob["access_token"])["room_id"]
             path = "rooms/" + quote(room, safe="") + "/"
             request(port, "POST", path + "join", {}, alice["access_token"])
-            post(path, name, marker)
-            rooms[marker] = name, path
+            event = post(path, name, marker)
+            rooms[marker] = name, path, event["event_id"]
             room_ids[marker] = room
             links[marker] = "matrix:roomid/" + quote(room[1:], safe="") + "?via=atrium.test"
 
@@ -507,13 +572,16 @@ def scenario(binary, root, env):
 
             first = app.wait(initial_room, "Missing initial room after onboarding")
             target, = rooms.keys() - {first}
-            name, path = rooms[target]
+            name, path, root_id = rooms[target]
             app.x("key", "ctrl+k")
             app.wait(lambda: sum(p > 100 for p in app.region("210x38+350+119")) > 75,
                      "Quick switcher did not open")
             app.type(name.lower())
             app.x("key", "Return")
             app.wait(lambda: app.shows(target), "Room switch failed")
+
+            if thread_only:
+                return thread_window(app, port, path, bob, alice["user_id"], root_id, target)
 
             app.click(560, 673)  # Composer
             body = "hello " + secrets.token_hex(6)
@@ -621,7 +689,8 @@ def scenario(binary, root, env):
 
 
 def main():
-    if len(sys.argv) != 2 or [name for _, name in socket.if_nameindex()] != ["lo"]:
+    thread_only = sys.argv[2:] == ["--thread-window"]
+    if (len(sys.argv) != 2 and not thread_only) or [name for _, name in socket.if_nameindex()] != ["lo"]:
         sys.exit("Requires an isolated loopback-only network and an Atrium binary.")
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -632,7 +701,10 @@ def main():
         root = Path(tmp).resolve()
         os.chdir(root)
         with keyring["private_keyring"](root) as env, display(env) as private:
-            scenario(binary, root, private)
+            scenario(binary, root, private, thread_only=thread_only)
+        if thread_only:
+            print("Desktop thread window: peer confirmed thread reply and original room draft after close.")
+            return
         with profile(root / "a") as left, profile(root / "b") as right:
             encrypted_scenario(binary, root, left, right)
     print("Desktop scenario passed.")
