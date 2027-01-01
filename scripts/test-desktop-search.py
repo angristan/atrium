@@ -8,6 +8,7 @@ loopback-only environment as test-desktop.py.
 from contextlib import closing, contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,8 @@ run = desktop["run"]
 request = desktop["request"]
 SOURCE = (2, 5, 3)
 TARGET = (4, 2, 4)
+REPLACEMENT = (5, 3, 2)
+TOAST = "275x40+655+64"
 TERM = "matrix:u/a:b"
 
 
@@ -45,7 +48,7 @@ def fixture(port, name, pattern):
 
 @contextmanager
 def monitored_server(port):
-    # Only the two desktops use this proxy. Count successful logins to prove
+    # Only desktop clients use this proxy. Count successful logins to prove
     # coverage; never retain or log paths, credentials, or request contents.
     logins = []
     unexpected = threading.Event()
@@ -91,7 +94,7 @@ def monitored_server(port):
         finally:
             proxy.shutdown()
             thread.join()
-    if len(logins) != 2 or unexpected.is_set():
+    if len(logins) != 3 or unexpected.is_set():
         raise RuntimeError("Unexpected Matrix traffic or incomplete proxy coverage")
 
 
@@ -175,19 +178,69 @@ def prepare(app):
     return confirmation(app)
 
 
-def exercise(binary, env, port, alice, bob):
+def failed_delivery(source):
+    # Error icon in the toast, offset left by the 356pt drawer.
+    rgb = source.region("22x24+273+72", "rgb")
+    return sum(r > 160 and r > g + 40 for r, g in zip(rgb[::3], rgb[1::3])) > 8
+
+
+def incoming(target, before):
+    return sum(p > 120 for p in target.region(TOAST)) > sum(p > 120 for p in before) + 60
+
+
+def check_replacement(source, target, marker, preview, ordinary, case, failures):
+    # A new workspace must reject consent from before it opened, even if it
+    # restored the same Matrix device. Check receipt as well as the sender's ack.
+    target.wait(lambda: target.shows(marker), case + ": replacement workspace missing")
+    if abs(profiles(target) - ordinary) > 2:
+        raise RuntimeError("Replacement started with a pending review")
+    target.x("key", "Escape")
+    target.wait(lambda: target.shows(marker), "Replacement profiles did not close")
+    focus(source)
+    if confirmation(source) != preview:
+        raise RuntimeError("Original confirmation changed during destination restart")
+    before = target.region(TOAST)
+    source.x("key", "ctrl+Return")
+    source.wait(lambda: failed_delivery(source) or incoming(target, before),
+                "No delivery outcome after destination restart")
+    check_windows(source, target)
+    results(source, SOURCE, marker)
+    rejected = failed_delivery(source)
+    focus(target)
+    target.wait(lambda: target.shows(marker), "Stale offer replaced the recipient timeline")
+    if abs(profiles(target) - ordinary) > 2:
+        # Confirm actual disclosure, then discard it so we can independently
+        # exercise a fresh offer and report both replacement cases in one run.
+        target.x("key", "ctrl+shift+h")
+        if confirmation(target) != preview:
+            raise RuntimeError("Unexpected review after destination restart")
+        failures.append(case + ": stale search staged for review")
+        target.x("key", "ctrl+d")
+    else:
+        target.x("key", "Escape")
+    if not rejected:
+        failures.append(case + ": sender did not report failure")
+    target.wait(lambda: target.shows(marker), "Replacement timeline did not return")
+    target.wait(lambda: target.region(TOAST) == before, "Stale notification did not expire")
+    quiet = target.region("300x320+650+200")
+    focus(source)
+    source.wait(lambda: not failed_delivery(source), "Delivery error did not expire")
+    return quiet
+
+
+def exercise(binary, env, port, alice, bob, carol):
     home = Path(env["HOME"])
     # Catch external dispatch without recording the operand or running a viewer.
     opener = home / "xdg-open"
     opener.write_text('#!/usr/bin/env bash\n: > "$HOME/opened"\n')
     opener.chmod(0o700)
     env = dict(env, PATH=str(home) + os.pathsep + env["PATH"])
-    command = [binary, "--profile", "work", "--login", "--dark", "--width", "960", "--height", "720"]
+    command = [binary, "--profile", "work", "--dark", "--width", "960", "--height", "720"]
     with desktop["launch"](binary, env) as source:
         source.login(port, alice)
         source.dismiss_recovery()
         source.wait(lambda: source.shows(SOURCE), "Source timeline missing")
-        with desktop["daemon"](command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as child:
+        with desktop["daemon"]([*command, "--login"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as child:
             target = desktop["Desktop"](child, env, exclude=source.window)
             # Leave the rightmost 320 pixels visible while the sender is raised.
             source.x("windowmove", source.window, "0", "0")
@@ -200,7 +253,6 @@ def exercise(binary, env, port, alice, bob):
             ordinary = profiles(target)
             target.x("key", "Escape")
             target.wait(lambda: target.shows(TARGET), "Profiles did not close")
-            quiet = target.region("300x320+650+200")
             focus(source)
             source.x("key", "ctrl+shift+f")
             empty = stable(source, "310x380+640+180", lambda p: sum(v > 120 for v in p) > 150,
@@ -218,19 +270,34 @@ def exercise(binary, env, port, alice, bob):
             target.x("key", "Escape")
             target.wait(lambda: target.shows(TARGET), "Cancel changed the receiver")
 
-            for accept in (False, True):
-                focus(source)
+            focus(source)
+            stale = prepare(source)
+            focus(target)
+            target.quit()
+
+        failures = []
+        for accept in (False, True):
+            # First restore Bob, then start a different signed-in workspace
+            # in exactly the same profile directory and socket location.
+            case = "changed account" if accept else "same-account restart"
+            marker = REPLACEMENT if accept else TARGET
+            args = [*command, "--login"] if accept else command
+            with desktop["daemon"](args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as child:
+                target = desktop["Desktop"](child, env, exclude=source.window)
+                target.x("windowmove", target.window, "320", "0")
+                if accept:
+                    target.login(port, carol, "carol")
+                    target.dismiss_recovery()
+                quiet = check_replacement(source, target, marker, stale, ordinary, case, failures)
                 preview = prepare(source)
-                toast = "275x40+655+64"
-                before = target.region(toast)
+                before = target.region(TOAST)
                 source.x("key", "ctrl+Return")
-                target.wait(lambda: sum(p > 120 for p in target.region(toast)) >
-                            sum(p > 120 for p in before) + 60, "Missing incoming search notification")
+                target.wait(lambda: incoming(target, before), "Missing incoming search notification")
                 check_windows(source, target)
-                results(source, SOURCE, TARGET)
+                results(source, SOURCE, marker)
                 focus(target)
-                if not target.shows(TARGET) or target.region("300x320+650+200") != quiet:
-                    raise RuntimeError("Delivery replaced the timeline or opened a modal")
+                target.wait(lambda: target.shows(marker) and target.region("300x320+650+200") == quiet,
+                            case + ": delivery replaced the timeline or opened a modal")
                 if abs(ordinary - profiles(target) - 20) > 2:
                     raise RuntimeError("Review control missing")
                 target.x("key", "ctrl+shift+h")
@@ -238,48 +305,48 @@ def exercise(binary, env, port, alice, bob):
                     raise RuntimeError("Receiver preview differs from sender preview")
                 if not accept:
                     target.x("key", "ctrl+d")
-                    target.wait(lambda: target.shows(TARGET) and target.region("300x320+650+200") == quiet,
+                    target.wait(lambda: target.shows(marker) and target.region("300x320+650+200") == quiet,
                                 "Decline changed the timeline")
                     if abs(profiles(target) - ordinary) > 2:
                         raise RuntimeError("Declined search still pending")
                     target.x("key", "Escape")
-                    target.wait(lambda: target.shows(TARGET), "Profiles did not close after decline")
-                    target.wait(lambda: target.region(toast) == before, "Notification did not expire")
-                else:
-                    target.x("key", "ctrl+Return")
-                    results(target, TARGET, SOURCE)
+                    target.wait(lambda: target.shows(marker), "Profiles did not close after decline")
+                    target.wait(lambda: target.region(TOAST) == before, "Notification did not expire")
+                    focus(source)
+                    stale = prepare(source)
+                    focus(target)
+                    target.quit()
+                    continue
+                target.x("key", "ctrl+Return")
+                results(target, marker, SOURCE)
 
-            for app, own, other in ((target, TARGET, SOURCE), (source, SOURCE, TARGET)):
-                focus(app)
-                results(app, own, other)
-                app.x("key", "ctrl+shift+s")
-                # The empty drawer includes the saved-search list, if present.
-                app.wait(lambda: app.region("310x380+640+180") == empty, "Search was automatically saved")
-            check_windows(source, target)
-            focus(target)
-            target.quit()
+                for app, own, other in ((target, marker, SOURCE), (source, SOURCE, marker)):
+                    focus(app)
+                    results(app, own, other)
+                    app.x("key", "ctrl+shift+s")
+                    # The empty drawer includes the saved-search list, if present.
+                    app.wait(lambda: app.region("310x380+640+180") == empty, "Search was automatically saved")
+                check_windows(source, target)
+                focus(target)
+                target.quit()
         # The saved name is still listed after quit. Wait for the sender's
         # delivery error and check that no replacement window or socket appears.
         focus(source)
         source.x("key", "ctrl+s")
         source.type(TERM)
-        results(source, SOURCE, TARGET)
+        results(source, SOURCE, REPLACEMENT)
         prepare(source)
         source.x("key", "ctrl+Return")
 
-        def failed_delivery():
-            # Error icon in the toast, offset left by the 356pt drawer.
-            rgb = source.region("22x24+273+72", "rgb")
-            return sum(r > 160 and r > g + 40 for r, g in zip(rgb[::3], rgb[1::3])) > 8
-
-        source.wait(failed_delivery, "Closed profile did not report a delivery error")
-        results(source, SOURCE, TARGET)
+        source.wait(lambda: failed_delivery(source), "Closed profile did not report a delivery error")
+        results(source, SOURCE, REPLACEMENT)
         check_windows(source)
         if (Path(env["XDG_STATE_HOME"]) / "Atrium/profile-work/.matrix.sock").exists():
             raise RuntimeError("Search restarted a closed profile")
         source.quit()
     if (home / "opened").exists():
         raise RuntimeError("Unexpected external dispatch")
+    return failures
 
 
 def main():
@@ -297,12 +364,20 @@ def main():
             directory = root / "synapse"
             directory.mkdir()
             port = desktop["configure"](directory, env)
+            # Three fixture logins and three desktop logins share loopback.
+            config = directory / "homeserver.yaml"
+            settings = json.loads(config.read_text())
+            settings["rc_login"] = {"address": {"per_second": 1, "burst_count": 6}}
+            config.write_text(json.dumps(settings))
             with desktop["server"](directory, port, env):
                 alice = fixture(port, "alice", SOURCE)
                 bob = fixture(port, "bob", TARGET)
+                carol = fixture(port, "carol", REPLACEMENT)
                 with monitored_server(port) as local:
-                    exercise(binary, env, local, alice, bob)
-    print("Desktop local search: cancel, decline, accept and closed profile passed; "
+                    failures = exercise(binary, env, local, alice, bob, carol)
+    if failures:
+        raise RuntimeError("; ".join(failures))
+    print("Desktop local search: cancel, workspace replacement, decline, accept and closed profile passed; "
           "no server search or automatic save.")
 
 
