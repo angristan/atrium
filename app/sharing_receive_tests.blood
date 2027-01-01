@@ -1,0 +1,108 @@
+namespace atrium.worker
+
+// Use the real protected account and actual Olm envelopes. An ordinary event
+// on the same session precedes the requested key in a single /sync batch.
+priv fn requested_key_batch(
+    mut st: WorkerState, g: LoginGate, mut lane: SharingLane, a: atrium.local.Account,
+) -> SyncDone needs { std.sys.Random, std.sys.Fs, http.Client, http.ClientStubCtrl, std.sys.Clock }
+    fails { matrix.types.MatrixError, matrix.api.SharingError, matrix.api.BackupError, std.json.Bad, std.Malformed } {
+    let .Some(sess) = st.session.clone() else { fail matrix.api.SharingError.Inactive }
+    let here = compare_account("A", 10)
+    let there = compare_account("B", 20)
+    trust_signed_routes(trust_signed_device(here)?, trust_signed_device(there)?)?
+    trust_enroll(a, sess)?
+    http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/_matrix/client/v3/sendToDevice/m.secret.request/" }, 200, "{}")
+    st.account = .Some(a.clone())
+    st.has_initial_sync = true
+    st.store.next_batch = "before"
+    here.add_one_time_key("otk", [67u8; 32])
+    let local = matrix.crypto.CryptoMachine.new(here.clone())
+    save_keys(a, local, .Both)?
+    st.crypto = .Some(move local)
+    matrix.store.save_protected_sqlite(mut st.store, a.database(), a.key)?
+    authorize_sharing_peer(st, "B")?
+    bind_sharing(mut lane, mut st)
+    inspect_sharing(mut lane, st)?
+    let .Some(peer) = sharing_peer(lane.panel.allowed, "B") else { fail matrix.api.SharingError.Inactive }
+    request_sharing(g, mut lane, st, peer)?
+    sharing_status(mut lane)
+    let .Some(request) = lane.panel.outgoing else { fail matrix.api.SharingError.Inactive }
+    let remote = matrix.crypto.CryptoMachine.new(move there)
+    let otk = std.enc.base64_str(std.crypto.x25519_public([67u8; 32]), .StandardNoPad)
+    let curve = here.curve25519_key_b64()
+    let signing = here.ed25519_key_b64()
+    remote.create_outbound_olm_session(curve, otk, [88u8; 32])?
+    let first = remote.encrypt_to_device_event(sess.user_id, curve, signing, "m.dummy", "{}")?
+    let key = std.enc.base64_str([6u8; 32], .StandardNoPad)
+    let payload = "{\"request_id\":\"${request.id}\",\"secret\":\"$key\"}"
+    let second = remote.encrypt_to_device_event(sess.user_id, curve, signing, "m.secret.send", payload)?
+    let last = remote.encrypt_to_device_event(sess.user_id, curve, signing, "m.dummy", "{}")?
+    http.ClientStubCtrl.clear_requests()
+    st.sync_in_flight_gen = .Some(st.active_session_gen)
+    SyncDone { session_gen: st.active_session_gen, is_initial: false, was_manual: false, outcome: .Ok {
+        resp: matrix.types.SyncResponse { next_batch: "after", to_device_events: [move first, move second, move last] },
+        filter_id: ""
+    } }
+}
+
+test "a reply waits for protected readback before consuming the one-time key and acknowledging sync" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-reply-retry-")?
+        let g = new_login_gate()
+        let lane = SharingLane {}
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let cache = matrix.store.ProtectedWriter.new()
+        defer {
+            cache.close(); close_sharing(move lane); release_login_gate(move g)
+            tx.release(); pulse.release(); events.release(); wake.release(); tmp.close_quiet()
+        }
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let path = tmp.join("local.sqlite")?
+        let a = atrium.local.unlock(sess, path)?
+        a.commit()?
+        let batch = requested_key_batch(mut st, g, mut lane, a)?
+        let .Some(request) = lane.panel.outgoing.clone() else { assert false; return }
+        assert request.attempted && request.phase == .AwaitingReply
+        let redelivery = batch.clone()
+        std.sys.Fs.make_dir_all(a.path("shared-backup-v1"))?
+        assert stage_sharing_sync(g, mut lane, mut st, move batch, tx, pulse).is_none()
+        assert lane.held is .Some(h) && h.attempts == 1
+        assert lane.panel.outgoing == .Some(request.clone()) && !lane.panel.retained
+        assert st.sync_in_flight_gen == .Some(7) && st.store.next_batch == "before"
+        assert st.crypto is .Some(c) && c.account.one_time_keys.contains("otk") && c.olm_sessions.is_empty()
+        assert matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?.next_batch == "before"
+        assert read_keys(a, sess)?.account.one_time_keys.contains("otk")
+        assert retry_sharing_sync(g, mut lane, mut st, tx, pulse).is_none()
+        assert sharing_wait_ns(lane, .None) is .Some(delay) && delay <= 1_000_000_000
+        std.sys.Fs.remove_tree(a.path("shared-backup-v1"))?
+        let .Some(held) = move lane.held.take() else { assert false; return }
+        held.retry_at = 0
+        lane.held = .Some(move held)
+        let .Some(ready) = move retry_sharing_sync(g, mut lane, mut st, tx, pulse) else { assert false; return }
+        assert lane.panel.retained && lane.held.is_none() && lane.live.is_none()
+        assert st.store.next_batch == "before" && st.sync_in_flight_gen == .Some(7)
+        let reopened = atrium.local.unlock(sess, path, true)?
+        let .Some(key) = atrium.local.load_shared_backup(reopened, sess, compare_account("A", 10))? else { assert false; return }
+        assert key.eq_bytes([6u8; 32])
+        assert read_keys(reopened, sess)?.account.one_time_keys.contains("otk")
+        apply_sync_done_gated(g, mut st, mut cache, move ready, tx, pulse)
+        assert !st.storage_blocked && !st.keys_dirty && st.sync_in_flight_gen.is_none()
+        assert matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?.next_batch == "after"
+        let restored = read_keys(reopened, sess)?
+        let peer = compare_account("B", 20).curve25519_key_b64()
+        assert !restored.account.one_time_keys.contains("otk") && restored.olm_session_count(peer) == 1
+        assert restored.olm_sessions.get(peer)?[0].recv_chains[0].chain_index == 3
+        // Explicit Forget followed by delivery of the old ciphertext cannot
+        // recreate the key without another request and new consent.
+        atrium.local.forget_shared_backup(reopened)?
+        st.sync_in_flight_gen = .Some(7)
+        http.ClientStubCtrl.clear_requests()
+        assert stage_sharing_sync(g, mut lane, mut st, move redelivery, tx, pulse).is_some()
+        assert http.ClientStubCtrl.request_count() == 0
+        assert atrium.local.load_shared_backup(reopened, sess, restored.account)?.is_none()
+    }
+}
