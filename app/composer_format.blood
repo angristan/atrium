@@ -1,5 +1,81 @@
 namespace atrium
 
+/// Keep a list or quote marker outside an inline span when the selection
+/// crosses a logical line boundary.
+priv fn inline_start(line: str) -> u64 {
+    let .Some(marker) = matrix.format.block_marker(line) else { return 0 }
+    let bytes = std.bytes.of_str(line)
+    if ui.edit_snap(bytes, 0, bytes.len(), marker.width) == marker.width { marker.width } else { 0 }
+}
+
+/// Recognize either complete marked lines or the inner selection left by
+/// markdown_wrap. Never treat a single star of a bold pair as italic.
+priv fn unmarked(text: str, lo: u64, hi: u64, mark: str) -> Option<str> {
+    let n = mark.len()
+    let b = mark.byte(0)
+    if lo > 0 && (text.byte(lo - 1) == b || text.byte(lo - 1) == '\\') { return .None }
+    if hi < text.len() && text.byte(hi) == b { return .None }
+    let parts: Vec<str> = []
+    let found = false
+    for line in text[lo..hi].clone().split("\n") {
+        if line.is_empty() { parts.push(""); continue }
+        let start = if parts.is_empty() { 0 } else { inline_start(line) }
+        if line.len() <= start + 2 * n || !line[start..line.len()].starts_with(mark) || !line.ends_with(mark) { return .None }
+        let inner = line[start + n..line.len() - n]
+        if mark == "*" && (inner.byte(0) <= 32 || inner.byte(inner.len() - 1) <= 32) { return .None }
+        if inner.contains(mark) || inner.byte(0) == b || inner.byte(inner.len() - 1) == b || inner.ends_with("\\") {
+            return .None
+        }
+        parts.push("${line[0..start]}${inner}")
+        found = true
+    }
+    if !found { return .None }
+    .Some(std.text.join(parts, "\n"))
+}
+
+priv fn markdown_edit(text: str, sel: DraftSel, prefix: str, suffix: str) -> (DraftSel, str, DraftSel) {
+    let lo = sel.lo()
+    let hi = sel.hi()
+    if lo < hi && prefix == suffix && (prefix is "*" | "**" | "~~" | "`") {
+        if lo == 0 || text.byte(lo - 1) == '\n' {
+            let start = inline_start(text[lo..hi])
+            if start > 0 && start < hi - lo && !(prefix == "`" && text[lo..hi].contains("\n")) {
+                lo += start
+            }
+        }
+        let n = prefix.len()
+        if prefix == "`" && lo >= 4 && text[0..lo].ends_with("```\n") && text[hi..text.len()].starts_with("\n```")
+            && (lo == 4 || text.byte(lo - 5) == '\n') && (hi + 4 == text.len() || text.byte(hi + 4) == '\n')
+            && !text[lo..hi].contains("```") {
+            return (DraftSel { anchor: lo - 4, caret: hi + 4 }, text[lo..hi].clone(), directed_selection(sel, lo - 4, hi - 4))
+        }
+        // Chaining bold and italic creates a run of three stars. Remove
+        // only the requested style and keep the inner text selected.
+        if (prefix == "*" || prefix == "**") && text[0..lo].ends_with("***") && text[hi..text.len()].starts_with("***") {
+            if unmarked(text, lo - 3, hi + 3, "***") is .Some(plain) {
+                let keep = if n == 1 { "**" } else { "*" }
+                let (wrapped, _) = markdown_wrap(plain, DraftSel { anchor: 0, caret: plain.len() }, keep, keep)
+                let a = lo - n
+                let b = lo - 3 + wrapped.len() - keep.len()
+                return (DraftSel { anchor: lo - 3, caret: hi + 3 }, move wrapped, directed_selection(sel, a, b))
+            }
+        }
+        if lo >= n && text[0..lo].ends_with(prefix) && text[hi..text.len()].starts_with(prefix) {
+            if unmarked(text, lo - n, hi + n, prefix) is .Some(plain) {
+                let next = directed_selection(sel, lo - n, lo - n + plain.len())
+                return (DraftSel { anchor: lo - n, caret: hi + n }, move plain, next)
+            }
+        }
+        if unmarked(text, lo, hi, prefix) is .Some(plain) {
+            let next = directed_selection(sel, lo, lo + plain.len())
+            return (directed_selection(sel, lo, hi), move plain, next)
+        }
+    }
+    let range = directed_selection(sel, lo, hi)
+    let (wrapped, next) = markdown_wrap(text, range, prefix, suffix)
+    (range, move wrapped, next)
+}
+
 /// Keep the inner text selected in the same direction. Links instead select
 /// their destination so a paste can immediately replace the placeholder.
 priv fn markdown_wrap(text: str, sel: DraftSel, prefix: str, suffix: str) -> (str, DraftSel) {
@@ -17,7 +93,8 @@ priv fn markdown_wrap(text: str, sel: DraftSel, prefix: str, suffix: str) -> (st
             // The Matrix formatter parses inline markup one line at a time.
             let parts: Vec<str> = []
             for line in selected.split("\n") {
-                parts.push(if line.is_empty() { "" } else { "${prefix}${line}${suffix}" })
+                let start = if parts.is_empty() { 0 } else { inline_start(line) }
+                parts.push(if line.is_empty() { "" } else { "${line[0..start]}${prefix}${line[start..line.len()]}${suffix}" })
             }
             let wrapped = std.text.join(parts, "\n")
             let a = if selected.starts_with("\n") { lo } else { lo + prefix.len() }
@@ -97,7 +174,7 @@ priv fn thread_before_replace(mut s: AppState, lo: u64, hi: u64, text: str) {
 }
 
 @derive(Copy, Eq, Show)
-pub enum FormatAction { Toggle, Preview, Bold, Italic, Code, Strike, Link }
+pub enum FormatAction { Toggle, Preview, Bold, Italic, Code, Strike, Link, Block(matrix.format.MarkdownBlock) }
 
 priv fn format_context(s: AppState, thread: bool) -> str {
     if thread {
@@ -131,6 +208,10 @@ priv fn apply_format(mut s: AppState, target: DesktopTarget, thread: bool, conte
                 if mode is .Closed { .Tools } else { .Closed }
             } else if mode is .Preview { .Tools } else { .Preview }
             if thread { s.thread_editor.formatting = next } else { s.formatting = next }
+            return .Noop
+        }
+        .Block(kind) => {
+            format_lines(mut s, thread, kind)
             return .Noop
         }
         .Bold => .WrapSelection { prefix: "**", suffix: "**" }
