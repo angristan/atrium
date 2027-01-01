@@ -559,3 +559,127 @@ test "a replacement already in the window suppresses a missing parent's stale qu
     receive(mut s, move reply)
     assert atrium.timeline.resolve_reply_quote(s, child) == ("parent", "", "[Message]")
 }
+
+test "limited sync retains spoiler protection for a normal reply through parent reload" {
+    for mode in ["html", "pipes", "ordinary"] {
+        let s = live_room()
+        let parent = matrix.types.parse_timeline_event_str("!a:srv", r#"{
+            "event_id":"parent","type":"m.room.message","sender":"@a:srv",
+            "content":{"msgtype":"org.example.weather","body":"private forecast",
+                "format":"org.matrix.custom.html","formatted_body":"<span data-mx-spoiler>private forecast</span>"}
+        }"#)?
+        if mode != "html" { parent.fallback.spoiler = false }
+        if mode == "pipes" { parent.body = "||private forecast||" }
+        let child = inbox_event("child")
+        child.relation = matrix.types.EventRelation { kind: .Reply, event_id: "parent" }
+        child.body = "> <@a:srv> private forecast\n\nvisible"
+        let _ = late_sync(mut s, [parent.clone(), child.clone()])
+        let hidden = mode != "ordinary"
+        for batch in ["loaded", "gap", "reload", "again"] {
+            if batch == "reload" {
+                let _ = late_sync(mut s, [parent.clone()])
+            } else if batch != "loaded" {
+                receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+                    next_batch: batch.clone(), joined_rooms: [matrix.types.JoinedRoomSync {
+                        room_id: "!a:srv", timeline_limited: true, timeline_events: [child.clone()]
+                    }]
+                } })
+            }
+            let .Some(row) = s.store.resolved_message("!a:srv", "child") else { assert false; return }
+            let (_, _, quote) = atrium.timeline.resolve_reply_quote(s, row)
+            assert quote.contains("private forecast") == !hidden
+            if hidden {
+                queue_reply_preview(mut s, row)
+                assert !s.requested_reply_events.contains("parent")
+            }
+        }
+    }
+}
+
+test "active room and thread reply composers refresh edited previews without losing silent replies" {
+    let s = live_room()
+    let parent = inbox_event("parent")
+    parent.msgtype = .Other { raw: "org.example.weather" }
+    parent.body = "old forecast"
+    let _ = late_sync(mut s, [move parent])
+    s.active_thread_root_id = "parent"
+    s.composer_mode = .Reply { event_id: "parent", sender: "Alice", preview: "old forecast", silent: true }
+    s.thread_reply_to = .Some(ThreadReplyTarget { event_id: "parent", sender: "Alice", preview: "old forecast", silent: true })
+    for hidden in [false, true] {
+        let edit = inbox_event(if hidden { "secret" } else { "edit" })
+        edit.origin_server_ts = if hidden { 200 } else { 100 }
+        edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "parent" }
+        edit.raw_content = if hidden {
+            r#"{"m.new_content":{"msgtype":"org.example.weather","body":"private forecast","format":"org.matrix.custom.html","formatted_body":"<span data-mx-spoiler>private forecast</span>"}}"#
+        } else { r#"{"m.new_content":{"msgtype":"org.example.weather","body":"new forecast"}}"# }
+        let _ = late_sync(mut s, [move edit])
+        let expected = if hidden { "" } else { "new forecast" }
+        assert s.composer_mode is .Reply { event_id: "parent", silent: true, preview, .. } && preview == expected
+        assert s.thread_reply_to is .Some(rt) && rt.silent && rt.event_id == "parent" && rt.preview == expected
+    }
+}
+
+test "protected journal remembers concealed parent IDs across a child-only cache restart" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        let parent = inbox_event("parent")
+        parent.msgtype = .Other { raw: "org.example.weather" }
+        parent.body = "private forecast"
+        parent.fallback.spoiler = true
+        let child = inbox_event("child")
+        child.relation = matrix.types.EventRelation { kind: .Reply, event_id: "parent" }
+        child.body = "> <@other:srv> private forecast\n\nvisible"
+        let _ = late_sync(mut s, [move parent, child.clone()])
+        receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+            next_batch: "gap", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv", timeline_limited: true, timeline_events: [move child]
+            }]
+        } })
+        save_test_journal(mut s)?
+        let a = atrium.local.unlock(journal_session(), "/me.sqlite")?
+        let saved = load_device_journal(a, s.store)?
+        let restored = live_room()
+        restored.session = .Some(journal_session())
+        restored.store = s.store.clone()
+        restore_journal(mut restored, move a, move saved)
+        let row = restored.store.aggregated_timeline("!a:srv")[0].clone()
+        assert atrium.timeline.resolve_reply_quote(restored, row) == ("parent", "", "[Message]")
+        queue_reply_preview(mut restored, row)
+        assert !restored.requested_reply_events.contains("parent")
+        receive(mut restored, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+            next_batch: "gone", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv", timeline_limited: true, timeline_events: [inbox_event("unrelated")]
+            }]
+        } })
+        assert !restored.fetched_reply_previews.contains("parent")
+        save_test_journal(mut restored)?
+    }
+}
+
+test "remote spoiler protection survives a partial local parent and yields to a visible edit" {
+    let s = live_room()
+    let child = join_with_reply(mut s)
+    queue_reply_preview(mut s, child)
+    let .FetchEventPreview { room_id, event_id, request_id, session_gen } = s.pending_worker_cmds.pop()? else { assert false; return }
+    receive(mut s, .EventPreviewFetched {
+        room_id, event_id, request_id, session_gen, sender: "@other:srv",
+        body: "[Message]", plain_fallback: true, concealed: true
+    })
+    let parent = inbox_event("parent")
+    parent.msgtype = .Other { raw: "org.example.weather" }
+    parent.body = "private forecast"
+    let _ = late_sync(mut s, [move parent])
+    let .Some(partial) = s.store.resolved_message("!a:srv", "child") else { assert false; return }
+    assert atrium.timeline.resolve_reply_quote(s, partial) == ("parent", "", "[Message]")
+    inbox_msg(mut s, .StartReply { event_id: "parent", sender: "Alice", preview: "private forecast" })
+    assert s.composer_mode is .Reply { preview: "", .. }
+    let edit = inbox_event("new")
+    edit.origin_server_ts = 200
+    edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "parent" }
+    edit.raw_content = r#"{"m.new_content":{"msgtype":"org.example.weather","body":"sunny"}}"#
+    let _ = late_sync(mut s, [move edit])
+    let .Some(updated) = s.store.resolved_message("!a:srv", "child") else { assert false; return }
+    let (_, _, body) = atrium.timeline.resolve_reply_quote(s, updated)
+    assert body == "sunny"
+    assert s.composer_mode is .Reply { preview: "sunny", .. }
+}

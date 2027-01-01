@@ -43,12 +43,51 @@ fn bump_store_rev(mut s: AppState) {
     }
     retire_ineligible_search(mut s)
     discard_reply_previews(mut s)
+    refresh_covered_replies(mut s)
     discard_stale_excerpts(mut s)
-    if s.composer_mode is .Reply { event_id, .. } && hidden_composer_target(s, event_id) {
-        s.composer_mode = .Normal
+    refresh_reply_composers(mut s)
+}
+
+// Resolve both live reply targets together. A missing parent keeps the
+// reply relation and ping preference, but cannot vouch for saved text.
+priv fn current_reply_preview(s: AppState, id: str, thread: bool, resolved: matrix.store.PushPreviews) -> str {
+    let rid = s.active_room_id
+    if resolved.suppressed.contains_str(id) { return "" }
+    let .Some(i) = s.store.find_event_index(rid, id) else { return "" }
+    let .Some(rows) = s.store.timelines.get_view_str(rid) else { return "" }
+    let .Some(parent) = rows.get_view(i) else { return "" }
+    if message_locked(parent) || parent.msgtype == .Redacted { return "" }
+    let body = if resolved.edits.get_view_str(id) is .Some(edit) { edit.body.clone() }
+        else if s.journal.covered_replies.get_view_str(id) is .Some(room) && room == rid { "" }
+        else if parent.plain_fallback() && !parent.bundled_edit_id.is_empty() { "" }
+        else if parent.plain_fallback() { matrix.format.plain_excerpt(parent.body, parent.fallback.spoiler) }
+        else { parent.body.clone() }
+    if thread { return matrix.format.preview_without_reply(move body) }
+    if parent.plain_fallback() || !parent.fallback.bundled_type.is_empty() {
+        return atrium.theme.truncate_ellipsis(body, 80)
     }
-    if s.thread_reply_to is .Some(rt) && hidden_composer_target(s, rt.event_id) {
-        s.thread_reply_to = .None
+    atrium.theme.truncate_ellipsis(matrix.format.strip_markdown_preview(body), 80)
+}
+
+priv fn refresh_reply_composers(mut s: AppState) {
+    let ids: Vec<str> = []
+    if s.composer_mode is .Reply { event_id, .. } {
+        if hidden_composer_target(s, event_id) { s.composer_mode = .Normal }
+        else { ids.push(event_id.clone()) }
+    }
+    if s.thread_reply_to is .Some(rt) {
+        if hidden_composer_target(s, rt.event_id) { s.thread_reply_to = .None }
+        else { ids.push(rt.event_id.clone()) }
+    }
+    if ids.is_empty() { return }
+    let resolved = s.store.message_previews(s.active_room_id, ids.view_of())
+    if s.composer_mode is .Reply { event_id, sender, silent, .. } {
+        let preview = current_reply_preview(s, event_id, false, resolved)
+        s.composer_mode = .Reply { event_id: event_id.clone(), sender: sender.clone(), silent, preview }
+    }
+    if s.thread_reply_to.take() is .Some(rt) {
+        rt.preview = current_reply_preview(s, rt.event_id, true, resolved)
+        s.thread_reply_to = .Some(move rt)
     }
 }
 
@@ -1669,6 +1708,7 @@ fn queue_picker_media_downloads(mut s: AppState) {
 pub struct ReplyPreview {
     pub edit_id: str = ""
     pub plain_fallback: bool = false
+    pub suppress_original: bool = false
     pub evicted: bool = false
     pub locally_resolved: bool = false
     pub is_notice: bool = false
@@ -1696,7 +1736,7 @@ priv fn keep_reply_preview(store: matrix.store.MatrixStore, room_id: str, id: st
 // A fresh lookup can only recover the original event. Never use it to
 // reconstruct cleared, edited or hidden text after the local window changes.
 priv fn suppress_parent_fallback(store: matrix.store.MatrixStore, parent: matrix.types.TimelineEvent) -> bool {
-    parent.body.is_empty() || parent.msgtype == .Redacted || !parent.bundled_edit_id.is_empty()
+    parent.body.is_empty() || atrium.timeline.plain_spoiler(parent) || parent.msgtype == .Redacted || !parent.bundled_edit_id.is_empty()
         || !parent.bundled_edit_body.is_empty() || !parent.bundled_edit_formatted.is_empty()
         || store.is_user_ignored(parent.sender) || matrix.store.notice_message(parent)
 }
@@ -1721,6 +1761,19 @@ priv fn observe_reply_edits(mut s: AppState, rid: str, events: [matrix.types.Tim
     }
 }
 
+// Keep only identities in the protected journal. The inline plaintext
+// cannot tell a subsequent session that the parent used an HTML spoiler.
+priv fn cover_reply(mut journal: Journal, room: str, id: str) {
+    if journal.covered_replies.get_view_str(id) is .Some(rid) && rid == room { return }
+    journal.covered_replies.insert(id.clone(), room.clone())
+    journal.dirty = true
+}
+
+priv fn forget_reply_preview(mut s: AppState, id: str) {
+    let _ = s.fetched_reply_previews.remove(id)
+    if s.journal.covered_replies.remove(id).is_some() { s.journal.dirty = true }
+}
+
 // The SDK drops the old server window on a limited sync. Keep only the
 // identities needed by replies in the new window and surviving local echoes.
 // Never copy the parent's original body: its winning edit may also be evicted.
@@ -1743,6 +1796,10 @@ priv fn preserve_reply_markers(mut s: AppState, jr: matrix.types.JoinedRoomSync)
             let .Some(parent) = rows.get_view(i) else { continue }
             let prior = s.fetched_reply_previews.get_view_str(id)
             let notice = matrix.store.notice_message(parent) || (prior is .Some(p) && p.room_id == rid && p.is_notice)
+            if atrium.timeline.plain_spoiler(parent) || parent.fallback.bundled_spoiler
+                || (resolved.edits.get_view_str(id) is .Some(edit) && edit.body.is_empty()) {
+                cover_reply(mut s.journal, rid, id)
+            }
             let suppress = notice || suppress_parent_fallback(s.store, parent)
                 || resolved.edits.contains_str(id) || resolved.suppressed.contains_str(id)
                 || (prior is .Some(p) && p.room_id == rid && p.locally_resolved)
@@ -1769,10 +1826,38 @@ priv fn prune_reply_markers(mut s: AppState, windows: Map<str, Set<str>>) {
     }
     if removed.is_empty() { return }
     for id in removed.items_view() {
-        let _ = s.fetched_reply_previews.remove(id)
+        forget_reply_preview(mut s, id)
         let _ = s.requested_reply_events.remove(id)
     }
     s.pending_worker_cmds.retain { cmd => !(cmd is .FetchEventPreview { event_id, .. } && removed.contains_str(event_id)) }
+}
+
+// A history page may contain only the original, without the spoiler
+// descriptor or the edit we saw before the gap. Allow a resolved replacement
+// to supply its own preview. Batch the edit checks outside the render loop.
+priv fn refresh_covered_replies(mut s: AppState) {
+    if s.journal.covered_replies.is_empty() { return }
+    let loaded: Map<str, Vec<str>> = Map.new()
+    for id in s.journal.covered_replies.keys_view() {
+        let .Some(room) = s.journal.covered_replies.get_view_str(id) else { continue }
+        let .Some(slot) = s.fetched_reply_previews.index_of_str_opt(id) else { continue }
+        let previews = s.fetched_reply_previews.values_view_mut()
+        if previews[slot].room_id != room { continue }
+        previews[slot].suppress_original = true
+        if s.store.find_event_index(room, id).is_none() { continue }
+        let targets = loaded.take_or(room, [])
+        targets.push(id.clone())
+        loaded.insert(room.to_owned(), move targets)
+    }
+    for room in loaded.keys_view() {
+        let .Some(ids) = loaded.get_view_str(room) else { continue }
+        let resolved = s.store.message_previews(room, ids.view_of())
+        for id in resolved.edits.keys_view() {
+            let .Some(slot) = s.fetched_reply_previews.index_of_str_opt(id) else { continue }
+            let previews = s.fetched_reply_previews.values_view_mut()
+            previews[slot].suppress_original = false
+        }
+    }
 }
 
 priv fn discard_reply_previews(mut s: AppState, departed: str = "") {
@@ -1805,7 +1890,7 @@ priv fn discard_reply_previews(mut s: AppState, departed: str = "") {
             previews[i].body = ""
         }
     }
-    for id in removed { let _ = s.fetched_reply_previews.remove(id) }
+    for id in removed { forget_reply_preview(mut s, id) }
     removed.clear()
     for id in s.requested_reply_events.keys_view() {
         if s.requested_reply_events.get_view_str(id) is .Some(req)
@@ -2666,13 +2751,14 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .ComposerButton { .. } | .Row { .. } => {}
-        .StartReply { event_id, sender, preview } => {
+        .StartReply { event_id, sender, .. } => {
             if is_pending_target(s, event_id) || hidden_composer_target(s, event_id) { return move cmds }
             if std.mem.replace(mut s.composer_mode, .Normal) is .Edit { prior_draft, .. } {
                 restore_prior_draft(mut s, move prior_draft)
                 refresh_shortcode_autocomplete(mut s)
             }
-            s.composer_mode = .Reply { event_id, sender, preview: matrix.format.preview_without_reply(move preview) }
+            s.composer_mode = .Reply { event_id, sender, preview: "" }
+            refresh_reply_composers(mut s)
             s.pending_focus = .Composer
         }
         .StartEdit { event_id, body } => {
@@ -3069,9 +3155,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
             refresh_mentions(mut s, true)
         }
-        .StartThreadReplyTo { event_id, sender, preview } => {
+        .StartThreadReplyTo { event_id, sender, .. } => {
             if is_pending_target(s, event_id) || hidden_composer_target(s, event_id) { return move cmds }
-            s.thread_reply_to = .Some(ThreadReplyTarget { event_id: move event_id, sender: move sender, preview: matrix.format.preview_without_reply(move preview) })
+            s.thread_reply_to = .Some(ThreadReplyTarget { event_id: move event_id, sender: move sender, preview: "" })
+            refresh_reply_composers(mut s)
             s.pending_focus = .ThreadComposer
         }
         .ClearThreadReplyTo => {
@@ -5191,7 +5278,7 @@ fn apply_worker_event(
                 let _ = s.failed_mxc.insert(mxc_url)
             }
         }
-        .EventPreviewFetched { room_id, event_id, sender, body, request_id, session_gen, is_notice, plain_fallback, edit_id } => {
+        .EventPreviewFetched { room_id, event_id, sender, body, request_id, session_gen, is_notice, plain_fallback, edit_id, concealed } => {
             if session_gen != s.session_gen { return move eff }
             let .Some(req) = s.requested_reply_events.get_view_str(event_id) else { return move eff }
             if req.room_id != room_id || req.request_id != request_id { return move eff }
@@ -5199,7 +5286,7 @@ fn apply_worker_event(
             let _ = s.requested_reply_events.remove(event_id)
             if sender.is_empty() || !follow_room(s, room_id) { return move eff }
             if !keep_reply_preview(s.store, room_id, event_id) {
-                let _ = s.fetched_reply_previews.remove(event_id)
+                forget_reply_preview(mut s, event_id)
                 return move eff
             }
             if s.store.find_event_index(room_id, event_id).is_some() { return move eff }
@@ -5208,10 +5295,11 @@ fn apply_worker_event(
                 if p.locally_resolved || (p.evicted && p.sender_id != sender) { return move eff }
                 evicted = p.evicted
             }
-            let changed = edited || (!edit_id.is_empty() && s.store.known_redaction(room_id, edit_id))
+            if concealed { cover_reply(mut s.journal, room_id, event_id) }
+            let changed = concealed || edited || (!edit_id.is_empty() && s.store.known_redaction(room_id, edit_id))
             let preview = ReplyPreview {
                 room_id: room_id.clone(), sender_id: sender.clone(), is_notice, evicted, plain_fallback,
-                edit_id, locally_resolved: changed
+                edit_id, locally_resolved: changed, suppress_original: concealed
             }
             if !changed && !s.store.is_user_ignored(sender) && (!is_notice || matrix.store.server_notice_room(s.store, room_id)) {
                 preview.display = sender.clone()
