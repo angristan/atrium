@@ -1,6 +1,11 @@
 namespace atrium
 
+// Runtime only. A recovered MXC may already have reached the room.
+@derive(Copy, Eq)
+pub enum UploadStage { Idle, Uploading, BeforePut }
+
 pub struct SendMetadata {
+    pub upload: UploadStage = .Idle
     pub images: Map<str, matrix.types.CustomEmote> = Map.new()
     pub marks: Vec<MentionMark> = []
     pub reply: Option<ThreadReplyTarget> = .None
@@ -13,7 +18,16 @@ priv fn recheck_pending_sends(mut s: AppState) {
 
 /// Keep the recovery marker out of the journal format. On restart every
 /// entry is a recovery, even when its original attempt was never dispatched.
-priv fn outgoing_command(item: matrix.outbox.Entry<WorkerCmd, SendMetadata>) -> WorkerCmd {
+priv fn outgoing_command(item: matrix.outbox.Entry<WorkerCmd, SendMetadata>, journal_gen: Option<u64> = .None) -> WorkerCmd {
+    if item.command is .UploadAndSendAttachment {
+        room_id, txn_id, filename, mime_type, data, width, height, is_image, is_video, voice, encrypted, thread_root_id, ..
+    } {
+        return .UploadAndSendAttachment {
+            journal_gen, room_id: room_id.clone(), txn_id: txn_id.clone(), filename: filename.clone()
+            mime_type: mime_type.clone(), data: data.clone(), width, height, is_image, is_video
+            voice: voice.clone(), encrypted, thread_root_id: thread_root_id.clone()
+        }
+    }
     if !item.recheck && !item.retried { return item.command.clone() }
     match item.command {
         .SendComposed { content_json, room_id, txn_id, composed, mode, encrypted, session_gen, .. } => .SendComposed {
@@ -106,6 +120,36 @@ pub fn WorkerCmd.encryption_changed(cmd: WorkerCmd) -> str {
 priv fn restore_image_choices(mut s: AppState, move key: str, move images: Map<str, matrix.types.CustomEmote>) {
     if images.is_empty() { let _ = s.draft_images.remove(key) }
     else { s.draft_images.insert(move key, move images) }
+}
+
+pub fn can_cancel_attachment(item: matrix.outbox.Entry<WorkerCmd, SendMetadata>) -> bool {
+    if item.phase is .Failed { return false }
+    item.command is .UploadAndSendAttachment { .. } ||
+        (item.command is .SendUploadedAttachment { .. } && item.metadata.upload == .BeforePut && item.phase != .Sending)
+}
+
+priv fn cancel_attachment(mut s: AppState, generation: u64, room: str, txn: str, now: u64) {
+    if generation != s.session_gen || room != s.active_room_id || s.demo_mode || s.journal.account.is_none()
+        || s.pending_final_save.is_some() || !(s.signout is .Idle) { return }
+    let .Some(slot) = matrix.outbox.find(s.outgoing, room, txn) else { return }
+    let item = s.outgoing.values_view()[slot]
+    if !can_cancel_attachment(item) {
+        if item.command is .SendUploadedAttachment { .. } {
+            s.push_toast("Too late to cancel. The message may already have been sent.", true, now)
+        }
+        return
+    }
+    // The SDK treats any dispatched command as in flight. Here the raw
+    // command can only POST media. Removing its entry revokes the PUT even
+    // if HTTP completes before the worker sees CancelUpload.
+    if item.phase == .Sending {
+        s.releasing_uploads.insert(txn.clone(), item.echo.media_info.size)
+        s.pending_worker_cmds.push(.CancelUpload { session_gen: generation, txn_id: txn.clone() })
+    }
+    settle_send(mut s, room, txn, false)
+    let _ = s.store.remove_local_echo(room, txn)
+    s.journal.cancellations.insert(room.clone(), s.journal.serial + 1)
+    bump_store_rev(mut s)
 }
 
 priv fn recover_send(mut s: AppState, txn_id: str, action: SendRecovery, now: u64) {
@@ -203,6 +247,10 @@ priv const UPLOAD_BUDGET: u64 = 128u64 * 1024u64 * 1024u64
 
 priv fn upload_space(s: AppState) -> u64 {
     let remaining = UPLOAD_BUDGET
+    for size in s.releasing_uploads.values_view() {
+        if size >= remaining { return 0 }
+        remaining -= size
+    }
     for item in s.outgoing.values_view() {
         if item.command is .UploadAndSendAttachment { data, .. } {
             if data.len() >= remaining { return 0u64 }

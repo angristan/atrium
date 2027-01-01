@@ -511,6 +511,9 @@ priv fn enqueue_worker_cmd(gate: LoginGate, commands: std.sync.Sink<WorkerInput>
     if sharing_stops(cmd) { gate.state.with_mutex { mut s => s.sharing_epoch += 1 } }
     record_call_release(gate, cmd)
     record_note_cancel(gate, cmd)
+    if cmd is .CancelUpload { session_gen, txn_id } {
+        gate.state.with_mutex { mut s => let _ = s.cancelled_uploads.insert("$session_gen:$txn_id") }
+    }
     commands.send(.Cmd(move cmd)).is_ok()
 }
 
@@ -2548,6 +2551,33 @@ priv fn resume_after_refresh(
     }
 }
 
+// Only journalled uploads are cancellable. The desktop alone can authorise
+// their separate event PUT. A cancellation can arrive during /state or
+// encryption, while the actor cannot drain commands.
+priv fn upload_allowed(gate: LoginGate, generation: u64, txn: str) -> bool {
+    gate.state.with_mutex { mut s => !s.closing && !s.cancelled_uploads.contains_str("$generation:$txn") }
+}
+
+priv fn matches_upload(cmd: atrium.WorkerCmd, generation: u64, txn: str) -> bool {
+    cmd is .UploadAndSendAttachment { journal_gen: .Some(gen), txn_id, .. } && generation == gen && txn == txn_id
+}
+
+priv fn cancel_upload(gate: LoginGate, mut st: WorkerState, generation: u64, txn: str) {
+    st.after_refresh.retain { held => !matches_upload(held.cmd, generation, txn) }
+    // The actor has now passed all earlier commands, including held retries.
+    gate.state.with_mutex { mut s => let _ = s.cancelled_uploads.remove("$generation:$txn") }
+}
+
+priv fn begin_upload(
+    gate: LoginGate, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+    journal_gen: Option<u64>, room: str, txn: str,
+) -> bool {
+    let .Some(gen) = journal_gen else { return true }
+    if !upload_allowed(gate, gen, txn) { return false }
+    emit_event(events, wake, .AttachmentUploading { room_id: room.clone(), txn_id: txn.clone(), session_gen: gen })
+    true
+}
+
 priv fn handle_cmd_http(
     login_gate: LoginGate,
     mut st: WorkerState,
@@ -2593,6 +2623,9 @@ priv fn handle_cmd_http(
             })
             return
         }
+    }
+    if cmd is .UploadAndSendAttachment { journal_gen: .Some(gen), txn_id, .. } {
+        if gen != st.active_session_gen || st.account.is_none() || !upload_allowed(login_gate, gen, txn_id) { return }
     }
     // Login, logout and shutdown must always be able to cancel the queue.
     // Preserve each command intact, including transaction IDs and uploads.
@@ -2668,6 +2701,10 @@ priv fn handle_cmd_http(
             if load_note(login_gate, mut st, session_gen, room, ticket, source, retried) is .Some(event) {
                 emit_event(ev_sink, wake_tx, move event)
             }
+        }
+        .CancelUpload { session_gen, txn_id } => {
+            cancel_upload(login_gate, mut st, session_gen, txn_id)
+            emit_event(ev_sink, wake_tx, .UploadReleased { session_gen, txn_id })
         }
         .CancelNoteDownload { session_gen, ticket } => cancel_download(mut st, session_gen, ticket)
         .Call { session_gen, action, ticket, deadline_ms } => {
@@ -3174,7 +3211,7 @@ priv fn handle_cmd_http(
             emit_event(ev_sink, wake_tx, .EmojiResult { kind, content, session_gen, serial, saved })
         }
 
-        .UploadAndSendAttachment { room_id, txn_id, filename, mime_type, data, width, height, is_image, is_video, encrypted, thread_root_id, voice } => {
+        .UploadAndSendAttachment { journal_gen, room_id, txn_id, filename, mime_type, data, width, height, is_image, is_video, encrypted, thread_root_id, voice } => {
             let sgen = st.active_session_gen
             let .Some(sess) = st.session.clone() else {
                 emit_event(ev_sink, wake_tx, .SendFailed { room_id, txn_id, error: "Not signed in", session_gen: sgen })
@@ -3182,6 +3219,7 @@ priv fn handle_cmd_http(
             }
             let cfg = make_client_cfg(sess, 30_000u64)
             let size_bytes = data.len()
+            if journal_gen is .Some(gen) && !upload_allowed(login_gate, gen, txn_id) { return }
 
             if encrypted {
                 if st.crypto is .None {
@@ -3206,6 +3244,7 @@ priv fn handle_cmd_http(
                     }
                 }
                 let (ciphertext, enc_file) = matrix.crypto.encrypt_attachment(data.view_of(), att_key, att_iv)
+                if !begin_upload(login_gate, ev_sink, wake_tx, journal_gen, room_id, txn_id) { return }
                 let mxc_uri = match try matrix.api.upload_media(cfg, "application/octet-stream", "", move ciphertext) {
                     .Ok(u) => move u.content_uri
                     .Err(err) => {
@@ -3220,6 +3259,7 @@ priv fn handle_cmd_http(
                 return
             }
 
+            if !begin_upload(login_gate, ev_sink, wake_tx, journal_gen, room_id, txn_id) { return }
             let mxc_uri = match try matrix.api.upload_media(cfg, mime_type, filename, move data) {
                 .Ok(u) => move u.content_uri
                 .Err(err) => {
@@ -4662,6 +4702,11 @@ priv fn drain_priority_inputs(
                 if sharing_stops(cmd) { st.sharing_epoch += 1 }
                 if cmd is .DownloadMedia { .. } { st.deferred_media.push(move cmd) }
                 else if cmd is .Sharing { .. } && sharing_stops(cmd) { withdrawals.push(move cmd) }
+                else if cmd is .CancelUpload { session_gen, txn_id } {
+                    urgent.retain { pending => !matches_upload(pending, session_gen, txn_id) }
+                    cancel_upload(login_gate, mut st, session_gen, txn_id)
+                    emit_event(ev_sink, wake_tx, .UploadReleased { session_gen, txn_id: txn_id.clone() })
+                }
                 else if cmd is .CancelNoteDownload { session_gen, ticket } {
                     // RefreshSaved can replay held work immediately. Withdraw
                     // this ticket before dispatching any command in the batch.

@@ -1,0 +1,126 @@
+namespace atrium
+
+priv fn stop_attachment(mut s: AppState, txn: str, generation: u64 = 7) {
+    let _ = handle_msg(mut s, .CancelAttachment {
+        room_id: "!a:srv", txn_id: txn.clone(), session_gen: generation
+    }, ui.Cmds.new<Msg>())
+}
+
+priv fn uploaded_memo(txn: str) -> WorkerEvent {
+    .AttachmentUploaded { room_id: "!a:srv", txn_id: txn.clone(), content_json: r#"{"url":"mxc://srv/memo"}"#, session_gen: 7 }
+}
+
+test "cancelling a saving photo reserves the room through an older commit and a failed replacement" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        dispatch_attachment(mut s, "photo.png", "image/png", [1u8], true, 1)
+        let txn = s.outgoing.keys_view()[0].clone()
+        s.draft = "next"
+        let _ = handle_msg(mut s, .SendDraft, ui.Cmds.new<Msg>())
+        let .Some(old) = snapshot_journal(mut s)? else { fail NotFound {} }
+        stop_attachment(mut s, txn, 6)
+        let second = s.outgoing.keys_view()[1].clone()
+        stop_attachment(mut s, second)
+        assert s.outgoing.len() == 2
+        stop_attachment(mut s, txn)
+        assert s.outgoing.len() == 1 && !s.store.has_local_echo("!a:srv", txn)
+        old.write()?
+        receive(mut s, .JournalSaved { session_gen: 7, serial: old.serial, ok: true })
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty() && !s.journal.cancellations.is_empty()
+        let .Some(work) = snapshot_journal(mut s)? else { fail NotFound {} }
+        receive(mut s, .JournalSaved { session_gen: 7, serial: work.serial, ok: false })
+        receive(mut s, .JournalSaved { session_gen: 7, serial: work.serial, ok: true })
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty() && !s.journal.cancellations.is_empty()
+        assert s.toasts[s.toasts.len() - 1].message.contains("may send on restart")
+        let _ = handle_msg(mut s, .TriggerManualSync, ui.Cmds.new<Msg>())
+        save_test_journal(mut s)?
+        assert s.journal.cancellations.is_empty()
+        assert s.toasts[s.toasts.len() - 1].message.contains("Send cancelled")
+        assert !std.sys.Fs.exists(old.account.path(upload_name(txn)))?
+        let restored = open_test_journal()?
+        online(mut restored)
+        assert restored.pending_worker_cmds.len() == 1 && restored.pending_worker_cmds[0] is .SendComposed { .. }
+    }
+}
+
+test "thread voice cancellation ignores late POST success and transient failure even across restart" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        online(mut s)
+        s.drawer_tab = .Thread
+        s.active_thread_root_id = "$$root"
+        let target = desktop_target(s, true)
+        let note = matrix.types.VoiceNote { duration: 700, waveform: [1u16, 512u16] }
+        dispatch_attachment_to(mut s, target, "Voice.ogg", "audio/ogg", [1u8], false, 1, .Some(note))
+        save_test_journal(mut s)?
+        dispatch_saved(mut s)
+        let txn = s.outgoing.keys_view()[0].clone()
+        assert s.pending_worker_cmds.pop()? is .UploadAndSendAttachment { journal_gen: .Some(7), thread_root_id: "$$root", .. }
+        receive(mut s, .AttachmentUploading { room_id: "!a:srv", txn_id: txn.clone(), session_gen: 7 })
+        assert s.outgoing.values_view()[0].metadata.upload == .Uploading
+        stop_attachment(mut s, txn)
+        assert s.pending_worker_cmds.pop()? is .CancelUpload { session_gen: 7, txn_id } && txn_id == txn
+        receive(mut s, uploaded_memo(txn))
+        receive(mut s, .UploadReleased { session_gen: 6, txn_id: txn.clone() })
+        assert upload_space(s) == UPLOAD_BUDGET - 1
+        receive(mut s, .UploadReleased { session_gen: 7, txn_id: txn.clone() })
+        assert upload_space(s) == UPLOAD_BUDGET
+        receive(mut s, .SendFailed { room_id: "!a:srv", txn_id: txn.clone(), session_gen: 7, transient: true, error: "timeout" })
+        recover_send(mut s, txn, .Retry, 1)
+        save_test_journal(mut s)?
+        dispatch_saved(mut s)
+        assert s.pending_worker_cmds.is_empty() && s.outgoing.is_empty()
+        let restored = open_test_journal()?
+        online(mut restored)
+        assert restored.outgoing.is_empty()
+        for cmd in restored.pending_worker_cmds { assert !(cmd is .SendUploadedAttachment { .. } | .UploadAndSendAttachment { .. }) }
+    }
+}
+
+test "only a known pre-dispatch MXC is cancellable, never an ambiguous or recovered PUT" {
+    for cancel in [true, false] {
+        provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+            let s = open_test_journal()?
+            online(mut s)
+            dispatch_attachment(mut s, "memo.txt", "text/plain", [1u8], false, 1)
+            let txn = s.outgoing.keys_view()[0].clone()
+            save_test_journal(mut s)?
+            dispatch_saved(mut s)
+            s.pending_worker_cmds.clear()
+            receive(mut s, uploaded_memo(txn))
+            assert can_cancel_attachment(s.outgoing.values_view()[0])
+            if cancel { stop_attachment(mut s, txn) }
+            save_test_journal(mut s)?
+            dispatch_saved(mut s)
+            let restored = open_test_journal()?
+            if cancel {
+                assert s.pending_worker_cmds.is_empty() && restored.outgoing.is_empty()
+                continue
+            }
+            stop_attachment(mut restored, txn)
+            stop_attachment(mut s, txn)
+            assert restored.outgoing.len() == 1 && s.outgoing.len() == 1
+            receive(mut s, .SendFailed { room_id: "!a:srv", txn_id: txn.clone(), session_gen: 7, transient: true, error: "timeout" })
+            stop_attachment(mut s, txn)
+            assert s.outgoing.len() == 1 && s.outgoing.values_view()[0].retried
+        }
+    }
+}
+
+test "quit during the first write removes the cancelled blob after publishing the final snapshot" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        dispatch_attachment(mut s, "invoice.txt", "text/plain", [1u8], false, 1)
+        let txn = s.outgoing.keys_view()[0].clone()
+        let .Some(old) = snapshot_journal(mut s)? else { fail NotFound {} }
+        stop_attachment(mut s, txn)
+        let .Some(last) = snapshot_journal(mut s, true)? else { fail NotFound {} }
+        old.write()?
+        last.write()?
+        assert !std.sys.Fs.exists(old.account.path(upload_name(txn)))?
+        assert open_test_journal()?.outgoing.is_empty()
+    }
+}
