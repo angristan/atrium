@@ -83,10 +83,20 @@ def exercise(binary, host=None):
             key("End", *suffix, "ctrl+a", "ctrl+c")
             wait_for(app, lambda: clipboard["read"](wayland, mime) == expected,
                      f"Expected thread draft {expected!r}")
-            key("Right", "Escape")
+            if suffix == "again":
+                key("ctrl+x")
+            else:
+                key("Right")
+            key("Escape")
             wait_for(app, lambda: windows() == {main: MAIN}, "Dock did not restore main window")
             focus(main)
             wait_for(app, lambda: painted(host or main), "Blank workspace after docking")
+            wait_for(app, lambda: clipboard["read"](wayland, mime) == expected,
+                     "Clipboard selection lost when docking")
+            if suffix == "again":
+                key("ctrl+v", "End", "x", "ctrl+a", "ctrl+c")
+                wait_for(app, lambda: clipboard["read"](wayland, mime) == expected + b"x",
+                         "Cut text did not paste in the docked composer")
 
         key("ctrl+q")
         if app.wait(timeout=10) != 0:
