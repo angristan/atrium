@@ -1,0 +1,98 @@
+namespace atrium
+
+test "interrupted sign-out preserves cancellation risk until local cleanup even after server confirmation" {
+    for confirmed in [true, false] {
+        provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory } {
+            let tmp = std.r#test.TempDir.with_prefix("atrium-cancel-signout-")?
+            defer tmp.close_quiet()
+            let sess = journal_session()
+            let a = atrium.local.unlock(sess, tmp.join("alias.sqlite")?)?
+            let s = live_room()
+            s.session = .Some(sess.clone())
+            restore_journal(mut s, a.clone(), load_journal(a, sess.user_id)?)
+            a.commit()?
+            assert atrium.overlays.save_session_keychain(sess)
+            online(mut s)
+            dispatch_attachment(mut s, "memo.txt", "text/plain", [1u8], false, 1)
+            let txn = s.outgoing.keys_view()[0].clone()
+            save_test_journal(mut s)?
+            dispatch_saved(mut s)
+            assert s.pending_worker_cmds.pop()? is .UploadAndSendAttachment { .. }
+            s.draft = "older snapshot"
+            let worker = atrium.worker.MatrixWorker.start()?
+            defer { assert worker.shutdown() == 0 }
+            save_journal_if_needed(mut s, worker)
+            let serial = s.journal.serial
+            stop_attachment(mut s, txn)
+            assert !s.journal.cancellations.is_empty() && s.journal.busy
+            let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+            assert s.session.is_none() && s.outgoing.is_empty() && s.signout is .Queued { .. }
+            let lane = KeyLane {}
+            assert begin_sign_out(mut lane, mut s, worker)
+            let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+            assert s.signout is .Waiting(_) && lane.pending.len() == 1
+            assert worker.flush_storage()
+            receive(mut s, .JournalSaved { session_gen: 7, serial, ok: true })
+            receive(mut s, uploaded_memo(txn))
+            receive(mut s, .SignedOut { session_gen: s.session_gen, confirmed })
+            dispatch_saved(mut s)
+            assert s.pending_worker_cmds.is_empty()
+            if confirmed { assert s.signout is .Idle && s.toasts.is_empty() }
+            else {
+                assert s.signout is .Unconfirmed && s.toasts.len() == 1
+                assert s.toasts[0].message.contains("Sign-out unconfirmed")
+            }
+            assert quit_warning(s, true, keys_writing(lane)).contains("may send")
+            // If cleanup stops here, the old journal and credentials still exist.
+            let job = lane.pending.pop()?
+            lane.active = .Some((job.generation, job.step.clone()))
+            assert finish_key_job(mut lane, mut s, worker, .Failed).is_none()
+            assert atrium.overlays.load_session_keychain()? == .Some(sess.clone())
+            assert load_journal(a, sess.user_id)?.outgoing.contains_str(txn)
+            assert quit_warning(s, true).contains("may send")
+            assert s.login_op.error_text().contains("may send")
+            // Complete the same job successfully to check the erasure boundary.
+            s.login_op = .Retiring
+            lane.active = .Some((job.generation, job.step))
+            let result = key_operation(move job.request)
+            assert finish_key_job(mut lane, mut s, worker, move result).is_none()
+            assert !std.sys.Fs.exists(a.dir)? && atrium.overlays.load_session_keychain()?.is_none()
+            assert !quit_warning(s, true).contains("may send")
+            assert quit_warning(s, true).is_empty() == confirmed
+        }
+    }
+}
+
+test "reopening the same device after interrupted cleanup suppresses only its cancelled transaction" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        let .Some(a) = s.journal.account.clone() else { fail NotFound {} }
+        for name in ["cancel.txt", "keep.txt"] {
+            dispatch_attachment(mut s, name, "text/plain", [1u8], false, 1)
+        }
+        let stopped = s.outgoing.keys_view()[0].clone()
+        let kept = s.outgoing.keys_view()[1].clone()
+        save_test_journal(mut s)?
+        stop_attachment(mut s, stopped)
+        let _ = handle_msg(mut s, .SignOut, ui.Cmds.new<Msg>())
+        s.signout = .Waiting(s.session_gen)
+        receive(mut s, .SignedOut { session_gen: s.session_gen, confirmed: false })
+        let sess = journal_session()
+        let saved = load_journal(a, sess.user_id)?
+        assert saved.outgoing.contains_str(stopped)
+        receive(mut s, .LoginOk {
+            session_gen: s.session_gen, session: sess, device_fingerprint: ""
+            cached_store: .Some(live_room().store), local_state: .Some((a.clone(), move saved))
+        })
+        assert !s.outgoing.contains_str(stopped) && s.outgoing.contains_str(kept)
+        assert !s.store.has_local_echo("!a:srv", stopped) && s.journal.cancellations.contains_str("!a:srv")
+        save_test_journal(mut s)?
+        assert !a.exists(upload_name(stopped))? && a.exists(upload_name(kept))?
+        assert quit_warning(s, true).is_empty()
+        let restart = open_test_journal()?
+        online(mut restart)
+        dispatch_saved(mut restart)
+        assert restart.pending_worker_cmds.len() == 1
+        assert restart.pending_worker_cmds[0] is .UploadAndSendAttachment { txn_id, .. } && txn_id == kept
+    }
+}
