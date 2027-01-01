@@ -79,6 +79,46 @@ priv fn sliding_windows(list: std.json.Cursor, ranges: [SlidingRange], mut page:
     if ops.next_elem()?.is_some() { fail .Parse { message: "Extra sliding range" } }
 }
 
+// The byte cap alone permits hundreds of thousands of small events. Check
+// the whole page before allocating any TimelineEvent or copying room JSON.
+priv fn sliding_validate_rooms(rooms: std.json.Cursor, windows: [SlidingWindow], request: SlidingRequest)
+    fails { std.json.Bad, matrix.types.MatrixError } {
+    let limits = Map.new<str, u64>()
+    for window in windows {
+        for id in window.room_ids { limits.insert(id.clone(), request.config.timeline_limit) }
+    }
+    for sub in request.subscriptions {
+        let listed = limits.lookup(sub.room_id) ?? 0u64
+        limits.insert(sub.room_id.clone(), std.num.max(listed, sub.config.timeline_limit))
+    }
+    let remaining = 4096u64
+    let fields = rooms
+    loop {
+        let .Some(f) = fields.next_field()? else { break }
+        let id = f.key_str()?
+        let .Some(limit) = limits.remove(id) else {
+            fail .Parse { message: "Unexpected or duplicate sliding room" }
+        }
+        sliding_object(f.value)?
+        let timeline = 0u64
+        for key in ["timeline", "required_state"] {
+            let .Some(items) = f.value.opt_field(key)? else { continue }
+            loop {
+                let .Some(_) = items.next_elem()? else { break }
+                if remaining == 0 { fail .Parse { message: "Sliding event budget exceeded" } }
+                remaining -= 1
+                if key == "timeline" {
+                    timeline += 1
+                    if timeline > limit { fail .Parse { message: "Sliding timeline exceeds requested limit" } }
+                }
+            }
+        }
+        if f.value.opt_field("num_live")? is .Some(live) && live.as_u64()? > timeline {
+            fail .Parse { message: "Sliding num_live exceeds timeline length" }
+        }
+    }
+}
+
 priv fn sliding_events(id: str, c: std.json.Cursor, state: bool)
     -> Vec<matrix.types.TimelineEvent> fails { std.json.Bad, matrix.types.MatrixError } {
     let arr = c
@@ -99,7 +139,6 @@ priv fn sliding_events(id: str, c: std.json.Cursor, state: bool)
 
 priv fn sliding_room(id: str, c: std.json.Cursor)
     -> SlidingRoom fails { std.json.Bad, matrix.types.MatrixError } {
-    sliding_object(c)?
     let raw = std.text.from_utf8_slice(c.raw()?) catch { _ => fail .Parse { message: "Invalid sliding room" } }
     let room = SlidingRoom { room_id: id.clone(), raw_json: move raw }
     if c.opt_field("initial")? is .Some(v) { room.initial = v.as_bool()? }
@@ -150,20 +189,10 @@ priv fn sliding_decode(json: str, request: SlidingRequest, previous: str)
         sliding_object(lists)?
         sliding_windows(lists.field("main")?, request.ranges, mut page)?
     }
-    let requested = Set.new<str>()
-    for window in page.windows {
-        for id in window.room_ids { let _ = requested.insert(id.clone()) }
-    }
-    for sub in request.subscriptions { let _ = requested.insert(sub.room_id.clone()) }
-    let seen = Set.new<str>()
+    sliding_validate_rooms(rooms, page.windows, request)?
     loop {
         let .Some(f) = rooms.next_field()? else { break }
-        let id = f.key_str()?
-        matrix.types.validate_room_id(id)?
-        if id.len() > 255 || !requested.contains(id) || !seen.insert(id.clone()) {
-            fail .Parse { message: "Unexpected or duplicate sliding room" }
-        }
-        page.rooms.push(sliding_room(id, f.value)?)
+        page.rooms.push(sliding_room(f.key_str()?, f.value)?)
     }
     sliding_object(ext)?
     page.extensions_json = extract_raw_object_field(root, "extensions")?

@@ -94,8 +94,19 @@ each selection to one list, 100 ranges spanning at most 1000 requested slots,
 64 bytes, polls at 60 seconds and responses at 16 MiB. Filters, persistent
 resume and automatic history reconciliation are outside this API.
 
+Before decoding events, the SDK counts `timeline` and `required_state`
+entries across all rooms. **The combined budget is 4096 events per page.**
+The SDK rejects an oversized page without advancing either cursor. Reduce
+window sizes, subscriptions, timeline limits or wildcard state requests and
+retry. State selectors can match many events, so the timeline limit applies
+only to the timeline. For a room in both the returned window and an explicit
+subscription, [Synapse takes the higher limit](https://github.com/element-hq/synapse/blob/v1.165.0/synapse/types/handlers/sliding_sync.py#L615-L631).
+An expanded timeline still uses the current limit. `num_live` can be zero
+when the timeline is omitted and cannot exceed its delivered event count.
+
 Run `./scripts/test.sh sdk/sliding_tests.blood` for deterministic coverage.
 In a disposable loopback-only Linux namespace with the prerequisites from
 [development](development.md), run `python3 -PB scripts/test-synapse.py --sliding`.
 This builds a standalone fixture, checks an initial window and requested room
-state, sends a message and verifies its event ID on a subscription-only update.
+state, then verifies a subscription-only update and a timeline expansion
+with one live event.
