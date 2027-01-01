@@ -77,3 +77,47 @@ test "MatrixRTC decrypts sticky-only joins and leaves with immediate or late key
         }
     }
 }
+
+test "MatrixRTC expiry starts at sync receipt before either delivery queue" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(.empty()), std.sys.Random.Fixed } {
+        let st = signed_in_worker()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let app = atrium.AppState { store: st.store.clone(), session: st.session.clone(), session_gen: 7, demo_mode: false }
+        let cache = matrix.store.ProtectedWriter.new()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        defer { cache.close(); tx.release(); pulse.release(); events.release(); wake.release() }
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200, """
+            {"next_batch":"b","rooms":{"join":{"!rtc:srv":{"state":{"events":[
+              {"type":"m.room.member","state_key":"@bob:srv","sender":"@bob:srv","event_id":"$11",
+               "content":{"membership":"join"}},
+              {"type":"m.rtc.slot","state_key":"org.example.call#default","sender":"@bob:srv","event_id":"$12",
+               "content":{"application":{"type":"org.example.call"},"status":"open"}}
+            ]},"sticky":{"events":[
+              {"type":"m.rtc.member","sender":"@bob:srv","event_id":"$13","origin_server_ts":400,
+               "sticky":{"duration_ms":60000},"unsigned":{"sticky_duration_remaining_ms":300},
+               "content":{"slot_id":"org.example.call#default","sticky_key":"A",
+               "member":{"id":"A","membership":"join"},"application":{"type":"org.example.call"}}}
+            ]}}}}}
+            """)
+        st.sync_in_flight_gen = .Some(7)
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let done = exec_sync_req_http(SyncReq {
+            session_gen: 7, sess, allow_local_http: false, since: "a", timeout_ms: 0,
+            filter_id: "", need_filter: false, is_initial: false, was_manual: false
+        })
+        let expiry = atrium.overlays.wall_time_ms() + 300
+        std.sys.Clock.Test.advance(std.time.millis(200))
+        apply_sync_done_http(mut st, mut cache, move done, tx, pulse)
+        assert st.store.has_active_rtc_call("!rtc:srv", "org.example.call", expiry - 1)
+        assert st.store.rtc_sessions("!rtc:srv", expiry).is_empty()
+        app.wall_time_ms = expiry + 100
+        let output: Vec<atrium.WorkerEvent> = []
+        let _ = events.drain(mut output)
+        for event in move output { synapse_apply(mut app, move event) }
+        assert app.store.has_active_rtc_call("!rtc:srv", "org.example.call", expiry - 1)
+        assert app.store.rtc_sessions("!rtc:srv", expiry).is_empty()
+    }
+}
