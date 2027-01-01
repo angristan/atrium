@@ -1,0 +1,187 @@
+namespace atrium
+
+priv fn quiet_fixture() -> AppState needs { std.sys.Random, std.sys.Fs, ui.desktop.CredentialHost }
+    fails { matrix.types.MatrixError } {
+    let s = open_test_journal()?
+    receive_messages(mut s)
+    let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+    s.pending_worker_cmds.clear()
+    s.window_focused = false
+    move s
+}
+
+priv fn quiet_action(s: AppState, quiet: bool = true) -> Msg {
+    let .Some(panel) = s.follow_panel else { return .Noop }
+    .SetThreadQuiet { target: panel.request.target.clone(), revision: s.journal.quiet_revision, quiet }
+}
+
+priv fn quiet_reply(id: str, root: str = "$$root") -> matrix.types.TimelineEvent {
+    let ev = push_slice(id).joined_rooms[0].timeline_events[0].clone()
+    ev.relation = matrix.types.EventRelation { kind: .Thread, event_id: root.clone() }
+    move ev
+}
+
+test "thread alerts: mute covers mentions and only retires the matching Linux route" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        for root in ["$$root", "$$else"] {
+            let s = quiet_fixture()?
+            let token = alert_token(mut s, "!a:srv", root)
+            let before = s.store.rooms.get("!a:srv")?.unread_count
+            let revision = s.store.thread_subscription_revision()
+            let mute = quiet_action(s)
+            let _ = handle_msg(mut s, mute, ui.Cmds.new<Msg>())
+            assert s.pending_worker_cmds.is_empty() && s.store.thread_subscription_revision() == revision
+            assert s.store.rooms.get("!a:srv")?.unread_count == before
+            assert s.linux_alerts.dismiss.contains(token) == (root == "$$root")
+            assert !desktop_muted(s, "!a:srv") && !thread_quiet(s, "!b:srv", "$$root")
+            s.desktop_highlights_only = true
+            let notes = late_sync(mut s, [quiet_reply("$$quiet"), quiet_reply("$$other", "$$else")]).notifications
+            assert notes.len() == 1 && notes[0].event_id == "$$other" && notes[0].highlight
+            assert notes[0].thread_root == "$$else" && notes[0].sound == "default"
+            assert push_sync(mut s, push_slice("$$ordinary")).notifications.len() == 1
+            toggle_room_mute(mut s, "!a:srv")
+            let unmute = quiet_action(s, false)
+            let _ = handle_msg(mut s, unmute, ui.Cmds.new<Msg>())
+            assert desktop_muted(s, "!a:srv") && late_sync(mut s, [quiet_reply("$$room")]).notifications.is_empty()
+            toggle_room_mute(mut s, "!a:srv")
+            assert late_sync(mut s, [quiet_reply("$$back")]).notifications.len() == 1
+        }
+    }
+}
+
+test "thread alerts: late keys recheck the original thread for mentions and edit deltas, preserving ignores" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        for mode in ["mute", "ignored", "normal", "edit", "edit-muted"] {
+            let s = quiet_fixture()?
+            let source = late_source(!mode.starts_with("edit"))
+            source.relation = matrix.types.EventRelation { kind: .Thread, event_id: "$$root" }
+            s.desktop_highlights_only = true
+            assert late_sync(mut s, [late_locked(source)]).notifications.is_empty()
+            assert s.pending_notifications.len() == 1
+            if mode.starts_with("edit") {
+                let edit = push_edit("$$added", 11i64, "new", matrix.types.Mentions { user_ids: ["@me:srv"] }, matrix.types.Mentions {})
+                assert late_sync(mut s, [late_locked(edit)]).notifications.is_empty()
+                assert late_unlock(mut s, edit).notifications.is_empty()
+            }
+            if mode == "ignored" {
+                let ids: Set<str> = Set.new()
+                let _ = ids.insert("@b:srv")
+                s.store.set_ignored_users(move ids)
+            }
+            if mode == "mute" || mode == "edit-muted" {
+                let mute = quiet_action(s)
+                let _ = handle_msg(mut s, mute, ui.Cmds.new<Msg>())
+            }
+            let notes = late_unlock(mut s, source, 20).notifications
+            assert s.pending_notifications.is_empty()
+            if mode == "normal" || mode == "edit" {
+                assert notes.len() == 1 && notes[0].thread_root == "$$root"
+            } else { assert notes.is_empty() }
+        }
+    }
+}
+
+test "thread alerts: protected restart, invalid optional data, account isolation and leave" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = quiet_fixture()?
+        let .Some(a) = s.journal.account.clone() else { fail NotFound {} }
+        assert !a.read_text("outbox", JOURNAL_LIMIT)?.contains("quiet_threads")
+        let mute = quiet_action(s)
+        let _ = handle_msg(mut s, mute, ui.Cmds.new<Msg>())
+        assert s.journal.dirty && !std.json.encode(user_prefs_from_state(s)).contains("$$root")
+        save_test_journal(mut s)?
+        let restored = open_test_journal()?
+        assert thread_quiet(restored, "!a:srv", "$$root")
+        let other = journal_session()
+        other.device_id = "B"
+        s.session = .Some(move other)
+        assert !thread_quiet(s, "!a:srv", "$$root")
+        let _ = push_sync(mut restored, matrix.types.SyncResponse { next_batch: "left", left_room_ids: ["!a:srv"] })
+        assert !thread_quiet(restored, "!a:srv", "$$root") && restored.journal.dirty
+        save_test_journal(mut restored)?
+        assert open_test_journal()?.journal.quiet_threads.is_empty()
+        let record = JournalFile { version: 1, drafts: Drafts {}, sends: [], queries: ["keep"] }
+        for bad in [r#"{"root":"$x"}"#, r#"[null,{"room":"bad","root":"$x"},{"room":"!a:srv","root":"$bad id"}]"#] {
+            record.quiet_threads = .Some(std.json.Value.parse(bad)?)
+            a.write("outbox", std.json.encode(record), JOURNAL_LIMIT)?
+            let loaded = load_journal(a, "@me:srv")?
+            assert loaded.quiet_threads.is_empty() && loaded.queries == ["keep"]
+        }
+    }
+}
+
+test "thread alerts: bounded preferences keep existing choices and reject stale controls" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = quiet_fixture()?
+        let action = quiet_action(s)
+        for mode in ["session", "room", "drawer", "root", "leave", "modal", "device"] {
+            let stale = s.clone()
+            match mode {
+                "session" => stale.session_gen += 1
+                "room" => stale.active_room_id = "!b:srv"
+                "drawer" => stale.drawer_tab = .None
+                "root" => stale.active_thread_root_id = "$$other"
+                "leave" => { let _ = stale.leaving_rooms.insert("!a:srv") }
+                "modal" => stale.modal = .Settings
+                _ => stale.journal.account = .None
+            }
+            let _ = handle_msg(mut stale, action.clone(), ui.Cmds.new<Msg>())
+            assert stale.journal.quiet_threads.is_empty()
+        }
+        let reopened = s.clone()
+        let _ = handle_msg(mut reopened, .CloseDrawer, ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut reopened, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut reopened, action.clone(), ui.Cmds.new<Msg>())
+        assert reopened.journal.quiet_threads.is_empty()
+        let _ = handle_msg(mut s, action.clone(), ui.Cmds.new<Msg>())
+        let unmute = quiet_action(s, false)
+        let _ = handle_msg(mut s, unmute, ui.Cmds.new<Msg>())
+        let _ = handle_msg(mut s, action, ui.Cmds.new<Msg>())
+        assert s.journal.quiet_threads.is_empty()
+        let items: Vec<QuietThread> = []
+        for i in 0..=QUIET_THREAD_LIMIT { items.push(QuietThread { room: "!a:srv", root: "$$item$i" }) }
+        s.journal.quiet_threads = load_quiet_threads(save_quiet_threads(items)?)
+        assert s.journal.quiet_threads.len() == QUIET_THREAD_LIMIT
+        let mute = quiet_action(s)
+        let _ = handle_msg(mut s, mute, ui.Cmds.new<Msg>())
+        assert thread_quiet(s, "!a:srv", "$$item0") && !thread_quiet(s, "!a:srv", "$$root")
+    }
+}
+
+test "thread alerts: narrow bilingual drawer retains keyboard focus without server support" {
+    provide { ui.WindowHost, ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let drawer = ui.Id.root().child("atrium-root").child("workspace").child("right-drawer").child("drawer-inner")
+        let button = drawer.child("thread-alerts").child("action")
+        for theme in ["dark", "light"] {
+            let s = quiet_fixture()?
+            let .Some(panel) = s.follow_panel.clone() else { fail NotFound {} }
+            receive(mut s, .ThreadFollowResult { request: panel.request, result: .Unsupported })
+            s.drawer_target_w = 280.0
+            s.language = if theme == "dark" { .French } else { .English }
+            let c = AuditCase { name: "alerts", args: ["--theme", theme.clone()], w: 960.0, h: 640.0 }
+            assert std.text.join(audit_one(s, c), "\n") == ""
+            let app = audit_state(s, c)
+            let sh = ui.Window.headless(if theme == "dark" { .Dark } else { .Light })
+            let w = ui.Scene.open<Msg>(512, c.w, c.h)
+            w.prefer(.Instant)
+            keyboard_frame(mut app, mut w, mut sh)
+            assert w.a11y.speak(button).contains(s.language.text(.MuteThreadHere))
+            for _ in 0..100 {
+                press_key(mut app, mut w, mut sh, .Tab)
+                if w.focused() == button { break }
+            }
+            assert_row_focus(w, button)
+            for quiet in [true, false] {
+                press_key(mut app, mut w, mut sh, .Enter)
+                assert_row_focus(w, button)
+                assert thread_quiet(app, "!a:srv", "$$root") == quiet
+                // Blood 0.0.28 headless speech substitutes ? for accented bytes.
+                let .Some(node) = w.slab.v.decl.find(button.child("label")) else { fail NotFound {} }
+                assert audit_node_label(w, node) == s.language.text(if quiet { .UnmuteThread } else { .MuteThread })
+                let spoken = if quiet && s.language == .French { "tablir les alertes de ce fil sur cet appareil" }
+                    else { s.language.text(if quiet { .UnmuteThreadHere } else { .MuteThreadHere }) }
+                assert w.a11y.speak(button).contains(spoken)
+            }
+        }
+    }
+}
