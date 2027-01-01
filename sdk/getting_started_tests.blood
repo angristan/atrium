@@ -1,0 +1,62 @@
+namespace matrix.example
+
+// Consume the working copy so a failed save can't leak an advanced cursor to the caller.
+priv fn save_one(
+    mut worker: matrix.SyncLoop, session: matrix.types.Session,
+    move store: matrix.store.MatrixStore, path: str, key: matrix.vault.Key,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    worker.run(session) { move event =>
+        let .Batch(batch) = event else { return .Continue }
+        store.apply_sync(batch)
+        matrix.store.save_protected_sqlite(mut store, path, key)?
+        .Stop
+    }?
+}
+
+test "retry a failed sync save and search the reopened cache" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-example-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "rooms.sqlite")
+        let key = matrix.vault.Key.from_bytes(std.sys.Random.bytes(32)?)?
+        defer key.clear()
+
+        let session = matrix.types.Session {
+            homeserver: "https://example.test", user_id: "@alice:example.test"
+            device_id: "DEMO", access_token: "stub-only"
+        }
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200, r#"{
+            "next_batch": "page1",
+            "rooms": {"join": {"!lab:example.test": {"timeline": {"events": [{
+                "type": "m.room.message", "event_id": "$note",
+                "sender": "@bob:example.test", "origin_server_ts": 1000,
+                "content": {"msgtype": "m.text", "body": "Bring a compass"}
+            }]}}}}
+        }"#)
+
+        // SQLite can't open a directory as a database. The batch stays unacknowledged.
+        let worker = matrix.SyncLoop.new(session)
+        let first = matrix.store.MatrixStore.new(session.user_id)
+        let result = try save_one(mut worker, session, move first, dir.path(), key)
+        assert result is .Err(.Store { .. })
+        assert worker.checkpoint().is_empty()
+
+        let fresh = matrix.store.MatrixStore.new(session.user_id)
+        save_one(mut worker, session, move fresh, path, key)?
+        assert worker.checkpoint() == "page1"
+        assert http.ClientStubCtrl.request_count() == 2
+
+        let restored = matrix.store.load_protected_sqlite(path, session.user_id, key)?
+        assert restored.next_batch == "page1"
+        let hits = restored.search_local_events("compass", .None, 10)
+        assert hits.len() == 1 && hits[0].event_id == "$$note"
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Target {
+            target: "/_matrix/client/v3/sync?timeout=30000&full_state=false&since=page1&set_presence=offline"
+        }, 200, r#"{"next_batch":"page2"}"#)
+        let resumed = matrix.SyncLoop.new(session, restored.next_batch)
+        save_one(mut resumed, session, move restored, path, key)?
+        assert resumed.checkpoint() == "page2"
+    }
+}

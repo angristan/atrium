@@ -6,6 +6,8 @@ A [Matrix Client-Server SDK](https://spec.matrix.org/v1.20/client-server-api/) w
 
 > **Security:** Blood’s cryptography and TLS libraries are pre-alpha and unaudited. Don’t use this SDK for sensitive conversations.
 
+[Get started offline: sync a room, reopen the cache and search messages](../docs/sdk-getting-started.md)
+
 For OAuth sessions, save the replacement from [`matrix.api.rotate_oauth`](oauth_tokens.blood) in protected storage before calling `matrix.api.verify_oauth`. Wait for verification before using the bearer for sync or other requests. After a temporary network failure, retry verification with the saved grant.
 
 ## Sync
