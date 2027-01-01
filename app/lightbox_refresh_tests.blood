@@ -213,3 +213,58 @@ test "a withdrawn lightbox cannot fetch its original again after bearer rotation
         assert events.try_recv() is .Ok(.MediaFailed { lightbox_id: 4, .. })
     }
 }
+
+test "manual originals wait behind timeline application and retire independently of same-URL demand" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let replies = std.sync.Channel.unbounded<WorkerInput>()
+        let jobs = std.sync.Channel.unbounded<MediaWork>()
+        let sinks: Vec<std.sync.Sink<MediaWork>> = []
+        sinks.push(jobs.sink())
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let reply = replies.sink()
+        defer {
+            tx.release(); pulse.release(); reply.release()
+            events.release(); wake.release(); replies.release()
+            for sink in move sinks { sink.release() }
+            jobs.release()
+        }
+        let src = full_photo(mut st)
+        src.ticket = 83
+        let cmd = atrium.WorkerCmd.DownloadMedia {
+            photo: .Some(src.clone()), session_gen: 7, viewport_id: src.ticket, mxc_url: src.url.clone(),
+            is_thumbnail: false, width: 512, height: 512
+        }
+        st.deferred_media.push(cmd.clone())
+        let rr = 0u64
+        let bg = 0u64
+        for barrier in [SyncBarrier.Queued, .Held, .Replay] {
+            st.sync_barrier = barrier
+            dispatch_deferred_media_to_pool(mut st, tx, pulse, sinks[0], sinks.view_of(), sinks.view_of(), mut rr, mut bg)
+            assert jobs.try_recv().is_err() && events.try_recv().is_err() && st.deferred_media.len() == 1
+        }
+        st.sync_barrier = .Ready
+        dispatch_deferred_media_to_pool(mut st, tx, pulse, sinks[0], sinks.view_of(), sinks.view_of(), mut rr, mut bg)
+        let .Ok(work) = move jobs.try_recv() else { fail NotFound {} }
+        let interest = Shared.new_mutex(MediaInterest { gen: 7 })
+        defer interest.release_mutex()
+        interest.with_mutex { mut state => state.urls.insert(src.url.clone(), 84) }
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/full", 200, "invalid")
+        run_media_work_http(interest, move work, tx, pulse, reply)
+        assert events.try_recv() is .Ok(.MediaWithdrawn { viewport_id: 83, .. })
+        assert http.ClientStubCtrl.request_count() == 0
+        assert !allowed_photo(st, .Some(src.clone()), src.url, .None, false, 84)
+        assert !allowed_photo(st, .Some(src.clone()), src.url, .Some(matrix.types.EncryptedFile {
+            url: src.url.clone(), key_k: "k", iv: "iv", sha256: "h"
+        }), false, 83)
+        st.store.record_redaction("room", "pic", "remove")
+        st.deferred_media.push(move cmd)
+        dispatch_deferred_media_to_pool(mut st, tx, pulse, sinks[0], sinks.view_of(), sinks.view_of(), mut rr, mut bg)
+        assert jobs.try_recv().is_err() && st.deferred_media.is_empty()
+        assert events.try_recv() is .Ok(.MediaWithdrawn { viewport_id: 83, .. })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

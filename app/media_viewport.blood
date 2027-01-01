@@ -191,7 +191,7 @@ pub struct MediaViewport {
     priv published_lightbox: u64 = 0
     priv serial: u64 = 0
     priv issued: Map<str, u64> = Map.new()
-    priv manual: Set<str> = Set.new()
+    priv manual: Map<str, PhotoDemand> = Map.new()
     priv superseded: Set<u64> = Set.new()
 }
 
@@ -424,10 +424,14 @@ priv struct StickerDemand {
 // Room encryption protects the event. A decrypted sticker can still point
 // to ordinary pack artwork. Never interpret a lost file descriptor as a URL.
 priv fn sticker_media_ready(s: AppState, ev: matrix.types.TimelineEvent, check_content: bool = true) -> bool {
+    if ev.encrypted_file.is_none() && !s.media_view.lost_sticker_files.is_empty()
+        && s.media_view.lost_sticker_files.contains((s.session_gen, ev.room_id.clone(), ev.event_id.clone(), ev.media_url.clone())) { return false }
+    sticker_descriptor(ev, check_content)
+}
+
+priv fn sticker_descriptor(ev: matrix.types.TimelineEvent, check_content: bool) -> bool {
     if !ev.decrypted_ok { return false }
     if ev.encrypted_file is .Some(file) { return file.url == ev.media_url }
-    if !s.media_view.lost_sticker_files.is_empty()
-        && s.media_view.lost_sticker_files.contains((s.session_gen, ev.room_id.clone(), ev.event_id.clone(), ev.media_url.clone())) { return false }
     if !check_content || ev.raw_content.is_empty() { return true }
     // The worker retains the inner content when it decrypts a room event.
     let content = std.json.Cursor.new(std.bytes.of_str(ev.raw_content))
@@ -437,18 +441,24 @@ priv fn sticker_media_ready(s: AppState, ev: matrix.types.TimelineEvent, check_c
 }
 
 priv fn sticker_event(s: AppState, src: AttachmentSource, check_pending: bool) -> Option<view matrix.types.TimelineEvent> {
-    if src.joined.is_none() || src.joined != s.store.join_stamp(src.room) { return .None }
-    if src.gen != s.session_gen || s.session.is_none() || s.screen != .Workspace || !(s.signout is .Idle)
-        || s.main_pane != src.pane || (src.pane != .AllThreads && src.room != s.active_room_id)
-        || !follow_room(s, src.room) || s.store.known_redaction(src.room, src.event) { return .None }
-    let .Some(i) = s.store.find_event_index(src.room, src.event) else { return .None }
-    let .Some(rows) = s.store.timelines.get_view_str(src.room) else { return .None }
+    if !attachment_context_current(s, src) || !follow_room(s, src.room) { return .None }
+    let .Some(ev) = current_sticker(s.store, src, check_pending) else { return .None }
+    if !sticker_media_ready(s, ev, false) { return .None }
+    .Some(ev)
+}
+
+priv fn current_sticker(store: matrix.store.MatrixStore, src: AttachmentSource, check_pending: bool)
+    -> Option<view matrix.types.TimelineEvent> from { store } {
+    if src.joined.is_none() || src.joined != store.join_stamp(src.room)
+        || store.known_redaction(src.room, src.event) { return .None }
+    let .Some(i) = store.find_event_index(src.room, src.event) else { return .None }
+    let .Some(rows) = store.timelines.get_view_str(src.room) else { return .None }
     let .Some(ev) = rows.get_view(i) else { return .None }
     if ev.room_id != src.room || ev.event_id != src.event || ev.msgtype != .Sticker || ev.media_url != src.url
-        || ev.sender.is_empty() || s.store.is_user_ignored(ev.sender) || ev.send_failed || ev.state_key.is_some()
+        || ev.sender.is_empty() || store.is_user_ignored(ev.sender) || ev.send_failed || ev.state_key.is_some()
         || ev.relation.kind == .Replace || ev.relation.kind == .Annotation
         || (ev.event_type != "m.sticker" && ev.event_type != "m.room.message")
-        || !sticker_media_ready(s, ev, check_pending)
+        || !sticker_descriptor(ev, check_pending)
         || (check_pending && src.binding != attachment_binding(ev)) { return .None }
     // Local redactions hide the row before the server confirms the target.
     if check_pending && (rows.any { row => row.is_local_echo && !row.send_failed
@@ -746,12 +756,27 @@ priv fn media_interest(s: AppState) -> Map<str, u64> {
             }
         }
     }
+    // Explicit clicks survive scrolling. They retire on source invalidation,
+    // including a room switch, before dispatch or another worker GET.
+    for demand in s.media_view.manual.values_view() {
+        if inline_current(s, demand) { urls.insert(demand.source.url.clone(), demand.source.ticket) }
+    }
     move urls
 }
 
 // An already dispatched GET may finish after a scroll or room change.
-// Only discard automatic results; manual loads and lightboxes are independent.
+// Manual and automatic requests have distinct tickets even for the same URL.
 priv fn retire_media(mut s: AppState, url: str, viewport_id: u64, withdrawn: bool = false) -> bool {
+    if s.media_view.manual.get_view_str(url) is .Some(demand) && demand.source.ticket == viewport_id {
+        let discard = withdrawn || !inline_current(s, demand)
+        let _ = s.media_view.manual.remove(url)
+        s.media_view.publish = true
+        if discard {
+            let _ = s.requested_mxc.remove(url)
+            revisit_media(mut s, url)
+        }
+        return discard
+    }
     refresh_sticker_lightbox(mut s)
     let .Some(owner) = s.media_view.issued.lookup(url) else { return true }
     if owner != viewport_id { return true }
