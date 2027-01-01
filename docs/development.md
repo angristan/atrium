@@ -167,7 +167,15 @@ ATRIUM_VOICE_LOOPBACK=1 python3 -IB scripts/test-voice-synapse.py
 
 The [call scenario](../scripts/test-voice-synapse.py) creates two accounts on a temporary Synapse server. It repeats a call in a plaintext room and a Megolm room, checking consent, early and late ICE candidates, decoded Opus audio in both directions, hangup and the event types stored by Synapse. It drives the [two workers](../app/synapse_voice_worker.blood) one poll at a time and uses [synthetic audio](../app/synapse_voice_media.blood). The desktop controls and concurrent polling need separate tests.
 
-[Call history tests](../app/call_history_tests.blood) cover missed calls, interrupted saves and ignore changes. [Membership tests](../app/call_membership_tests.blood) check that a detected rejoin invalidates old entries and active controls. Real devices, TURN traversal and calls with another client still need independent testing.
+To run the [X11 desktop call scenario](../scripts/test-desktop-calls.py) in the isolated [desktop test environment](#desktop-integration-tests) with GStreamer 1.28.9, Synapse and Python (loopback only, no displays, buses, audio/video/GPU device nodes or real audio endpoints):
+
+```sh
+python3 -IB scripts/test-desktop-audio.py calls
+```
+
+The [audio fixture driver](../scripts/test-desktop-audio.py) copies `workspace.blood`, `package.lock`, `app/`, `bench/` and `sdk/` source files (excluding caches, non-regular entries and symlinks) into a temporary directory, adds `-DATRIUM_TEST_CALL_X11` to the copied `app/package.blood`, builds a release binary offline with a fresh sibling `BLOOD_CACHE_DIR`, clears `BLOOD_DB` and `BLOOD_OBJ_CACHE`, runs `scripts/test-desktop-calls.py` and removes the temporary directory on exit. It keeps the prefetched package cache as a read-only input (`BLOOD_PKG_CACHE`, or the original `BLOOD_CACHE_DIR/v1/pkgs`, absolute `XDG_CACHE_HOME/blood/v1/pkgs`, or `HOME/.cache/blood/v1/pkgs`); run `blood pkg fetch` first. The manual entrypoint `python3 -IB scripts/test-desktop-calls.py /path/to/atrium-test-calls` stays available for a separately built `ATRIUM_TEST_CALL_X11` binary. `ATRIUM_TEST_CALL_X11` and `ATRIUM_TEST_VOICE_X11` are mutually exclusive; both fixtures reject ordinary binaries and binaries carrying the other fixture's marker.
+
+[Call history tests](../app/call_history_tests.blood) cover missed calls, interrupted saves and ignore changes. [Membership tests](../app/call_membership_tests.blood) check that a detected rejoin invalidates old entries and active controls. The X11 fixture covers only two Atrium peers on loopback with synthetic audio, no TURN traversal, no hardware devices and no independent client; encrypted-room checks inspect only Synapse signaling envelope metadata, never plaintext SDP or candidates. An earlier intermittent worker failure (`Native call worker failed before teardown`) remains undiagnosed; report it rather than treating a rerun as a root-cause fix.
 
 ## Voice messages on Linux
 
@@ -189,13 +197,15 @@ ATRIUM_VOICE_LOOPBACK=1 BLOOD_NO_VERDICT_CACHE=1 \
 
 The native test uses `audiotestsrc` and `fakesink`. The other tests use headless controls, fixture bytes and stubbed HTTP. They require no devices, account or homeserver.
 
-The [X11 voice scenario](../scripts/test-desktop-voice.py) needs the isolated [desktop test environment](#desktop-integration-tests) with GStreamer, a separate `BLOOD_CACHE_DIR` and a release build compiled with `-DATRIUM_TEST_VOICE_X11` in the native Clang invocation. Use only a trusted build from this checkout. The flag forces synthetic voice messages and disables real call devices. Keep it out of distributed packages.
+To run the [X11 voice scenario](../scripts/test-desktop-voice.py) using the same isolated media environment and [audio fixture driver](#optional-linux-voice-calls):
 
 ```sh
-python3 -IB scripts/test-desktop-voice.py /path/to/atrium-test-voice
+python3 -IB scripts/test-desktop-audio.py voice
 ```
 
-The script checks the build marker and runs a private copy. It records and discards a clip, then previews a second recording, pauses, resumes and stops it while paused. Synapse must show no upload before **Send**, then exactly one matching the `m.audio` event. A second account downloads the Ogg Opus bytes and checks the advertised duration. This run uses a plaintext room and no physical audio devices.
+The manual entrypoint `python3 -IB scripts/test-desktop-voice.py /path/to/atrium-test-voice` stays available for a separately built `ATRIUM_TEST_VOICE_X11` binary. `ATRIUM_TEST_VOICE_X11` forces synthetic voice messages, disables real call devices and cannot be combined with `ATRIUM_TEST_CALL_X11`. Keep both test macros out of distributed packages.
+
+The scenario records and discards a clip, then previews a second recording, pauses, resumes and stops it while paused. Synapse must show no upload before **Send**, then exactly one matching the `m.audio` event. A second account downloads the Ogg Opus bytes and checks the advertised duration. This run uses a plaintext room, synthetic audio and no physical audio devices or independent client.
 
 ## macOS builds
 

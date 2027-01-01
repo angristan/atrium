@@ -28,6 +28,7 @@ from urllib.parse import quote
 desktop = runpy.run_path(str(Path(__file__).with_name("test-desktop.py")))
 request = desktop["request"]
 MARKER = b"atrium-test-call-x11:"
+VOICE_MARKER = b"atrium-test-voice-x11:"
 
 
 @contextmanager
@@ -245,7 +246,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="atrium-calls-x11-") as tmp:
         root = Path(tmp).resolve()
         image = Path(sys.argv[1]).read_bytes()
-        if not all(MARKER + event + b"\n\0" in image for event in (b"open", b"resumed", b"failed")):
+        if (not all(MARKER + event + b"\n\0" in image for event in (b"open", b"resumed", b"failed"))
+                or VOICE_MARKER in image):
             sys.exit("Requires a dedicated ATRIUM_TEST_CALL_X11 build.")
         binary = root / "atrium"
         binary.write_bytes(image)

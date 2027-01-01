@@ -25,6 +25,7 @@ from urllib.parse import quote
 desktop = runpy.run_path(str(Path(__file__).with_name("test-desktop.py")))
 request = desktop["request"]
 MARKER = b"atrium-test-voice-x11:"
+CALL_MARKER = b"atrium-test-call-x11:"
 
 
 def panel(app, step):
@@ -190,7 +191,7 @@ def main():
         # A concurrent rebuild can replace the source path during onboarding.
         # Execute exactly the bytes checked here, never reopen that path.
         image = Path(sys.argv[1]).read_bytes()
-        if MARKER + b"%s\n\0" not in image:
+        if MARKER + b"%s\n\0" not in image or CALL_MARKER in image:
             sys.exit("Requires a dedicated ATRIUM_TEST_VOICE_X11 build.")
         binary = root / "atrium"
         binary.write_bytes(image)

@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#if defined(ATRIUM_TEST_CALL_X11) && defined(ATRIUM_TEST_VOICE_X11)
+#error "ATRIUM_TEST_CALL_X11 and ATRIUM_TEST_VOICE_X11 are mutually exclusive"
+#endif
+
 #if defined(__linux__) && __has_include(<gst/webrtc/webrtc.h>) && \
     __has_include(<gst/sdp/sdp.h>) && __has_include(<glib.h>)
 #include <gst/gstversion.h>
