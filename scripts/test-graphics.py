@@ -106,6 +106,32 @@ def check_switcher(home, switcher):
         raise RuntimeError(f"switcher: expected a dimmed sidebar, brightness ratio {ratio:.2f}")
 
 
+def check_settings(capture):
+    scene = "settings-shortcuts-fr"
+    shortcuts = capture(scene, "--demo", "--dark", "--settings-tab", "shortcuts",
+                        "--screenshot-language", "fr")
+    check_ink(scene, shortcuts, "copy diagnostics", (335, 184, 490, 216), 180)
+    check_ink(scene, shortcuts, "split view action", (330, 300, 490, 330), 120)
+    check_ink(scene, shortcuts, "split view shortcut", (710, 300, 835, 330), 130)
+
+    for lang in ("en", "fr"):
+        scene = f"appearance-large-{lang}"
+        image = capture(scene, "--demo", "--dark", "--settings-tab", "appearance",
+                        "--screenshot-large", "--screenshot-language", lang, "--high-contrast")
+        # Selection must follow the locale. The high-contrast accent is
+        # brighter than the track even with the dark label inside it.
+        english = median(region(image, (603, 236, 718, 266)))
+        french = median(region(image, (735, 236, 851, 266)))
+        contrast = english - french if lang == "en" else french - english
+        if contrast < 70:
+            raise RuntimeError(f"{scene}: language selection unclear: EN {english}, FR {french}")
+        # A fixed-width track used to split even “Theme” across lines.
+        # Check the hint extends across the card above the selected segment.
+        check_ink(scene, image, "color mode hint suffix", (527, 331, 648, 359), 120)
+        check_ink(scene, image, "selected dark theme", (456, 372, 615, 406), 220, light=True)
+        check_ink(scene, image, "zoom reset", (676, 461, 778, 506), 160)
+
+
 def check_large(capture):
     # At 160% zoom the minimum window fits 600×400 logical points. Probe
     # the actual 960×640 framebuffer so a no-op scale change fails too.
@@ -197,6 +223,7 @@ def render(binary):
     check_ink("login", login, "username hint", (332, 202, 553, 233), 100)
     check_ink("login", login, "sign-in label", (389, 320, 568, 350), 80)
     check_switcher(dark, switcher)
+    check_settings(capture)
     check_large(capture)
     check_search_digits(capture)
     if difference(dark, light) < 120 or difference(dark, hidpi) > 12:
