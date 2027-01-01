@@ -152,6 +152,8 @@ def run(directory, interop):
                               b"origin roster", b"exchange", b"restore",
                               b"receipts-main", b"receipts-thread", b"receipts-private", b"receipts-local",
                               b"receipts-flag", b"receipts-public",
+                              b"pin encrypted message", b"concurrent pins", b"unpin after sync",
+                              b"receipts-final", b"poll",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke",
                               b"guest-register", b"guest-preview", b"guest-history", b"guest-poll",
                               b"guest-hidden", b"guest-join", b"guest-revoke",

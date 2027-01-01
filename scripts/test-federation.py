@@ -85,6 +85,9 @@ def synapse(directory, client, federation, peer, peer_directory):
         "federation_custom_ca_list": [str(peer_directory / "tls.crt")],
         "enable_registration": True,
         "enable_registration_without_verification": True,
+        # Match the single-server fixture: the combined pin, receipt and
+        # encrypted poll scenario exceeds Synapse's default message burst.
+        "rc_message": {"per_second": 10, "burst_count": 50},
         "macaroon_secret_key": secrets.token_hex(32),
         "signing_key_path": "server.signing.key",
         "database": {"name": "sqlite3", "args": {"database": "server.db"}},
@@ -145,6 +148,8 @@ def run(directory):
                               b"joining device membership", b"joined encryption", b"origin roster", b"exchange", b"restore",
                               b"receipts-main", b"receipts-thread", b"receipts-private", b"receipts-local",
                               b"receipts-flag", b"receipts-public",
+                              b"pin encrypted message", b"concurrent pins", b"unpin after sync", b"poll",
+                              b"receipts-final",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke", b"logout"):
                     stage = marker.decode()
             sys.exit(f"Federation scenario failed during {stage}.")

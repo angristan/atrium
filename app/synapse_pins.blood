@@ -1,0 +1,78 @@
+namespace atrium.worker
+
+// Exercise the menu action, its optimistic display and the worker's
+// preflight, including the case where another editor wrote before our sync.
+priv fn synapse_change_pin(
+    mut st: WorkerState, sess: matrix.types.Session, room: str, message: SynapseMessage,
+    pinned: bool, accepted: bool,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    let app = atrium.AppState {
+        store: st.store.clone(), active_room_id: room.clone(), session_gen: st.active_session_gen,
+        session: .Some(sess.clone()), demo_mode: false, screen: .Workspace,
+    }
+    let source = app.row_source()
+    let id = message.event_id
+    let .Some(summary) = st.store.rooms.get_view_str(room) else { fail .Store { message: "Missing pin room" } }
+    let before = summary.pinned_event_ids.clone()
+    synapse_check(before.contains(id) != pinned)?
+    let _ = atrium.handle_msg(mut app, .OpenContextMenu(atrium.ContextMenuState {
+        x: 10.0, y: 10.0, target: .Message {
+            source: source.clone(), event_id: id.clone(), sender: message.sender.clone(), has_body: true, has_links: false,
+            is_own: message.sender == sess.user_id, locked: false, is_text: true, is_local_echo: false, is_pinned: !pinned,
+        },
+    }), ui.Cmds.new<atrium.Msg>())
+    let click = source.action(id, .Pin(pinned), app.menu_serial)
+    let _ = atrium.handle_msg(mut app, move click, ui.Cmds.new<atrium.Msg>())
+    synapse_check(app.pending_worker_cmds.len() == 1 && app.context_menu.is_none())?
+    let cmd = app.pending_worker_cmds.pop() catch { _ => fail .Store { message: "Missing pin command" } }
+    synapse_check(cmd is .SetPinnedEvents(pin) && pin.before == before && pin.id == id && pin.pinned == pinned)?
+    synapse_check(app.store.rooms.get_view_str(room) is .Some(r) && r.pinned_event_ids.contains(id) == pinned)?
+    let out = synapse_worker_events(mut st, move cmd)
+    if accepted {
+        synapse_check(out.is_empty() && st.store.rooms.get_view_str(room) is .Some(r)
+            && r.pinned_event_ids.contains(id) == pinned && !r.pinned_state_id.is_empty())?
+    } else {
+        synapse_check(out.len() == 1 && out[0] is .PinsRejected { current, .. } && current == before)?
+        synapse_apply(mut app, out[0].clone())
+        synapse_check(app.store.rooms.get_view_str(room) is .Some(r) && r.pinned_event_ids == before)?
+    }
+}
+
+priv fn synapse_wait_pins(
+    mut st: WorkerState, sess: matrix.types.Session, room: str, expected: Vec<str>,
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    let deadline = std.sys.Clock.now() + 15_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let _ = synapse_sync(mut st, sess, tx, pulse)?
+        if st.store.rooms.get_view_str(room) is .Some(r) && r.pinned_event_ids == expected
+            && !r.pinned_state_id.is_empty() { return }
+    }
+    fail .Store { message: "Missing room pins update" }
+}
+
+priv fn synapse_pins(
+    mut a: WorkerState, alice: matrix.types.Session, mut t: WorkerState, tablet: matrix.types.Session,
+    mut b: WorkerState, bob: matrix.types.Session, room: str, first: SynapseMessage, reply: SynapseMessage,
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { matrix.types.MatrixError } {
+    synapse_check((try std.sys.Stdio.write_out("pin encrypted message\n")).is_ok())?
+    synapse_change_pin(mut a, alice, room, reply, true, true)?
+    let single: Vec<str> = [reply.event_id.clone()]
+    synapse_wait_pins(mut t, tablet, room, single, tx, pulse)?
+    synapse_wait_pins(mut b, bob, room, single, tx, pulse)?
+    synapse_check((try std.sys.Stdio.write_out("concurrent pins\n")).is_ok())?
+    synapse_change_pin(mut t, tablet, room, first, true, true)?
+    // Alice hasn't synced the tablet's write. Her stale unpin must leave both pins intact.
+    synapse_change_pin(mut a, alice, room, reply, false, false)?
+    let both: Vec<str> = [reply.event_id.clone(), first.event_id.clone()]
+    synapse_wait_pins(mut a, alice, room, both, tx, pulse)?
+    synapse_wait_pins(mut b, bob, room, both, tx, pulse)?
+    synapse_check((try std.sys.Stdio.write_out("unpin after sync\n")).is_ok())?
+    synapse_change_pin(mut a, alice, room, reply, false, true)?
+    synapse_wait_pins(mut b, bob, room, [first.event_id.clone()], tx, pulse)?
+    synapse_change_pin(mut a, alice, room, first, false, true)?
+    synapse_wait_pins(mut b, bob, room, [], tx, pulse)?
+    synapse_wait_pins(mut t, tablet, room, [], tx, pulse)?
+}
