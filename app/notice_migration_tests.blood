@@ -1,0 +1,102 @@
+namespace atrium.worker
+
+test "notice migration consumes only tags and resumes the saved stream before publishing them" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.filter_attempted = true
+        st.auth_media_probed = true
+        st.store.next_batch = "stored"
+        st.store.needs_notice_tags = true
+        let ui = st.store.clone()
+        let queue = std.sync.Channel.unbounded<SyncReq>()
+        let tx = queue.sink()
+        defer { tx.release(); queue.release() }
+        maybe_launch_sync(mut st, tx)
+        let .Ok(req) = queue.try_recv() else { assert false; return }
+        assert req.fetch_notice_tags
+        let target = "/_matrix/client/v3/sync?timeout=0&full_state=false&filter=${matrix.types.url_encode_component(NOTICE_TAG_FILTER)}&set_presence=offline"
+        http.ClientStubCtrl.on(.Get, .Target { target }, 200, r#"{
+            "next_batch":"never-use","rooms":{"join":{
+                "room":{"account_data":{"events":[{"type":"m.tag","content":{"tags":{"m.server_notice":{}}}}]},
+                    "timeline":{"limited":true,"events":[{"type":"m.room.message","event_id":"$wrong","content":{"body":"wrong"}}]}},
+                "gone":{"account_data":{"events":[{"type":"m.tag","content":{"tags":{"m.server_notice":{}}}}]}}
+            }}}"#)
+        let done = exec_sync_req_http(req)
+        assert finish_poll(mut st, move done.outcome).is_empty()
+        assert st.store.next_batch == "stored" && !st.store.rooms.get("room")?.is_server_notice
+        maybe_launch_sync(mut st, tx)
+        let .Ok(live) = queue.try_recv() else { assert false; return }
+        assert !live.fetch_notice_tags && live.since == "stored" && live.is_initial
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/sync?timeout=0&full_state=true&since=stored&set_presence=offline" }, 200,
+            r#"{"next_batch":"live","rooms":{"join":{"other":{"timeline":{"events":[{"type":"m.room.message","event_id":"$ok","content":{"body":"ok"}}]}}}}}"#)
+        let result = exec_sync_req_http(live)
+        let events = finish_poll(mut st, move result.outcome)
+        let .SyncOk { sync, .. } = events[0] else { assert false; return }
+        ui.apply_sync(sync)
+        assert ui.rooms.get("room")?.is_server_notice && st.store.rooms.get("room")?.is_server_notice
+        assert !st.store.needs_notice_tags && st.store.next_batch == "live"
+        assert !st.store.rooms.contains("gone") && !st.store.timelines.contains("room")
+        assert st.store.timelines.get("other")?[0].event_id == r"$ok"
+        maybe_launch_sync(mut st, tx)
+        assert queue.try_recv() is .Ok(next) && !next.fetch_notice_tags && next.since == "live"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "failed tag refresh yields to normal sync and expired credentials stop the migration" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.store.next_batch = "stored"
+        st.store.needs_notice_tags = true
+        let queue = std.sync.Channel.unbounded<SyncReq>()
+        let tx = queue.sink()
+        defer { tx.release(); queue.release() }
+        maybe_launch_sync(mut st, tx)
+        let .Ok(req) = queue.try_recv() else { assert false; return }
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 503, "{}")
+        let done = exec_sync_req_http(req)
+        assert finish_poll(mut st, move done.outcome).is_empty()
+        maybe_launch_sync(mut st, tx)
+        assert queue.try_recv() is .Ok(live) && !live.fetch_notice_tags && live.since == "stored"
+        assert st.store.needs_notice_tags && finish_sync(mut st, 7)
+        st.notice_tags.retry_at_ns = 0
+        maybe_launch_sync(mut st, tx)
+        let .Ok(retry) = queue.try_recv() else { assert false; return }
+        assert retry.fetch_notice_tags
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+            let expired = exec_sync_req_http(retry)
+            assert expired.outcome is .UnknownToken { .. }
+            assert finish_poll(mut st, move expired.outcome)[0] is .SessionExpired { .. }
+            assert st.session.is_none() && st.notice_tags.attempts == 0
+        }
+    }
+}
+
+test "notice migration discards superseded replies and limits retries per session" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        st.store.next_batch = "stored"
+        st.store.needs_notice_tags = true
+        let queue = std.sync.Channel.unbounded<SyncReq>()
+        let tx = queue.sink()
+        defer { tx.release(); queue.release() }
+        st.pending_refresh = .Some(renewable())
+        maybe_launch_sync(mut st, tx)
+        assert queue.try_recv().is_err()
+        st.pending_refresh = .None
+        for _ in 0..3 {
+            st.notice_tags.retry_at_ns = 0
+            maybe_launch_sync(mut st, tx)
+            assert queue.try_recv() is .Ok(req) && req.fetch_notice_tags
+            assert finish_poll(mut st, .NoticeTags(.Some(Map.new())), 6).is_empty()
+            assert st.sync_in_flight_gen == .Some(7)
+            membership_changed(mut st)
+            assert finish_poll(mut st, .NoticeTags(.Some(Map.new()))).is_empty()
+            assert st.notice_tags.snapshot.is_none()
+        }
+        st.notice_tags.retry_at_ns = 0
+        maybe_launch_sync(mut st, tx)
+        assert queue.try_recv() is .Ok(req) && !req.fetch_notice_tags && req.since == "stored"
+    }
+}

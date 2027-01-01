@@ -51,6 +51,7 @@ priv linear struct MediaWorkerLaunch {
 
 /// Stateless `/sync` HTTP request executed on the dedicated `atrium-sync` OS thread.
 priv struct SyncReq {
+    priv fetch_notice_tags: bool = false
     pub sync_presence: matrix.types.Presence = .Offline
     pub session_gen: u64
     pub sess: matrix.types.Session
@@ -66,6 +67,7 @@ priv struct SyncReq {
 }
 
 priv enum SyncOutcome {
+    NoticeTags(Option<Map<str, str>>)
     RefreshDue
     Refreshed(matrix.types.Session)
     UnknownToken { soft_logout: bool }
@@ -186,6 +188,7 @@ priv struct WorkerState {
     pub allow_local_http: bool = false
     pub filter_id: str = ""
     pub filter_attempted: bool = false
+    priv notice_tags: NoticeTagRefresh = NoticeTagRefresh {}
     pub authenticated_media: bool = true
     pub auth_media_probed: bool = false
     pub has_initial_sync: bool = false
@@ -2289,6 +2292,7 @@ priv fn activate_session_http(
     st.allow_local_http = use_local
     st.filter_id = ""
     st.filter_attempted = false
+    st.notice_tags = NoticeTagRefresh {}
     st.authenticated_media = true
     st.auth_media_probed = false
     st.has_initial_sync = false
@@ -3930,6 +3934,7 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     st.db_path = ""
     st.filter_id = ""
     st.filter_attempted = false
+    st.notice_tags = NoticeTagRefresh {}
     st.authenticated_media = true
     st.auth_media_probed = false
     st.has_initial_sync = false
@@ -4037,6 +4042,7 @@ priv fn is_empty_incremental_sync(resp: matrix.types.SyncResponse) -> bool {
         .None => false
     }
     !low_otk
+        && resp.room_tag_snapshot.is_none()
         && resp.joined_rooms.is_empty()
         && resp.invited_rooms.is_empty()
         && resp.knocked_room_ids.is_empty()
@@ -4056,8 +4062,42 @@ priv fn sync_failure(err: matrix.types.MatrixError) -> SyncOutcome {
     }
 }
 
+// Tags are account data. Avoid relying on full_state to resend them. Request
+// room account data once without since, discarding the independent cursor,
+// timeline and device events. Never acknowledge this response to the server.
+priv const NOTICE_TAG_FILTER: str = r#"{"presence":{"types":[]},"account_data":{"types":[]},"room":{"state":{"types":[]},"timeline":{"types":[],"limit":0},"ephemeral":{"types":[]},"account_data":{"types":["m.tag"]}}}"#
+
+priv struct NoticeTagRefresh {
+    attempts: u8 = 0
+    retry_at_ns: u64 = 0
+    snapshot: Option<Map<str, str>> = .None
+}
+
+priv fn fetch_notice_tags(req: SyncReq) -> SyncOutcome needs { http.Client } {
+    let cfg = make_client_cfg(req.sess, 0)
+    let snapshot = matrix.sync(cfg, "", 0, NOTICE_TAG_FILTER, false, .Some(req.sync_presence)) catch {
+        e => {
+            if e is .Http { status, .. } && (status == 401 || status == 429) { return sync_failure(e) }
+            return .NoticeTags(.None)
+        }
+    }
+    let tags: Map<str, str> = Map.new()
+    for room in snapshot.joined_rooms {
+        for event in room.account_data {
+            if event.event_type == "m.tag" { tags.insert(room.room_id.clone(), event.content_json.clone()) }
+        }
+    }
+    .NoticeTags(.Some(move tags))
+}
+
 /// Executes a single stateless `/sync` HTTP long-poll on the dedicated `atrium-sync` thread.
 priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client, std.sys.Clock } {
+    if req.fetch_notice_tags {
+        return SyncDone {
+            session_gen: req.session_gen, is_initial: req.is_initial, was_manual: req.was_manual,
+            outcome: fetch_notice_tags(req)
+        }
+    }
     let detected_auth_media: Option<bool> = .None
     if req.probe_auth_media {
         if (try matrix.api.discover_homeserver(req.sess.homeserver)) is .Ok(disc) {
@@ -4156,7 +4196,12 @@ priv fn maybe_launch_sync(
     // Decoupled `/sync` uses a true 10s Matrix long-poll so incoming events arrive instantly
     // with 10x fewer idle HTTP requests, while `atrium-matrix` stays 100% responsive to commands.
     let sync_timeout_ms: u64 = if is_initial || was_manual { 0u64 } else { 10_000u64 }
+    // Use the ordinary poll slot so token rotation, session changes and
+    // membership replay also gate the migration. Never starve live sync.
+    let fetch_tags = st.store.needs_notice_tags && !st.store.next_batch.is_empty()
+        && st.notice_tags.snapshot.is_none() && st.notice_tags.attempts < 3 && now_ns >= st.notice_tags.retry_at_ns
     let req = SyncReq {
+        fetch_notice_tags: fetch_tags
         sync_presence: st.sync_presence
         session_gen: st.active_session_gen
         sess: move sess
@@ -4172,7 +4217,12 @@ priv fn maybe_launch_sync(
         was_manual: was_manual
     }
     if sync_req_sink.send(move req).is_ok() {
-        if st.capture == .Blocked { st.capture = .Confirming }
+        if fetch_tags {
+            st.notice_tags.attempts += 1
+            st.notice_tags.retry_at_ns = now_ns + 60_000_000_000
+        } else if st.capture == .Blocked {
+            st.capture = .Confirming
+        }
         st.sync_in_flight_gen = .Some(st.active_session_gen)
         st.repeat_in_flight_sync = false
         // Clear force_sync_now right when dispatched so a subsequent interactive command can
@@ -4245,6 +4295,10 @@ priv fn apply_sync_done_gated(
         } else { renew(sess) }
     } else { move done.outcome }
     match move outcome {
+        .NoticeTags(snapshot) => {
+            st.notice_tags.snapshot = move snapshot
+            st.force_sync_now = true
+        }
         .RefreshDue => {}
         .Refreshed(replacement) => {
             st.refresh_serial += 1
@@ -4259,6 +4313,7 @@ priv fn apply_sync_done_gated(
             emit_event(ev_sink, wake_tx, .SessionExpired { session_gen: done.session_gen, soft_logout })
         }
         .Ok { resp, filter_id } => {
+            resp.room_tag_snapshot = std.mem.replace(mut st.notice_tags.snapshot, .None)
             st.poll_sync_rooms = Set.new()
             st.wait_for_note_sync = false
             st.recheck_sends = false
