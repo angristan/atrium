@@ -29,28 +29,106 @@ test "a rejected full image waits once for refresh and ignores replies from reti
         }
         http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/full", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
         run_media_work_http(interest, .Download(move job), tx, pulse, reply)
-        let .Ok(.RetryLightbox { session_gen, refresh_serial, cmd }) = move replies.try_recv() else { assert false; return }
+        let .Ok(.MediaRejected { session_gen, refresh_serial, lightbox: .Some(cmd) }) = move replies.try_recv() else { assert false; return }
         assert events.try_recv().is_err() && session_gen == 7 && refresh_serial == 4
-        retry_lightbox(mut st, 6, refresh_serial, cmd.clone())
-        assert st.deferred_media.is_empty() && !st.refresh_required
-        retry_lightbox(mut st, session_gen, refresh_serial, cmd.clone())
+        media_rejected(mut st, 6, refresh_serial, .Some(cmd.clone()), tx, pulse)
+        assert st.deferred_media.is_empty() && !st.refresh_required && st.capture == .Allowed
+        media_rejected(mut st, session_gen, refresh_serial, .Some(cmd.clone()), tx, pulse)
         assert st.deferred_media.len() == 1 && bearer_blocked(st, 0)
+        assert st.capture == .Blocked && events.try_recv() is .Ok(.CaptureInterrupted { session_gen: 7 })
+        st.capture = .Allowed
         st.deferred_media.clear()
         st.refresh_required = false
         st.refresh_serial += 1
         let next = renewable()
         next.access_token = "new"
         st.session = .Some(move next)
-        retry_lightbox(mut st, session_gen, refresh_serial, move cmd)
-        assert !bearer_blocked(st, 0)
+        media_rejected(mut st, session_gen, refresh_serial, .Some(move cmd), tx, pulse)
+        assert !bearer_blocked(st, 0) && st.capture == .Allowed
         let rr = 0u64
         let bg = 0u64
         dispatch_deferred_media_to_pool(mut st, sinks[0], sinks.view_of(), sinks.view_of(), mut rr, mut bg)
         let .Ok(work) = move jobs.try_recv() else { assert false; return }
         assert rr == 0 && bg == 0
         run_media_work_http(interest, move work, tx, pulse, reply)
+        assert replies.try_recv() is .Ok(.MediaRejected { session_gen: 7, refresh_serial: 5, lightbox: .None })
         assert replies.try_recv().is_err()
         assert events.try_recv() is .Ok(.MediaFailed { session_gen: 7, lightbox_id: 3, .. })
         assert http.ClientStubCtrl.requests()[1].headers.get("Authorization") == .Some("Bearer new")
+    }
+}
+
+test "inline thumbnail rejection stops capture without fetching the original" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/media/thumbnail/srv/pic", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        let events = dispatch_stubbed(mut st, .DownloadMedia {
+            session_gen: 7, mxc_url: "mxc://srv/pic", is_thumbnail: true, width: 128, height: 128
+        })
+        assert http.ClientStubCtrl.request_count() == 1
+        assert st.capture == .Blocked && !st.refresh_required && st.force_sync_now
+        assert events.any { e => e is .CaptureInterrupted { session_gen: 7 } }
+        assert events.any { e => e is .MediaFailed { session_gen: 7, .. } }
+    }
+}
+
+test "media and profile rejections retire queued consent only for the current bearer" {
+    for profile in [false, true] {
+        provide { std.sys.Host, tls.Unaudited, http.Client.Stub(.empty()) } {
+            let st = call_fixture_worker()
+            st.session = .Some(renewable())
+            st.refresh_serial = 4
+            stub_call_room("")
+            assert call_dispatch(mut st, watch())?.phase == .Idle
+            http.ClientStubCtrl.clear_requests()
+            let interest = Shared.new_mutex(MediaInterest {})
+            let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+            let wake = std.sync.Channel.unbounded<u8>()
+            let replies = std.sync.Channel.unbounded<WorkerInput>()
+            let tx = events.sink()
+            let pulse = wake.sink()
+            let reply = replies.sink()
+            let gate = new_login_gate()
+            let cache = matrix.store.ProtectedWriter.new()
+            let sharing = SharingLane {}
+            let batch: Vec<WorkerInput> = []
+            defer {
+                close_sharing(move sharing); cache.close(); release_login_gate(move gate)
+                interest.release_mutex()
+                tx.release(); pulse.release(); reply.release()
+                events.release(); wake.release(); replies.release()
+            }
+            let target = if profile { "/_matrix/client/v3/profile/%40alice%3Asrv" }
+                else { "/_matrix/client/v1/media/thumbnail/srv/pic" }
+            let work = if profile {
+                MediaWork.Profile { session: renewable(), session_gen: 7, refresh_serial: 4, allow_local_http: false }
+            } else {
+                MediaWork.Download(MediaDownloadJob {
+                    sess: renewable(), session_gen: 7, refresh_serial: 4, allow_local_http: false,
+                    cache_only: true, cache_dir: "cache", mxc_url: "mxc://srv/pic",
+                    is_thumbnail: true, width: 128, height: 128
+                })
+            }
+            for status in [403u16, 401u16] {
+                let body = if status == 403 { r#"{"errcode":"M_UNKNOWN_TOKEN"}"# } else { r#"{"errcode":"M_FORBIDDEN"}"# }
+                http.ClientStubCtrl.on_get(target, status, body)
+                http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/pic", status, body)
+                run_media_work_http(interest, work.clone(), tx, pulse, reply)
+                assert replies.try_recv().is_err() && events.try_recv().is_err()
+                assert http.ClientStubCtrl.request_count() == (if profile { 1u64 } else { 2u64 })
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.clear_requests()
+            }
+            http.ClientStubCtrl.on_get(target, 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+            assert reply.send(.Cmd(queued_dial())).is_ok()
+            run_media_work_http(interest, move work, tx, pulse, reply)
+            assert http.ClientStubCtrl.request_count() == 1
+            assert http.ClientStubCtrl.requests()[0].headers.get("Authorization") == .Some("Bearer first")
+            assert events.try_recv().is_err()
+            drain_priority_inputs(gate, mut sharing, mut st, mut cache, replies, tx, pulse, mut batch)
+            assert st.capture == .Blocked && st.refresh_required && st.call.is_none()
+            assert st.after_refresh.is_empty() && st.deferred_media.is_empty()
+            assert http.ClientStubCtrl.request_count() == 1
+        }
     }
 }

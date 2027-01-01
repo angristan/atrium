@@ -39,7 +39,7 @@ priv struct MediaDownloadJob {
 priv enum MediaWork {
     Download(MediaDownloadJob)
     PruneCache(str)
-    Profile { session: matrix.types.Session, session_gen: u64, allow_local_http: bool }
+    Profile { session: matrix.types.Session, session_gen: u64, refresh_serial: u64, allow_local_http: bool }
 }
 
 // The UI publishes only its bounded set of still-wanted automatic requests.
@@ -103,7 +103,7 @@ priv enum WorkerInput {
     BackupDone(BackupReply)
     Cmd(atrium.WorkerCmd)
     SyncDone(SyncDone)
-    RetryLightbox { session_gen: u64, refresh_serial: u64, cmd: atrium.WorkerCmd }
+    MediaRejected { session_gen: u64, refresh_serial: u64, lightbox: Option<atrium.WorkerCmd> = .None }
     RetryProfile { session_gen: u64, retry_at_ns: u64 }
 }
 
@@ -3816,14 +3816,10 @@ priv fn handle_cmd_http(
             let h = if height > 0u32 { height } else { 128u32 }
             let decode_cap = if for_lightbox { atrium.media.MAX_LIGHTBOX_IMAGE_DIM } else { atrium.media.MAX_GPU_IMAGE_DIM }
             let thumb_method = if crop_square { "crop" } else { "scale" }
-            let dl_res: Result<Vec<u8>, matrix.types.MatrixError> = if is_enc || !is_thumbnail {
-                try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
-            } else {
-                let t = try matrix.api.download_thumbnail(cfg, mxc.server, mxc.media_id, w, h, thumb_method)
-                if t is .Ok(bytes) { .Ok(move bytes) } else { try matrix.api.download_media(cfg, mxc.server, mxc.media_id) }
-            }
+            let dl_res = try (download_preview(cfg, mxc, is_thumbnail && !is_enc, w, h, thumb_method) { true })
             match move dl_res {
-                .Ok(raw) => {
+                .Ok(.None) => return
+                .Ok(.Some(raw)) => {
                     let plain_res: Result<Vec<u8>, matrix.types.MatrixError> = match encrypted_file {
                         .Some(ef) => try matrix.crypto.decrypt_attachment(raw.view_of(), ef)
                         .None => .Ok(move raw)
@@ -3845,7 +3841,12 @@ priv fn handle_cmd_http(
                         .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen, viewport_id, lightbox_id })
                     }
                 }
-                .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen, viewport_id, lightbox_id })
+                .Err(err) => {
+                    if !cfg.access_token.is_empty() && err is .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } {
+                        reject_capture_bearer(mut st, ev_sink, wake_tx)
+                    }
+                    emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen, viewport_id, lightbox_id })
+                }
             }
         }
 
@@ -4983,8 +4984,8 @@ priv fn drain_priority_inputs(
                 }
                 else { urgent.push(move cmd) }
             }
-            .RetryLightbox { session_gen, refresh_serial, cmd } => {
-                retry_lightbox(mut st, session_gen, refresh_serial, move cmd)
+            .MediaRejected { session_gen, refresh_serial, lightbox } => {
+                media_rejected(mut st, session_gen, refresh_serial, move lightbox, ev_sink, wake_tx)
             }
             .BackupDone(reply) => finish_backup(login_gate, mut st, move reply, ev_sink, wake_tx)
             .RetryProfile { session_gen, retry_at_ns } => retry_profile(mut st, session_gen, retry_at_ns)
@@ -5251,7 +5252,12 @@ priv fn download_preview(
     if thumbnail {
         // Only a failed thumbnail warrants trying the original. None means withdrawn.
         let result = try matrix.api.download_thumbnail_if(cfg, mxc.server, mxc.media_id, w, h, method, allowed)
-        if move result is .Ok(bytes) { return move bytes }
+        match move result {
+            .Ok(bytes) => return move bytes
+            .Err(err) => {
+                if err is .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } { fail err }
+            }
+        }
     }
     matrix.api.download_media_if(cfg, mxc.server, mxc.media_id, allowed)?
 }
@@ -5322,6 +5328,20 @@ priv fn run_media_job_http(
     let dl_res = try (download_preview(cfg, mxc, job.is_thumbnail && !is_enc, w, h, thumb_method) {
         !withdrawn(interest, job, ev_sink, wake_tx)
     })
+    if !cfg.access_token.is_empty() && dl_res is .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. }) {
+        let retry = !job.cache_only && job.for_lightbox && !job.retried && job.sess.refresh_token.is_some()
+        let _ = reply_sink.send(.MediaRejected {
+            session_gen: sgen, refresh_serial: job.refresh_serial,
+            lightbox: if retry {
+                .Some(.DownloadMedia {
+                    session_gen: sgen, viewport_id: job.viewport_id, lightbox_id: job.lightbox_id, retried: true, mxc_url: mxc_url.clone(),
+                    is_thumbnail: false, width: job.width, height: job.height,
+                    encrypted_file: job.encrypted_file.clone(), for_lightbox: true
+                })
+            } else { .None }
+        })
+        if retry { return }
+    }
     if job.cache_only {
         if move dl_res is .Ok(.Some(raw)) {
             if !raw.is_empty() && media_directory(job.cache_dir) {
@@ -5366,17 +5386,6 @@ priv fn run_media_job_http(
                 }
                 .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen, viewport_id: job.viewport_id, lightbox_id: job.lightbox_id })
             }
-        }
-        .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. })
-            if job.for_lightbox && !job.retried && job.sess.refresh_token.is_some() => {
-            let _ = reply_sink.send(.RetryLightbox {
-                session_gen: sgen, refresh_serial: job.refresh_serial,
-                cmd: .DownloadMedia {
-                    session_gen: sgen, viewport_id: job.viewport_id, lightbox_id: job.lightbox_id, retried: true, mxc_url,
-                    is_thumbnail: false, width: job.width, height: job.height,
-                    encrypted_file: job.encrypted_file.clone(), for_lightbox: true
-                }
-            })
         }
         .Err(_) => emit_event(ev_sink, wake_tx, .MediaFailed { mxc_url, session_gen: sgen, viewport_id: job.viewport_id, lightbox_id: job.lightbox_id })
     }
@@ -5446,7 +5455,7 @@ priv fn run_media_work_http(
     match move work {
         .PruneCache(dir) => { let _ = prune_media_cache_dir(dir) }
         .Download(job) => run_media_job_http(interest, job, reply_sink, ev_sink, wake_tx)
-        .Profile { session, session_gen, .. } => {
+        .Profile { session, session_gen, refresh_serial, .. } => {
             let cfg = make_client_cfg(session, 8_000u64)
             match try matrix.api.get_profile(cfg, session.user_id) {
                 .Ok((display_name, avatar_url)) => {
@@ -5454,6 +5463,10 @@ priv fn run_media_work_http(
                 }
                 .Err(err) => {
                     let delay_ms = match err {
+                        .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } if !cfg.access_token.is_empty() => {
+                            let _ = reply_sink.send(.MediaRejected { session_gen, refresh_serial })
+                            return
+                        }
                         .Transport { .. } => 5_000u64
                         .Http { status, retry_after_ms, .. } if status == 429u16 || status >= 500u16 =>
                             std.num.clamp(retry_after_ms, 30_000u64, 300_000u64)
@@ -5538,7 +5551,8 @@ priv fn dispatch_deferred_media_to_pool(
         st.profile = .Requested
         // A slow /profile must not stall local restore, initial sync or sending.
         let _ = media_sinks[media_rr % media_sinks.len()].send(.Profile {
-            session: sess.clone(), session_gen: st.active_session_gen, allow_local_http: st.allow_local_http
+            session: sess.clone(), session_gen: st.active_session_gen, refresh_serial: st.refresh_serial,
+            allow_local_http: st.allow_local_http
         })
         media_rr += 1u64
     }
