@@ -75,13 +75,14 @@ def check_ephemeral(stdout):
     if [line for line in lines if line in EPHEMERAL_STAGES] != list(EPHEMERAL_STAGES):
         sys.exit("Missing, repeated or out-of-order presence or typing check.")
     timings = [line.split() for line in lines if line.startswith(b"typing-ms ")]
-    if len(timings) != 1 or len(timings[0]) != 4 or not all(
+    if len(timings) != 1 or len(timings[0]) != 6 or not all(
         v.isdigit() and len(v) <= 6 for v in timings[0][1:]
     ):
         sys.exit("Missing or invalid typing completion.")
-    start, stop, expiry = map(int, timings[0][1:])
+    start, stop, expiry, renewals, extended = map(int, timings[0][1:])
     print(f"Typing observed on loopback: start {start} ms, stop {stop} ms, "
-          f"expiry after refresh {expiry} ms.")
+          f"{renewals} acknowledged renewals, Alice alone after {extended} ms, "
+          f"expiry after last refresh {expiry} ms.")
 
 
 def run(directory, interop):

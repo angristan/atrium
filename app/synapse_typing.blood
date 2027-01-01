@@ -1,5 +1,18 @@
 namespace atrium.worker
 
+// The worker deliberately suppresses most typing errors. Forward every
+// request unchanged and retain only the status of the expected real PUT.
+priv layer TypingReceipt(path: str, statuses: std.sync.Sink<u16>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let response = http.Client.open(req)?
+        if req.method == .Put && req.url.ends_with(path) {
+            let _ = statuses.send(response.status)
+        }
+        move response
+    }
+    ..
+}
+
 priv fn synapse_edit(
     mut st: WorkerState, mut app: atrium.AppState, text: str,
 ) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
@@ -10,7 +23,19 @@ priv fn synapse_edit(
     synapse_check(cmd is .SendTyping { room_id, typing, timeout_ms, .. }
         && room_id == app.active_room_id && typing == !text.is_empty()
         && timeout_ms == (if typing { 10_000u64 } else { 0u64 }))?
-    synapse_check(synapse_worker_events(mut st, move cmd).is_empty())?
+    let receipts = std.sync.Channel.unbounded<u16>()
+    let statuses = receipts.sink()
+    defer {
+        statuses.release()
+        receipts.release()
+    }
+    let path = "/rooms/${matrix.types.url_encode_component(app.active_room_id)}/typing/${matrix.types.url_encode_component(st.store.me_user_id)}"
+    provide { TypingReceipt(path, statuses) } {
+        synapse_check(synapse_worker_events(mut st, move cmd).is_empty())?
+    }
+    let observed: Vec<u16> = []
+    let _ = receipts.drain(mut observed)
+    synapse_check(observed == [200u16])?
 }
 
 // Require a new ephemeral event, even when the expected set is empty.
@@ -34,22 +59,6 @@ priv fn synapse_wait_typing(
     fail .Store { message: "Missing typing update" }
 }
 
-// Keep consuming sync through the staggered timers. Any update during
-// these intervals must still describe the same set, including Bob on wire.
-priv fn synapse_hold_typing(
-    mut b: WorkerState, bob: matrix.types.Session, room: str, alice_id: str, until: u64, control: bool,
-    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
-) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
-    while std.sys.Clock.now() < until {
-        let delta = synapse_sync(mut b, bob, tx, pulse)?
-        for joined in delta.joined_rooms {
-            if joined.room_id != room || !joined.has_typing { continue }
-            synapse_check(joined.typing_users.contains(alice_id) && joined.typing_users.contains(bob.user_id) == control)?
-        }
-        synapse_check(b.store.rooms.get_view_str(room) is .Some(r) && r.typing_users == [alice_id.clone()])?
-    }
-}
-
 priv fn synapse_typing(
     mut a: WorkerState, alice: matrix.types.Session, mut b: WorkerState, bob: matrix.types.Session, room: str,
     tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
@@ -64,7 +73,7 @@ priv fn synapse_typing(
     let control = atrium.WorkerCmd.SendTyping {
         session_gen: b.active_session_gen, room_id: room.clone(), typing: true, timeout_ms: 10_000
     }
-    synapse_check(synapse_worker_events(mut b, control.clone()).is_empty())?
+    synapse_check(synapse_worker_events(mut b, move control).is_empty())?
     synapse_wait_typing(mut b, bob, room, [bob.user_id.clone()], tx, pulse)?
     let start = std.sys.Clock.now()
     synapse_edit(mut a, mut app, "a")?
@@ -80,26 +89,47 @@ priv fn synapse_typing(
     synapse_check(synapse_worker_events(mut b, move clear).is_empty())?
     synapse_wait_typing(mut b, bob, room, [], tx, pulse)?
 
-    // Synapse can coalesce a refresh of an unchanged set. Stagger Bob's
-    // equal-length control so it expires after Alice's original deadline,
-    // with room for a separate expiry batch before her renewed deadline.
+    // Synapse 1.165 updates the deadline without notifying on repeat PUTs.
+    // The first 10s timeout can take another 5s bucket and 5s sweep. Bob's
+    // longer control forces a fresh set beyond that nominal window. Sweeps
+    // can slip under load, so also require every edit's server response.
     synapse_check((try std.sys.Stdio.write_out("typing-refresh\n")).is_ok())?
-    synapse_edit(mut a, mut app, "b")?
+    let text = "b"
+    synapse_edit(mut a, mut app, text)?
     let sent = std.sys.Clock.now()
     synapse_wait_typing(mut b, bob, room, [alice.user_id.clone()], tx, pulse)?
-    synapse_hold_typing(mut b, bob, room, alice.user_id, sent + 2_000_000_000u64, false, tx, pulse)?
     synapse_check((try std.sys.Stdio.write_out("typing-control\n")).is_ok())?
-    synapse_check(synapse_worker_events(mut b, move control).is_empty())?
+    let later = atrium.WorkerCmd.SendTyping {
+        session_gen: b.active_session_gen, room_id: room.clone(), typing: true, timeout_ms: 21_000
+    }
+    synapse_check(synapse_worker_events(mut b, move later).is_empty())?
     synapse_wait_typing(mut b, bob, room, [alice.user_id.clone(), bob.user_id.clone()], tx, pulse)?
-    synapse_hold_typing(mut b, bob, room, alice.user_id, sent + 7_500_000_000u64, true, tx, pulse)?
     synapse_check((try std.sys.Stdio.write_out("typing-renew\n")).is_ok())?
-    let refresh = std.sys.Clock.now()
-    synapse_edit(mut a, mut app, "bc")?
+    let refresh = sent
+    let renewals = 0u64
+    let alone = false
+    while !alone && std.sys.Clock.now() < sent + 60_000_000_000u64 {
+        let now = std.sys.Clock.now()
+        if now >= refresh + 5_000_000_000u64 {
+            text.push("c")
+            refresh = now
+            synapse_edit(mut a, mut app, text)?
+            renewals += 1
+        }
+        let delta = synapse_sync(mut b, bob, tx, pulse)?
+        synapse_check(b.store.rooms.get_view_str(room) is .Some(r) && r.typing_users == [alice.user_id.clone()])?
+        for joined in delta.joined_rooms {
+            if joined.room_id != room || !joined.has_typing { continue }
+            synapse_check(joined.typing_users.contains(alice.user_id))?
+            alone = !joined.typing_users.contains(bob.user_id)
+            synapse_check(joined.typing_users.len() == (if alone { 1u64 } else { 2u64 }))?
+        }
+    }
+    let elapsed = std.sys.Clock.now() - sent
+    synapse_check(alone && renewals >= 2 && elapsed > 20_000_000_000u64)?
     synapse_check((try std.sys.Stdio.write_out("typing-extended\n")).is_ok())?
-    synapse_wait_typing(mut b, bob, room, [alice.user_id.clone()], tx, pulse)?
-    synapse_check(std.sys.Clock.now() >= sent + 10_000_000_000u64)?
     synapse_check((try std.sys.Stdio.write_out("typing-expiry\n")).is_ok())?
     synapse_wait_typing(mut b, bob, room, [], tx, pulse)?
     let expiry = std.sys.Clock.now()
-    synapse_check((try std.sys.Stdio.write_out("typing-ms ${(stop - start) / 1_000_000} ${(stopped - stop) / 1_000_000} ${(expiry - refresh) / 1_000_000}\n")).is_ok())?
+    synapse_check((try std.sys.Stdio.write_out("typing-ms ${(stop - start) / 1_000_000} ${(stopped - stop) / 1_000_000} ${(expiry - refresh) / 1_000_000} ${renewals} ${elapsed / 1_000_000}\n")).is_ok())?
 }
