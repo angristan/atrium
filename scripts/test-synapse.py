@@ -182,7 +182,7 @@ def run(directory, interop):
                               b"pin encrypted message", b"concurrent pins", b"unpin after sync",
                               b"visibility-review", b"visibility-stale", b"visibility-permission", b"visibility-fresh",
                               b"receipts-final", b"poll",
-                              b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke",
+                              b"upload", b"put", b"reconcile", b"threads", b"leave", b"ignore", b"unignore", b"revoke",
                               b"guest-register", b"guest-preview", b"guest-history", b"guest-poll",
                               b"guest-hidden", b"guest-join", b"guest-revoke",
                               b"search-seed", b"search-pages", b"search-context",

@@ -1,0 +1,86 @@
+namespace atrium.worker
+
+priv fn synapse_ignore_echo(
+    mut st: WorkerState, sess: matrix.types.Session, peer: str, ignored: bool,
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    for _ in 0u64..16u64 {
+        let batch = synapse_sync(mut st, sess, tx, pulse)?
+        for event in batch.account_data {
+            if event.event_type != "m.ignored_user_list" { continue }
+            let users = matrix.store.parse_ignored_user_list_json(event.content_json)
+            if users.contains(peer) != ignored { continue }
+            let bytes = std.bytes.of_str(event.content_json)
+            let root = std.json.Cursor.new(bytes.view_of())
+            let preserved = try {
+                root.field("org.example.version")?.as_u64()? == 7
+                    && root.field("ignored_users")?.field("@other:example.org")?.field("org.example.note")?.as_str()? == "keep"
+            } catch { _ => fail .Parse { message: "Missing ignore list extensions" } }
+            synapse_check(preserved && st.store.is_user_ignored("@other:example.org")
+                && st.store.is_user_ignored(peer) == ignored)?
+            return
+        }
+    }
+    fail .Store { message: "Missing ignore list update" }
+}
+
+priv fn synapse_visible_message(
+    mut st: WorkerState, sess: matrix.types.Session, room: str, id: str,
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    for _ in 0u64..16u64 {
+        let _ = synapse_sync(mut st, sess, tx, pulse)?
+        for msg in st.store.aggregated_timeline(room) {
+            if msg.event.event_id == id { return }
+        }
+    }
+    fail .Store { message: "Expected visible message" }
+}
+
+priv fn synapse_ignore(
+    mut desktop: WorkerState, alice: matrix.types.Session, mut tablet: WorkerState, other: matrix.types.Session,
+    bob: matrix.types.Session, tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { matrix.types.MatrixError } {
+    synapse_check((try std.sys.Stdio.write_out("ignore\n")).is_ok())?
+    let sender = make_client_cfg(bob)
+    let room = matrix.api.create_room(sender, matrix.api.CreateRoomRequest { invite: [alice.user_id.clone()] })?
+    synapse_check(matrix.api.join_room(make_client_cfg(alice), room)? == room)?
+    let before = matrix.api.send_text_message(sender, room, "ignore-before", "Before")?
+    synapse_visible_message(mut desktop, alice, room, before, tx, pulse)?
+    synapse_visible_message(mut tablet, other, room, before, tx, pulse)?
+
+    // The desktop must preserve a newer document than its sync checkpoint.
+    matrix.api.put_account_data(make_client_cfg(other), alice.user_id, "m.ignored_user_list",
+        r#"{"ignored_users":{"@other:example.org":{"org.example.note":"keep"}},"org.example.version":7}"#)?
+    let gen = desktop.active_session_gen
+    let added = synapse_dispatch(mut desktop, .ChangeIgnore {
+        session_gen: gen, change: .Add(atrium.SafetyRequest {
+            action: .Ignore, room_id: room.clone(), target: bob.user_id.clone(), session_gen: gen, request_id: 1
+        })
+    })?
+    synapse_check(added is .IgnoreResult { saved: true, ignore: true, .. } && desktop.store.is_user_ignored(bob.user_id))?
+    for msg in desktop.store.aggregated_timeline(room) {
+        synapse_check(msg.event.event_id != before)?
+    }
+    synapse_ignore_echo(mut tablet, other, bob.user_id, true, tx, pulse)?
+
+    // Synapse can omit the new message. The earlier one was already visible on both devices.
+    let during = matrix.api.send_text_message(sender, room, "ignore-during", "During")?
+    let _ = matrix.api.put_room_state(sender, room, "m.room.topic", "", r#"{"topic":"Updated while ignored"}"#)?
+    for _ in 0u64..16u64 {
+        let _ = synapse_sync(mut tablet, other, tx, pulse)?
+        if tablet.store.rooms.get_view(room) is .Some(summary) && summary.topic == "Updated while ignored" { break }
+    }
+    synapse_check(tablet.store.rooms.get_view(room) is .Some(summary) && summary.topic == "Updated while ignored")?
+    for msg in tablet.store.aggregated_timeline(room) {
+        synapse_check(msg.event.event_id != before && msg.event.event_id != during)?
+    }
+
+    synapse_check((try std.sys.Stdio.write_out("unignore\n")).is_ok())?
+    let tablet_gen = tablet.active_session_gen
+    let removed = synapse_dispatch(mut tablet, .ChangeIgnore { session_gen: tablet_gen, change: .Remove(bob.user_id.clone()) })?
+    synapse_check(removed is .IgnoreResult { saved: true, ignore: false, .. } && !tablet.store.is_user_ignored(bob.user_id))?
+    synapse_ignore_echo(mut desktop, alice, bob.user_id, false, tx, pulse)?
+    let after = matrix.api.send_text_message(sender, room, "ignore-after", "After")?
+    synapse_visible_message(mut desktop, alice, room, after, tx, pulse)?
+}
