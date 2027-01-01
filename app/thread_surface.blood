@@ -369,24 +369,78 @@ priv fn write_thread_clipboard(mut t: ThreadSurface, primary: ui.Window, text: s
     primary.clipboard_write(text)
 }
 
+// While the Linux reader was busy the keyboard may have changed windows.
+// On Wayland publish through the connection that now has the input serial.
+priv fn write_focused_clipboard(s: AppState, mut slot: Option<ThreadSurface>, primary: ui.Window, text: str) -> bool
+    needs { ui.WindowHost } {
+    if slot is .Some(surface) && surface.host_focused && same_thread_surface(s, surface) {
+        let .Some(t) = move slot.take() else { return false }
+        let ok = write_thread_clipboard(mut t, primary, text)
+        slot = .Some(move t)
+        return ok
+    }
+    primary.clipboard_write(text)
+}
+
+@derive(Eq, Show)
+pub struct ThreadClip {
+    owner: ThreadWindowTarget
+    op: ThreadClipboard
+    selection: DraftSel
+    draft: str
+}
+
+priv fn thread_clip_current(s: AppState, clip: ThreadClip) -> bool {
+    s.thread_window.target is .Some(owner) && owner == clip.owner && thread_window_current(s)
+        && !thread_window_covered(s) && !s.room_read_only() && s.thread_composer_focused
+        && s.thread_editor.preedit.is_empty() && s.thread_draft == clip.draft
+        && thread_draft_sel_clamped(s) == clip.selection
+}
+
+// A delayed edit must still belong to the same visible native surface.
+priv fn apply_thread_clip(mut s: AppState, mut slot: Option<ThreadSurface>, clip: ThreadClip, primary: ui.Window,
+    pasted: Option<str> = .None) needs { ui.WindowHost } {
+    if !(slot is .Some(surface) && same_thread_surface(s, surface)) || !thread_clip_current(s, clip) { return }
+    let lo = clip.selection.lo()
+    let hi = clip.selection.hi()
+    if clip.op == .Paste {
+        if pasted is .Some(text) && !text.is_empty() { thread_draft_replace(mut s, lo, hi, text) }
+    } else {
+        if lo == hi || !write_focused_clipboard(s, mut slot, primary, clip.draft[lo..hi]) { return }
+        if clip.op == .Cut { thread_draft_replace(mut s, lo, hi, "") }
+    }
+    if move slot.take() is .Some(t) {
+        t.scene.invalidate()
+        slot = .Some(move t)
+    }
+}
+
 priv fn thread_clipboard(mut s: AppState, mut t: ThreadSurface, primary: ui.Window) needs { ui.WindowHost } {
     let action = std.mem.replace(mut s.thread_window.clipboard, .None)
     if action == .None || !s.thread_composer_focused || s.room_read_only() || !thread_window_current(s) { return }
-    // The merged input loop has routed only earlier primary events. Commit
-    // their writes before reading or replacing the selection. Leave launches,
-    // pickers and async reads for the normal post-poll validation pass.
+    // Flush only the prefix preceding the first read. Later writes cannot
+    // change the selection until that read (possibly from a prior poll) ends.
+    let defer_clipboard = s.clipboard.reading || !s.clipboard.waiting.is_empty()
     for pending in move std.mem.take(mut s.pending_host_actions) {
-        match move pending {
-            .WriteClipboard { text, effect } => {
-                let ok = write_thread_clipboard(mut t, primary, text)
-                finish_clipboard_write(mut s, text, effect, ok, s.clock.now_ns())
-            }
-            other => s.push_host_action(move other)
+        if pending is .DetachedClipboard(_) || clipboard_read(pending) { defer_clipboard = true }
+        if !defer_clipboard && pending is .WriteClipboard { text, effect } {
+            let ok = write_thread_clipboard(mut t, primary, text)
+            finish_clipboard_write(mut s, text, effect, ok, s.clock.now_ns())
+        } else {
+            s.push_host_action(move pending)
         }
     }
     let selection = thread_draft_sel_clamped(s)
     let lo = selection.lo()
     let hi = selection.hi()
+    if defer_clipboard {
+        if action == .Paste || lo != hi {
+            s.push_host_action(.DetachedClipboard(ThreadClip {
+                owner: t.owner.clone(), op: action, selection, draft: s.thread_draft.clone()
+            }))
+        }
+        return
+    }
     if action == .Paste {
         if move t.sh.clipboard_read() is .Some(text) && !text.is_empty() {
             thread_draft_replace(mut s, lo, hi, text)
