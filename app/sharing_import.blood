@@ -1,0 +1,131 @@
+namespace atrium.worker
+
+priv const SHARED_HISTORY_LIMIT: u64 = 32 * 1024 * 1024
+
+priv fn shared_history_gate(st: WorkerState) needs { std.sys.Clock } fails { matrix.api.SharingError } {
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    let now = atrium.overlays.wall_time_ms()
+    if !a.ready || a.id != atrium.local.account_id(sess) || st.store.me_user_id != sess.user_id
+        || st.storage_blocked || st.keys_dirty || st.pending_recovery.is_some() || st.pending_session.is_some()
+        || st.reauthenticating || st.uncommitted_login.is_some() || st.identity_mismatch_warned
+        || !matrix.api.valid_device_session(sess) || bearer_blocked(st, now)
+        || (sess.expires_at_ms is .Some(end) && end <= std.num.max(0i64, now).to_u64())
+        || cm.account.device_id != sess.device_id || cm.account.user_id != sess.user_id { fail .Inactive }
+}
+
+priv fn shared_history_error(err: matrix.api.BackupError) -> matrix.api.SharingError {
+    match err {
+        .Http { status: 429, retry_after_ms, .. } => .RateLimited { retry_after_ms }
+        .Http { status, retry_after_ms, soft_logout, .. } => .Http { status, retry_after_ms, soft_logout }
+        .Transport => .Transport
+        .InvalidAccount => .Untrusted
+        .Missing | .WrongKey | .BackupChanged | .VersionChanged | .UnsupportedAlgorithm => .BackupChanged
+        _ => .Malformed
+    }
+}
+
+// Use the SDK's per-session operations so a rejected entry is distinguishable
+// from a valid duplicate. Check the encrypted payload against its outer IDs.
+priv fn shared_history_entry(
+    mut machine: matrix.crypto.CryptoMachine, key: [u8; 32], room: str, id: str, data: std.json.Cursor,
+) -> bool fails { std.json.Bad, matrix.api.SharingError } {
+    let ephemeral = data.field("ephemeral")?.as_str()?
+    let ciphertext = data.field("ciphertext")?.as_str()?
+    let mac = data.field("mac")?.as_str()?
+    let entry = matrix.recovery.decrypt_megolm_backup_session(key, room, id, ephemeral, ciphertext, mac) catch {
+        _ => fail .Rejected
+    }
+    defer std.text.zeroize(mut entry.session_key)
+    if entry.room_id != room || entry.session_id != id || entry.forwarding_chain.len() > 128 { fail .Rejected }
+    let session = matrix.crypto.InboundGroupSession.import_exported_session_key(room, entry.session_key) catch {
+        _ => matrix.crypto.InboundGroupSession.import_session_key(room, entry.session_key) catch { _ => fail .Rejected }
+    }
+    if session.session_id != id { fail .Rejected }
+    session.sender_claimed_ed25519_key = entry.sender_claimed_ed25519_key.clone()
+    session.forwarding_curve25519_key_chain = entry.forwarding_chain.clone()
+    machine.import_inbound_session_backfill(room, entry.sender_key, move session) catch { _ => fail .Rejected }
+}
+
+priv fn import_shared_sessions(
+    mut machine: matrix.crypto.CryptoMachine, key: [u8; 32], body: [u8],
+) -> u64 fails { std.json.Bad, matrix.api.SharingError } {
+    let _ = std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: 16, surrogates: .Reject })?
+    let root = std.json.Cursor.new(body)
+    if root.get_field("errcode")?.is_some() { fail .Malformed }
+    let rooms = root.field("rooms")?
+    let seen_rooms = Set.new<str>()
+    let imported: u64 = 0
+    while rooms.next_field()? is .Some(row) {
+        let room = row.key_str()?
+        if room.len() > 255 || (try matrix.types.validate_room_id(room)).is_err() || !seen_rooms.insert(room.clone()) {
+            fail .Malformed
+        }
+        let seen_sessions = Set.new<str>()
+        let sessions = row.value.field("sessions")?
+        while sessions.next_field()? is .Some(item) {
+            let id = item.key_str()?
+            if id.len() != 43 || item.value.raw()?.len > 65536 || !seen_sessions.insert(id.clone()) {
+                fail .Malformed
+            }
+            if shared_history_entry(mut machine, key, room, id, item.value.field("session_data")?)? { imported += 1 }
+        }
+    }
+    imported
+}
+
+priv fn fetch_shared_history(st: WorkerState) -> (matrix.crypto.CryptoMachine, u64)
+    needs { http.Client, std.sys.Fs, std.sys.Clock } fails { matrix.api.SharingError } {
+    shared_history_gate(st)?
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    let .Some(pins) = atrium.local.load_recovery_identity(a, sess, cm.account) catch { _ => fail .Untrusted } else {
+        fail .Untrusted
+    }
+    let loaded = atrium.local.load_shared_backup(a, sess, cm.account) catch { _ => fail .Untrusted }
+    let .Some(secret) = move loaded else { fail .Missing }
+    let key = secret.into_inner()
+    defer std.mem.volatile_zero(mut key)
+    let target = matrix.api.lookup_backup(sess, key) catch { e => fail shared_history_error(e) }
+    if target.id() != pins.version || target.public_key() != pins.recipient { fail .BackupChanged }
+    shared_history_gate(st)?
+    let version = matrix.types.url_encode_component(pins.version)
+    let path = "/_matrix/client/v3/room_keys/keys?version=$version"
+    let (status, body) = matrix_get_json(sess, path, 30_000, SHARED_HISTORY_LIMIT) catch { e => fail reply_error(e) }
+    if status == 404 { fail .BackupChanged }
+    if status == 429 { fail .RateLimited { retry_after_ms: 0 } }
+    if status != 200 { fail .Http { status, retry_after_ms: 0, soft_logout: false } }
+    if body.len() > SHARED_HISTORY_LIMIT { fail .Malformed }
+    // A bad later session must not leave the live machine partially changed.
+    let trial = cm.clone()
+    let count = import_shared_sessions(mut trial, key, body) catch {
+        std.json.Bad { .. } => fail .Malformed
+        e => fail e
+    }
+    (move trial, count)
+}
+
+/// Explicit Security action only. Keep the UI update pending until both
+/// durable writes succeed, including on the worker's regular storage retry.
+priv fn restore_shared_history(
+    mut st: WorkerState, mut cache: matrix.store.ProtectedWriter,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) -> u64 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { matrix.api.SharingError } {
+    let (machine, imported) = fetch_shared_history(st)?
+    shared_history_gate(st)?
+    if imported == 0 { return 0 }
+    let (decrypted, updates) = redecrypt_store_events(mut machine, mut st.store)
+    let _ = reconcile_unread_counts(mut st.store)
+    st.pending_recovery = .Some(.KeysRecovered {
+        room_events: move updates, imported_keys: imported, decrypted_events: decrypted
+        megolm_session_count: machine.inbound_sessions.len(), megolm_outbound_count: machine.outbound_sessions.len()
+        device_verified: false, session_gen: st.active_session_gen
+    })
+    st.crypto = .Some(move machine)
+    st.keys_dirty = true
+    save_store_wal(mut st, mut cache, events, wake)
+    if st.storage_blocked { fail .Encryption }
+    imported
+}

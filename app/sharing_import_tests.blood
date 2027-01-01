@@ -1,0 +1,168 @@
+namespace atrium.worker
+
+priv const IMPORT_VERSION: str = "/_matrix/client/v3/room_keys/version"
+priv const IMPORT_TARGET: str = "/_matrix/client/v3/room_keys/keys?version=23"
+priv const IMPORT_ROOM: str = "!history:srv"
+
+priv fn import_version(version: str = "23", seed: u8 = 6) -> str {
+    let key = std.enc.base64_str(std.crypto.x25519_public([seed; 32]), .StandardNoPad)
+    "{\"version\":\"$version\",\"algorithm\":\"m.megolm_backup.v1.curve25519-aes-sha2\",\"auth_data\":{\"public_key\":\"$key\"},\"count\":1,\"etag\":\"tag\"}"
+}
+
+priv fn import_fixture(mut st: WorkerState, path: str) -> (atrium.local.Account, matrix.types.Session, str)
+    needs { std.sys.Fs, std.sys.Random, ui.desktop.CredentialHost, http.Client, http.ClientStubCtrl }
+    fails { matrix.types.MatrixError, matrix.api.BackupError, std.sys.IoError } {
+    let .Some(sess) = st.session.clone() else { fail matrix.api.BackupError.InvalidAccount }
+    let a = atrium.local.unlock(sess, path)?
+    let local = compare_account("A", 10)
+    save_keys(a, matrix.crypto.CryptoMachine.new(local.clone()), .Both)?
+    std.sys.Fs.make_dir_all(a.path("store"))?
+    a.commit()?
+    http.ClientStubCtrl.on_get(IMPORT_VERSION, 200, import_version())
+    trust_enroll(a, sess)?
+    atrium.local.save_shared_backup(a, sess, local, std.Redacted.new([6u8; 32]))?
+    st.account = .Some(atrium.local.unlock(sess, path, true)?)
+    let target = matrix.api.lookup_backup(sess, [6u8; 32])?
+    let sender = matrix.crypto.CryptoMachine.new(compare_account("B", 20))
+    let payload = sender.encrypt_room_event(IMPORT_ROOM, "m.room.message", r#"{"msgtype":"m.text","body":"Recovered"}"#)?
+    st.store.apply_sync(matrix.types.SyncResponse { next_batch: "s1", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: IMPORT_ROOM, timeline_events: [matrix.types.TimelineEvent {
+            event_id: "$$history", room_id: IMPORT_ROOM, sender: sess.user_id.clone(), event_type: "m.room.encrypted"
+            is_encrypted: true, decrypted_ok: false, msgtype: .Encrypted, raw_content: move payload
+        }]
+    }] })
+    matrix.store.save_protected_sqlite(mut st.store, a.database(), a.key)?
+    let .Some(out) = sender.outbound_sessions.get_view_str(IMPORT_ROOM) else { fail matrix.api.BackupError.InvalidSession }
+    let inbound = matrix.crypto.InboundGroupSession.import_session_key(IMPORT_ROOM, out.session_key_from_start())?
+    inbound.sender_key = sender.account.curve25519_key_b64()
+    inbound.sender_claimed_ed25519_key = sender.account.ed25519_key_b64()
+    let data = matrix.crypto.encrypt_backup_session(target, inbound)?
+    let raw = "{\"ephemeral\":\"${data.ephemeral}\",\"ciphertext\":\"${data.ciphertext}\",\"mac\":\"${data.mac}\"}"
+    let body = "{\"rooms\":{\"$IMPORT_ROOM\":{\"sessions\":{\"${out.session_id}\":{\"session_data\":$raw}}}}}"
+    http.ClientStubCtrl.on(.Get, .Target { target: IMPORT_TARGET }, 200, body)
+    http.ClientStubCtrl.clear_requests()
+    (move a, move sess, move body)
+}
+
+priv fn run_shared_import(mut st: WorkerState) -> (Result<u64, matrix.api.SharingError>, Vec<atrium.WorkerEvent>)
+    needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    let cache = matrix.store.ProtectedWriter.new()
+    let result = try restore_shared_history(mut st, mut cache, tx, pulse)
+    cache.close()
+    tx.release()
+    pulse.release()
+    let delivered: Vec<atrium.WorkerEvent> = []
+    let pulses: Vec<u8> = []
+    assert events.drain(mut delivered) == wake.drain(mut pulses)
+    events.release()
+    wake.release()
+    (move result, move delivered)
+}
+
+test "explicit shared history restore reopens protected keys and updates worker and UI once" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-shared-import-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let (a, sess, _) = import_fixture(mut st, tmp.join("local.sqlite")?)?
+        let app = atrium.AppState { store: st.store.clone(), demo_mode: false, active_room_id: IMPORT_ROOM, session_gen: 7 }
+        let (result, events) = run_shared_import(mut st)
+        assert result is .Ok(1)
+        assert events.len() == 1 && events[0] is .KeysRecovered {
+            imported_keys: 1, decrypted_events: 1, device_verified: false, session_gen: 7, ..
+        }
+        let retries = Map.new<str, u8>()
+        for event in move events { let _ = atrium.apply_worker_event(mut app, move event, 1000, mut retries) }
+        assert app.store.aggregated_timeline(IMPORT_ROOM)[0].event.body == "Recovered"
+        assert st.store.aggregated_timeline(IMPORT_ROOM)[0].event.body == "Recovered"
+        assert read_keys(a, sess)?.inbound_sessions.len() == 1
+        assert matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?.aggregated_timeline(IMPORT_ROOM)[0].event.decrypted_ok
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2 && calls[0].url.ends_with(IMPORT_VERSION) && calls[1].url.ends_with(IMPORT_TARGET)
+        assert st.backup.status == .Off && !st.keys_dirty && st.pending_recovery.is_none()
+        let (again, duplicate) = run_shared_import(mut st)
+        assert again is .Ok(0) && duplicate.is_empty()
+    }
+}
+
+test "shared restore refuses stale sessions, changed version or recipient, malformed data and missing saved key" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-shared-guards-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let (a, sess, body) = import_fixture(mut st, tmp.join("local.sqlite")?)?
+        st.refresh_required = true
+        assert run_shared_import(mut st).0 is .Err(.Inactive)
+        st.refresh_required = false
+        st.keys_dirty = true
+        assert run_shared_import(mut st).0 is .Err(.Inactive)
+        st.keys_dirty = false
+        let unready = a.clone()
+        unready.ready = false
+        st.account = .Some(move unready)
+        assert run_shared_import(mut st).0 is .Err(.Inactive)
+        st.account = .Some(a.clone())
+        assert http.ClientStubCtrl.request_count() == 0
+        for version in [import_version("24"), import_version("23", 7)] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_get(IMPORT_VERSION, 200, version)
+            let (changed, events) = run_shared_import(mut st)
+            assert changed is .Err(.BackupChanged) && events.is_empty()
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(IMPORT_VERSION, 200, import_version())
+        let bad = body.replace("\"mac\":\"", "\"mac\":\"invalid")
+        http.ClientStubCtrl.on(.Get, .Target { target: IMPORT_TARGET }, 200, bad)
+        assert run_shared_import(mut st).0 is .Err(.Rejected)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(IMPORT_VERSION, 200, import_version())
+        let partial = body.replace("}}}}}}", "}},\"invalid\":{}}}}}")
+        let _ = std.json.Doc.parse(partial)?
+        http.ClientStubCtrl.on(.Get, .Target { target: IMPORT_TARGET }, 200, partial)
+        let (invalid, events) = run_shared_import(mut st)
+        assert invalid is .Err(.Malformed) && events.is_empty()
+        assert st.crypto is .Some(cm) && cm.inbound_sessions.is_empty()
+        assert !st.keys_dirty && st.pending_recovery.is_none()
+        assert read_keys(a, sess)?.inbound_sessions.is_empty()
+        assert !st.store.aggregated_timeline(IMPORT_ROOM)[0].event.decrypted_ok
+        atrium.local.forget_shared_backup(a)?
+        http.ClientStubCtrl.clear_requests()
+        assert run_shared_import(mut st).0 is .Err(.Missing)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "failed shared history key or cache writes retain pending updates for one durable retry" {
+    for fail_keys in [true, false] {
+        provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+            let tmp = std.r#test.TempDir.with_prefix("atrium-shared-retry-")?
+            defer tmp.close_quiet()
+            let st = compare_worker_fixture()
+            let (a, sess, _) = import_fixture(mut st, tmp.join("local.sqlite")?)?
+            let blocked = if fail_keys { a.path("megolm") } else { a.database() }
+            std.sys.Fs.rename(blocked, a.path("original"))?
+            std.sys.Fs.make_dir_all(blocked)?
+            let (result, events) = run_shared_import(mut st)
+            assert result is .Err(.Encryption)
+            assert events.len() == 1 && events[0] is .StorageStatus { blocked: true, session_gen: 7 }
+            assert st.pending_recovery.is_some() && st.storage_blocked && st.keys_dirty == fail_keys
+            assert run_shared_import(mut st).0 is .Err(.Inactive)
+            std.sys.Fs.remove_tree(blocked)?
+            std.sys.Fs.rename(a.path("original"), blocked)?
+            let retry = dispatch_with_storage(mut st, .ManualSync)
+            assert retry.len() == 2 && retry[0] is .StorageStatus { blocked: false, .. }
+            assert retry[1] is .KeysRecovered { imported_keys: 1, decrypted_events: 1, device_verified: false, .. }
+            assert !st.storage_blocked && !st.keys_dirty && st.pending_recovery.is_none()
+            assert dispatch_with_storage(mut st, .ManualSync).is_empty()
+            assert read_keys(a, sess)?.inbound_sessions.len() == 1
+            assert matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?.aggregated_timeline(IMPORT_ROOM)[0].event.decrypted_ok
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
