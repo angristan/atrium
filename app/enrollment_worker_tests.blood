@@ -72,10 +72,14 @@ priv fn enrollment_pump_test(
     pulse.release()
     let out: Vec<atrium.WorkerEvent> = []
     let pulses: Vec<u8> = []
-    assert events.drain(mut out) == 1 && wake.drain(mut pulses) == 1
+    let count = events.drain(mut out)
+    assert count == wake.drain(mut pulses) && (count == 1 || count == 2)
     events.release()
     wake.release()
-    let .Enroll { session_gen, serial: received, reply } = out[0] else { assert false; return .Idle }
+    if count == 2 {
+        assert out[0] is .CaptureInterrupted { session_gen } && session_gen == st.active_session_gen && st.capture == .Blocked
+    }
+    let .Enroll { session_gen, serial: received, reply } = out[count - 1] else { assert false; return .Idle }
     assert received == serial && session_gen == st.active_session_gen
     reply.clone()
 }
@@ -91,7 +95,8 @@ test "worker confirms explicit bearer rejection, never replays credentials" {
         http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401, r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private-error"}"#)
         let reply = enrollment_pump_test(mut lane, mut st, 1, .Prepare(false))
         assert reply is .Failed(message) && !message.contains("private-error")
-        assert st.refresh_required && st.after_refresh.is_empty()
+        assert st.refresh_required && st.capture == .Blocked && st.after_refresh.is_empty()
+        assert http.ClientStubCtrl.request_count() == 1
         assert lane.draft.is_none() && lane.live.is_none()
         let before = http.ClientStubCtrl.request_count()
         assert enrollment_pump_test(mut lane, mut st, 2, .Password(std.Redacted.new("fake"))) is .Failed(_)
@@ -99,15 +104,54 @@ test "worker confirms explicit bearer rejection, never replays credentials" {
     }
 }
 
-priv fn enrollment_routes_test(record: str) needs { http.ClientStubCtrl } {
+priv fn enrollment_routes_test(record: str, reject: str = "") needs { http.ClientStubCtrl } {
+    let expired = r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private-error"}"#
     http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:srv","device_id":"A"}"#)
+    if reject == "device" { http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 401, expired); return }
     http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200, "{\"device_keys\":{\"@alice:srv\":{\"A\":${record}}}}")
-    http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200, r#"{"next_batch":"x","account_data":{"events":[]}}"#)
+    if reject == "backup" { http.ClientStubCtrl.on_get("/_matrix/client/v3/room_keys/version", 401, expired); return }
     let missing = r#"{"errcode":"M_NOT_FOUND"}"#
     http.ClientStubCtrl.on_get("/_matrix/client/v3/room_keys/version", 404, missing)
+    if reject == "inventory" { http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 401, expired); return }
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200, r#"{"next_batch":"x","account_data":{"events":[]}}"#)
+    if reject == "storage" {
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/user/%40alice%3Asrv/account_data/m.secret_storage.default_key", 401, expired)
+        return
+    }
     for name in ["m.secret_storage.default_key", "m.megolm_backup.v1", "m.cross_signing.master",
         "m.cross_signing.self_signing", "m.cross_signing.user_signing"] {
         http.ClientStubCtrl.on_get("/_matrix/client/v3/user/%40alice%3Asrv/account_data/$name", 404, missing)
+    }
+}
+
+test "enrollment stops on the original rejection even when whoami would still succeed" {
+    for rejected in ["device", "backup", "inventory", "storage", "publish"] {
+        for grant in [false, true] {
+            provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs } {
+                let st = enrollment_fixture()?
+                if grant { st.session = .Some(renewable()) }
+                let lane = EnrollmentLane {}
+                defer close_enrollment(move lane)
+                let .Some(cm) = st.crypto else { assert false; return }
+                enrollment_routes_test(compare_record(cm.account)?, rejected)
+                let reply = enrollment_pump_test(mut lane, mut st, 1, .Prepare(false))
+                if rejected == "publish" {
+                    assert reply is .Prepared
+                    let .Display(display) = enrollment_pump_test(mut lane, mut st, 2, .Reveal) else { assert false; return }
+                    assert enrollment_pump_test(mut lane, mut st, 3, .Confirm(display)) is .Progress(.PublishKeys)
+                    http.ClientStubCtrl.clear_requests()
+                    http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/device_signing/upload", 401,
+                        r#"{"errcode":"M_UNKNOWN_TOKEN","session":"private","flows":[{"stages":["m.login.password"]}]}"#)
+                    reply = enrollment_pump_test(mut lane, mut st, 4, .Next)
+                }
+                assert reply is .Failed(message) && message == ENROLL_SESSION
+                assert st.capture == .Blocked && st.refresh_required == grant && st.force_sync_now
+                assert st.after_refresh.is_empty() && lane.draft.is_none() && lane.live.is_none()
+                let reqs = http.ClientStubCtrl.requests()
+                assert !reqs.is_empty() && !reqs[reqs.len() - 1].url.ends_with("/whoami")
+                assert reqs.filter { r => r.url.ends_with("/whoami") }.len() == 1
+            }
+        }
     }
 }
 

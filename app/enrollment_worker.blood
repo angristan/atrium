@@ -13,6 +13,7 @@ priv linear struct EnrollmentLane {
     live: Option<matrix.api.RecoveryEnrollment> = .None
     retry: bool = false
     revealed: bool = false
+    rejected: bool = false
 }
 
 priv fn clear_enrollment(mut lane: EnrollmentLane) {
@@ -21,6 +22,7 @@ priv fn clear_enrollment(mut lane: EnrollmentLane) {
     lane.bearer = std.Redacted.new("")
     lane.retry = false
     lane.revealed = false
+    lane.rejected = false
 }
 
 priv fn close_enrollment(move lane: EnrollmentLane) {
@@ -29,8 +31,14 @@ priv fn close_enrollment(move lane: EnrollmentLane) {
     if move live is .Some(l) { l.wipe() }
 }
 
-priv fn enrollment_failure(e: matrix.api.EnrollmentError) -> atrium.EnrollmentReply {
+priv fn enrollment_failure(mut lane: EnrollmentLane, e: matrix.api.EnrollmentError) -> atrium.EnrollmentReply {
     match e {
+        .Signing { reason: .Http { status: 401, unknown_token: true, .. } }
+        | .Backup { reason: .Http { status: 401, unknown_token: true, .. } }
+        | .Storage { reason: .UnknownToken } => {
+            lane.rejected = true
+            .Failed(ENROLL_SESSION)
+        }
         .ExistingRecovery | .Signing { reason: .ExistingIdentity } | .Backup { reason: .AlreadyExists } =>
             .Failed("Recovery data exists. Use Unlock keys on this account.")
         .WrongKey | .Storage { reason: .WrongKey } => .Failed("The key did not match. Check your saved copy.")
@@ -77,7 +85,7 @@ priv fn enrollment_step(
             return .Uncertain
         }
         live.wipe()
-        return enrollment_failure(e)
+        return enrollment_failure(mut lane, e)
     } }
     if result is .Verified { .. } {
         defer live.wipe()
@@ -134,7 +142,7 @@ priv fn enrollment_run(
     }
     match move request {
         .Prepare(known) => {
-            let draft = matrix.api.RecoveryDraft.prepare(sess, cm.account, path, known || known_enrollment(st)) catch { e => return enrollment_failure(e) }
+            let draft = matrix.api.RecoveryDraft.prepare(sess, cm.account, path, known || known_enrollment(st)) catch { e => return enrollment_failure(mut lane, e) }
             if move std.mem.replace(mut lane.draft, .Some(move draft)) is .Some(old) { old.wipe() }
             .Prepared
         }
@@ -151,7 +159,7 @@ priv fn enrollment_run(
             defer std.mem.volatile_zero(mut saved)
             let live = draft.confirm(sess, cm.account, a.key, saved) catch {
                 matrix.api.EnrollmentError.WrongKey => return .Mismatch
-                e => return enrollment_failure(e)
+                e => return enrollment_failure(mut lane, e)
             }
             if move std.mem.replace(mut lane.draft, .None) is .Some(old) { old.wipe() }
             lane.revealed = false
@@ -165,7 +173,7 @@ priv fn enrollment_run(
             defer std.mem.volatile_zero(mut saved)
             let live = matrix.api.RecoveryEnrollment.resume(sess, cm.account, a.key, path, saved) catch {
                 matrix.api.EnrollmentError.WrongKey | matrix.api.EnrollmentError.Storage { reason: .WrongKey } => return .Mismatch
-                e => return enrollment_failure(e)
+                e => return enrollment_failure(mut lane, e)
             }
             let phase = live.phase()
             if identity.is_some() && phase != .Complete { live.wipe(); return .Failed(ENROLL_STORAGE) }
@@ -174,7 +182,7 @@ priv fn enrollment_run(
         }
         .Observe => {
             let .Some(active) = lane.live else { return .Failed(ENROLL_SESSION) }
-            let status = active.observe_storage(sess, cm.account, a.key) catch { e => return enrollment_failure(e) }
+            let status = active.observe_storage(sess, cm.account, a.key) catch { e => return enrollment_failure(mut lane, e) }
             lane.retry = status == .Missing
             .Observed(status)
         }
@@ -192,19 +200,10 @@ priv fn pump_enrollment(
         || (st.session is .Some(sess) && !lane.bearer.eq_str(sess.access_token)) { clear_enrollment(mut lane) }
     let .Some((session_gen, serial, request)) = move st.enrollment.take() else { return }
     if st.active_session_gen != session_gen || (lane.generation == session_gen && serial <= lane.serial) { return }
-    let remote = request is .Observe | .Next | .Retry | .Password(_) | .Prepare(false)
     let reply = enrollment_run(mut lane, st, serial, move request)
-    if reply is .Complete { clear_enrollment(mut lane) }
-    if reply is .Failed(_) {
-        clear_enrollment(mut lane)
-        // The SDK sanitizes some 401s. Confirm rejection through whoami;
-        // never queue a password or replay a setup write after rotation.
-        if remote && !st.storage_blocked && !st.identity_mismatch_warned && st.call.is_none() && !bearer_blocked(st, atrium.overlays.wall_time_ms())
-            && st.session is .Some(sess) && sess.refresh_token.is_some()
-            && (try matrix.api.whoami(make_client_cfg(sess, 5000))) is .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. }) {
-            st.refresh_required = true
-            reply = .Failed(ENROLL_SESSION)
-        }
-    }
+    // Never ask a second endpoint to confirm a rejected bearer or replay
+    // passwords and setup writes with replacement credentials.
+    if lane.rejected { reject_capture_bearer(mut st, events, wake) }
+    if reply is .Complete | .Failed(_) { clear_enrollment(mut lane) }
     emit_event(events, wake, .Enroll { session_gen, serial, reply })
 }
