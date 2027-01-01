@@ -5,7 +5,7 @@ test "an idle five minute sync retry waits once and launches at the deadline" {
         provide { std.sys.Clock.Test } {
             let st = signed_in_worker()
             st.sync_in_flight_gen = .Some(7)
-            let events = finish_poll(mut st, .Err { message: "offline", retry_after_ms: 300_000 })
+            let events = finish_poll(mut st, .Err { message: "offline", retry_after_ms: std.u64.MAX })
             assert events[0] is .SyncErr { retry_after_ms: 300_000, .. }
             assert sync_wait_ns(st) == .Some(300_000_000_000)
             let waits = 0u64
@@ -51,5 +51,128 @@ test "retry yields to earlier calls and commands and respects blocked sync slots
         st.oauth_attempts = .None
         st.session = .None
         assert input_wait_ns(st, lane, sync_wait_ns(st)).is_none()
+    }
+}
+
+test "sharing consent retires at the session boundary during sync backoff" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sharing-backoff-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let lane = SharingLane {}
+        defer close_sharing(move lane)
+        let (_, sess, _) = request_fixture(mut st, mut lane, tmp.join("local")?)?
+        provide { std.sys.Clock.Test } {
+            sess.refresh_token = .Some("renew")
+            sess.expires_in_ms = .Some(100_000)
+            sess.expires_at_ms = .Some(atrium.overlays.wall_time_ms().to_u64() + 30_000)
+            st.session = .Some(move sess)
+            collect_requests(mut lane, st, [approval_request("incoming")])
+            request_turn(mut lane, mut st)
+            assert lane.panel.incoming is .Some(p) && p.phase == .Consent
+            lane.panel.choices.clear()
+            assert lane.live.is_some() && lane.waiting.is_empty()
+            std.sys.Clock.Test.advance(std.time.millis(10_000))
+            st.next_sync_allowed_ns = std.sys.Clock.now() + 300_000_000_000
+            assert sharing_wait_ns(lane, .None) == .Some(110_000_000_000)
+            assert input_wait_ns(st, lane, sync_wait_ns(st)) == .Some(10_000_000_000)
+            st.sync_in_flight_gen = .Some(7)
+            assert input_wait_ns(st, lane, sync_wait_ns(st)) == .Some(10_000_000_000)
+            st.sync_in_flight_gen = .None
+            std.sys.Clock.Test.advance(std.time.millis(9_999))
+            request_turn(mut lane, mut st)
+            assert lane.panel.incoming.is_some()
+            assert input_wait_ns(st, lane, sync_wait_ns(st)) == .Some(1_000_000)
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            assert input_wait_ns(st, lane, sync_wait_ns(st)) == .Some(0)
+            let revision = lane.panel.revision
+            request_turn(mut lane, mut st)
+            assert lane.panel.revision == revision + 1 && lane.panel.incoming.is_none()
+            assert lane.live.is_none() && lane.panel.choices.is_empty()
+            assert input_wait_ns(st, lane, sync_wait_ns(st)) == .Some(290_000_000_000)
+            approval_no_put()
+        }
+    }
+}
+
+test "sharing choices and queued hints expire even without a refresh grant or a live exchange" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sharing-queued-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let lane = SharingLane {}
+        defer close_sharing(move lane)
+        let (_, sess, peer) = request_fixture(mut st, mut lane, tmp.join("local")?)?
+        provide { std.sys.Clock.Test } {
+            let now = atrium.overlays.wall_time_ms().to_u64()
+            sess.expires_in_ms = .Some(50_000)
+            sess.expires_at_ms = .Some(now + 12_000)
+            assert sess.refresh_token.is_none()
+            st.session = .Some(move sess)
+            lane.panel.choices = [peer]
+            assert lane.live.is_none() && lane.waiting.is_empty()
+            assert input_wait_ns(st, lane, .None) == .Some(12_000_000_000)
+            assert input_wait_ns(st, lane, .Some(500)) == .Some(500)
+            st.sharing_invalidated = true
+            assert input_wait_ns(st, lane, .None) == .Some(0)
+            st.sharing_invalidated = false
+            lane.refresh += 1
+            assert input_wait_ns(st, lane, .None) == .Some(0)
+            lane.refresh = st.refresh_serial
+            lane.panel.choices.clear()
+            assert input_wait_ns(st, lane, .None).is_none()
+            collect_requests(mut lane, st, [approval_request("queued")])
+            assert lane.waiting.len() == 1
+            lane.waiting[0].retry_at = std.sys.Clock.now() + 20_000_000_000
+            assert input_wait_ns(st, lane, .None) == .Some(12_000_000_000)
+            std.sys.Clock.Test.advance(std.time.millis(12_000))
+            assert input_wait_ns(st, lane, .None) == .Some(0)
+            request_turn(mut lane, mut st)
+            assert lane.waiting.is_empty() && input_wait_ns(st, lane, .None).is_none()
+        }
+    }
+}
+
+test "queued call and closure interrupt the timed worker receive during backoff" {
+    let ch = std.sync.Channel.unbounded<WorkerInput>()
+    let tx = ch.sink()
+    defer { tx.release(); ch.release() }
+    let batch: Vec<WorkerInput> = []
+    assert tx.send(.Cmd(queued_dial())).is_ok()
+    assert tx.send(.Cmd(.ManualSync)).is_ok()
+    wait_for_input(ch, 300_000_000_000, mut batch)
+    assert batch.len() == 1 && batch[0] is .Cmd(.Call { action: .Dial { .. }, .. })
+    assert ch.drain(mut batch) == 1 && batch[1] is .Cmd(.ManualSync)
+    tx.close()
+    wait_for_input(ch, 300_000_000_000, mut batch)
+    assert ch.is_closed() && batch.len() == 2
+}
+
+test "backup and call deadlines still precede session binding and sync retry" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        sess.expires_at_ms = .Some(atrium.overlays.wall_time_ms().to_u64() + 10_000)
+        st.session = .Some(sess.clone())
+        st.next_sync_allowed_ns = 300_000_000_000
+        let lane = SharingLane { generation: 7 }
+        defer close_sharing(move lane)
+        lane.panel.choices.push(matrix.crypto.SasDevice {
+            user_id: "@alice:srv", device_id: "B", ed25519: "ed", curve25519: "curve"
+        })
+        stub_backup_version()
+        let .Some(m) = st.crypto else { assert false; return }
+        st.backup.sync = .Some(matrix.api.BackupSync.start(sess, m, matrix.api.lookup_backup(sess, [77u8; 32])?)?)
+        st.backup.due = 2_000_000_000
+        assert input_wait_ns(st, lane, sync_wait_ns(st)) == .Some(2_000_000_000)
+        st.call = .Some(CallController {
+            room: "room", user: "@alice:srv", peer: "@bob:srv", encrypted: true, state: .Ringing, deadline: 17
+        })
+        assert input_wait_ns(st, lane, sync_wait_ns(st)) == .Some(17_000_000)
+        st.call = .None
+        st.backup.running = .Some(0)
+        assert input_wait_ns(st, lane, sync_wait_ns(st)) == .Some(10_000_000_000)
+        st.refresh_required = true
+        assert input_wait_ns(st, lane, sync_wait_ns(st)) == .Some(0)
     }
 }
