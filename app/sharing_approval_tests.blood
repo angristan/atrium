@@ -1,0 +1,203 @@
+namespace atrium.worker
+
+priv fn approval_request(id: str) -> matrix.types.ToDeviceEvent {
+    matrix.types.ToDeviceEvent {
+        sender: "@alice:srv", event_type: "m.secret.request",
+        content_json: """
+            {"action":"request","request_id":"$id","requesting_device_id":"B","name":"m.megolm_backup.v1"}
+            """
+    }
+}
+
+priv fn approval_input() -> std.Redacted<str> {
+    matrix.recovery.format_recovery_key([6u8; 32])
+}
+
+priv fn approval_no_put() needs { http.ClientStubCtrl } {
+    for req in http.ClientStubCtrl.requests() { assert req.method != .Put }
+}
+
+test "sharing approval requires live matching grants and durable Olm state before first delivery and retry" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-approval-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let path = tmp.join("local.sqlite")?
+        let a = atrium.local.unlock(sess, path)?
+        a.commit()?
+        st.account = .Some(a.clone())
+        let local = compare_account("A", 10)
+        let remote = compare_account("B", 20)
+        let here = trust_signed_device(local)?
+        let there = trust_signed_device(remote)?
+        trust_signed_routes(here, there)?
+        trust_enroll(a, sess)?
+        authorize_sharing_peer(st, "B")?
+        let (store, peer) = load_sharing_peer(st, "B")?
+        let .Some(pins) = atrium.local.load_recovery_identity(a, sess, local)? else { assert false; return }
+        let flow = matrix.api.BackupSharing.open(store, a.key, sess, local, peer, pins.recipient, pins.version)?
+        defer flow.close()
+        assert flow.observe(approval_request("first")) == .Prompt("first")
+        let .Some(consent) = flow.status().incoming else { assert false; return }
+        http.ClientStubCtrl.clear_requests()
+        let stale = consent.clone()
+        stale.id = "other"
+        assert (try prepare_sharing_reply(mut st, mut flow, peer, stale, approval_input())) is .Err(.Inactive)
+        st.account = .None
+        assert (try prepare_sharing_reply(mut st, mut flow, peer, consent, approval_input())) is .Err(.Inactive)
+        let locked = a.clone()
+        locked.ready = false
+        st.account = .Some(move locked)
+        assert (try prepare_sharing_reply(mut st, mut flow, peer, consent, approval_input())) is .Err(.Inactive)
+        st.account = .Some(a.clone())
+        st.refresh_required = true
+        assert (try prepare_sharing_reply(mut st, mut flow, peer, consent, approval_input())) is .Err(.Inactive)
+        st.refresh_required = false
+        st.storage_blocked = true
+        assert (try prepare_sharing_reply(mut st, mut flow, peer, consent, approval_input())) is .Err(.Inactive)
+        st.storage_blocked = false
+        let expired = sess.clone()
+        expired.expires_at_ms = .Some(0)
+        st.session = .Some(move expired)
+        assert (try prepare_sharing_reply(mut st, mut flow, peer, consent, approval_input())) is .Err(.Inactive)
+        st.session = .Some(sess.clone())
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.sleep(std.time.Duration { ns: consent.deadline_ns.to_i64() })
+            assert (try prepare_sharing_reply(mut st, mut flow, peer, consent, approval_input())) is .Err(.Expired)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        assert (try prepare_sharing_reply(mut st, mut flow, peer, consent, std.Redacted.new("passphrase"))) is .Err(.Rejected)
+        remote.add_one_time_key("otk", [77u8; 32])
+        let uploaded = std.bytes.of_str(remote.build_keys_upload_json()?)
+        let keys = std.text.from_utf8_slice(std.json.Cursor.new(uploaded).field("one_time_keys")?.raw()?)?
+        let valid = "{\"one_time_keys\":{\"@alice:srv\":{\"B\":$keys}},\"failures\":{}}"
+        let claim = "/_matrix/client/v3/keys/claim"
+        let otk = std.enc.base64_str(std.crypto.x25519_public([77u8; 32]), .StandardNoPad)
+        let changed = std.enc.base64_str(std.crypto.x25519_public([88u8; 32]), .StandardNoPad)
+        for invalid in ["{}", valid.replace(otk, changed), valid.replace("signed_curve25519:", "curve25519:"), valid.replace("signatures", "unsigned"),
+            valid.replace("ed25519:B", "ed25519:A"), valid.replace("\"B\":", "\"C\":"), valid.replace("key\"", "other\"")] {
+            trust_signed_routes(here, there)?
+            http.ClientStubCtrl.on_post(claim, 200, invalid)
+            assert (try prepare_sharing_reply(mut st, mut flow, peer, consent, approval_input())) is .Err(.Encryption)
+            assert flow.status().incoming == .Some(consent.clone()) && !st.keys_dirty
+            assert st.crypto is .Some(cm) && cm.olm_sessions.is_empty()
+        }
+        approval_no_put()
+        trust_signed_routes(here, there)?
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_post(claim, 200, valid)
+        std.sys.Fs.make_dir_all(a.path("olm"))?
+        assert (try prepare_sharing_reply(mut st, mut flow, peer, consent, approval_input())) is .Err(.Encryption)
+        assert st.keys_dirty
+        let .Some(prepared) = flow.status().incoming else { assert false; return }
+        assert prepared.phase == .Send && !prepared.attempted
+        let claims = http.ClientStubCtrl.requests().filter { r => r.url.ends_with(claim) }
+        assert claims.len() == 1
+        assert claims[0].body is .Json { data } && data == r#"{"one_time_keys":{"@alice:srv":{"B":"signed_curve25519"}}}"#
+        assert (try retry_sharing_reply(mut st, mut flow, peer, prepared)) is .Err(.Encryption)
+        assert st.keys_dirty && flow.status().incoming == .Some(prepared.clone())
+        approval_no_put()
+        std.sys.Fs.remove_tree(a.path("olm"))?
+        trust_signed_routes(here, there)?
+        let send = "/_matrix/client/v3/sendToDevice/m.room.encrypted/"
+        http.ClientStubCtrl.on_error(.Put, .Prefix { prefix: send.clone() }, .Timeout { phase: .Header })
+        assert (try retry_sharing_reply(mut st, mut flow, peer, prepared)) is .Err(.Timeout)
+        assert !st.keys_dirty
+        let sent = http.ClientStubCtrl.requests().filter { r => r.method == .Put }
+        assert sent.len() == 1 && sent[0].url.contains(send)
+        let .Some(attempted) = flow.status().incoming else { assert false; return }
+        assert attempted.attempted
+        let reopened = atrium.local.unlock(sess, path, true)?
+        let restored = read_keys(reopened, sess)?
+        assert restored.olm_session_count(peer.curve25519) == 1
+        assert restored.olm_sessions.get(peer.curve25519)?[0].send_chain_index == 1
+        st.crypto = .Some(move restored)
+        st.account = .Some(move reopened)
+        http.ClientStubCtrl.clear_requests()
+        st.refresh_required = true
+        assert (try retry_sharing_reply(mut st, mut flow, peer, attempted)) is .Err(.Inactive)
+        st.refresh_required = false
+        st.storage_blocked = true
+        assert (try retry_sharing_reply(mut st, mut flow, peer, attempted)) is .Err(.Inactive)
+        st.storage_blocked = false
+        let different = sess.clone()
+        different.device_id = "C"
+        st.session = .Some(move different)
+        assert (try retry_sharing_reply(mut st, mut flow, peer, attempted)) is .Err(.Inactive)
+        st.session = .Some(sess.clone())
+        assert (try retry_sharing_reply(mut st, mut flow, peer, prepared)) is .Err(.Inactive)
+        assert http.ClientStubCtrl.request_count() == 0
+        trust_signed_routes(here, trust_signed_device(compare_account("B", 30))?)?
+        assert (try retry_sharing_reply(mut st, mut flow, peer, attempted)) is .Err(.Untrusted)
+        approval_no_put()
+        trust_signed_routes(here, there)?
+        http.ClientStubCtrl.on(.Put, .Prefix { prefix: send.clone() }, 200, "{}")
+        retry_sharing_reply(mut st, mut flow, peer, attempted)?
+        let retried = http.ClientStubCtrl.requests().filter { r => r.method == .Put }
+        assert retried.len() == 1 && retried[0].url == sent[0].url
+        let .Json { data } = retried[0].body else { assert false; return }
+        assert sent[0].body is .Json { data: original } && original == data
+        let msg = std.json.Cursor.new(std.bytes.of_str(data)).field("messages")?.field(sess.user_id)?.field("B")?
+        let receiver = matrix.crypto.CryptoMachine.new(move remote)
+        assert receiver.process_to_device_event(matrix.types.ToDeviceEvent {
+            sender: sess.user_id.clone(), event_type: "m.room.encrypted", content_json: std.text.from_utf8_slice(msg.raw()?)?
+        })
+        assert flow.status().incoming.is_none()
+        assert flow.observe(approval_request("second")) == .Prompt("second")
+        let .Some(second) = flow.status().incoming else { assert false; return }
+        http.ClientStubCtrl.clear_requests()
+        let reply = prepare_sharing_reply(mut st, mut flow, peer, second, approval_input())?
+        assert !reply.attempted && reply.phase == .Send && !st.keys_dirty
+        assert read_keys(a, sess)?.olm_sessions.get(peer.curve25519)?[0].send_chain_index == 2
+        for req in http.ClientStubCtrl.requests() {
+            assert req.method != .Put && !req.url.ends_with(claim) && !req.url.contains("/account_data/")
+        }
+    }
+}
+
+test "sharing resolves only the authenticated backup secret from Matrix recovery input" {
+    provide { std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session else { assert false; return }
+        let here = trust_signed_device(compare_account("A", 10))?
+        let there = trust_signed_device(compare_account("B", 20))?
+        trust_signed_routes(here, there)?
+        let backup = matrix.api.lookup_backup(sess, [6u8; 32])?
+        let recovery = [44u8; 32]
+        let plan = matrix.api.prepare_secret_storage(sess, backup, recovery, [6u8; 32])?
+        let setup = matrix.api.acknowledge_secret_storage(plan, recovery)?
+        // Generate the fixture with the SDK's own Secret Storage writer.
+        let prefix = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/"
+        let missing = r#"{"errcode":"M_NOT_FOUND"}"#
+        let record = ""
+        for pass in 0..2 {
+            trust_signed_routes(here, there)?
+            for name in ["m.cross_signing.master", "m.cross_signing.self_signing", "m.cross_signing.user_signing",
+                "m.megolm_backup.v1", "m.secret_storage.default_key"] {
+                http.ClientStubCtrl.on_get("$prefix$name", 404, missing)
+            }
+            let key_route = http.StubMatch.Prefix { prefix: "${prefix}m.secret_storage.key." }
+            if pass == 0 { http.ClientStubCtrl.on(.Get, key_route, 404, missing) }
+            else { http.ClientStubCtrl.on(.Get, key_route, 200, record) }
+            http.ClientStubCtrl.on(.Put, .Prefix { prefix: prefix.clone() }, 200, "{}")
+            assert matrix.api.advance_secret_storage(sess, mut setup)? == .AwaitingConfirmation
+            let calls = http.ClientStubCtrl.requests()
+            let last = calls[calls.len() - 1]
+            let .Json { data } = last.body else { assert false; return }
+            if pass == 1 { assert last.url.ends_with("/m.megolm_backup.v1") }
+            record = data.clone()
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let path = "${prefix}m.megolm_backup.v1"
+        http.ClientStubCtrl.on_get(path, 200, record)
+        let resolved = reply_secret(sess, backup.public_key(), matrix.recovery.format_recovery_key(recovery))?
+        assert std.crypto.ct_eq(resolved, [6u8; 32])
+        assert (try reply_secret(sess, backup.public_key(), matrix.recovery.format_recovery_key([66u8; 32]))) is .Err(.Rejected)
+        assert (try reply_secret(sess, std.crypto.x25519_public([55u8; 32]), matrix.recovery.format_recovery_key(recovery))) is .Err(.Rejected)
+        let reads = http.ClientStubCtrl.requests()
+        assert reads.len() == 3
+        for req in reads { assert req.method == .Get && req.url.ends_with(path) }
+    }
+}

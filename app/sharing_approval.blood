@@ -1,0 +1,143 @@
+namespace atrium.worker
+
+priv fn reply_gate(
+    st: WorkerState, flow: matrix.api.BackupSharing, pending: matrix.api.SharingPending, phase: matrix.api.SharingPhase,
+) needs { std.sys.Clock } fails { matrix.api.SharingError } {
+    let status = flow.status()
+    if status.closed { fail .Closed }
+    if pending.phase != phase || status.incoming != .Some(pending.clone()) { fail .Inactive }
+    if std.sys.Clock.now() >= pending.deadline_ns { fail .Expired }
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    let now = atrium.overlays.wall_time_ms()
+    if !a.ready || a.id != atrium.local.account_id(sess) || st.storage_blocked || st.pending_session.is_some()
+        || st.reauthenticating || st.uncommitted_login.is_some() || st.identity_mismatch_warned
+        || !matrix.api.valid_device_session(sess) || bearer_blocked(st, now)
+        || (sess.expires_at_ms is .Some(end) && end <= std.num.max(0i64, now).to_u64())
+        || cm.account.device_id != sess.device_id || cm.account.user_id != sess.user_id { fail .Inactive }
+}
+
+priv fn reply_trust(
+    a: atrium.local.Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, peer: matrix.crypto.SasDevice,
+) -> (matrix.api.PeerTrust, [u8; 32]) needs { std.sys.Fs, http.Client } fails { matrix.api.SharingError } {
+    let .Some(pins) = atrium.local.load_recovery_identity(a, sess, olm) catch { _ => fail .Untrusted } else { fail .Untrusted }
+    let .Some(store) = sharing_store(a, sess) catch { _ => fail .Untrusted } else { fail .Untrusted }
+    let current = checked_sharing_peer(store, a, sess, olm, peer.device_id, pins.identity) catch { _ => fail .Untrusted }
+    if current != .Some(peer.clone()) { fail .Untrusted }
+    // Reopen against today's protected version and both live signatures.
+    // The original flow independently checks its original pins and revision.
+    let check = matrix.api.BackupSharing.open(store, a.key, sess, olm, peer, pins.recipient, pins.version)?
+    check.close()
+    (store.clone(), pins.recipient)
+}
+
+priv fn reply_error(e: matrix.types.MatrixError) -> matrix.api.SharingError {
+    match e {
+        .Http { status: 429, retry_after_ms, .. } => .RateLimited { retry_after_ms }
+        .Http { status, retry_after_ms, soft_logout, .. } => .Http { status, retry_after_ms, soft_logout }
+        .Transport { .. } => .Transport
+        _ => .Malformed
+    }
+}
+
+// Only the encrypted backup secret is needed. Never fetch signing seeds,
+// key derivation parameters or a previously retained recovery secret.
+priv fn reply_secret(
+    sess: matrix.types.Session, recipient: [u8; 32], move input: std.Redacted<str>,
+) -> [u8; 32] needs { http.Client } fails { matrix.api.SharingError } {
+    if input.expose().len() > 256 { fail .Rejected }
+    let key = matrix.recovery.decode_recovery_key(input.expose()) catch { _ => fail .Rejected }
+    defer std.mem.volatile_zero(mut key)
+    if std.crypto.ct_eq(std.crypto.x25519_public(key), recipient) { return key }
+    let name = "m.megolm_backup.v1"
+    let record = matrix.api.get_account_data(make_client_cfg(sess, 10000), sess.user_id, name) catch { e => fail reply_error(e) }
+    if record.len() > 8192 || !matrix.api.valid_sharing_json(std.bytes.of_str(record)) { fail .Malformed }
+    let data = Map.new<str, str>()
+    data.insert(name.clone(), move record)
+    matrix.recovery.resolve_backup_private_key(input.expose(), std.enc.base64_str(recipient, .StandardNoPad), data) catch { _ => fail .Rejected }
+}
+
+priv fn reply_claim_key(raw: str, peer: matrix.crypto.SasDevice) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    if raw.len() > 8192 || !matrix.api.valid_sharing_json(std.bytes.of_str(raw)) { return .None }
+    let keys = std.json.Cursor.new(std.bytes.of_str(raw)).field(peer.user_id)?.field(peer.device_id)?
+    let .Some(entry) = keys.next_field()? else { return .None }
+    let id = entry.key_str()?
+    let prefix = "signed_curve25519:"
+    if !id.starts_with(prefix) || id.len() == prefix.len() || keys.next_field()?.is_some() { return .None }
+    let sig = entry.value.field("signatures")?.field(peer.user_id)?.field("ed25519:${peer.device_id}")?.as_str()?
+    let signed = std.text.from_utf8_slice(entry.value.raw()?)?
+    if !verify_peer_ed25519_json_sig(signed, peer.ed25519, sig) { return .None }
+    .Some(entry.value.field("key")?.as_str()?)
+}
+
+priv fn claim_reply_session(
+    mut cm: matrix.crypto.CryptoMachine, sess: matrix.types.Session, peer: matrix.crypto.SasDevice,
+) needs { http.Client, std.sys.Random } fails { matrix.api.SharingError } {
+    let user = std.json.encode(peer.user_id)
+    let device = std.json.encode(peer.device_id)
+    let body = "{\"one_time_keys\":{$user:{$device:\"signed_curve25519\"}}}"
+    let claimed = matrix.api.claim_keys(make_client_cfg(sess, 10000), body) catch { e => fail reply_error(e) }
+    if (matrix.crypto.canonical_json(claimed.failures_json) ?? "") != "{}" { fail .Encryption }
+    let .Some(key) = reply_claim_key(claimed.one_time_keys_json, peer) catch { _ => fail .Encryption } else { fail .Encryption }
+    let eph = random_32() catch { _ => fail .Encryption }
+    defer std.mem.volatile_zero(mut eph)
+    cm.create_outbound_olm_session(peer.curve25519, key, eph) catch { _ => fail .Encryption }
+}
+
+// Give the opaque SDK flow access only to the explicitly selected peer.
+// On preparation failure no newly claimed session leaks into the live worker.
+priv fn reply_machine(cm: matrix.crypto.CryptoMachine, peer: matrix.crypto.SasDevice) -> matrix.crypto.CryptoMachine {
+    let scoped = matrix.crypto.CryptoMachine.new(cm.account.clone())
+    if cm.olm_sessions.get_view(peer.curve25519) is .Some(sessions) {
+        scoped.olm_sessions.insert(peer.curve25519.clone(), sessions.to_owned())
+    }
+    move scoped
+}
+
+/// On a failed write keep the advanced machine dirty and the exact .Send
+/// available via status(). Never ask for the secret again to retry that PUT.
+priv fn prepare_sharing_reply(
+    mut st: WorkerState, mut flow: matrix.api.BackupSharing, peer: matrix.crypto.SasDevice,
+    pending: matrix.api.SharingPending, move input: std.Redacted<str>,
+) -> matrix.api.SharingPending needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { matrix.api.SharingError } {
+    reply_gate(st, flow, pending, .Consent)?
+    if st.keys_dirty { fail .Inactive }
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    let (store, recipient) = reply_trust(a, sess, cm.account, peer)?
+    reply_gate(st, flow, pending, .Consent)?
+    let secret = reply_secret(sess, recipient, move input)?
+    defer std.mem.volatile_zero(mut secret)
+    let scoped = reply_machine(cm, peer)
+    if scoped.olm_session_count(peer.curve25519) == 0 {
+        reply_gate(st, flow, pending, .Consent)?
+        claim_reply_session(mut scoped, sess, peer)?
+    }
+    reply_gate(st, flow, pending, .Consent)?
+    let prepared = flow.prepare_approval(store, a.key, sess, mut scoped, pending.id, secret)?
+    let .Some(updated) = scoped.olm_sessions.remove(peer.curve25519) else { fail .Encryption }
+    let .Some(machine) = move std.mem.replace(mut st.crypto, .None) else { fail .Inactive }
+    machine.olm_sessions.insert(peer.curve25519.clone(), move updated)
+    let saved = try persist_keys(mut st, machine, .Olm)
+    st.crypto = .Some(move machine)
+    if saved.is_err() { fail .Encryption }
+    move prepared
+}
+
+priv fn retry_sharing_reply(
+    mut st: WorkerState, mut flow: matrix.api.BackupSharing, peer: matrix.crypto.SasDevice, pending: matrix.api.SharingPending,
+) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { matrix.api.SharingError } {
+    reply_gate(st, flow, pending, .Send)?
+    let .Some(a) = st.account else { fail .Inactive }
+    let .Some(sess) = st.session else { fail .Inactive }
+    let .Some(cm) = st.crypto else { fail .Inactive }
+    let (store, _) = reply_trust(a, sess, cm.account, peer)?
+    if st.keys_dirty {
+        save_keys(a, cm, .Both) catch { _ => fail .Encryption }
+        st.keys_dirty = false
+    }
+    reply_gate(st, flow, pending, .Send)?
+    flow.retry(store, a.key, sess, reply_machine(cm, peer), pending)?
+}
