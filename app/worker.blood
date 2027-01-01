@@ -4415,6 +4415,21 @@ priv fn is_sync_in_flight_for_current(st: WorkerState) -> bool {
     }
 }
 
+// None: no sync slot. Zero: dispatch now. Otherwise wait for retry.
+priv fn sync_wait_ns(st: WorkerState) -> Option<u64> needs { std.sys.Clock } {
+    if st.session.is_none() || st.pending_refresh.is_some() || st.storage_blocked || is_sync_in_flight_for_current(st)
+        || (st.oauth_attempts ?? 0) >= OAUTH_CHECK_LIMIT { return .None }
+    let now = std.sys.Clock.now()
+    if st.force_sync_now || st.next_sync_allowed_ns <= now { return .Some(0) }
+    .Some(st.next_sync_allowed_ns - now)
+}
+
+priv fn input_wait_ns(st: WorkerState, lane: SharingLane, retry: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    let wait = sharing_wait_ns(lane, worker_wait_ns(st))
+    if retry is .Some(ns) { return .Some(std.num.min(ns, wait ?? ns)) }
+    wait
+}
+
 priv fn maybe_launch_sync(
     mut st: WorkerState,
     sync_req_sink: std.sync.Sink<SyncReq>,
@@ -5535,15 +5550,9 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             drive_backup(login_gate, mut st, backup_sink, ev_sink, wake_tx)
 
             // 3. When logged in and no `/sync` is in flight for the current session, dispatch one on `atrium-sync`.
-            if st.session.is_some() && st.pending_refresh.is_none() && !st.storage_blocked && !is_sync_in_flight_for_current(st)
-                && (st.oauth_attempts ?? 0) < OAUTH_CHECK_LIMIT {
-                let now_ns = std.sys.Clock.now()
-                if !st.force_sync_now && st.next_sync_allowed_ns > now_ns {
-                    let rem_ns = st.next_sync_allowed_ns - now_ns
-                    let slice_ms = if rem_ns > 50_000_000u64 { 50u64 } else { (rem_ns / 1_000_000u64) + 1u64 }
-                    std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
-                    continue
-                }
+            let retry = sync_wait_ns(st)
+            if retry == .Some(0) {
+                retry = .None
                 if st.oauth_attempts.is_some() {
                     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
                         resume_bearer(login_gate, mut st, mut cache, ev_sink, wake_tx, false)
@@ -5557,9 +5566,8 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                 maybe_launch_sync(mut st, sync_req_sink)
             }
 
-            // 4. Block at 0% CPU until either the UI sends an interactive command or `atrium-sync`
-            //    posts a completed `/sync` response.
-            if sharing_wait_ns(sharing, worker_wait_ns(st)) is .Some(wait_ns) {
+            // 4. A command or completion interrupts backoff just like any other deadline.
+            if input_wait_ns(st, sharing, retry) is .Some(wait_ns) {
                 if wait_ns > 0 && cmd_ch.recv_timeout(wait_ns) is .Ok(item) {
                     batch.push(move item)
                 }
