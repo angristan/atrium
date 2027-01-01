@@ -123,8 +123,8 @@ priv layer WithdrawDuringCheck(
     ..
 }
 
-test "withdrawal during live verification survives a status publication and never retries key retention" {
-    for revoke in [false, true] {
+test "withdrawal during live verification survives a status publication and never hides bearer rejection" {
+    for mode in ["decline", "cancel", "revoke", "rejected", "denied"] {
         provide { std.sys.Host, ui.desktop.CredentialHost.Memory, tls.Disabled, http.Client.Stub(.empty()) } {
             let tmp = std.r#test.TempDir.with_prefix("atrium-withdraw-")?
             let g = new_login_gate()
@@ -141,13 +141,28 @@ test "withdrawal during live verification survives a status publication and neve
                 tx.release(); pulse.release(); events.release(); wake.release(); tmp.close_quiet()
             }
             let st = compare_worker_fixture()
+            let rejected = mode == "rejected"
+            let denied = mode == "denied"
+            let decline = mode == "decline"
+            let revoke = mode == "revoke" || rejected || denied
+            if rejected || denied { st.session = .Some(renewable()) }
             let .Some(sess) = st.session.clone() else { assert false; return }
             let a = atrium.local.unlock(sess, tmp.join("local")?)?
             a.commit()?
             let done = requested_key_batch(mut st, g, mut lane, a)?
+            if rejected || denied {
+                http.ClientStubCtrl.clear_routes()
+                let code = if rejected { "M_UNKNOWN_TOKEN" } else { "M_FORBIDDEN" }
+                http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401, "{\"errcode\":\"$code\",\"error\":\"private\"}")
+            }
+            if decline {
+                collect_requests(mut lane, st, [approval_request("opposite")])
+                pump_sharing(g, mut lane, mut st, mut cache, tx, pulse)
+                assert lane.panel.incoming is .Some(i) && i.id == "opposite" && i.phase == .Consent
+            }
             sharing_message(mut lane, "Waiting for a reply.")
             publish_sharing(mut lane, tx, pulse)
-            let action: atrium.SharingAction = if revoke { .Revoke("B") } else { .Cancel }
+            let action: atrium.SharingAction = if revoke { .Revoke("B") } else if decline { .Decline } else { .Cancel }
             let .Some(original) = lane.panel.outgoing else { assert false; return }
             let deadline = original.deadline_ns
             let stop = lane.panel.control(lane.generation, move action)
@@ -157,11 +172,30 @@ test "withdrawal during live verification survives a status publication and neve
             }
             assert !sharing_allowed(g, st.sharing_epoch)
             let local = compare_account("A", 10)
-            assert atrium.local.load_shared_backup(a, sess, local)?.is_none()
+            if !decline { assert atrium.local.load_shared_backup(a, sess, local)?.is_none() }
+            assert (st.capture == .Blocked) == rejected && st.refresh_required == rejected
+            let delivered: Vec<atrium.WorkerEvent> = []
+            let _ = events.drain(mut delivered)
+            assert delivered.filter { ev => ev is .CaptureInterrupted { session_gen: 7 } }.len() == if rejected { 1u64 } else { 0u64 }
+            // The actor attempts its retry step before the next drain.
+            if move retry_sharing_sync(g, mut lane, mut st, tx, pulse) is .Some(ready) {
+                apply_sync_done_gated(g, mut st, mut cache, move ready, tx, pulse)
+            }
+            if !decline { assert atrium.local.load_shared_backup(a, sess, local)?.is_none() }
             sharing_message(mut lane, "Checking the reply.")
             publish_sharing(mut lane, tx, pulse)
             drain_priority_inputs(g, mut lane, mut st, mut cache, input, tx, pulse, mut batch)
             assert sharing_allowed(g, st.sharing_epoch)
+            if decline {
+                if move retry_sharing_sync(g, mut lane, mut st, tx, pulse) is .Some(ready) {
+                    apply_sync_done_gated(g, mut st, mut cache, move ready, tx, pulse)
+                }
+                let .Some(secret) = atrium.local.load_shared_backup(a, sess, local)? else { assert false; return }
+                assert secret.eq_bytes([6u8; 32]) && lane.panel.retained
+                assert lane.panel.incoming.is_none() && lane.panel.outgoing.is_none()
+                assert lane.held.is_none() && st.store.next_batch == "after"
+                continue
+            }
             provide { std.sys.Clock.Test } {
                 std.sys.Clock.sleep(std.time.Duration { ns: (deadline - 1).to_i64() })
                 if move retry_sharing_sync(g, mut lane, mut st, tx, pulse) is .Some(ready) {
@@ -171,7 +205,85 @@ test "withdrawal during live verification survives a status publication and neve
             assert atrium.local.load_shared_backup(a, sess, local)?.is_none()
             assert lane.panel.outgoing.is_none() && !lane.panel.retained
             assert lane.held.is_none() && st.store.next_batch == "after"
-            if revoke { assert (try load_sharing_peer(st, "B")).is_err() }
+            if revoke {
+                let (_, saved) = sharing_saved(st)?
+                assert sharing_peer(saved, "B").is_none() && lane.panel.allowed.is_empty()
+            }
+            if rejected || denied { assert http.ClientStubCtrl.request_count() == 1 }
+        }
+    }
+}
+
+test "exhausting reply verification preserves a simultaneous prepared delivery and its transaction" {
+    for limited in [false, true] {
+        provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+            let tmp = std.r#test.TempDir.with_prefix("atrium-sharing-both-")?
+            let g = new_login_gate()
+            let lane = SharingLane {}
+            let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+            let wake = std.sync.Channel.unbounded<u8>()
+            let tx = events.sink()
+            let pulse = wake.sink()
+            let cache = matrix.store.ProtectedWriter.new()
+            defer {
+                cache.close(); close_sharing(move lane); release_login_gate(move g)
+                tx.release(); pulse.release(); events.release(); wake.release(); tmp.close_quiet()
+            }
+            let st = compare_worker_fixture()
+            let .Some(sess) = st.session.clone() else { assert false; return }
+            let a = atrium.local.unlock(sess, tmp.join("local")?)?
+            a.commit()?
+            let done = requested_key_batch(mut st, g, mut lane, a)?
+            collect_requests(mut lane, st, [approval_request("opposite")])
+            request_turn(mut lane, mut st)
+            let remote = compare_account("B", 20)
+            remote.add_one_time_key("otk", [77u8; 32])
+            let uploaded = std.bytes.of_str(remote.build_keys_upload_json()?)
+            let keys = std.text.from_utf8_slice(std.json.Cursor.new(uploaded).field("one_time_keys")?.raw()?)?
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/claim", 200, "{\"one_time_keys\":{\"@alice:srv\":{\"B\":$keys}},\"failures\":{}}")
+            let prefix = "/_matrix/client/v3/sendToDevice/m.room.encrypted/"
+            http.ClientStubCtrl.on_error(.Put, .Prefix { prefix: prefix.clone() }, .Timeout { phase: .Header })
+            let approve = request_click(lane, .Approve, .Some(approval_input()))
+            request_turn(mut lane, mut st, move approve)
+            let .Some(sent) = lane.panel.incoming.clone() else { assert false; return }
+            assert sent.phase == .Send && sent.attempted && lane.panel.outgoing.is_some()
+            let puts = http.ClientStubCtrl.requests().filter { r => r.method == .Put }
+            assert puts.len() == 1
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let who = "/_matrix/client/v3/account/whoami"
+            if limited { http.ClientStubCtrl.on_get(who, 429, r#"{"retry_after_ms":15000}"#) }
+            else { http.ClientStubCtrl.on_get(who, 503, r#"{"error":"private"}"#) }
+            let ready = stage_sharing_sync(g, mut lane, mut st, move done, tx, pulse)
+            if !limited {
+                for n in 1u64..=2u64 {
+                    assert ready.is_none() && st.store.next_batch == "before"
+                    let .Some(held) = move lane.held.take() else { assert false; return }
+                    assert held.attempts == n && lane.panel.incoming == .Some(sent.clone())
+                    held.retry_at = 0
+                    lane.held = .Some(move held)
+                    ready = retry_sharing_sync(g, mut lane, mut st, tx, pulse)
+                }
+            }
+            let .Some(result) = move ready else { assert false; return }
+            assert http.ClientStubCtrl.request_count() == if limited { 1u64 } else { 3u64 }
+            assert lane.panel.incoming == .Some(sent.clone()) && lane.panel.outgoing.is_none()
+            assert lane.held.is_none() && !lane.panel.retained && !lane.panel.notice.contains("private")
+            apply_sync_done_gated(g, mut st, mut cache, move result, tx, pulse)
+            assert st.store.next_batch == "after" && atrium.local.load_shared_backup(a, sess, compare_account("A", 10))?.is_none()
+            publish_sharing(mut lane, tx, pulse)
+            assert (lane.cooldown > std.sys.Clock.now()) == limited
+            lane.cooldown = 0
+            http.ClientStubCtrl.clear_requests()
+            trust_signed_routes(trust_signed_device(compare_account("A", 10))?, trust_signed_device(remote)?)?
+            http.ClientStubCtrl.on(.Put, .Prefix { prefix }, 200, "{}")
+            let retry = request_click(lane, .RetrySend)
+            request_turn(mut lane, mut st, move retry)
+            let repeated = http.ClientStubCtrl.requests().filter { r => r.method == .Put }
+            assert repeated.len() == 1 && repeated[0].url == puts[0].url
+            let .Json { data } = puts[0].body else { assert false; return }
+            assert repeated[0].body is .Json { data: again } && again == data
+            assert lane.live.is_none()
         }
     }
 }

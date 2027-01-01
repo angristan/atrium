@@ -181,11 +181,20 @@ priv fn accept_sharing(
     false
 }
 
+// Drop only the request whose reply could not be saved. A prepared PUT
+// in the opposite direction still owns its transaction and consent window.
+priv fn discard_sharing_request(mut lane: SharingLane) {
+    let .Some(flow) = move std.mem.replace(mut lane.live, .None) else { return }
+    if flow.status().outgoing is .Some(pending) { let _ = flow.discard(pending) }
+    put_sharing(mut lane, move flow)
+    sharing_status(mut lane)
+}
+
 // Keep the exact, still unacknowledged /sync result across a temporary
 // failure. Its occupied sync slot also keeps send and refresh barriers intact.
 priv fn stage_sharing_sync(
     g: LoginGate, mut lane: SharingLane, mut st: WorkerState, move done: SyncDone,
-    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>, attempts: u64 = 0,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>, attempts: Option<u64> = .None,
 ) -> Option<SyncDone> needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if done.session_gen != st.active_session_gen || st.sync_in_flight_gen != .Some(done.session_gen) {
         return .Some(move done)
@@ -195,7 +204,7 @@ priv fn stage_sharing_sync(
     let .Some(sess) = st.session.clone() else { return .Some(move done) }
     if st.repeat_in_flight_sync || !(done.outcome is .Ok { .. }) { return .Some(move done) }
     if done.outcome is .Ok { resp, .. } {
-        if attempts == 0 {
+        if attempts.is_none() {
             if (resp.changed_device_lists.contains(sess.user_id) || resp.left_device_lists.contains(sess.user_id))
                 && (lane.live.is_some() || !lane.waiting.is_empty() || !lane.panel.choices.is_empty()) {
                 stop_sharing(mut lane, "Device list changed. Check sharing again.")
@@ -205,18 +214,24 @@ priv fn stage_sharing_sync(
                 collect_sharing(mut lane, st, sess, resp, received)
             }
         }
-        if lane.panel.outgoing.is_some() && (try receive_sharing(g, mut lane, st, sess, resp)) is .Err(err) {
-            // A cancellation published during the verification GET is not
-            // a storage error. Let ordinary Olm consume the event, never
-            // schedule a second acceptance after the next command drain.
-            if !sharing_allowed(g, st.sharing_epoch) { return .Some(move done) }
-            if sharing_retry_ms(err, attempts) is .Some(ms) && lane.held.is_none() {
+        let .Some(pending) = lane.panel.outgoing.clone() else { return .Some(move done) }
+        if (try receive_sharing(g, mut lane, st, sess, resp)) is .Err(err) {
+            // The final storage veto is conservative: wait for the command
+            // drain to resolve the exact target. Declining an incoming prompt
+            // need not cancel our own request. HTTP rejections, in contrast,
+            // belong to the session even when the user has just withdrawn.
+            let failures = attempts ?? 0u64
+            if (err is .Inactive | .Encryption) && !sharing_allowed(g, st.sharing_epoch) && lane.held.is_none() {
+                lane.held = .Some(HeldSharingSync { done, request: move pending.id, retry_at: 0, attempts: failures })
+                return .None
+            }
+            if sharing_retry_ms(err, failures) is .Some(ms) && lane.held.is_none() {
                 let retry_at = std.sys.Clock.now() + ms * 1_000_000
-                lane.held = .Some(HeldSharingSync { done, retry_at, attempts: attempts + 1 })
+                lane.held = .Some(HeldSharingSync { done, request: move pending.id, retry_at, attempts: failures + 1 })
                 sharing_message(mut lane, "Waiting to verify and save the backup key. Retrying…")
                 return .None
             }
-            retire_sharing(mut lane)
+            discard_sharing_request(mut lane)
             sharing_error(mut lane, mut st, err, events, wake)
         }
     }
@@ -227,8 +242,10 @@ priv fn retry_sharing_sync(
     g: LoginGate, mut lane: SharingLane, mut st: WorkerState, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
 ) -> Option<SyncDone> needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let .Some(held) = lane.held else { return .None }
-    if lane.panel.outgoing is .Some(pending) && pending.phase != .Cancel
-        && !st.repeat_in_flight_sync && std.sys.Clock.now() < held.retry_at { return .None }
+    let current = lane.panel.outgoing is .Some(pending) && pending.phase != .Cancel && pending.id == held.request
+    if current && !st.repeat_in_flight_sync
+        && (!sharing_allowed(g, st.sharing_epoch) || std.sys.Clock.now() < held.retry_at) { return .None }
     let .Some(retry) = move lane.held.take() else { return .None }
-    stage_sharing_sync(g, mut lane, mut st, move retry.done, events, wake, retry.attempts)
+    if !current { return .Some(move retry.done) }
+    stage_sharing_sync(g, mut lane, mut st, move retry.done, events, wake, .Some(retry.attempts))
 }
