@@ -156,7 +156,8 @@ test "thread alerts: narrow bilingual drawer retains keyboard focus without serv
             let s = quiet_fixture()?
             let .Some(panel) = s.follow_panel.clone() else { fail NotFound {} }
             receive(mut s, .ThreadFollowResult { request: panel.request, result: .Unsupported })
-            s.drawer_target_w = 280.0
+            s.sidebar_w = 420.0
+            s.drawer_target_w = 620.0
             s.language = if theme == "dark" { .French } else { .English }
             let c = AuditCase { name: "alerts", args: ["--theme", theme.clone()], w: 960.0, h: 640.0 }
             assert std.text.join(audit_one(s, c), "\n") == ""
@@ -165,6 +166,8 @@ test "thread alerts: narrow bilingual drawer retains keyboard focus without serv
             let w = ui.Scene.open<Msg>(512, c.w, c.h)
             w.prefer(.Instant)
             keyboard_frame(mut app, mut w, mut sh)
+            let .Some(bounds) = w.rect_of(drawer) else { fail NotFound {} }
+            assert bounds.w == 226.0
             assert w.a11y.speak(button).contains(s.language.text(.MuteThreadHere))
             for _ in 0..100 {
                 press_key(mut app, mut w, mut sh, .Tab)
@@ -174,6 +177,17 @@ test "thread alerts: narrow bilingual drawer retains keyboard focus without serv
             for quiet in [true, false] {
                 press_key(mut app, mut w, mut sh, .Enter)
                 assert_row_focus(w, button)
+                let scope = drawer.child("thread-alerts").child("scope")
+                let .Some(scope_node) = w.slab.v.decl.find(scope) else { fail NotFound {} }
+                assert audit_node_label(w, scope_node) == s.language.text(.DeviceAlerts)
+                let .Some(heading) = w.rect_of(scope) else { fail NotFound {} }
+                let .Some(action) = w.rect_of(button) else { fail NotFound {} }
+                assert heading.y + heading.h <= action.y
+                for id in [scope, button, button.child("label")] {
+                    let .Some(r) = w.rect_of(id) else { fail NotFound {} }
+                    assert r.w > 0.0 && r.x >= bounds.x && r.x + r.w <= bounds.x + bounds.w
+                    assert r.h > 0.0 && r.y >= bounds.y && r.y + r.h <= bounds.y + bounds.h
+                }
                 assert thread_quiet(app, "!a:srv", "$$root") == quiet
                 // Blood 0.0.28 headless speech substitutes ? for accented bytes.
                 let .Some(node) = w.slab.v.decl.find(button.child("label")) else { fail NotFound {} }
@@ -182,6 +196,89 @@ test "thread alerts: narrow bilingual drawer retains keyboard focus without serv
                     else { s.language.text(if quiet { .UnmuteThreadHere } else { .MuteThreadHere }) }
                 assert w.a11y.speak(button).contains(spoken)
             }
+        }
+    }
+}
+
+test "thread alerts: cached departure outruns the journal, then rejoining restores ordinary alerts" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("thread-alerts-")?
+        defer tmp.close_quiet()
+        let sess = journal_session()
+        let a = atrium.local.unlock(sess, std.path.join(tmp.path(), "account.sqlite"))?
+        std.sys.Fs.make_dir_all(a.path("store"))?
+        let s = live_room()
+        s.session = .Some(sess.clone())
+        restore_journal(mut s, a.clone(), load_journal(a, sess.user_id)?)
+        receive_messages(mut s)
+        let _ = handle_msg(mut s, .OpenThread("$$root"), ui.Cmds.new<Msg>())
+        let mute = quiet_action(s)
+        let _ = handle_msg(mut s, mute, ui.Cmds.new<Msg>())
+        save_test_journal(mut s)?
+        matrix.store.save_protected_sqlite(mut s.store, a.database(), a.key)?
+        // The worker saved the next cursor and room deletion before the UI
+        // saw the departure. The old protected journal still contains the mute.
+        s.store.apply_sync(matrix.types.SyncResponse { next_batch: "left", left_room_ids: ["!a:srv"] })
+        matrix.store.save_protected_sqlite(mut s.store, a.database(), a.key)?
+        let cached = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+        assert cached.next_batch == "left" && !cached.rooms.contains_str("!a:srv")
+        let saved = load_journal(a, sess.user_id)?
+        assert saved.quiet_threads.len() == 1
+        let reboot = live_room()
+        receive(mut reboot, .LoginOk {
+            session_gen: 7, session: sess.clone(), cached_store: .Some(move cached), device_fingerprint: ""
+            local_state: .Some((a.clone(), move saved))
+        })
+        assert reboot.journal.quiet_threads.is_empty() && reboot.journal.dirty
+        let .Some(work) = snapshot_journal(mut reboot)? else { fail NotFound {} }
+        receive(mut reboot, .JournalSaved { session_gen: 7, serial: work.serial, ok: false })
+        assert reboot.journal.failed && reboot.journal.quiet_threads.is_empty()
+        // Rejoining before retry cannot reactivate the stale preference.
+        receive_messages(mut reboot)
+        reboot.window_focused = false
+        assert late_sync(mut reboot, [quiet_reply("$$before-retry")]).notifications.len() == 1
+        let _ = handle_msg(mut reboot, .TriggerManualSync, ui.Cmds.new<Msg>())
+        assert reboot.journal.dirty
+        save_test_journal(mut reboot)?
+        assert !reboot.journal.dirty && load_journal(a, sess.user_id)?.quiet_threads.is_empty()
+        assert late_sync(mut reboot, [quiet_reply("$$after-retry")]).notifications.len() == 1
+    }
+}
+
+test "thread alerts: unknown cache membership waits for initial sync and known nonjoins expire" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = quiet_fixture()?
+        let mute = quiet_action(s)
+        let _ = handle_msg(mut s, mute, ui.Cmds.new<Msg>())
+        save_test_journal(mut s)?
+        let .Some(a) = s.journal.account.clone() else { fail NotFound {} }
+        for mode in ["invite", "knock", "unknown", "joined", "absent", "cached", "left"] {
+            let reboot = live_room()
+            reboot.session = .Some(journal_session())
+            reboot.store = matrix.store.MatrixStore.new("@me:srv")
+            if mode == "invite" || mode == "knock" {
+                reboot.store.rooms.insert("!a:srv", matrix.types.RoomSummary { room_id: "!a:srv", membership: mode.clone() })
+            }
+            if mode == "cached" || mode == "left" {
+                reboot.store = s.store.clone()
+                if mode == "left" {
+                    let members: Map<str, matrix.types.RoomMember> = Map.new()
+                    members.insert("@me:srv", matrix.types.RoomMember { user_id: "@me:srv", membership: "leave" })
+                    reboot.store.members.insert("!a:srv", move members)
+                }
+            }
+            restore_journal(mut reboot, a.clone(), load_journal(a, "@me:srv")?)
+            if mode == "invite" || mode == "knock" || mode == "left" {
+                assert reboot.journal.quiet_threads.is_empty() && reboot.journal.dirty
+                continue
+            }
+            assert thread_quiet(reboot, "!a:srv", "$$root") && !reboot.journal.dirty
+            if mode == "unknown" || mode == "cached" { continue }
+            let sync = matrix.types.SyncResponse { next_batch: "first" }
+            if mode == "joined" { sync.joined_rooms.push(matrix.types.JoinedRoomSync { room_id: "!a:srv" }) }
+            let _ = push_sync(mut reboot, move sync, true)
+            assert thread_quiet(reboot, "!a:srv", "$$root") == (mode == "joined")
+            assert reboot.journal.dirty == (mode == "absent")
         }
     }
 }
