@@ -154,10 +154,13 @@ def run(directory):
                               b"receipts-flag", b"receipts-public",
                               b"pin encrypted message", b"concurrent pins", b"unpin after sync", b"poll",
                               b"visibility-review", b"visibility-stale", b"visibility-permission", b"visibility-fresh",
-                              b"receipts-final",
+                              b"receipts-final", b"upgrade-review", b"upgrade-original", b"upgrade-transfer",
+                              b"upgrade-route", b"upgrade-reciprocal", b"upgrade-v11-v12-alias-verified",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke", b"logout"):
                     stage = marker.decode()
             sys.exit(f"Federation scenario failed during {stage}.")
+        if result.stdout.splitlines().count(b"upgrade-v11-v12-alias-verified") != 1:
+            sys.exit("Missing or repeated federated upgrade and alias verification.")
 
 
 def interrupted(signum, frame):

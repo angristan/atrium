@@ -1,0 +1,95 @@
+namespace atrium.worker
+
+// CreateRoomRequest uses the server default. Seed only this room at v11 so
+// the normal upgrade review can select the advertised stable v12 default.
+priv fn synapse_legacy_room(cfg: matrix.api.ClientConfig) -> str
+    needs { http.Client } fails { matrix.types.MatrixError } {
+    let bad = matrix.types.MatrixError.Store { message: "Failed to seed v11 room" }
+    let req = http.ClientRequest.new(.Post, "${cfg.homeserver}/_matrix/client/v3/createRoom")
+        .with_bearer(cfg.access_token) catch { _ => fail bad }
+    let body = r#"{"room_version":"11","room_alias_name":"migration","preset":"public_chat"}"#
+    let resp = http.Client.execute(req.with_json_body(body)) catch { _ => fail bad }
+    synapse_check(resp.status == 200)?
+    let root = std.json.Cursor.new(resp.bytes())
+    let id = root.field("room_id") catch { _ => fail bad }
+    id.as_str() catch { _ => fail bad }
+}
+
+priv fn synapse_upgrade_alias(alice: matrix.types.Session, bob: matrix.types.Session)
+    needs { http.Client, std.sys.Stdio } fails { matrix.types.MatrixError } {
+    let a = make_client_cfg(alice)
+    let b = make_client_cfg(bob)
+    let (_, origin) = matrix.types.split_user_id(alice.user_id)?
+    let alias = "#migration:${origin}"
+    let missing = matrix.types.MatrixError.Store { message: "Incomplete federated upgrade" }
+    synapse_check((try std.sys.Stdio.write_out("upgrade-review\n")).is_ok())?
+    let .Some(versions) = matrix.api.get_capabilities(a)?.room_versions else { fail missing }
+    let .Some(peer) = matrix.api.get_capabilities(b)?.room_versions else { fail missing }
+    for version in ["11", "12"] {
+        synapse_check(versions.available.lookup_str(version) == .Some("stable")
+            && peer.available.lookup_str(version) == .Some("stable"))?
+    }
+    let old = synapse_legacy_room(a)?
+    let state = matrix.api.get_room_state(a, old)?
+    let .Some(plan) = matrix.review_upgrade(state, alice.user_id, versions) else { fail missing }
+    synapse_check(plan.current == "11" && plan.target == "12")?
+
+    synapse_check((try std.sys.Stdio.write_out("upgrade-original\n")).is_ok())?
+    let remote = matrix.store.MatrixStore.new(bob.user_id)
+    synapse_check(matrix.api.list_room_aliases(a, old)?.contains(alias))?
+    synapse_check(matrix.api.resolve_room_alias(a, alias)?.room_id == old)?
+    let before = matrix.api.resolve_room_alias(b, alias)?
+    synapse_check(before.room_id == old && before.servers.contains(origin))?
+    // Start the remote cursor before joining so both transitions arrive as deltas.
+    let initial = matrix.sync(b, "", 0, "", false, .Some(.Offline))?
+    remote.apply_sync(initial)
+    synapse_check(!remote.next_batch.is_empty() && !remote.rooms.contains_str(old))?
+    synapse_check(remote.join_room(b, alias)? == old)?
+    for _ in 0u64..16u64 {
+        let batch = matrix.sync(b, remote.next_batch, 500, "", false, .Some(.Offline))?
+        remote.apply_sync(batch)
+        if remote.rooms.get_view_str(old) is .Some(r) && r.membership == "join" { break }
+    }
+    let .Some(first) = remote.rooms.lookup(old) else { fail missing }
+    synapse_check(first.membership == "join" && !first.upgraded()
+        && first.policy.create_id == plan.create_id && first.canonical_alias == alias)?
+
+    synapse_check((try std.sys.Stdio.write_out("upgrade-transfer\n")).is_ok())?
+    let next = matrix.api.upgrade_room(a, old, plan.target)?
+    synapse_check(next != old && !next.contains(":"))?
+    synapse_check(!matrix.api.list_room_aliases(a, old)?.contains(alias)
+        && matrix.api.list_room_aliases(a, next)?.contains(alias))?
+    synapse_check(matrix.api.resolve_room_alias(a, alias)?.room_id == next)?
+    let after = matrix.api.resolve_room_alias(b, alias)?
+    synapse_check(after.room_id == next && after.servers.contains(origin))?
+
+    // Wait for the tombstone over federation before joining its target.
+    synapse_check((try std.sys.Stdio.write_out("upgrade-route\n")).is_ok())?
+    for _ in 0u64..16u64 {
+        let batch = matrix.sync(b, remote.next_batch, 500, "", false, .Some(.Offline))?
+        remote.apply_sync(batch)
+        if remote.rooms.get_view_str(old) is .Some(r) && r.upgraded() { break }
+    }
+    let .Some(previous) = remote.rooms.lookup(old) else { fail missing }
+    let .Some(link) = atrium.upgrade_link(previous, .Replacement) else { fail missing }
+    synapse_check(link.target == next && link.via == origin && atrium.can_join_upgrade(remote, link))?
+    synapse_check((try matrix.api.join_room(b, next)).is_err())?
+    synapse_check(remote.join_room(b, alias)? == next)?
+
+    synapse_check((try std.sys.Stdio.write_out("upgrade-reciprocal\n")).is_ok())?
+    for _ in 0u64..16u64 {
+        let batch = matrix.sync(b, remote.next_batch, 500, "", false, .Some(.Offline))?
+        remote.apply_sync(batch)
+        if remote.rooms.get_view_str(next) is .Some(r) && r.membership == "join"
+            && remote.rooms.get_view_str(old) is .Some(o) && o.canonical_alias.is_empty() { break }
+    }
+    let .Some(source) = remote.rooms.lookup(old) else { fail missing }
+    let .Some(target) = remote.rooms.lookup(next) else { fail missing }
+    // Matrix permits an absent predecessor event ID. verified_upgrade checks
+    // both room IDs and rejects conflicting anchors when one is supplied.
+    synapse_check(matrix.store.verified_upgrade(source, target) && source.policy.tombstone_id == link.event
+        && source.policy.version == plan.current && target.policy.version == plan.target
+        && target.policy.predecessor_via == origin)?
+    synapse_check(source.canonical_alias.is_empty() && target.canonical_alias == alias)?
+    synapse_check((try std.sys.Stdio.write_out("upgrade-v11-v12-alias-verified\n")).is_ok())?
+}
