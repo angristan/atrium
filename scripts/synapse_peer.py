@@ -85,7 +85,33 @@ class Peer:
             "rel_type": "m.annotation", "event_id": hello, "key": "🌱",
         }}, "m.reaction")
 
+    def send_fallbacks(self):
+        # Send before the thread reply, which triggers Alice's final actions.
+        original = self.send("forecast", text("old forecast"))
+        self.send("forecast-edit", {
+            **text("* outer forecast"),
+            "m.new_content": weather("Sunny **today** ☀"),
+            "m.relates_to": {"rel_type": "m.replace", "event_id": original},
+        })
+        self.send("forecast-reply", {
+            **weather(f"> <{BOB}> old forecast\n\nLiteral <b>reply</b>"),
+            "m.relates_to": {"m.in_reply_to": {"event_id": original}},
+            "url": "mxc://atrium.test/image", "filename": "image.png",
+            "info": {"mimetype": "image/png", "thumbnail_url": "mxc://atrium.test/thumb"},
+            "file": {"url": "mxc://atrium.test/file", "key": {"k": "fixture"},
+                     "iv": "fixture", "hashes": {"sha256": "fixture"}},
+        })
+        hidden = self.send("hidden", {
+            **weather("hidden forecast"),
+            "formatted_body": "<span DATA-MX-SPOILER>hidden forecast</span>",
+        })
+        self.send("hidden-reply", {
+            **weather("||hidden reply||"),
+            "m.relates_to": {"m.in_reply_to": {"event_id": hidden}},
+        })
+
     def respond_to_edit(self):
+        self.send_fallbacks()
         self.reply = self.send("thread", {**text("peer reply"), "m.relates_to": {
             "rel_type": "m.thread", "event_id": self.root, "is_falling_back": True,
             "m.in_reply_to": {"event_id": self.root},
@@ -122,6 +148,12 @@ class Peer:
 
 def text(body):
     return {"msgtype": "m.text", "body": body}
+
+
+def weather(body):
+    return {"msgtype": "org.example.weather", "body": body,
+            "format": "org.matrix.custom.html",
+            "formatted_body": "<b>misleading</b><img src='mxc://atrium.test/image'>"}
 
 
 def running(client, deadline):
