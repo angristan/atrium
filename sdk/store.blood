@@ -1934,7 +1934,7 @@ priv fn save_inside_db(
         // 1. Small scalar/list metadata upserts.
         upsert_meta(mut d, "me_user_id", s.me_user_id)?
         upsert_meta(mut d, "next_batch", s.next_batch)?
-        upsert_meta(mut d, "needs_notice_tags", if s.needs_notice_tags { "1" } else { "0" })?
+        upsert_meta(mut d, "notice_tags_known", if s.needs_notice_tags { "0" } else { "1" })?
 
         let direct_list: Vec<str> = []
         let direct_items = s.direct_room_ids.items_view()
@@ -2495,11 +2495,11 @@ priv fn load_inside_db(
         }
     }
 
-    // Adding the column on an offline save cannot recover discarded tags.
-    // Carry the pending refresh through v2 rewrites and protected imports.
-    let has_notice = has_cache_column(mut db, "rooms", "is_server_notice")?
-    s.needs_notice_tags = !s.next_batch.is_empty() && (!has_notice || meta_map.lookup("needs_notice_tags") == .Some("1"))
-    let notice_column = if has_notice { "is_server_notice" } else { "0" }
+    let legacy_notices = !has_cache_column(mut db, "rooms", "is_server_notice")?
+    // Import into a protected profile can follow an offline incremental save.
+    s.needs_notice_tags = !s.next_batch.is_empty()
+        && (legacy_notices || (meta_map.get_view_str("notice_tags_known") is .Some(known) && known == "0"))
+    let notice_column = if legacy_notices { "0" } else { "is_server_notice" }
     let pin_column = if has_cache_column(mut db, "rooms", "pinned_state_id")? { "pinned_state_id" } else { "''" }
     let inviter_column = if has_cache_column(mut db, "rooms", "direct_inviter")? { "direct_inviter" } else { "''" }
     let policy_column = if has_cache_column(mut db, "rooms", "policy_json")? { "policy_json" } else { "'{}'" }
@@ -2696,6 +2696,7 @@ priv fn load_inside_db(
     }
     mark_persisted(mut s)
     rebuild_all_event_indices(mut s)
+    if legacy_notices { repair_legacy_previews(mut s) }
     s
 }
 
@@ -3761,7 +3762,25 @@ priv fn preview_index(
     detached
 }
 
-priv fn recompute_last_message(mut s: MatrixStore, room_id: str) {
+// Pre-notice summaries had no source event ID. The original message may
+// already be outside the retained window, so checking for a notice in the
+// remaining rows alone cannot validate a cached preview.
+priv fn repair_legacy_previews(mut s: MatrixStore) {
+    for i in 0u64..s.rooms.len() {
+        let room = s.rooms.values_view()[i]
+        if room.last_message_body.is_empty() && room.last_message_sender.is_empty() { continue }
+        let rid = s.rooms.keys_view()[i].clone()
+        let (ts, sender, body) = last_message(s, rid)
+        if room.last_message_ts == ts && room.last_message_body == body && room.last_message_sender == sender { continue }
+        let rooms = s.rooms.values_view_mut()
+        rooms[i].last_message_ts = ts
+        rooms[i].last_message_sender = move sender
+        rooms[i].last_message_body = move body
+        mark_room_dirty(mut s, rid)
+    }
+}
+
+priv fn last_message(s: MatrixStore, room_id: str) -> (i64, str, str) {
     let best_ts = 0i64
     let best_sender = ""
     let best_body = ""
@@ -3781,7 +3800,7 @@ priv fn recompute_last_message(mut s: MatrixStore, room_id: str) {
                 for j in 0u64..evs.len() {
                     let edit = evs[j]
                     if edit.send_failed || edit.relation.kind != .Replace || edit.relation.event_id != ev.event_id
-                        || redacted_ids.contains_str(edit.event_id) || !eligible_edit(ev, edit, redacted_ids) { continue }
+                        || notice_message(edit) || redacted_ids.contains_str(edit.event_id) || !eligible_edit(ev, edit, redacted_ids) { continue }
                     if winner is .Some(k) && !newer_edit(edit.origin_server_ts, edit.event_id,
                         evs[k].origin_server_ts, evs[k].event_id) { continue }
                     winner = .Some(j)
@@ -3795,11 +3814,16 @@ priv fn recompute_last_message(mut s: MatrixStore, room_id: str) {
     }
 
     let display_sender = if found { resolve_member_name(s, room_id, best_sender) } else { "" }
+    (best_ts, move display_sender, move best_body)
+}
+
+priv fn recompute_last_message(mut s: MatrixStore, room_id: str) {
+    let (ts, sender, body) = last_message(s, room_id)
     if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
         let vals = s.rooms.values_view_mut()
-        vals[slot].last_message_ts = if found { best_ts } else { 0i64 }
-        vals[slot].last_message_sender = display_sender
-        vals[slot].last_message_body = if found { best_body } else { "" }
+        vals[slot].last_message_ts = ts
+        vals[slot].last_message_sender = move sender
+        vals[slot].last_message_body = move body
     }
 }
 

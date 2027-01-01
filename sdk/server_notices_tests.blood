@@ -141,6 +141,27 @@ test "notice tag gates quoted parents and both sides of thread previews" {
     assert previews.get(r"$n")?.is_empty() && previews.get(r"$other")?.len() == 1
 }
 
+priv fn legacy_notice_manifest(path: str, key: matrix.vault.Key, user: str, rid: str)
+    needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, NotFound, std.Malformed, std.Overflow } {
+    // Re-seal the pre-feature wire shape and its authenticated parents.
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    let (head, _) = read_head(mut db, key, user, "")?
+    let bucket = head.buckets.keys_view()[0].clone()
+    let slot = std.num.parse_i64(bucket)?
+    let index = cache_read<Map<str, CacheRoom>>(mut db, key, user, slot, 0, head.buckets.get(bucket)?)?
+    let row = index.get(rid)?
+    let manifest = cache_read<CacheManifest>(mut db, key, user, row.slot, -1, row.digest)?
+    let old = std.json.encode(manifest).replace(r#""is_server_notice":true,"#, "").replace(r#""pinned_state_id":"$pins","#, "")
+    assert !old.contains("is_server_notice") && !old.contains("pinned_state_id")
+    row.digest = cache_seal(mut db, key, user, row.slot, -1, old)?
+    index.insert(rid.clone(), move row)
+    head.buckets.insert(bucket, cache_seal(mut db, key, user, slot, 0, std.json.encode(index))?)
+    let legacy = std.json.encode(head).replace(r#""notice_tags_known":true,"#, "")
+    assert !legacy.contains("notice_tags_known")
+    let _ = cache_seal(mut db, key, user, 0, 0, legacy)?
+}
+
 test "legacy protected notices survive offline saves and recover without replacing the cursor or cached history" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("matrix-legacy-tags-")?
@@ -154,23 +175,7 @@ test "legacy protected notices survive offline saves and recover without replaci
         save_protected_sqlite(mut s, path, key)?
         assert !load_protected_sqlite(path, user, key)?.needs_notice_tags
 
-        // Re-seal the pre-feature wire shape and its authenticated parents.
-        let db = bsqlite.Database.open_rw(path)?
-        defer db.close()
-        let (head, _) = read_head(mut db, key, user, "")?
-        let bucket = head.buckets.keys_view()[0].clone()
-        let slot = std.num.parse_i64(bucket)?
-        let index = cache_read<Map<str, CacheRoom>>(mut db, key, user, slot, 0, head.buckets.get(bucket)?)?
-        let row = index.get(rid)?
-        let manifest = cache_read<CacheManifest>(mut db, key, user, row.slot, -1, row.digest)?
-        let old = std.json.encode(manifest).replace(r#""is_server_notice":true,"#, "").replace(r#""pinned_state_id":"$pins","#, "")
-        assert !old.contains("is_server_notice") && !old.contains("pinned_state_id")
-        row.digest = cache_seal(mut db, key, user, row.slot, -1, old)?
-        index.insert(rid.clone(), move row)
-        head.buckets.insert(bucket, cache_seal(mut db, key, user, slot, 0, std.json.encode(index))?)
-        let legacy = std.json.encode(head).replace(r#""notice_tags_known":true,"#, "")
-        assert !legacy.contains("notice_tags_known")
-        let _ = cache_seal(mut db, key, user, 0, 0, legacy)?
+        legacy_notice_manifest(path, key, user, rid)?
 
         s = load_protected_sqlite(path, user, key)?
         assert s.needs_notice_tags && s.next_batch == "a" && s.current_server_notices(rid).is_empty()
@@ -254,7 +259,7 @@ test "legacy SQLite imports keep notice recovery pending through schema upgrades
         save_to_sqlite(original, plain)?
         assert !load_from_sqlite(plain, user)?.needs_notice_tags
         let _ = cache_probe(plain, "ALTER TABLE rooms DROP COLUMN is_server_notice")?
-        let _ = cache_probe(plain, "DELETE FROM meta WHERE key='needs_notice_tags'")?
+        let _ = cache_probe(plain, "DELETE FROM meta WHERE key='notice_tags_known'")?
 
         // The second import sees a column added by an offline incremental save.
         for name in ["first.sqlite", "second.sqlite"] {
@@ -278,5 +283,81 @@ test "legacy SQLite imports keep notice recovery pending through schema upgrades
         }
         let _ = cache_probe(plain, "DELETE FROM meta WHERE key='next_batch'")?
         assert !load_from_sqlite(plain, user)?.needs_notice_tags
+    }
+}
+
+test "legacy DM previews are repaired offline even with missing or truncated history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("notice-dm-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([7u8; 32])?
+        let user = "@me:s"
+        let rid = "!r:s"
+        for protected in [true, false] {
+            for mode in ["full", "truncated", "missing", "ordinary", "edit"] {
+                let path = std.path.join(dir.path(), "${mode}-${protected}.sqlite")
+                let s = MatrixStore.new(user)
+                let sync = notice_sync()?
+                sync.account_data = [matrix.types.AccountDataEvent {
+                    event_type: "m.direct", content_json: r#"{"@a:s":["!r:s"]}"#
+                }]
+                let rows = sync.joined_rooms[0].timeline_events
+                let visible = rows[1].clone()
+                let notice = rows[0].clone()
+                notice.origin_server_ts = 3
+                if mode == "edit" {
+                    notice.relation = matrix.types.EventRelation { kind: .Replace, event_id: visible.event_id.clone() }
+                }
+                sync.joined_rooms[0].timeline_events = if mode == "full" || mode == "edit" { [visible, notice] }
+                    else if mode == "missing" { [] } else { [visible] }
+                s.apply_sync(sync)
+                // The old last-message candidate accepted m.server_notice.
+                if mode != "ordinary" {
+                    update_last_message(mut s, rid, "@a:s", "Quota reached", if mode == "edit" { 2 } else { 3 })
+                }
+                assert s.rooms.get(rid)?.kind == .Direct
+                if protected {
+                    save_protected_sqlite(mut s, path, key)?
+                    legacy_notice_manifest(path, key, user, rid)?
+                } else {
+                    save_to_sqlite(s, path)?
+                    let _ = cache_probe(path, "DELETE FROM meta WHERE key='notice_tags_known'")?
+                    let _ = cache_probe(path, "ALTER TABLE rooms DROP COLUMN is_server_notice")?
+                    let _ = cache_probe(path, "ALTER TABLE rooms DROP COLUMN pinned_state_id")?
+                }
+                s = if protected { load_protected_sqlite(path, user, key)? } else { load_from_sqlite(path, user)? }
+                let expected = if mode == "missing" { "" } else { "Ordinary pin" }
+                let hits = s.search_rooms("", 10)
+                assert hits.len() == 1 && hits[0].last_message_body == expected
+                if mode == "missing" {
+                    assert hits[0].last_message_sender.is_empty() && hits[0].last_message_ts == 0
+                } else { assert hits[0].last_message_ts == 2 }
+                assert s.dirty_rooms.contains(rid) == (mode != "ordinary")
+                assert s.dirty_events.is_empty() && s.dirty_timeline_replaced.is_empty()
+                assert s.needs_notice_tags && s.next_batch == "a"
+                if protected {
+                    save_protected_sqlite(mut s, path, key)?
+                    s = load_protected_sqlite(path, user, key)?
+                } else {
+                    save_incremental_to_sqlite(mut s, path)?
+                    s = load_from_sqlite(path, user)?
+                }
+                assert s.dirty_rooms.is_empty() && s.rooms.get(rid)?.last_message_body == expected
+                assert s.needs_notice_tags
+                let tags: Map<str, str> = Map.new()
+                tags.insert(rid.clone(), r#"{"tags":{"m.server_notice":{}}}"#)
+                s.apply_sync(matrix.types.SyncResponse { next_batch: "b", room_tag_snapshot: .Some(move tags) })
+                assert !s.needs_notice_tags && s.rooms.get(rid)?.last_message_body == expected
+                assert s.current_server_notices(rid).is_empty() == (mode != "full")
+                if protected {
+                    save_protected_sqlite(mut s, path, key)?
+                    s = load_protected_sqlite(path, user, key)?
+                } else {
+                    save_incremental_to_sqlite(mut s, path)?
+                    s = load_from_sqlite(path, user)?
+                }
+                assert !s.needs_notice_tags && s.next_batch == "b" && s.rooms.get(rid)?.last_message_body == expected
+            }
+        }
     }
 }
