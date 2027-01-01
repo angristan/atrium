@@ -38,6 +38,7 @@ priv struct ThreadStyle {
     reply: Option<str>
     read_only: bool
     page: PageControl
+    warning: str
 }
 
 priv fn thread_style(s: AppState) -> ThreadStyle {
@@ -54,6 +55,7 @@ priv fn thread_style(s: AppState) -> ThreadStyle {
         covered: thread_window_covered(s),
         reply: if s.thread_reply_to is .Some(target) { .Some(target.event_id.clone()) } else { .None },
         blocked: !s.send_block_reason().is_empty(), read_only: s.room_read_only(), page,
+        warning: thread_quit_warning(s),
     }
 }
 
@@ -67,7 +69,7 @@ priv fn thread_surface(move owner: ThreadWindowTarget, move sh: ui.Window) -> Th
     ThreadSurface {
         owner: move owner, sh: move sh, scene: ui.Scene.open_in<Msg>(2, 256, 500.0, 660.0),
         events: std.buf.filled<ui.engine.HostEvent>(
-            THREAD_QUIT_CAP, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 },
+            WORKSPACE_EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 },
         ),
     }
 }
@@ -126,15 +128,26 @@ priv fn poll_surface(handle: u64, wait: u64, mut ev: [ui.engine.HostEvent], pool
         Option<std.ffi.CFn<ui.LiveEventCAbi>>.Some { value: ui.WindowHost.live_relayout_sym() }, pool)
 }
 
-// Blood 0.0.28's AppKit inbox holds at most 255 events plus a latched
-// quit. Only lift the ordinary fairness limit to drain a terminating poll.
-priv const THREAD_QUIT_CAP: u64 = 256
+// Both pinned native inboxes can hold 255 events and a latched Quit.
+// Read one bounded inbox per shell so the marker is visible before we
+// dispatch a key or commit inserted by eviction after the latch.
+priv const WORKSPACE_EVENTS: u64 = 256
 
-priv fn app_quit_index(events: [ui.engine.HostEvent]) -> u64 {
-    for i in 0u64..events.len() {
-        if events[i].kind == ui.engine.EV_QUIT && (events[i].mods & ui.QUIT_APP) != 0 { return i }
+priv fn workspace_quit(e: ui.engine.HostEvent) -> bool {
+    e.kind == ui.engine.EV_QUIT && (!(std.os.target() is .MacOs) || (e.mods & ui.QUIT_APP) != 0)
+}
+
+priv fn quit_time(events: [ui.engine.HostEvent], secondary: bool) -> u64 {
+    for e in events {
+        if e.kind == ui.engine.EV_QUIT && (secondary || workspace_quit(e)) { return e.t_ns }
     }
-    events.len()
+    0
+}
+
+// Each EV_COMMIT consumes a separate FIFO entry, even when Quit is
+// declined. Otherwise the next key can insert the discarded text.
+priv fn discard_input(sh: ui.Window, e: ui.engine.HostEvent) needs { ui.WindowHost } {
+    if e.kind == ui.engine.EV_COMMIT { let _ = ui.field_ime_text(sh.host_handle(), e) }
 }
 
 // AppKit pumps all shells from a single event loop. Linux can wait on
@@ -160,14 +173,13 @@ priv fn poll_workspace(
     let b = t.pool.park(mut t.sh, mut t.scene, true)
     let pool = if a || b { t.pool.box_id() } else { 0u64 }
     let n = poll_surface(primary, main_wait, mut ev, pool)
-    let limit = if app_quit_index(ev[0..n]) < n { THREAD_QUIT_CAP } else { 32u64 }
     {
-        let into = std.buf.slice_mut<ui.engine.HostEvent>(mut t.events, 0, limit)
+        let into = std.buf.slice_mut<ui.engine.HostEvent>(mut t.events, 0, WORKSPACE_EVENTS)
         t.count = poll_surface(secondary, if n == 0 { thread_wait } else { 0 }, mut into, pool)
     }
     if b { t.pool.unpark_last(mut t.sh, mut t.scene) }
     if a { t.pool.unpark_last(mut sh, mut w) }
-    t.saturated = n == ev.len || t.count == limit
+    t.saturated = n == ev.len || t.count == WORKSPACE_EVENTS
     slot = .Some(move t)
     n
 }
@@ -222,17 +234,27 @@ priv fn route_thread_event(mut t: ThreadSurface, mut s: AppState, e: ui.engine.H
     true
 }
 
-priv fn route_thread_input(mut slot: Option<ThreadSurface>, mut s: AppState, mut main: ui.Scene<Msg>, primary: ui.Window)
+priv fn route_thread_input(
+    mut slot: Option<ThreadSurface>, mut s: AppState, mut main: ui.Scene<Msg>, primary: ui.Window, primary_open: bool,
+)
     -> bool needs { ui.WindowHost } {
     let .Some(t) = move slot.take() else { return true }
     let open = true
     let revision = s.store_revision
     let toasts = s.toasts.len()
-    for i in 0u64..t.count {
-        if t.quit_pending || !same_thread_surface(s, t) { break }
-        let e = t.events[i]
-        if !route_thread_event(mut t, mut s, e, primary) { open = false; break }
+    let cutoff = {
+        let batch = std.buf.slice_mut<ui.engine.HostEvent>(mut t.events, 0, t.count)
+        quit_time(batch, true)
     }
+    for i in 0u64..t.count {
+        let e = t.events[i]
+        if !open || t.quit_pending || !same_thread_surface(s, t) || (cutoff != 0 && e.t_ns > cutoff) {
+            discard_input(t.sh, e)
+            continue
+        }
+        open = route_thread_event(mut t, mut s, e, primary)
+    }
+    if !primary_open { t.quit_pending = false }
     t.count = 0
     if revision != s.store_revision || toasts != s.toasts.len() || !same_thread_surface(s, t) || s.pending_focus != .None {
         main.invalidate()
@@ -259,6 +281,9 @@ priv fn step_thread_surface(mut t: ThreadSurface, mut s: AppState, now: u64) -> 
         s.thread_composer_dragging = false
     }
     if changed {
+        if !style.warning.is_empty() && !(t.style is .Some(old) && old.warning == style.warning) {
+            let _ = t.sh.a11y_announce(style.warning, false)
+        }
         if t.style is .Some(old) && old.theme != s.theme {
             let _ = t.sh.set_theme(if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
         }
