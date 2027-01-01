@@ -1,0 +1,105 @@
+namespace atrium
+
+priv const MAX_PINS: u64 = 12
+priv const MAX_COLLECTIONS: u64 = 16
+priv const MAX_COLLECTION_ROOMS: u64 = 64
+
+@derive(std.Json, Eq, Show)
+pub struct LocalConversation {
+    pub room: str
+    // An explicit empty stamp matches only a legacy joined cache.
+    pub join_stamp: str
+}
+
+@derive(std.Json, Eq)
+priv struct RoomCollection {
+    name: str
+    rooms: Vec<LocalConversation> = []
+}
+
+@derive(std.Json, Eq)
+priv struct RoomLibrary {
+    pins: Vec<LocalConversation> = []
+    collections: Vec<RoomCollection> = []
+}
+
+priv fn valid_conversation(item: LocalConversation) -> bool {
+    item.room.len() <= 255 && (try matrix.types.validate_room_id(item.room)).is_ok()
+        && (item.join_stamp.is_empty() || (item.join_stamp.len() == 64 && (try std.enc.hex_decode_vec(item.join_stamp)).is_ok()))
+}
+
+priv fn valid_collection_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name != name.trim() { return false }
+    for ch in name.chars() {
+        let c: u32 = ch
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 8232 && c <= 8238) || (c >= 8294 && c <= 8297) { return false }
+    }
+    true
+}
+
+priv fn has_collection(lib: RoomLibrary, name: str) -> bool {
+    for group in lib.collections {
+        if std.text.eq_ignore_ascii_case(group.name, name) { return true }
+    }
+    false
+}
+
+priv fn clean_conversations(mut rooms: Vec<LocalConversation>, limit: u64) {
+    let ids: Set<str> = Set.new()
+    rooms.retain { item => ids.len() < limit && valid_conversation(item) && ids.insert(item.room.clone()) }
+}
+
+// A malformed optional field must never prevent recovery of drafts or sends.
+// Bound the nested decode as well as the number of records kept.
+priv fn load_library(field: Option<std.json.Value>) -> RoomLibrary {
+    let .Some(value) = field else { return RoomLibrary {} }
+    let raw = std.json.encode(value)
+    if raw.len() > 1024 * 1024 { return RoomLibrary {} }
+    let .Ok(saved) = try std.json.decode<RoomLibrary>(raw) else { return RoomLibrary {} }
+    let lib = RoomLibrary { pins: saved.pins }
+    clean_conversations(mut lib.pins, MAX_PINS)
+    for group in move saved.collections {
+        if lib.collections.len() >= MAX_COLLECTIONS { break }
+        if !valid_collection_name(group.name) || has_collection(lib, group.name) { continue }
+        clean_conversations(mut group.rooms, MAX_COLLECTION_ROOMS)
+        lib.collections.push(move group)
+    }
+    move lib
+}
+
+priv fn save_library(lib: RoomLibrary) -> Option<std.json.Value> fails { matrix.types.MatrixError } {
+    if lib.pins.is_empty() && lib.collections.is_empty() { return .None }
+    .Some(std.json.Value.parse(std.json.encode(lib)) catch { _ => fail .Store { message: BAD_JOURNAL } })
+}
+
+priv fn library_changed(mut j: Journal) {
+    j.library_revision += 1
+    j.library_save = .Some(j.serial + 1)
+    j.dirty = true
+}
+
+// Missing rooms only prove departure in a complete cache. Hide provisional
+// rooms until sync supplies a lifetime; never adopt a replacement stamp.
+priv fn keep_conversation(store: matrix.store.MatrixStore, item: LocalConversation, departed: str) -> bool {
+    if item.room == departed { return false }
+    let .Some(room) = store.rooms.get_view_str(item.room) else { return store.next_batch.is_empty() }
+    if room.membership.is_empty() { return true }
+    joined_message_room(store, item.room) && (room.join_stamp.is_none() || room.join_stamp is .Some(stamp) && stamp == item.join_stamp)
+}
+
+priv fn reconcile_library(mut j: Journal, store: matrix.store.MatrixStore, departed: str = "") {
+    let n = j.library.pins.len()
+    j.library.pins.retain { item => keep_conversation(store, item, departed) }
+    let changed = n != j.library.pins.len()
+    for group in mut j.library.collections {
+        let before = group.rooms.len()
+        group.rooms.retain { item => keep_conversation(store, item, departed) }
+        if before != group.rooms.len() { changed = true }
+    }
+    if changed { library_changed(mut j) }
+}
+
+priv fn library_save_warning(s: AppState) -> str {
+    if s.language == .French { "Épingles et collections non enregistrées. Réessayez avant de quitter." }
+    else { "Conversation pins and collections not saved. Retry before quitting." }
+}
