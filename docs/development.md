@@ -34,6 +34,7 @@ Pass a linked file to `./scripts/test.sh`, for example `./scripts/test.sh app/sh
 - [Sharing permissions](../app/sharing_trust_tests.blood), [approval controls](../app/sharing_panel_tests.blood) and [delivery](../app/sharing_approval_tests.blood) cover revocation, expired consent and retries. Separate tests check [protected receipt](../app/sharing_receive_tests.blood) and [explicit history import](../app/sharing_import_tests.blood).
 - [Gallery navigation](../app/gallery_tests.blood), [encrypted downloads](../app/gallery_worker_tests.blood), [visible media](../app/media_viewport_tests.blood) and [texture limits](../app/media_tests.blood) use fixtures. Check desktop file handlers separately.
 - [Sync backoff](../app/sync_wait_tests.blood) checks that an idle worker waits for input or the earliest deadline, including calls, backup and sharing session expiry. [Typing tests](../app/typing_idle_tests.blood) check that hidden indicators don’t schedule animation frames.
+- [Split view tests](../app/split_tests.blood) check keyboard and pointer navigation, draft preservation and spoiler handling. They also check that browsing the side pane queues no receipts, downloads or history requests.
 - [Message selection](../app/message_selection_tests.blood), [mixed-direction text](../app/reading_tests.blood), [caret movement](../app/reading_editor_tests.blood), [language switching](../app/language_tests.blood) and [motion preferences](../app/motion_tests.blood) cover specific interactions. Check native text input and screen readers on each desktop.
 
 ### Local timings
@@ -105,7 +106,9 @@ ATRIUM_VOICE_LOOPBACK=1 BLOOD_NO_VERDICT_CACHE=1 \
   ./scripts/test.sh app/voice_tests.blood -k 'voice loopback'
 ```
 
-The test exchanges audio in both directions using synthetic sources and fake sinks. It needs no account, homeserver or audio device. [Worker tests](../app/call_worker_tests.blood) exercise Matrix signalling separately. Real devices, TURN traversal and calls with another client still need independent testing.
+The test exchanges audio in both directions using synthetic sources and fake sinks. It needs no account, homeserver or audio device. [Worker tests](../app/call_worker_tests.blood) exercise Matrix signalling separately.
+
+[Call history tests](../app/call_history_tests.blood) cover missed calls, interrupted saves and ignore changes. [Membership tests](../app/call_membership_tests.blood) check that a detected rejoin invalidates old entries and active controls. Real devices, TURN traversal and calls with another client still need independent testing.
 
 ## Voice messages on Linux
 

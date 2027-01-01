@@ -36,9 +36,20 @@ Choose **English** or **Français** at sign-in or under **Settings → Appearanc
 
 **Appearance** also controls contrast, text size, density and zoom (75% to 160%; `⌘0` resets it). Under **Motion**, **Reduced** keeps some fades and **Instant** skips transitions. Both pause GIF playback in Atrium. These settings don’t control external players.
 
-Press **F6** to cycle between the room list, timeline, open thread and composer, or **Shift+F6** to go back. In a list, use **↑**, **↓**, **Home** or **End** to move. Press **Enter** to open the focused room or reply to the focused message.
+Press **F6** to cycle through the room list, timeline, open thread or split pane, and composer. **Shift+F6** goes back. In a list, use **↑**, **↓**, **Home** or **End** to move. Press **Enter** to open the focused room or reply to a focused timeline message.
 
 Choose **Select Message** or press **Space** on a focused message. Click more rows or use **Space** to toggle up to 100 messages in one timeline or thread. With a message focused, `⌘C` copies the current text in display order, skipping removed messages. **Esc** clears the selection after dismissing active editor modes.
+
+### Split view
+
+From a joined room, press `⌘⇧B` or choose **Open in Split View** in the Command Palette. Type another joined room’s name and press **Enter**. Spaces, invitations and rooms you’re leaving are excluded.
+
+The read-only pane shows up to 48 cached messages from the second room’s main timeline, newest first. It updates during sync and can show decrypted text. It hides the text of messages marked with Matrix spoilers and skips ignored senders and thread replies. Browsing here leaves read positions unchanged and requests no media, reply previews or older history.
+
+- **Swap rooms** opens the second room normally and clears its marked-unread flag.
+- Click a message or use **↓** and **Enter** to swap and jump to that message, leaving newer messages unread.
+
+Each room keeps its draft. Only the main pane has a composer. Press **Esc** in the side pane to close it.
 
 ### Preview a link
 
@@ -57,6 +68,16 @@ Atrium can fetch image previews as you browse. Open audio and files explicitly. 
 In an empty room composer, choose **Share a location** and enter a latitude and longitude, for example `48.8566, 2.3522`. A plain `geo:` URI also works. Choose **Preview**, check the room, encryption status and coordinates, then choose **Send location**. Atrium does not look up your location or contact a map service.
 
 The optional [Linux voice package](development.md#optional-linux-voice-calls) supports one-to-one voice calls and [voice messages](development.md#voice-messages-on-linux). In a two-person, invite-only room, use **Voice** to check the other person’s Matrix ID before calling or listening for an invitation.
+
+### Call history
+
+Call history is **off by default**. Open the Command Palette (`Ctrl+Shift+A` on Linux), choose **Call history**, then **Enable call history**. Atrium then logs outgoing attempts and incoming calls it observes on this device. It doesn’t turn on listening or import earlier calls. Type **Missed** to filter the list. Selecting a call opens its room without dialling.
+
+The encrypted journal keeps the last 30 calls at most. Each entry contains the room and peer IDs, a room membership stamp, start time, direction and outcome. Call history excludes audio and signalling payloads. If Atrium closes before saving the outcome, you may see **Interrupted**.
+
+Choose **Clear or turn off history…** → **Clear calls** to keep saving future calls, or **Clear and turn off** to stop. If saving fails, retry before quitting or the old history or setting may return.
+
+Atrium removes entries when it detects that you left the room or ignored the other person. A leave and rejoin or an ignore and undo can go unnoticed during a sync gap. If Atrium detects during recovery that someone was removed from your ignore list but can’t tell who, it clears the entire call list.
 
 ### Polls
 
@@ -115,7 +136,7 @@ To ignore someone, open the room’s member list and confirm **Ignore**. To undo
 
 In a thread, choose **Follow** or **Unfollow** to update your subscription on a server that advertises MSC4306. Atrium checks the subscription when you open the thread. After an uncertain response, reopen it to check the server’s decision.
 
-To silence alerts for replies, including mentions, choose **Mute** under **Alerts on this device** in the thread. Atrium must be able to identify the reply’s thread. **Unmute** restores alerts. These choices stay in the encrypted journal, leave your subscription unchanged and expire when you leave the room.
+To silence alerts for replies, including mentions, choose **Mute** under **Alerts on this device** in the thread. Atrium must be able to identify the reply’s thread. **Unmute** restores alerts. These choices stay in the encrypted journal, leave your subscription unchanged and expire when Atrium detects you’ve left the room.
 
 ## Search this device
 
