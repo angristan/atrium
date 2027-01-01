@@ -25,10 +25,12 @@ test "withdrawn encrypted viewport downloads stop before decoding without cancel
             events.release(); wake.release(); replies.release()
         }
         let url = "mxc://srv/picture"
+        let (_, file) = matrix.crypto.encrypt_attachment([1u8], [1u8; 32], [2u8; 8])
+        file.url = url.clone()
         let job = MediaDownloadJob {
             viewport_id: 19, session_gen: 7, sess: renewable(), allow_local_http: false, cache_dir: "",
             mxc_url: url.clone(), is_thumbnail: false, width: 512, height: 512,
-            encrypted_file: .Some(matrix.types.EncryptedFile { url: url.clone(), key_k: "k", iv: "iv", sha256: "h" })
+            encrypted_file: .Some(file)
         }
         let key = atrium.inline_key(url, job.encrypted_file)
         interest.with_mutex { mut state => state.urls.insert(key.clone(), 19) }
@@ -93,5 +95,92 @@ test "reissued preview stops the previous owner before each fallback GET" {
             assert http.ClientStubCtrl.request_count() == stop + 5
             assert events.try_recv() is .Ok(.MediaFailed { viewport_id: 0, .. })
         }
+    }
+}
+
+test "unusable encrypted previews never fetch on cold or warm caches" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let url = "mxc://srv/picture"
+        let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [80u8, 100u8, 0u8, 255u8] })?
+        let (cipher, file) = matrix.crypto.encrypt_attachment(png, [1u8; 32], [2u8; 8])
+        file.url = url.clone()
+        let interest = Shared.new_mutex(MediaInterest { gen: 7, lightbox: 3, original: url.clone() })
+        defer interest.release_mutex()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let replies = std.sync.Channel.unbounded<WorkerInput>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let reply = replies.sink()
+        defer {
+            tx.release(); pulse.release(); reply.release()
+            events.release(); wake.release(); replies.release()
+        }
+        let job = MediaDownloadJob {
+            session_gen: 7, sess: renewable(), allow_local_http: false, cache_dir: "/cache",
+            mxc_url: url.clone(), is_thumbnail: false, width: 512, height: 512
+        }
+        let path = media_cache_file_path(job.cache_dir, url, true, false, false, 512, 512)
+        std.sys.Fs.make_dir_all(job.cache_dir)?
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/_matrix/client/v1/media/download/srv/picture" }, 200, cipher.clone())
+        for warm in [false, true] {
+            if warm { std.sys.Fs.write(path, cipher)? }
+            for field in ["version", "key", "iv", "hash", "url"] {
+                let bad = file.clone()
+                if field == "version" { bad.v = "v3" }
+                if field == "key" { bad.key_k = "AA" }
+                if field == "iv" { bad.iv = "AA" }
+                if field == "hash" { bad.sha256 = "AA" }
+                if field == "url" { bad.url = "mxc://srv/other" }
+                job.encrypted_file = .Some(bad)
+                let key = atrium.inline_key(url, job.encrypted_file)
+                job.cache_only = true
+                run_media_job_http(interest, job, reply, tx, pulse)
+                assert events.try_recv().is_err()
+                job.cache_only = false
+                job.for_lightbox = true
+                job.lightbox_id = 3
+                run_media_job_http(interest, job, reply, tx, pulse)
+                assert events.try_recv() is .Ok(.MediaFailed { session_gen: 7, lightbox_id: 3, key: failed, invalid_metadata: true, .. }) && failed == url
+                job.for_lightbox = false
+                job.lightbox_id = 0
+                job.viewport_id = 19
+                run_media_job_http(interest, job, reply, tx, pulse)
+                assert events.try_recv() is .Ok(.MediaWithdrawn { viewport_id: 19, .. })
+                interest.with_mutex { mut state => state.urls.insert(key.clone(), 19) }
+                run_media_job_http(interest, job, reply, tx, pulse)
+                assert events.try_recv() is .Ok(.MediaFailed { session_gen: 7, viewport_id: 19, key: failed, invalid_metadata: true, .. }) && failed == key
+                interest.with_mutex { mut state => state.urls = Map.new() }
+                job.viewport_id = 0
+                assert http.ClientStubCtrl.request_count() == 0
+            }
+            assert std.sys.Fs.exists(path)? == warm
+        }
+        assert replies.try_recv().is_err()
+        job.encrypted_file = .Some(file)
+        run_media_job_http(interest, job, reply, tx, pulse)
+        assert events.try_recv() is .Ok(.MediaDecoded { asset, .. }) && asset.frames[0][0] == 80
+        assert http.ClientStubCtrl.request_count() == 0
+        // A valid descriptor can still recover from a damaged cache entry.
+        std.sys.Fs.write(path, [0u8])?
+        run_media_job_http(interest, job, reply, tx, pulse)
+        assert events.try_recv() is .Ok(.MediaDecoded { asset, .. }) && asset.frames[0][0] == 80
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "fallback dispatch rejects unusable encrypted previews before HTTP" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let (_, file) = matrix.crypto.encrypt_attachment([1u8], [1u8; 32], [2u8; 8])
+        file.url = "mxc://srv/picture"
+        file.v = "v3"
+        let key = atrium.inline_key(file.url, .Some(file.clone()))
+        let events = dispatch_stubbed(mut st, .DownloadMedia {
+            session_gen: 7, viewport_id: 19, mxc_url: file.url.clone(), encrypted_file: .Some(file),
+            is_thumbnail: true, width: 512, height: 512
+        })
+        assert http.ClientStubCtrl.request_count() == 0
+        assert events.len() == 1 && events[0] is .MediaFailed { viewport_id: 19, key: failed, invalid_metadata: true, .. } && failed == key
     }
 }
