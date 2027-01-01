@@ -7,6 +7,7 @@ priv struct VoiceRuntime {
     serial: u64 = 0
     armed: bool = false
     dialing: bool = false
+    selection_seen: bool = false
     target: Option<atrium.worker.CallTarget> = .None
     media: Option<atrium.voice.Session> = .None
     deadline_ms: u64 = 0
@@ -25,6 +26,7 @@ priv fn voice_stop(mut h: VoiceRuntime, mut s: AppState, reason: str, outcome: a
     if h.armed { voice_queue(mut h, .Release) }
     h.armed = false
     h.dialing = false
+    h.selection_seen = false
     h.target = .None
     h.deadline_ms = 0
     s.voice = VoicePanel {}
@@ -104,7 +106,7 @@ priv fn timeout_outcome(h: VoiceRuntime, s: AppState) -> atrium.worker.CallOutco
     if s.voice.step == .Ringing { return .Missed }
     // A dial deadline also covers local offer preparation. Only an
     // acknowledged offer has a target and can expire unanswered.
-    if s.voice.step == .Dialing && h.dialing && h.target.is_some() { return .Unanswered }
+    if s.voice.step == .Dialing && h.dialing && !h.selection_seen && h.target.is_some() { return .Unanswered }
     .Failed
 }
 
@@ -114,6 +116,7 @@ priv fn retire_voice_target(mut h: VoiceRuntime, mut s: AppState) needs { atrium
     if h.media.take() is .Some(media) { media.close() }
     let ticket = h.serial
     h.outgoing.retain { cmd => !(cmd is .Call { ticket: old, .. } && old == ticket) }
+    h.selection_seen = false
     h.target = .None
     h.deadline_ms = 0
     if s.voice.intent != .Some(.Close) { s.voice.intent = .None }
@@ -212,6 +215,8 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
     if u.polite == h.dialing || !matrix.calls.valid_id(u.target.call_id) ||
         (h.target is .Some(target) && target.call_id != u.target.call_id) { fail .InvalidCall }
     h.target = .Some(u.target.clone())
+    // Selection proves an answer even if it is too late to apply the SDP.
+    if u.phase == .Selected { h.selection_seen = true }
     if expired { return }
     // A selected session keeps the old negotiation deadline on later ICE
     // updates. It matters only until we have applied the first selection.
@@ -233,12 +238,26 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
     } else { h.deadline_ms = u.deadline_ms }
 }
 
-priv fn voice_tick(mut h: VoiceRuntime, mut s: AppState, quit: bool) -> bool
+@derive(Copy)
+priv enum VoicePumpPhase { AfterDrain, AfterInput, Quit }
+
+priv fn voice_tick(mut h: VoiceRuntime, mut s: AppState, phase: VoicePumpPhase) -> bool
     needs { atrium.voice.Native, std.sys.Clock } fails { atrium.voice.Error } {
     let now = std.sys.Clock.now() / 1000000u64
-    if quit || ((h.armed || h.deadline_ms != 0 || s.voice.step != .Closed) && !voice_current(h, s)) {
+    if phase is .Quit || ((h.armed || h.deadline_ms != 0 || s.voice.step != .Closed) && !voice_current(h, s)) {
         voice_stop(mut h, mut s, "")
         return true
+    }
+    // Input polling can outlast the deadline while evidence queues. Stop
+    // immediately on close, but drain again before acting on consent,
+    // polling media or deciding a timeout. The loop drains before waiting.
+    if phase is .AfterInput {
+        if s.voice.intent == .Some(.Close) {
+            voice_input(mut h, mut s, .Close, now)?
+            return true
+        }
+        if h.deadline_ms != 0 && now >= h.deadline_ms { s.voice.intent = .None }
+        return false
     }
     if h.deadline_ms != 0 && now >= h.deadline_ms {
         let outcome = timeout_outcome(h, s)
@@ -260,11 +279,11 @@ priv fn voice_tick(mut h: VoiceRuntime, mut s: AppState, quit: bool) -> bool
     changed
 }
 
-priv fn voice_pump(mut h: VoiceRuntime, mut s: AppState, worker: atrium.worker.MatrixWorker, quit: bool) -> bool
+priv fn voice_pump(mut h: VoiceRuntime, mut s: AppState, worker: atrium.worker.MatrixWorker, phase: VoicePumpPhase) -> bool
     needs { atrium.voice.Native, std.sys.Clock } {
     if s.voice.step == .Closed && s.voice.intent.is_none() && !h.armed && h.deadline_ms == 0 &&
         h.outgoing.is_empty() && h.media.is_none() { return false }
-    let changed = voice_tick(mut h, mut s, quit) catch { err => {
+    let changed = voice_tick(mut h, mut s, phase) catch { err => {
         voice_error(mut h, mut s, err)
         true
     } }
