@@ -1,0 +1,179 @@
+namespace atrium
+
+priv fn paged_search() -> AppState {
+    let s = live_room()
+    s.screen = .Workspace
+    s.drawer_tab = .Search
+    s.drawer_w = ui.motion.Track.rest(356.0)
+    s.store.timelines.insert("!a:srv", [inbox_event("local")])
+    inbox_msg(mut s, .SetRoomSearchQuery("there"))
+    s.refresh_derived_cache()
+    assert s.pending_worker_cmds.len() == 1 && s.drawer_search_hits().len() == 1
+    s.pending_worker_cmds.clear()
+    s
+}
+
+priv fn search_page(mut s: AppState, ids: Vec<str>, next: str) {
+    let hits: Vec<matrix.api.ServerSearchHit> = []
+    for id in ids { hits.push(matrix.api.ServerSearchHit { event: inbox_event(id), rank: 1.0 }) }
+    let request = s.search_request_id
+    receive(mut s, .SearchServerResults {
+        query: "there", session_gen: 7, request_id: request, room_id_filter: .Some("!a:srv")
+        hits: move hits, next_batch: next.clone(), count: 100
+    })
+}
+
+priv fn more_results(mut s: AppState) {
+    let request = s.search_request_id
+    inbox_msg(mut s, .MoreServerResults { gen: 7, request_id: request })
+}
+
+test "manual search pages preserve the index and cursor across failure and stop on cycles" {
+    let s = paged_search()
+    search_page(mut s, ["local", "first"], "A")
+    assert s.pending_worker_cmds.is_empty() && s.can_page_search()
+    more_results(mut s)
+    more_results(mut s)
+    assert s.pending_worker_cmds.len() == 1 && s.search_busy
+    assert s.pending_worker_cmds[0] is .SearchServerEvents {
+        room_id_filter: .Some("!a:srv"), query: "there", next_batch: "A", request_id: 2, session_gen: 7, ..
+    }
+    receive(mut s, .SearchServerErr { query: "there", request_id: 2, session_gen: 7, message: "offline" })
+    assert s.can_page_search() && s.search_server_hits.len() == 2 && s.search_server_count == 100
+    assert s.search_cache_current() && s.drawer_search_hits()[0].event_id == "local"
+    more_results(mut s)
+    assert s.pending_worker_cmds[1] is .SearchServerEvents { next_batch: "A", request_id: 3, .. }
+    receive(mut s, .SearchServerResults { query: "there", request_id: 2, session_gen: 7,
+        room_id_filter: .Some("!a:srv"), hits: [], next_batch: "late" })
+    assert s.search_busy
+    search_page(mut s, ["first", "older", "older"], "B")
+    assert s.search_server_hits.len() == 3 && s.search_server_error.is_empty()
+    more_results(mut s)
+    search_page(mut s, [], "A")
+    assert !s.can_page_search() && !s.search_busy
+    more_results(mut s)
+    assert s.pending_worker_cmds.len() == 3
+}
+
+test "page bindings reject identity changes, departed rooms and stale local actions" {
+    let s = paged_search()
+    search_page(mut s, ["first"], "A")
+    s.store.me_user_id = "@other:srv"
+    more_results(mut s)
+    assert atrium.overlays.search_hit_thread(s, "!a:srv", "first").is_none()
+    s.store.me_user_id = "@me:srv"
+    s.session_gen += 1
+    assert !s.can_page_search()
+    s.session_gen -= 1
+    let _ = s.leaving_rooms.insert("!a:srv")
+    more_results(mut s)
+    let _ = s.leaving_rooms.remove("!a:srv")
+    s.active_room_id = ""
+    more_results(mut s)
+    s.active_room_id = "!a:srv"
+    assert s.pending_worker_cmds.is_empty()
+    more_results(mut s)
+    inbox_msg(mut s, .SetRoomSearchQuery("/local there"))
+    receive(mut s, .SearchServerResults { query: "there", request_id: 2, session_gen: 7,
+        room_id_filter: .Some("!a:srv"), hits: [], next_batch: "late" })
+    inbox_msg(mut s, .MoreServerResults { gen: 7, request_id: 1 })
+    assert s.pending_worker_cmds.is_empty() && s.search_server_hits.is_empty() && !s.can_page_search()
+}
+
+test "bounded server pages expose results beyond the old drawer cutoff" {
+    let s = paged_search()
+    for i in 0u64..4 {
+        if i > 0 { more_results(mut s) }
+        let ids: Vec<str> = []
+        for j in 0u64..35 { ids.push("$i-$j") }
+        search_page(mut s, ids, "page-$i")
+    }
+    assert s.search_server_hits.len() == 120 && s.search_pages.limited && !s.can_page_search()
+    let w = ui.Scene.open<Msg>(8192, WIN_W, WIN_H)
+    let sh = ui.Window.headless(.Dark)
+    palette_frame(mut s, mut w, mut sh)
+    let list = ui.Id.root().child("atrium-root").child("workspace").child("right-drawer")
+        .child("drawer-inner").child("search-tab-col").child("search-results-scroll-!a:srv-there").child("search-results-col")
+    assert w.rect_of(list.child("sr-6:!a:srv3-29")).is_some()
+}
+
+test "drawn search shortcut continues an empty page and a click opens historical context" {
+    let s = paged_search()
+    search_page(mut s, [], "older")
+    let w = ui.Scene.open<Msg>(2048, WIN_W, WIN_H)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let col = ui.Id.root().child("atrium-root").child("workspace").child("right-drawer")
+        .child("drawer-inner").child("search-tab-col")
+    let button = col.child("search-page-wrap").child("search-page")
+    palette_frame(mut s, mut w, mut sh)
+    assert w.rect_of(button).is_some()
+    w.input_with(mut s, .Focus { id: focus_target_id(.RoomSearch, s.search_field_key()) }, draw, handle_msg)
+    palette_frame(mut s, mut w, mut sh)
+    w.input_with(mut s, .Key { key: .Char { ch: 106 }, mods: ui.Mods { cmd: true } }, draw, handle_msg)
+    assert s.pending_worker_cmds.len() == 1 && s.search_busy
+    s.pending_worker_cmds.clear()
+    search_page(mut s, ["local", "historic"], "")
+    w.invalidate()
+    palette_frame(mut s, mut w, mut sh)
+    assert w.rect_of(button).is_none()
+    let list = col.child("search-results-scroll-!a:srv-there").child("search-results-col")
+    let .Some(box) = w.rect_of(list.child("sr-6:!a:srvhistoric")) else { fail NotFound {} }
+    w.input_with(mut s, .Down { x: box.x + 12.0, y: box.y + 12.0 }, draw, handle_msg)
+    w.input_with(mut s, .Up { x: box.x + 12.0, y: box.y + 12.0 }, draw, handle_msg)
+    assert s.pending_worker_cmds[0] is .LoadEventContext { room_id: "!a:srv", event_id: "historic", .. }
+    let request = s.context_request_id
+    receive(mut s, .EventContextLoaded {
+        room_id: "!a:srv", event_id: "historic", request_id: request, session_gen: 7, events: [inbox_event("historic")]
+    })
+    assert s.scroll_intent is .JumpToEvent { event_id: "historic" }
+}
+
+test "all rooms search keeps matching IDs distinct while local copies win within one room" {
+    let s = paged_search()
+    s.store.rooms.insert("!b:srv", matrix.types.RoomSummary { room_id: "!b:srv", membership: "join" })
+    inbox_msg(mut s, .SetSearchScope(.AllRooms))
+    let copy = inbox_event("local")
+    copy.room_id = "!b:srv"
+    let request = s.search_request_id
+    receive(mut s, .SearchServerResults {
+        query: "there", session_gen: 7, request_id: request, next_batch: "A", hits: [
+            matrix.api.ServerSearchHit { event: inbox_event("local"), rank: 1.0 },
+            matrix.api.ServerSearchHit { event: move copy, rank: 1.0 }
+        ]
+    })
+    assert atrium.overlays.search_hit_thread(s, "!a:srv", "local").is_some()
+    assert atrium.overlays.search_hit_thread(s, "!b:srv", "local").is_some()
+    more_results(mut s)
+    assert s.pending_worker_cmds[1] is .SearchServerEvents { room_id_filter: .None, next_batch: "A", .. }
+    s.store.apply_ignore_list(r#"{"ignored_users":{"@other:srv":{}}}"#)
+    bump_store_rev(mut s)
+    assert atrium.overlays.search_hit_thread(s, "!b:srv", "local").is_none()
+    s.store.apply_ignore_list(r#"{"ignored_users":{}}"#)
+    let _ = s.store.rooms.remove("!b:srv")
+    bump_store_rev(mut s)
+    assert atrium.overlays.search_hit_thread(s, "!b:srv", "local").is_none()
+}
+
+test "failed continuation offers a rendered retry without hiding existing matches" {
+    let s = paged_search()
+    search_page(mut s, ["first"], "again")
+    more_results(mut s)
+    s.pending_worker_cmds.clear()
+    receive(mut s, .SearchServerErr { session_gen: 7, request_id: 2, query: "there", message: "private details" })
+    let w = ui.Scene.open<Msg>(2048, WIN_W, WIN_H)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    palette_frame(mut s, mut w, mut sh)
+    let labels = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert labels.contains("Server search failed") && !labels.contains("private details")
+    let col = ui.Id.root().child("atrium-root").child("workspace").child("right-drawer")
+        .child("drawer-inner").child("search-tab-col")
+    let list = col.child("search-results-scroll-!a:srv-there").child("search-results-col")
+    for id in ["first", "local"] { assert w.rect_of(list.child("sr-6:!a:srv$id")).is_some() }
+    let .Some(box) = w.rect_of(col.child("search-page-wrap").child("search-page")) else { fail NotFound {} }
+    w.input_with(mut s, .Down { x: box.x + 12.0, y: box.y + 12.0 }, draw, handle_msg)
+    w.input_with(mut s, .Up { x: box.x + 12.0, y: box.y + 12.0 }, draw, handle_msg)
+    assert s.pending_worker_cmds.len() == 1
+    assert s.pending_worker_cmds[0] is .SearchServerEvents { next_batch: "again", request_id: 3, .. }
+}

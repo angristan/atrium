@@ -1,0 +1,115 @@
+namespace atrium
+
+pub const SEARCH_PAGE_SIZE: u64 = 30
+priv const SEARCH_PAGE_LIMIT: u64 = 4
+
+pub struct SearchPages {
+    query: str = ""
+    room: Option<str> = .None
+    gen: u64 = 0
+    account: str = ""
+    user: str = ""
+    // Successful requests only: a failed cursor remains retryable.
+    consumed: Vec<str> = []
+    next: str = ""
+    pub limited: bool = false
+}
+
+priv fn search_account(s: AppState) -> str {
+    if s.session is .Some(sess) { return atrium.local.account_id(sess) }
+    ""
+}
+
+priv fn search_allowed(s: AppState, q: str) -> bool {
+    !s.demo_mode && s.signout is .Idle && q.len() >= 2 && !local_query(q) && !s.device_search()
+        && !(s.session is .Some(sess) && sess.user_id != s.store.me_user_id)
+        && (s.search_scope is .AllRooms || (s.store.searchable_room(s.active_room_id)
+            && !s.leaving_rooms.contains_str(s.active_room_id)))
+}
+
+pub fn AppState.server_search_current(s: AppState) -> bool {
+    let p = s.search_pages
+    !p.query.is_empty() && p.gen == s.session_gen && p.user == s.store.me_user_id
+        && p.query == s.room_search_query.trim() && search_allowed(s, p.query)
+        && p.account == search_account(s) && match p.room {
+            .Some(room) => s.search_scope is .ThisRoom && room == s.active_room_id
+            .None => s.search_scope is .AllRooms
+        }
+}
+
+pub fn AppState.can_page_search(s: AppState) -> bool {
+    !s.search_busy && (!s.search_pages.next.is_empty() || !s.search_server_error.is_empty())
+        && s.server_search_current()
+}
+
+priv fn request_search_page(mut s: AppState) {
+    s.search_request_id += 1
+    s.search_busy = true
+    s.search_server_error = ""
+    s.pending_worker_cmds.push(.SearchServerEvents {
+        query: s.search_pages.query.clone(), room_id_filter: s.search_pages.room.clone()
+        account: s.search_pages.account.clone(), next_batch: s.search_pages.next.clone()
+        request_id: s.search_request_id, session_gen: s.session_gen
+    })
+}
+
+priv fn dispatch_server_search_if_needed(mut s: AppState) {
+    let q = s.room_search_query.trim()
+    // Input and scope can change again before this frame's commands drain.
+    s.pending_worker_cmds.retain { cmd => !(cmd is .SearchServerEvents { .. }) }
+    s.search_server_hits = []
+    s.search_server_count = 0
+    s.search_server_error = ""
+    s.search_pages = SearchPages {}
+    if !search_allowed(s, q) {
+        if s.search_busy { s.search_request_id += 1 }
+        s.search_busy = false
+        return
+    }
+    s.search_pages = SearchPages {
+        query: move q, gen: s.session_gen, account: search_account(s), user: s.store.me_user_id.clone()
+        room: if s.search_scope is .ThisRoom { .Some(s.active_room_id.clone()) } else { .None }
+    }
+    request_search_page(mut s)
+}
+
+priv fn search_reply_matches(s: AppState, gen: u64, request: u64, query: str) -> bool {
+    s.search_busy && request == s.search_request_id && gen == s.session_gen
+        && query == s.search_pages.query && s.server_search_current()
+}
+
+pub fn search_key(room: str, event: str) -> str {
+    "${room.len()}:$room$event"
+}
+
+priv fn accept_search_page(
+    mut s: AppState, move hits: Vec<matrix.api.ServerSearchHit>, count: u64, move next: str,
+) {
+    s.search_busy = false
+    if s.search_pages.consumed.is_empty() { s.search_server_count = count }
+    s.search_pages.consumed.push(std.mem.replace(mut s.search_pages.next, ""))
+    if !next.is_empty() {
+        if s.search_pages.consumed.len() >= SEARCH_PAGE_LIMIT || next.len() > 4096
+            || s.search_pages.consumed.contains(next) {
+            s.search_pages.limited = true
+        } else {
+            s.search_pages.next = move next
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for hit in s.search_server_hits {
+        let _ = seen.insert(search_key(hit.event.room_id, hit.event.event_id))
+    }
+    let added: u64 = 0
+    for hit in move hits {
+        if added >= SEARCH_PAGE_SIZE { break }
+        let ev = hit.event
+        if ev.event_id.is_empty() || !s.store.searchable_room(ev.room_id)
+            || s.leaving_rooms.contains_str(ev.room_id)
+            || (s.search_pages.room is .Some(room) && ev.room_id != room)
+            || !seen.insert(search_key(ev.room_id, ev.event_id)) { continue }
+        s.search_server_hits.push(move hit)
+        added += 1
+    }
+    discard_redacted_hits(mut s)
+}
