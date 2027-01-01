@@ -16,6 +16,7 @@ import runpy
 import secrets
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,18 @@ def exercise(binary, root, env, port):
         return [e["content"] for e in chunk if e["type"] == "m.room.message"
                 and e["sender"] == alice["user_id"]]
 
+    def uploads():
+        # A canceled draft could leak media without ever posting a room event.
+        database = (root / "synapse" / "server.db").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(database, uri=True)) as db:
+            rows = db.execute("SELECT media_id FROM local_media_repository WHERE user_id = ?",
+                              (alice["user_id"],))
+            return ["mxc://atrium.test/" + media_id for media_id, in rows]
+
+    def unpublished():
+        if messages() or uploads():
+            raise RuntimeError("Voice message posted or uploaded before Send")
+
     trace = root / "opens"
 
     def check_opens(*expected):
@@ -132,12 +145,12 @@ def exercise(binary, root, env, port):
                 clock_tick()
             click(435, 166)
             app.wait(lambda: panel(app, "review"), "Review missing after Stop")
-            if messages():
-                raise RuntimeError("Peer received a message before Send")
+            unpublished()
 
         record(1, [])
         click(548, 190)
         app.wait(lambda: not panel(app, "review"), "Cancel did not dismiss Review")
+        unpublished()
         record(6, [b"record"])
         click(412, 190)
         app.wait(lambda: panel(app, "playing"), "Preview did not play")
@@ -147,33 +160,42 @@ def exercise(binary, root, env, port):
         click(412, 166)
         app.wait(lambda: panel(app, "playing"), "Resume did not restore Pause")
         clock_tick()
-        if not panel(app, "playing"):
-            raise RuntimeError("Preview ended before explicit Stop")
+        # Stop from acknowledged Pause: natural EOS would also restore Review
+        # during playback, but the paused transport cannot advance to EOS.
+        click(412, 166)
+        app.wait(lambda: panel(app, "paused"), "Preview did not pause again before Stop")
         click(480, 166)
         app.wait(lambda: panel(app, "review"), "Preview Stop did not restore Review")
-        if messages():
-            raise RuntimeError("Preview published a message")
+        unpublished()
         click(466, 190)
         sent = app.wait(messages, "No voice message received")
         app.quit()
         check_opens(b"record", b"record", b"play")
         if len(sent) != 1 or messages() != sent:
             raise RuntimeError("Expected only the explicitly sent clip")
+        if uploads() != [sent[0]["url"]]:
+            raise RuntimeError("Expected exactly one upload matching the sent clip")
         verify_audio(port, bob, sent[0])
 
 
 def main():
     if len(sys.argv) != 2 or [name for _, name in socket.if_nameindex()] != ["lo"]:
         sys.exit("Requires loopback-only isolation and a test binary.")
-    binary = Path(sys.argv[1]).resolve(strict=True)
-    if MARKER + b"%s\n\0" not in binary.read_bytes():
-        sys.exit("Requires a dedicated ATRIUM_TEST_VOICE_X11 build.")
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, desktop["synapse"]["interrupted"])
     with tempfile.TemporaryDirectory(prefix="atrium-voice-x11-") as tmp:
         root = Path(tmp).resolve()
+        # A concurrent rebuild can replace the source path during onboarding.
+        # Execute exactly the bytes checked here, never reopen that path.
+        image = Path(sys.argv[1]).read_bytes()
+        if MARKER + b"%s\n\0" not in image:
+            sys.exit("Requires a dedicated ATRIUM_TEST_VOICE_X11 build.")
+        binary = root / "atrium"
+        binary.write_bytes(image)
+        binary.chmod(0o500)
+        del image
         os.chdir(root)
         directory = root / "synapse"
         directory.mkdir()
@@ -188,7 +210,7 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, http.client.HTTPException, subprocess.SubprocessError,
-            ValueError, KeyError, TypeError):
+            ValueError, KeyError, TypeError, sqlite3.Error):
         sys.exit("Desktop voice setup, local Matrix request or child process failed.")
     except RuntimeError as error:
         sys.exit(str(error))
