@@ -71,6 +71,8 @@ def mock(tool, args):
                 archive.extractall(dst)
         else:
             shutil.copytree(src, dst)
+    elif tool == "spctl" and fault == "directory":
+        Path("Atrium-1.2.0-42-arm64.zip").mkdir()
     elif tool == "spctl" and fault == "assessment":
         sys.exit(1)
 
@@ -86,8 +88,9 @@ class Packaging(unittest.TestCase):
             shutil.copy(Path(__file__).with_name(name), scripts)
         (self.root / "assets").mkdir()
         (self.root / "assets/Atrium.icns").touch()
-        for name in "bash dirname mktemp rm mkdir cp chmod cat touch awk grep ln".split():
-            (scripts / name).symlink_to(shutil.which(name))
+        system_path = "/bin:/usr/bin" if sys.platform == "darwin" else None
+        for name in "bash dirname mktemp rm mkdir cp chmod cat touch awk grep ln link".split():
+            (scripts / name).symlink_to(shutil.which(name, path=system_path))
         for name in "uname blood lipo xcrun codesign ditto plutil syspolicy_check spctl".split():
             path = scripts / name
             path.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" -IB "{Path(__file__).resolve()}" --mock {name} "$@"\n')
@@ -103,6 +106,8 @@ class Packaging(unittest.TestCase):
         )
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         self.assertFalse(list(self.root.glob(".atrium-release.*")))
+        if not success:
+            self.assertNotIn("Verified ", result.stdout)
         if not success and not existing:
             self.assertFalse(list(self.root.glob("*.zip")))
         return [json.loads(line) for line in calls.read_text().splitlines()]
@@ -122,6 +127,36 @@ class Packaging(unittest.TestCase):
         self.assertEqual(calls, [["uname", "-s"]])
         self.assertEqual(target.read_text(), "keep")
 
+    def test_incompatible_link_stops_before_build(self):
+        link = self.root / "scripts/link"
+        link.unlink()
+        link.write_text('#!/usr/bin/env bash\nexec ln "$@"\n')
+        link.chmod(0o700)
+        self.assertEqual(self.package(ARGS + SUBMIT), [["uname", "-s"]])
+
+    def test_output_becomes_directory(self):
+        calls = self.package(ARGS + SUBMIT, "directory", existing=True)
+        self.assertEqual(calls[-1][0], "spctl")
+        self.assertEqual(list((self.root / "Atrium-1.2.0-42-arm64.zip").iterdir()), [])
+
+    def test_offline_build(self):
+        for mode in ("--dev", "--release"):
+            with self.subTest(mode=mode):
+                calls = self.root / "calls"
+                calls.write_text("")
+                subprocess.run(
+                    ["scripts/build-app.sh", mode], cwd=self.root, check=True,
+                    env={"PATH": str(self.root / "scripts"), "ATRIUM_SIGN_IDENTITY": "-"},
+                    stdout=subprocess.PIPE,
+                )
+                commands = [json.loads(line) for line in calls.read_text().splitlines()]
+                self.assertEqual(commands[0][:5], ["blood", "--frozen", "build", "atrium.main", mode])
+                self.assertEqual([c[:-1] for c in commands if c[0] == "codesign"], [
+                    ["codesign", "--force", "--deep", "--sign", "-"],
+                    ["codesign", "--verify", "--strict", "--deep"],
+                ])
+                self.assertEqual(any(c[:2] == ["xcrun", "vtool"] for c in commands), mode == "--release")
+
     def test_signed_only(self):
         calls = self.package(ARGS, success=True)
         self.assertFalse(any(c[0] in ("spctl", "syspolicy_check") for c in calls))
@@ -137,6 +172,18 @@ class Packaging(unittest.TestCase):
                  c[:2] in (["xcrun", "notarytool"], ["xcrun", "stapler"]) or "-R" in c]
         self.assertEqual([c[1] for c in steps[1:]], [
             "--verify", "-c", "notarytool", "stapler", "-c", "-x", "--verify", "stapler", "distribution", "--assess"])
+        requirement = (
+            '=anchor apple generic and identifier "dev.atrium.matrix" and '
+            'certificate 1[field.1.2.840.113635.100.6.2.6] exists and '
+            'certificate leaf[field.1.2.840.113635.100.6.1.13] exists and '
+            f'certificate leaf[subject.OU] = "{TEAM}"'
+        )
+        for verify in (steps[1], steps[7]):
+            self.assertEqual(verify[:-2], ["codesign", "--verify", "--strict", "--deep", "-R"])
+            self.assertEqual(" ".join(verify[-2].split()), requirement)
+        checked = steps[6][-1] + "/" + APP
+        self.assertEqual(steps[-2], ["syspolicy_check", "distribution", checked])
+        self.assertEqual(steps[-1], ["spctl", "--assess", "--type", "execute", "--verbose=4", checked])
         self.assertEqual(steps[2][-1], steps[3][3])
         self.assertEqual(steps[5][-1], steps[6][-2])
         for step in steps[-4:]:

@@ -31,6 +31,14 @@ work=$(mktemp -d "$PWD/.atrium-release.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
+# Check the output volume and POSIX link semantics before signing or submitting.
+: > "$work/probe"
+link "$work/probe" "$work/probe-link" || fail "Requires link and hard-link support"
+mkdir "$work/directory"
+if link "$work/probe" "$work/directory" 2>/dev/null; then
+    fail "link must reject directory destinations"
+fi
+
 # Keep the ordinary build checks and bypass automatic identity selection.
 ATRIUM_SIGN_IDENTITY=- "$root/scripts/build-app.sh" --release
 app="$work/Atrium.app"
@@ -84,6 +92,6 @@ if [[ $notarize == yes ]]; then
     spctl --assess --type execute --verbose=4 "$checked"
 fi
 
-# Link on the same filesystem so an existing release cannot be overwritten.
-ln "$work/final.zip" "$output"
+# Publish atomically at this exact path, even if a directory appeared there.
+link "$work/final.zip" "$output"
 echo "Verified $output"

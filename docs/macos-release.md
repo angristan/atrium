@@ -32,7 +32,7 @@ Use an **existing** `notarytool` Keychain profile for the same team. Supply its 
 
 The script waits for Apple's `Accepted` status, staples the ticket to the app and creates a new ZIP. It extracts that ZIP, verifies the app, validates the ticket and runs `syspolicy_check distribution` and `spctl --assess`. Only then does it link the verified archive to `Atrium-1.2.0-42-arm64.zip`. Preserve those bytes for distribution.
 
-Existing outputs block a rerun. On failure the script removes its temporary directory. If submission was interrupted or rejected, check `xcrun notarytool history --keychain-profile example-profile` with approval before retrying. Cleanup cannot cancel a submission Apple already received.
+The script checks POSIX `link` behavior before the build. If a file or directory appears at the output path during packaging, the final hard link fails without writing inside it. Existing outputs block a rerun. On failure the script removes its temporary directory. If submission was interrupted or rejected, check `xcrun notarytool history --keychain-profile example-profile` with approval before retrying. Cleanup cannot cancel a submission Apple already received.
 
 ## Test coverage
 
