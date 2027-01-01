@@ -503,6 +503,18 @@ pub fn MatrixWorker.set_media_interest(w: MatrixWorker, gen: u64, urls: Map<str,
     }
 }
 
+// Publish before draining the UI queue. A superseded search can still be
+// waiting behind another HTTP command or a token refresh.
+pub fn MatrixWorker.set_search_request(w: MatrixWorker, gen: u64, request: u64) {
+    w.login_gate.state.with_mutex { mut state => state.search_request = .Some((gen, request)) }
+}
+
+priv fn search_cancelled(gate: LoginGate, gen: u64, request: u64) -> bool {
+    gate.state.with_mutex { mut state =>
+        state.closing || (state.search_request is .Some(current) && current != (gen, request))
+    }
+}
+
 /// Enqueues a `WorkerCmd` for immediate execution on the background Matrix thread.
 pub fn MatrixWorker.send(w: MatrixWorker, move cmd: atrium.WorkerCmd) -> bool {
     enqueue_worker_cmd(w.login_gate, w.cmd_sink, move cmd)
@@ -2651,6 +2663,9 @@ priv fn handle_cmd_http(
     // password-free device removal can wait for renewal.
     let wait_for_token = bearer_blocked(st, now_ms)
     let wait_for_confirmation = bearer_rejected(st) && !wait_for_token
+    if cmd is .SearchServerEvents { session_gen, request_id, .. } && search_cancelled(login_gate, session_gen, request_id) {
+        return
+    }
     let wait_for_identity = wait_for_token || st.refreshed_since_sync || st.capture != .Allowed
     if cmd is .RecoverFromBackup { session_gen, .. } {
         if session_gen != st.active_session_gen { return }
@@ -3997,10 +4012,16 @@ priv fn handle_cmd_http(
         }
 
         .SearchServerEvents { query, room_id_filter, request_id, session_gen, account, next_batch } => {
-            if session_gen != st.active_session_gen || query.trim().len() < 2 || atrium.local_query(query.trim()) { return }
+            if session_gen != st.active_session_gen || query.trim().len() < 2 || atrium.local_query(query.trim())
+                || search_cancelled(login_gate, session_gen, request_id) { return }
             let .Some(sess) = st.session.clone() else { return }
-            if account != atrium.local.account_id(sess) || sess.user_id != st.store.me_user_id
-                || (room_id_filter is .Some(room) && !st.store.searchable_room(room)) { return }
+            if account != atrium.local.account_id(sess) || sess.user_id != st.store.me_user_id { return }
+            if room_id_filter is .Some(room) && !st.store.searchable_room(room) {
+                emit_event(ev_sink, wake_tx, .SearchServerErr {
+                    query, request_id, session_gen, message: "Room unavailable"
+                })
+                return
+            }
             let cfg = make_client_cfg(sess, 12_000u64)
             match try matrix.api.search_room_events(cfg, query, room_id_filter, next_batch, atrium.SEARCH_PAGE_SIZE) {
                 .Ok(page) => {
@@ -4017,10 +4038,10 @@ priv fn handle_cmd_http(
                         session_gen: session_gen
                     })
                 }
-                .Err(err) => emit_event(ev_sink, wake_tx, .SearchServerErr {
+                .Err(_) => emit_event(ev_sink, wake_tx, .SearchServerErr {
                     query: move query
                     request_id: request_id
-                    message: "${err}"
+                    message: "Server search failed"
                     session_gen: session_gen
                 })
             }
