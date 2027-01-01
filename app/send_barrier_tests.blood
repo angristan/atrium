@@ -166,52 +166,108 @@ test "manual rotation stops capture on rejected state and never queues a retry" 
     }
 }
 
-priv layer PollDuringPut(input: std.sync.Sink<WorkerInput>, current: bool): http.Client needs { http.Client } {
+priv layer PollDuringPut(input: std.sync.Sink<WorkerInput>, reply: Option<SyncDone>): http.Client needs { http.Client } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         if req.url.ends_with("/send/m.room.message/first") {
-            let done = encryption_change_sync()
-            if !current { done.session_gen = 6 }
-            assert input.send(.SyncDone(move done)).is_ok()
+            if reply is .Some(done) { assert input.send(.SyncDone(done.clone())).is_ok() }
+            else {
+                assert input.send(.Cmd(.Shutdown)).is_ok()
+                input.close()
+            }
         }
         http.Client.open(req)?
     }
     ..
 }
 
+priv fn drain_during_put(mut st: WorkerState, move reply: Option<SyncDone>, move commands: Vec<atrium.WorkerCmd>) -> Vec<atrium.WorkerEvent>
+    needs { http.Client, std.sys.TlsRoots, std.sys.Dns, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    st.has_initial_sync = true
+    st.sync_in_flight_gen = .Some(7)
+    let gate = new_login_gate()
+    let sharing = SharingLane {}
+    let cache = matrix.store.ProtectedWriter.new()
+    let input = std.sync.Channel.unbounded<WorkerInput>()
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    let sink = input.sink()
+    defer {
+        sink.release(); input.release(); tx.release(); pulse.release()
+        events.release(); wake.release(); cache.close()
+        close_sharing(move sharing)
+        release_login_gate(move gate)
+    }
+    let batch: Vec<WorkerInput> = [.Cmd(held_send("first"))]
+    for cmd in move commands { batch.push(.Cmd(move cmd)) }
+    provide { tls.Unaudited, PollDuringPut(sink, reply) } {
+        drain_priority_inputs(gate, mut sharing, mut st, mut cache, input, tx, pulse, mut batch)
+        assert is_sync_in_flight_for_current(st)
+        if !input.is_closed() {
+            drain_priority_inputs(gate, mut sharing, mut st, mut cache, input, tx, pulse, mut batch)
+            assert is_sync_in_flight_for_current(st) == (reply is .Some(done) && done.session_gen != st.active_session_gen)
+            assert batch.is_empty() && input.len() == 0
+        }
+    }
+    let out: Vec<atrium.WorkerEvent> = []
+    let _ = events.drain(mut out)
+    move out
+}
+
 test "a poll arriving inside an urgent PUT fences the next send without extending the drain" {
     for current in [true, false] {
-        provide { std.sys.Host, tls.Unaudited, http.Client.Stub(.empty()) } {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
             let st = signed_in_worker()
-            st.has_initial_sync = true
-            st.sync_in_flight_gen = .Some(7)
             stub_send_state(true)
             http.ClientStubCtrl.on(.Put, .Any, 200, r#"{"event_id":"$sent"}"#)
-            let gate = new_login_gate()
-            let sharing = SharingLane {}
-            let cache = matrix.store.ProtectedWriter.new()
-            let input = std.sync.Channel.unbounded<WorkerInput>()
-            let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
-            let wake = std.sync.Channel.unbounded<u8>()
-            let tx = events.sink()
-            let pulse = wake.sink()
-            let sink = input.sink()
-            defer {
-                sink.release(); input.release(); tx.release(); pulse.release()
-                events.release(); wake.release(); cache.close()
-                close_sharing(move sharing)
-                release_login_gate(move gate)
-            }
-            let batch: Vec<WorkerInput> = [.Cmd(held_send("first")), .Cmd(held_send("second"))]
-            provide { PollDuringPut(sink, current) } {
-                drain_priority_inputs(gate, mut sharing, mut st, mut cache, input, tx, pulse, mut batch)
-            }
+            let done = encryption_change_sync()
+            if !current { done.session_gen = 6 }
+            let _ = drain_during_put(mut st, .Some(move done), [held_send("second")])
             let requests = http.ClientStubCtrl.requests()
             assert requests.len() == 2 && requests[0].url.ends_with("/first")
             assert requests[1].url.ends_with(if current { "/state" } else { "/second" })
-            assert is_sync_in_flight_for_current(st)
-            drain_priority_inputs(gate, mut sharing, mut st, mut cache, input, tx, pulse, mut batch)
-            assert is_sync_in_flight_for_current(st) != current
-            assert batch.is_empty() && input.len() == 0
         }
+    }
+}
+
+test "redaction arriving inside a PUT blocks playback with or without another queued send" {
+    for another in [true, false] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let note = playback_command(mut st)?
+            stub_send_state()
+            http.ClientStubCtrl.on(.Put, .Any, 200, r#"{"event_id":"$sent"}"#)
+            http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/audio", 200, "OggS fixture")
+            let commands: Vec<atrium.WorkerCmd> = []
+            if another { commands.push(held_send("second")) }
+            commands.push(move note)
+            let done = SyncDone { session_gen: 7, is_initial: false, was_manual: false, outcome: .Ok {
+                filter_id: "", resp: matrix.types.SyncResponse { next_batch: "removed", joined_rooms: [
+                    matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [
+                        matrix.types.TimelineEvent { room_id: "room", event_id: "removal", sender: "@b:srv",
+                            event_type: "m.room.redaction", redacts: "note" }
+                    ] }
+                ] }
+            } }
+            let out = drain_during_put(mut st, .Some(move done), move commands)
+            assert !http.ClientStubCtrl.requests().any { req => req.url.contains("/media/") }
+            assert st.store.next_batch == "removed" && st.deferred_downloads.is_empty()
+            assert out.any { ev => ev is .NoteLoaded { ticket: 4, result: .Cancelled, .. } }
+        }
+    }
+}
+
+test "shutdown arriving inside a PUT tears down the call and comparison before another send" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = offering_without_refresh()?
+        st.comparisons.recheck = true
+        http.ClientStubCtrl.on(.Put, .Any, 200, r#"{"event_id":"$sent"}"#)
+        let before = http.ClientStubCtrl.request_count()
+        let _ = drain_during_put(mut st, .None, [held_send("second")])
+        let requests = http.ClientStubCtrl.requests()
+        assert !requests.any { req => req.url.ends_with("/second") }
+        assert st.should_stop && st.call.is_none() && !st.comparisons.recheck
+        assert requests.len() == before + 3 && requests[before + 2].url.ends_with("/m.call.hangup/call_2")
     }
 }

@@ -4872,6 +4872,25 @@ priv fn retry_profile(mut st: WorkerState, session_gen: u64, retry_at_ns: u64) {
     }
 }
 
+// A previous command may have blocked on HTTP. Inspect each new input once
+// and keep it in order for the next turn. Only shutdown preempts this drain.
+priv fn buffer_late_inputs(
+    mut st: WorkerState, cmd_ch: std.sync.Channel<WorkerInput>, mut batch: Vec<WorkerInput>,
+) -> bool {
+    let start = batch.len()
+    let _ = cmd_ch.drain(mut batch)
+    for i in start..batch.len() {
+        if batch[i] is .Cmd(.Shutdown) { return true }
+        if batch[i] is .SyncDone(done) && done.session_gen == st.active_session_gen && is_sync_in_flight_for_current(st) {
+            st.recheck_sends = true
+            // The buffered result owns the poll slot until next turn. A
+            // replay already in progress must still wait for its replacement.
+            if st.sync_barrier == .Ready && done.outcome is .Ok { .. } { st.sync_barrier = .Held }
+        }
+    }
+    false
+}
+
 /// Drains `cmd_ch`, running urgent commands before applying
 /// completed `/sync` responses and deferring low-priority `.DownloadMedia` downloads into
 /// `st.deferred_media` so avatars and emotes never head-of-line block sends, history, or shutdown.
@@ -4996,22 +5015,16 @@ priv fn drain_priority_inputs(
             downloads.push(move cmd)
             continue
         }
-        // A previous command may have blocked on HTTP while a poll arrived.
-        // Inspect only new input, leaving it in order for the next turn so
-        // a busy producer cannot extend this drain indefinitely.
-        if !st.recheck_sends && is_sync_in_flight_for_current(st)
-            && (cmd is .SendComposed { .. } | .SendThreadReply { .. } | .SendSticker { .. } | .ToggleReaction { .. }) {
-            let start = batch.len()
-            let _ = cmd_ch.drain(mut batch)
-            for i in start..batch.len() {
-                if batch[i] is .SyncDone(done) && done.session_gen == st.active_session_gen {
-                    st.recheck_sends = true
-                    break
-                }
-            }
+        if buffer_late_inputs(mut st, cmd_ch, mut batch) {
+            dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, .Shutdown)
+            return
         }
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
         if st.should_stop { return }
+    }
+    if buffer_late_inputs(mut st, cmd_ch, mut batch) {
+        dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, .Shutdown)
+        return
     }
     for cmd in move watches {
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
@@ -5663,7 +5676,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             drain_priority_inputs(login_gate, mut sharing, mut st, mut cache, cmd_ch, ev_sink, wake_tx, mut batch)
             if st.should_stop { break }
             if cmd_ch.is_closed() {
-                st.should_stop = true
+                dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, .Shutdown)
                 break
             }
 
@@ -5739,7 +5752,7 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
             }
             match move (try cmd_ch.recv()) {
                 .Ok(item) => batch.push(move item)
-                .Err(_) => { st.should_stop = true }
+                .Err(_) => dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, .Shutdown)
             }
         }
         if st.uncommitted_login is .Some(pending) && pending.oauth.is_some() {
