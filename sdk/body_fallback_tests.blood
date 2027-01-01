@@ -107,3 +107,86 @@ test "unknown standalone edit withdraws the original attachment from both search
         assert store.search_filtered("", LocalSearchFilter { has: .Attachment }, 10).is_empty()
     }
 }
+
+test "plain excerpts preserve literal text across quotes and search without exposing quoted or ambiguous content" {
+    let store = MatrixStore.new("@me:s")
+    let parent = matrix.types.parse_timeline_event_str("!one:s", r#"{
+        "event_id":"$source","type":"m.room.message","sender":"@a:s","origin_server_ts":1,
+        "content":{"msgtype":"org.example.weather","body":"> <@blocked:s> private-quote\n\nSunny **today**"}
+    }"#)?
+    let reply = make_msg_ev("$$reply", "!one:s", "@b:s", 2, "reply")
+    reply.relation = matrix.types.EventRelation { kind: .Reply, event_id: "$$source" }
+    let ambiguous = parent.clone()
+    ambiguous.event_id = "$$other"
+    ambiguous.body = "> <@blocked:s> private-incomplete"
+    search_sync(mut store, [move parent, move reply, move ambiguous])
+    let row = store.aggregated_timeline("!one:s")[1]
+    assert row.reply_preview_body == "Sunny **today**"
+    for indexed in [false, true] {
+        if indexed { store.prepare_local_search(.None) }
+        assert store.search_local_events("private", .None, 10).is_empty()
+        let hits = store.search_local_events("Sunny", .None, 10)
+        assert hits.len() == 1 && hits[0].plain_fallback && hits[0].body == "Sunny **today**"
+    }
+}
+
+test "bundled unknown subtype and spoiler restrictions survive both caches and redaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-plain-preview-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([9u8; 32])?
+        defer key.clear()
+        for protected in [false, true] {
+            let path = dir.join("preview-$protected.sqlite")?
+            let s = MatrixStore.new("@me:s")
+            let ev = matrix.types.parse_timeline_event_str("!one:s", r#"{
+                "event_id":"$source","type":"m.room.message","sender":"@a:s","origin_server_ts":1,
+                "content":{"msgtype":"m.image","body":"photo","url":"mxc://s/photo"},
+                "unsigned":{"m.relations":{"m.replace":{"event_id":"$edit","content":{
+                    "m.new_content":{"msgtype":"org.example.weather","body":"private-twist","format":"org.matrix.custom.html",
+                        "formatted_body":"<span data-mx-spoiler>twist</span>"}}}}}
+            }"#)?
+            search_sync(mut s, [move ev])
+            if protected { save_protected_sqlite(mut s, path, key)? } else { save_to_sqlite(s, path)? }
+            let store = if protected { load_protected_sqlite(path, "@me:s", key)? } else { load_from_sqlite(path, "@me:s")? }
+            let message = store.aggregated_timeline("!one:s")[0]
+            assert message.event.plain_fallback() && message.event.fallback.spoiler && message.event.media_url.is_empty()
+            assert message.event.body == "private-twist" && message.event.formatted_body.is_empty()
+            assert store.recent_messages("!one:s", 1)[0].hidden
+            assert store.search_local_events("private", .None, 10).is_empty()
+            store.prepare_local_search(.None)
+            assert store.search_local_events("private", .None, 10).is_empty()
+            search_sync(mut store, [matrix.types.parse_timeline_event_str("!one:s", r#"{
+                "event_id":"$del","type":"m.room.redaction","sender":"@a:s","redacts":"$edit","content":{}
+            }"#)?])
+            let original = store.aggregated_timeline("!one:s")[0]
+            assert !original.edited && original.event.msgtype == .Image && original.event.media_url == "mxc://s/photo"
+            assert !store.recent_messages("!one:s", 1)[0].hidden
+        }
+    }
+}
+
+test "older caches without fallback hints still decode and preserve spoiler privacy on upgrade" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("matrix-legacy-preview-")?
+        defer dir.close_quiet()
+        let path = dir.join("legacy.sqlite")?
+        let ev = make_msg_ev("$$old", "!one:s", "@a:s", 5, "old spoiler")
+        ev.msgtype = .Other { raw: "org.example.weather" }
+        ev.formatted_body = "<span data-mx-spoiler>old spoiler</span>"
+        let json = std.json.encode(ev).replace("\"fallback\":${std.json.encode(ev.fallback)},", "")
+        assert !json.contains("\"fallback\":")
+        let s = MatrixStore.new("@me:s")
+        search_sync(mut s, [std.json.decode<matrix.types.TimelineEvent>(json)?])
+        save_to_sqlite(s, path)?
+        let _ = cache_probe(path, "UPDATE rooms SET last_message_body='old spoiler'")?
+        let _ = cache_probe(path, "ALTER TABLE timeline_events DROP COLUMN fallback_json")?
+        let loaded = load_from_sqlite(path, "@me:s")?
+        assert loaded.rooms.get("!one:s")?.last_message_body.is_empty()
+        assert loaded.recent_messages("!one:s", 1)[0].hidden
+        save_to_sqlite(loaded, path)?
+        let reopened = load_from_sqlite(path, "@me:s")?
+        assert reopened.recent_messages("!one:s", 1)[0].hidden
+        assert reopened.aggregated_timeline("!one:s")[0].event.formatted_body.is_empty()
+    }
+}
