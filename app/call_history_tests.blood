@@ -422,3 +422,91 @@ test "delayed UI drain keeps terminal evidence or a replacement ring before expi
         assert log.entries[3].outcome == .Missed && log.entries[4].outcome == .Elsewhere
     }
 }
+
+priv fn ignore_snapshot(content: str) -> matrix.types.AccountDataEvent {
+    matrix.types.AccountDataEvent { event_type: "m.ignored_user_list", content_json: content.clone() }
+}
+
+test "protected call recovery handles an unseen ignore and unignore without retaining former targets" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-ignored-calls-")?
+        defer tmp.close_quiet()
+        let sess = journal_session()
+        let a = atrium.local.unlock(sess, tmp.join("profile.sqlite")?)?
+        let saved = load_journal(a, sess.user_id)?
+        a.commit()?
+        let s = voice_fixture()
+        restore_journal(mut s, a.clone(), move saved)
+        s.wall_time_ms = 1_767_268_800_000
+        s.voice = VoicePanel { step: .Ready, ticket: 4, room: "!a:srv", peer: "@other:srv" }
+        enable_history(mut s)
+        for peer in ["@other:srv", "@unrelated:srv"] {
+            s.voice.peer = peer.clone()
+            begin_record(mut s, false)
+            finish_record(mut s, .Missed)
+        }
+        s.draft = "keep"
+        save_test_journal(mut s)?
+        let stale = a.read_text("outbox", JOURNAL_LIMIT)?
+        let cache = matrix.store.MatrixStore.new(sess.user_id)
+        let block = r#"{"ignored_users":{"@other:srv":{}}}"#
+        let clear = r#"{"ignored_users":{}}"#
+        cache.apply_sync(matrix.types.SyncResponse { next_batch: "blocked",
+            joined_rooms: [matrix.types.JoinedRoomSync { room_id: "!a:srv" }],
+            account_data: [ignore_snapshot(block)] })
+        cache.apply_ignore_list(block)
+        assert cache.ignore_revision == 1 && cache.last_ignore_removal == 0
+        matrix.store.save_protected_sqlite(mut cache, a.database(), a.key)?
+        let first = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+        let known = load_device_journal(a, first)?
+        assert known.calls is .Some(log) && log.entries.len() == 1 && log.entries[0].peer == "@unrelated:srv"
+        first.apply_ignore_list(clear)
+        matrix.store.save_protected_sqlite(mut first, a.database(), a.key)?
+        let after = matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?
+        assert after.ignored_users.is_empty() && after.ignore_revision == 1 && after.last_ignore_removal == 1
+        // Saving while the peer was identifiable protects unrelated records.
+        assert load_device_journal(a, after)?.calls is .Some(log) && log.entries.len() == 1
+        // Simulate the worker committing both transitions before the first
+        // journal cleanup. The remaining set alone cannot identify the peer.
+        a.write("outbox", stale, JOURNAL_LIMIT)?
+        let recovered = load_device_journal(a, after)?
+        assert recovered.calls is .Some(log) && log.entries.is_empty() && log.ignore_revision == 1
+        assert recovered.drafts.active.text == "keep"
+        let cleaned = a.read_text("outbox", JOURNAL_LIMIT)?
+        assert !cleaned.contains("@other:srv") && !cleaned.contains("@unrelated:srv")
+        assert load_journal(a, sess.user_id)?.calls is .Some(log) && log.entries.is_empty()
+    }
+}
+
+test "live ignore snapshots prune only matching calls even when reversed within the same sync" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = history_fixture()?
+        enable_history(mut s)
+        for peer in ["@other:srv", "@unrelated:srv"] {
+            s.voice.peer = peer.clone()
+            begin_record(mut s, false)
+            finish_record(mut s, .Missed)
+        }
+        save_test_journal(mut s)?
+        let block = r#"{"ignored_users":{"@other:srv":{}}}"#
+        let clear = r#"{"ignored_users":{}}"#
+        receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+            next_batch: "live", account_data: [ignore_snapshot(block), ignore_snapshot(clear)]
+        } })
+        assert s.store.ignored_users.is_empty() && s.store.last_ignore_removal == 1
+        assert s.journal.calls is .Some(log) && log.entries.len() == 1 && log.entries[0].peer == "@unrelated:srv"
+        save_test_journal(mut s)?
+        let .Some(a) = s.journal.account.clone() else { fail NotFound {} }
+        assert load_device_journal(a, s.store)?.calls is .Some(log) && log.entries.len() == 1
+        // An unrelated ignore must advance the journal even without a removal.
+        let _ = s.writes.changing_ignore.insert("@other:srv")
+        receive(mut s, .IgnoreResult { session_gen: 7, uid: "@other:srv", ignore: true, saved: true, content: block })
+        assert s.journal.dirty && s.store.ignore_revision == 2
+        save_test_journal(mut s)?
+        let _ = s.writes.changing_ignore.insert("@other:srv")
+        receive(mut s, .IgnoreResult { session_gen: 7, uid: "@other:srv", ignore: false, saved: true, content: clear })
+        assert s.store.last_ignore_removal == 2
+        let live = load_device_journal(a, s.store)?
+        assert live.calls is .Some(log) && log.entries.len() == 1 && log.ignore_revision == 2
+    }
+}
