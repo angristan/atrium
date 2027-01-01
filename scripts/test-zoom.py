@@ -61,7 +61,7 @@ def exercise(binary, weston=None):
                 run("xdotool", "mousemove", "--window", window, str(x), str(y), "click", "1")
 
             initial = wait_for(app, frame, "No rendered preferences")
-            click(777, 265)  # Reset at 125%, outside its 100% hit box.
+            click(777, 326)  # Reset at 125%, outside its 100% hit box.
             expect(100)
             normal = wait_for(app, lambda: changed(initial), "Reset did not reflow the window")
             run("xdotool", "key", "--delay", "60", "ctrl+shift+equal")
@@ -75,7 +75,7 @@ def exercise(binary, weston=None):
             expect(100)
             run("xdotool", "windowsize", "--sync", window, "1100", "720")
             wait_for(app, lambda: changed(normal), "Resize did not reflow the window")
-            click(872, 242)  # Zoom in after a native window resize.
+            click(872, 291)  # Zoom in after a native window resize.
             expect(110)
             run("xdotool", "key", "--delay", "60", "ctrl+0")
             expect(100)
