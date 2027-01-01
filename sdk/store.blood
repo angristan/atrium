@@ -84,6 +84,7 @@ pub struct MatrixStore {
     pub needs_notice_tags: bool = false
     pub rooms: Map<str, matrix.types.RoomSummary> = Map.new()
     pub timelines: Map<str, Vec<matrix.types.TimelineEvent>> = Map.new()
+    priv pin_baselines: Map<str, Vec<str>> = Map.new()
     priv rtc: Map<str, RtcRoom> = Map.new()
     pub members: Map<str, Map<str, matrix.types.RoomMember>> = Map.new()
     /// Per-room cached `m.room.power_levels` applied to both existing and late-arriving members.
@@ -432,7 +433,29 @@ pub fn MatrixStore.interrupted_joins(s: MatrixStore, resp: matrix.types.SyncResp
     ids
 }
 
+/// Keep the last confirmed list under a chain of local pin edits. Room
+/// summaries expose the preview to menu and drawer readers; sync and cache
+/// writes must never treat the preview as a received state event.
+pub fn MatrixStore.preview_room_pins(mut s: MatrixStore, room: str, move ids: Vec<str>) {
+    let .Some(slot) = s.rooms.index_of_str_opt(room) else { return }
+    let rooms = s.rooms.values_view_mut()
+    let previous = std.mem.replace(mut rooms[slot].pinned_event_ids, move ids)
+    if !s.pin_baselines.contains_str(room) { s.pin_baselines.insert(room.clone(), move previous) }
+}
+
+/// A synced state event (even one with identical IDs) retires the preview.
+/// Otherwise the worker may already have confirmed an earlier edit locally.
+pub fn MatrixStore.reject_room_pins(mut s: MatrixStore, room: str, attempted: Vec<str>, move current: Vec<str>) -> bool {
+    if s.pin_baselines.remove(room).is_none() { return false }
+    let .Some(slot) = s.rooms.index_of_str_opt(room) else { return false }
+    let rooms = s.rooms.values_view_mut()
+    if rooms[slot].pinned_event_ids != attempted { return false }
+    rooms[slot].pinned_event_ids = move current
+    true
+}
+
 priv fn forget_join(mut s: MatrixStore, rid: str) {
+    let _ = s.pin_baselines.remove(rid)
     let _ = s.rtc.remove(rid)
     let _ = s.thread_subscriptions.remove(rid)
     s.subscription_revision += 1
@@ -473,10 +496,14 @@ pub fn MatrixStore.apply_sync(mut s: MatrixStore, resp: matrix.types.SyncRespons
         ensure_room(mut s, jr.room_id, "join")
         if new_lifetime && s.rooms.index_of_str_opt(jr.room_id) is .Some(slot) {
             let rooms = s.rooms.values_view_mut()
+            if s.pin_baselines.remove(jr.room_id) is .Some(confirmed) {
+                rooms[slot].pinned_event_ids = move confirmed
+            }
             rooms[slot].join_stamp = .Some(new_join_stamp(s.me_user_id, jr.room_id, resp.next_batch))
         }
         if resp.full_state && s.rooms.index_of_str_opt(jr.room_id) is .Some(i) {
             let rooms = s.rooms.values_view_mut()
+            let _ = s.pin_baselines.remove(jr.room_id)
             reset_policy(mut rooms[i])
             rooms[i].pinned_event_ids.clear()
             rooms[i].pinned_state_id = ""
@@ -2200,7 +2227,11 @@ priv fn save_inside_db(
         for i in 0u64..target_rooms.len() {
             let rid = target_rooms[i]
             if s.rooms.get_view_str(rid) is .Some(r) {
-                upsert_room_row(mut d, r)?
+                if s.pin_baselines.get_view_str(rid) is .Some(confirmed) {
+                    let saved = r.to_owned()
+                    saved.pinned_event_ids = confirmed.to_owned()
+                    upsert_room_row(mut d, saved)?
+                } else { upsert_room_row(mut d, r)? }
             }
             sync_room_members_rows(mut d, s, rid)?
             sync_room_power_levels_row(mut d, s, rid)?
@@ -3317,6 +3348,7 @@ priv fn apply_state_event(mut s: MatrixStore, room_id: str, ev: matrix.types.Tim
             else { json_str_array_field(ev.raw_content, "pinned") }
         if s.rooms.index_of_str_opt(room_id) is .Some(slot) {
             let vals = s.rooms.values_view_mut()
+            let _ = s.pin_baselines.remove(room_id)
             vals[slot].pinned_state_id = ev.event_id.clone()
             vals[slot].pinned_event_ids = move pinned
         }
@@ -3577,6 +3609,7 @@ priv fn redact_cached_event(mut s: MatrixStore, room_id: str, target: str) -> bo
     if !target.is_empty() && s.rooms.index_of_str_opt(room_id) is .Some(i)
         && s.rooms.values_view()[i].pinned_state_id == target {
         let rooms = s.rooms.values_view_mut()
+        let _ = s.pin_baselines.remove(room_id)
         rooms[i].pinned_event_ids.clear()
         mark_room_dirty(mut s, room_id)
     }
