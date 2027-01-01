@@ -1,0 +1,156 @@
+namespace atrium.worker
+
+priv struct VoicePeer {
+    state: WorkerState
+    ticket: u64 = 0
+}
+
+// Drive one real worker poll at a time so delivery boundaries are explicit.
+// The same filter, decryption, call validation and timeline stripping run
+// as on the desktop. No test transport between peers.
+priv fn voice_sync(mut peer: VoicePeer) -> Option<CallUpdate>
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let .Some(sess) = peer.state.session.clone() else { fail .Store { message: "Missing session" } }
+    let done = exec_sync_req_http(SyncReq {
+        sess: move sess, session_gen: 1, allow_local_http: true, was_manual: false
+        is_initial: !peer.state.has_initial_sync, since: peer.state.store.next_batch.clone(), timeout_ms: 250
+        need_filter: !peer.state.filter_attempted, filter_id: peer.state.filter_id.clone()
+    })
+    synapse_check(done.outcome is .Ok { .. })?
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    let cache = matrix.store.ProtectedWriter.new()
+    defer { cache.close(); tx.release(); pulse.release(); events.release(); wake.release() }
+    peer.state.sync_in_flight_gen = .Some(1)
+    apply_sync_done_http(mut peer.state, mut cache, move done, tx, pulse)
+    let out: Vec<atrium.WorkerEvent> = []
+    let _ = events.drain(mut out)
+    let result: Option<CallUpdate> = .None
+    for event in out {
+        if event is .CallUpdate { session_gen, update } {
+            synapse_check(result.is_none() && session_gen == 1 && update.ticket == peer.ticket)?
+            result = .Some(update.clone())
+        }
+        if event is .SyncOk { sync, .. } {
+            for room in sync.joined_rooms {
+                for ev in room.timeline_events { synapse_check(!ev.event_type.starts_with("m.call."))? }
+            }
+        }
+    }
+    move result
+}
+
+priv fn voice_receive(mut peer: VoicePeer, phase: CallPhase) -> CallUpdate
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    for _ in 0..20 {
+        if voice_sync(mut peer)? is .Some(update) {
+            synapse_check(update.phase == phase)?
+            return move update
+        }
+    }
+    fail .Store { message: "Missing remote call update" }
+}
+
+priv fn voice_send(mut peer: VoicePeer, move action: CallAction, phase: CallPhase) -> CallUpdate
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let event = synapse_dispatch(mut peer.state, .Call { session_gen: 1, ticket: peer.ticket, action: move action })?
+    let .CallUpdate { session_gen: 1, update } = move event else { fail .Store { message: "Missing local call update" } }
+    synapse_check(update.ticket == peer.ticket && update.phase == phase)?
+    move update
+}
+
+priv fn voice_watch(mut peer: VoicePeer, room: str, user: str, encrypted: bool, dial: bool) -> CallUpdate
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { matrix.types.MatrixError } {
+    synapse_check(voice_sync(mut peer)?.is_none())?
+    peer.ticket += 1
+    let info = voice_send(mut peer, .Inspect { room_id: room.clone() }, .Idle)?
+    synapse_check(info.target.peer_user_id == user && info.encrypted == encrypted)?
+    voice_send(mut peer, .Watch { room_id: room.clone(), peer_user_id: user.clone(), encrypted, dial }, .Idle)?
+}
+
+priv fn voice_publish_ice(mut peer: VoicePeer, mut media: atrium.voice.Session, phase: CallPhase)
+    needs { atrium.voice.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { matrix.types.MatrixError, atrium.voice.Error } {
+    for _ in 0..256 {
+        let action = atrium.voice.synthetic_action(mut media)?
+        let complete = action is .LocalIce { gathering_complete: true, .. }
+        media.apply(1, voice_send(mut peer, move action, phase)?)?
+        if complete { return }
+    }
+    fail atrium.voice.Error.MediaFailed
+}
+
+priv fn voice_room(mut a: VoicePeer, mut b: VoicePeer, alice: matrix.types.Session, bob: matrix.types.Session, encrypted: bool)
+    needs { atrium.voice.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+    fails { matrix.types.MatrixError, atrium.voice.Error, std.sys.IoError } {
+    let room = matrix.api.create_room(make_client_cfg(alice), matrix.api.CreateRoomRequest {
+        invite: [bob.user_id.clone()], is_direct: true
+        initial_state_json: if encrypted {
+            r#"[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]"#
+        } else { "" }
+    })?
+    synapse_check(matrix.api.join_room(make_client_cfg(bob), room)? == room)?
+    std.sys.Stdio.write_out("watch\n")?
+    let _ = voice_watch(mut b, room, alice.user_id, encrypted, false)?
+    let ready = voice_watch(mut a, room, bob.user_id, encrypted, true)?
+    std.sys.Stdio.write_out("dial\n")?
+    let caller = atrium.voice.synthetic_peer(ready)?
+    defer caller.close()
+    let dial = atrium.voice.synthetic_action(mut caller)?
+    caller.apply(1, voice_send(mut a, move dial, .Offering)?)?
+    // Early candidates must stay private until Bob accepts.
+    voice_publish_ice(mut a, mut caller, .Offering)?
+    std.sys.Stdio.write_out("ring\n")?
+    let ring = voice_receive(mut b, .Ringing)?
+    synapse_check(ring.encrypted == encrypted && ring.remote_offer_sdp.is_none() && ring.remote_candidates.is_empty())?
+    std.sys.Stdio.write_out("accept\n")?
+    let accepted = voice_send(mut b, .Accept { target: ring.target.clone() }, .PreparingAnswer)?
+    synapse_check(accepted.remote_offer_sdp.is_some() && accepted.remote_candidates.len() >= 2)?
+    let callee = atrium.voice.synthetic_peer(accepted)?
+    defer callee.close()
+    std.sys.Stdio.write_out("answer\n")?
+    let reply = atrium.voice.synthetic_action(mut callee)?
+    callee.apply(1, voice_send(mut b, move reply, .AwaitingSelection)?)?
+    std.sys.Stdio.write_out("select\n")?
+    let answer = voice_receive(mut a, .Selected)?
+    synapse_check(answer.remote_answer_sdp.is_some() && answer.remote_candidates.is_empty())?
+    caller.apply(1, answer)?
+    callee.apply(1, voice_receive(mut b, .Selected)?)?
+    // The other direction exercises trickle ICE after selection, in a
+    // separate incremental sync without a repeated description.
+    std.sys.Stdio.write_out("trickle\n")?
+    voice_publish_ice(mut b, mut callee, .Selected)?
+    let ice = voice_receive(mut a, .Selected)?
+    synapse_check(ice.remote_answer_sdp.is_none() && ice.remote_candidates.len() >= 2)?
+    caller.apply(1, ice)?
+    std.sys.Stdio.write_out("audio\n")?
+    atrium.voice.synthetic_audio(mut caller, mut callee)?
+    std.sys.Stdio.write_out("hangup\n")?
+    let ended = voice_send(mut a, .Hangup { target: answer.target.clone(), reason: "user_hangup" }, .Ended)?
+    synapse_check(ended.end_reason == "user_hangup" && ended.outcome == .Finished)?
+    caller.apply(1, ended)?
+    let remote = voice_receive(mut b, .Ended)?
+    synapse_check(remote.end_reason == "user_hangup" && remote.outcome == .Finished)?
+    callee.apply(1, remote)?
+    synapse_check(!caller.connected() && !callee.connected())?
+    let _ = synapse_worker_events(mut a.state, .Call { session_gen: 1, ticket: a.ticket, action: .Release })
+    let _ = synapse_worker_events(mut b.state, .Call { session_gen: 1, ticket: b.ticket, action: .Release })
+    synapse_check(a.state.call.is_none() && b.state.call.is_none())?
+}
+
+pub fn synapse_voice(port: u64, alice_password: str, bob_password: str)
+    needs { atrium.voice.Native, ui.desktop.CredentialHost, http.Client, std.sys.Net, std.sys.Clock,
+        std.sys.Random, std.sys.Fs, std.sys.Stdio }
+    fails { matrix.types.MatrixError, atrium.voice.Error, std.sys.IoError } {
+    let base = "http://127.0.0.1:${port}"
+    let alice = matrix.api.login_password(base, matrix.api.LoginRequest { user: "alice", password: alice_password.clone() })?
+    let bob = matrix.api.login_password(base, matrix.api.LoginRequest { user: "bob", password: bob_password.clone() })?
+    let a = VoicePeer { state: synapse_device(alice)? }
+    let b = VoicePeer { state: synapse_device(bob)? }
+    std.sys.Stdio.write_out("plaintext\n")?
+    voice_room(mut a, mut b, alice, bob, false)?
+    std.sys.Stdio.write_out("encrypted\n")?
+    voice_room(mut a, mut b, alice, bob, true)?
+}
