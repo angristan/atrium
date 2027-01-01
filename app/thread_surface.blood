@@ -204,15 +204,92 @@ priv fn poll_surface(handle: u64, wait: u64, mut ev: [ui.engine.HostEvent], pool
 // dispatch a key or commit inserted by eviction after the latch.
 priv const WORKSPACE_EVENTS: u64 = 256
 
-priv fn workspace_quit(e: ui.engine.HostEvent) -> bool {
-    e.kind == ui.engine.EV_QUIT && (!(std.os.target() is .MacOs) || (e.mods & ui.QUIT_APP) != 0)
+priv fn workspace_quit(e: ui.engine.HostEvent, os: std.os.Os) -> bool {
+    e.kind == ui.engine.EV_QUIT && (!(os is .MacOs) || (e.mods & ui.QUIT_APP) != 0)
 }
 
-priv fn quit_time(events: [ui.engine.HostEvent], secondary: bool) -> u64 {
-    for e in events {
-        if e.kind == ui.engine.EV_QUIT && (secondary || workspace_quit(e)) { return e.t_ns }
+@derive(Copy, Eq)
+pub enum QuitShortcut { Released, Ready, Held }
+
+// Blood consumes the chord before emitting EV_QUIT. Neither its repeat
+// bit nor (on Linux) Q-up survives. Require a fresh Ctrl press there.
+priv fn observe_shortcut(mut shortcut: QuitShortcut, e: ui.engine.HostEvent) {
+    if e.kind == ui.engine.EV_MODS {
+        if (e.mods & 1u32) == 0 { shortcut = .Released }
+        else if shortcut == .Released { shortcut = .Ready }
+    } else if e.kind == ui.engine.EV_KEY_UP && e.a == 113 {
+        shortcut = if (e.mods & 1u32) == 0 { .Released } else { .Ready }
+    } else if e.kind == ui.engine.EV_BLUR || e.kind == ui.EV_HIDDEN {
+        shortcut = .Released
     }
-    0
+}
+
+priv fn accept_quit(mut shortcut: QuitShortcut) -> bool {
+    if shortcut == .Held { return false }
+    if shortcut == .Ready { shortcut = .Held }
+    true
+}
+
+@derive(Copy)
+priv struct QuitBatch {
+    primary: u64 = std.u64.MAX
+    secondary: u64 = std.u64.MAX
+}
+
+// Inspect releases even beyond the quit cutoff. AppKit broadcasts each
+// application Quit to both inboxes, but only the key window sees modifiers.
+// Pair the copies in FIFO order. Only the secondary poll can pump AppKit
+// after its peer has drained, leaving a decision for the next primary poll.
+priv fn scan_quits(mut app: AppState, primary: [ui.engine.HostEvent], secondary: [ui.engine.HostEvent], os: std.os.Os) -> QuitBatch {
+    let batch = QuitBatch {}
+    let i = 0u64
+    let j = 0u64
+    let main_at = 0u64
+    let thread_at = app.thread_quits.len()
+    while i < primary.len() || j < secondary.len() {
+        let thread = i == primary.len() || (j < secondary.len() && secondary[j].t_ns < primary[i].t_ns)
+        let at = if thread { j } else { i }
+        let e = if thread { secondary[j] } else { primary[i] }
+        if thread { j += 1 } else { i += 1 }
+        if e.kind != ui.engine.EV_QUIT {
+            if !thread || os is .MacOs { observe_shortcut(mut app.quit_shortcut, e) }
+            continue
+        }
+        let broadcast = (e.mods & ui.QUIT_APP) != 0
+        if thread && !broadcast {
+            // Linux Ctrl+Q and WM close (including Ctrl-held close) are
+            // identical. Keep an unflagged secondary close local.
+            if batch.secondary == std.u64.MAX { batch.secondary = at }
+            continue
+        }
+        if !thread && !workspace_quit(e, os) { continue }
+        let accepted = false
+        if broadcast {
+            let index = if thread { thread_at } else { main_at }
+            if index == app.thread_quits.len() {
+                app.thread_quits.push(accept_quit(mut app.quit_shortcut))
+            }
+            accepted = app.thread_quits[index]
+            if thread { thread_at += 1 } else { main_at += 1 }
+        } else {
+            accepted = accept_quit(mut app.quit_shortcut)
+        }
+        if accepted {
+            if thread && batch.secondary == std.u64.MAX { batch.secondary = at }
+            if !thread && batch.primary == std.u64.MAX { batch.primary = at }
+        }
+    }
+    if main_at == app.thread_quits.len() { app.thread_quits.clear() }
+    else if main_at > 0 { app.thread_quits = app.thread_quits.slice(main_at, app.thread_quits.len()) }
+    batch
+}
+
+priv fn workspace_quits(mut app: AppState, primary: [ui.engine.HostEvent], mut slot: Option<ThreadSurface>) -> QuitBatch {
+    let .Some(t) = move slot.take() else { return scan_quits(mut app, primary, [], std.os.target()) }
+    let events = std.buf.slice_mut<ui.engine.HostEvent>(mut t.events, 0, t.count)
+    let quits = scan_quits(mut app, primary, events, std.os.target())
+    slot = .Some(move t)
+    quits
 }
 
 // Each EV_COMMIT consumes a separate FIFO entry, even when Quit is
@@ -353,6 +430,7 @@ priv fn route_thread_event(mut t: ThreadSurface, mut s: AppState, e: ui.engine.H
 }
 
 priv struct ThreadInput {
+    quits: QuitBatch
     at: u64 = 0
     cutoff: u64
     open: bool = true
@@ -372,15 +450,15 @@ priv fn route_thread_input(
     let revision = s.store_revision
     let toasts = s.toasts.len()
     let pending = s.pending_host_actions.len()
-    if input.at == 0 {
-        let batch = std.buf.slice_mut<ui.engine.HostEvent>(mut t.events, 0, t.count)
-        let limit = quit_time(batch, true)
+    if input.at == 0 && input.quits.secondary < t.count {
+        let limit = t.events[input.quits.secondary].t_ns
         if limit != 0 && (input.cutoff == 0 || limit < input.cutoff) { input.cutoff = limit }
     }
     while input.at < t.count {
         let e = t.events[input.at]
         if before is .Some(limit) && e.t_ns >= limit { break }
         input.at += 1
+        if e.kind == ui.engine.EV_QUIT && input.at - 1 != input.quits.secondary { continue }
         if !input.open || t.quit_pending || !same_thread_surface(s, t) || (input.cutoff != 0 && e.t_ns > input.cutoff) {
             discard_input(t.sh, e)
             continue
