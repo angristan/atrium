@@ -19,6 +19,7 @@ int32_t atrium_voice_row(uint64_t id, uint32_t side, uint32_t index, char *out, 
 void atrium_voice_forget(uint64_t id) {}
 void atrium_voice_test_remove(uint64_t id, uint32_t side, uint32_t index, uint32_t on_open) {}
 int32_t atrium_voice_test_state(uint64_t id, uint32_t field) { return -1; }
+void atrium_voice_test_pause(uint64_t id, int32_t stage) {}
 uint64_t atrium_voice_open_selected(uint32_t synthetic, uint64_t list, uint32_t input, uint32_t output) { return 0; }
 int32_t atrium_voice_available(void) { return 0; }
 uint64_t atrium_voice_open(uint32_t synthetic) { return 0; }
@@ -58,7 +59,7 @@ typedef struct {
     Endpoint *input, *output;
     GAsyncQueue *commands, *events;
     gint stopped, failed, devices, frames;
-    gint applied, starts;
+    gint applied, starts, pause, mic_state;
     // Owned by the session thread. Signal handlers only touch atomic fields,
     // the event queue and the element passed to them.
     GstElement *pipe, *peer, *mic, *speaker, *receive;
@@ -248,12 +249,21 @@ static GstWebRTCSessionDescription *remote(Voice *v, const char *text, gboolean 
                                               GST_WEBRTC_SDP_TYPE_ANSWER, msg);
 }
 
+// Keep a mute pending until the worker has closed the old mic, even if a
+// subsequent unmute arrives before the worker sees the changed flags.
+enum { CAPTURE = 1, PLAYBACK = 2, CLOSE_MIC = 4 };
+
+static gboolean requested_device(Voice *v, int bit) {
+    int request = g_atomic_int_get(&v->devices);
+    return (request & bit) && (bit != CAPTURE || !(request & CLOSE_MIC));
+}
+
 // Revoke buffer flow synchronously with a mute or close, including while
 // the worker is still changing device state.
 static GstPadProbeReturn allow_audio(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
     Voice *v = data;
-    int bit = GST_PAD_DIRECTION(pad) == GST_PAD_SRC ? 1 : 2;
-    return endpoints_live(v) && (g_atomic_int_get(&v->devices) & bit) ? GST_PAD_PROBE_OK : GST_PAD_PROBE_DROP;
+    int bit = GST_PAD_DIRECTION(pad) == GST_PAD_SRC ? CAPTURE : PLAYBACK;
+    return endpoints_live(v) && requested_device(v, bit) ? GST_PAD_PROBE_OK : GST_PAD_PROBE_DROP;
 }
 
 static void release_probe(gpointer data) { release(data); }
@@ -354,37 +364,66 @@ static gboolean real_device(GstElement *device) {
     return real;
 }
 
+// Synthetic barrier: acknowledge the requested stage with its negative.
+static void activation_barrier(Voice *v, int stage) {
+    if (!v->synthetic || !g_atomic_int_compare_and_exchange(&v->pause, stage, -stage)) return;
+    gint64 until = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (live(v) && g_atomic_int_get(&v->pause) == -stage) {
+        if (g_get_monotonic_time() >= until) { fail(v); return; }
+        g_usleep(1000);
+    }
+}
+
 // In 1.28.9 alsasrc and alsasink open synchronously at NULL -> READY.
 // The source can prepare its ring buffer in PAUSED. Keep both elements
 // locked, verify the open at READY and repeat on every NULL -> PLAYING.
-static gboolean activate(Voice *v, GstElement *element, Endpoint *e, int bit) {
-    if (e) {
-        if (!pcm_state(e, FALSE) ||
+static gboolean reconcile_device(Voice *v, GstElement *element, Endpoint *e, int bit, int *active) {
+    if (!(*active & bit) && requested_device(v, bit)) {
+        if (e && (!pcm_state(e, FALSE) ||
             gst_element_set_state(element, GST_STATE_READY) != GST_STATE_CHANGE_SUCCESS ||
-            !pcm_state(e, TRUE)) {
+            !pcm_state(e, TRUE))) {
             g_atomic_int_compare_and_exchange(&v->failed, 0, IDENTITY_FAILURE);
             return FALSE;
         }
+        activation_barrier(v, bit);
+        if (!endpoints_live(v)) return FALSE;
+        if (requested_device(v, bit)) {
+            if (v->synthetic && bit == CAPTURE) g_atomic_int_inc(&v->starts);
+            if (gst_element_set_state(element, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) return FALSE;
+            *active |= bit;
+        }
     }
-    if (!endpoints_live(v) || !(g_atomic_int_get(&v->devices) & bit)) return FALSE;
-    if (v->synthetic && bit == 1) g_atomic_int_inc(&v->starts);
-    return gst_element_set_state(element, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE;
+    // A withdrawn request can leave an explicit element in READY. Close
+    // it even if consent changes again; the next open must verify afresh.
+    if (!(*active & bit) || !requested_device(v, bit)) {
+        if (gst_element_set_state(element, GST_STATE_NULL) != GST_STATE_CHANGE_SUCCESS) return FALSE;
+        *active &= ~bit;
+        if (bit == CAPTURE) g_atomic_int_and(&v->devices, ~CLOSE_MIC);
+    }
+    return TRUE;
 }
 
-static gboolean devices(Voice *v, int before, int flags) {
+static gboolean devices(Voice *v, int *active) {
     if (!endpoints_live(v)) return FALSE;
-    gboolean capture = flags & 1;
-    gboolean playback = flags & 2;
-    if (!playback) g_object_set(v->receive, "drop", TRUE, NULL);
-    if (!capture && gst_element_set_state(v->mic, GST_STATE_NULL) != GST_STATE_CHANGE_SUCCESS) return FALSE;
-    if (!playback && gst_element_set_state(v->speaker, GST_STATE_NULL) != GST_STATE_CHANGE_SUCCESS) return FALSE;
-    if (playback && !(before & 2) && !activate(v, v->speaker, v->output, 2)) return FALSE;
-    if (capture && !(before & 1) && !activate(v, v->mic, v->input, 1)) return FALSE;
+    if (!requested_device(v, PLAYBACK)) g_object_set(v->receive, "drop", TRUE, NULL);
+    // Release an active mic before any potentially blocking speaker open.
+    // For initial activation, finish the speaker first and reread consent.
+    gboolean mic_first = *active & CAPTURE;
+    if (mic_first && !reconcile_device(v, v->mic, v->input, CAPTURE, active)) return FALSE;
+    if (!reconcile_device(v, v->speaker, v->output, PLAYBACK, active)) return FALSE;
+    if (!mic_first && !reconcile_device(v, v->mic, v->input, CAPTURE, active)) return FALSE;
+    gboolean capture = *active & CAPTURE;
+    gboolean playback = *active & PLAYBACK;
     if (!v->synthetic && ((capture && !v->input && !real_device(v->mic)) ||
                           (playback && !v->output && !real_device(v->speaker)))) return FALSE;
     if (!endpoints_live(v)) return FALSE;
     if (playback) g_object_set(v->receive, "drop", FALSE, NULL);
-    if (v->synthetic) g_atomic_int_set(&v->applied, flags);
+    if (v->synthetic) {
+        GstState state;
+        gst_element_get_state(v->mic, &state, NULL, 0);
+        g_atomic_int_set(&v->mic_state, state);
+        g_atomic_int_set(&v->applied, *active);
+    }
     return TRUE;
 }
 
@@ -424,9 +463,7 @@ static gpointer run(gpointer data) {
             if (state == GST_WEBRTC_PEER_CONNECTION_STATE_CONNECTED) deadline = 0;
             else deadline = MIN(deadline, g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND);
         }
-        int desired = g_atomic_int_get(&v->devices);
-        if (flags != desired && !devices(v, flags, desired)) fail(v);
-        flags = desired;
+        if (flags != g_atomic_int_get(&v->devices) && !devices(v, &flags)) fail(v);
         GstMessage *notice;
         while ((notice = gst_bus_pop(bus))) {
             if (GST_MESSAGE_TYPE(notice) == GST_MESSAGE_ERROR ||
@@ -582,7 +619,13 @@ int32_t atrium_voice_send(uint64_t id, uint32_t kind, const char *a, size_t na,
     Voice *v = lookup(id);
     if (v && live(v)) {
         if (kind >= DEVICES && kind < DEVICES + 4) {
-            g_atomic_int_set(&v->devices, kind - DEVICES);
+            int next = kind - DEVICES;
+            int old, pending;
+            do {
+                old = g_atomic_int_get(&v->devices);
+                pending = old & CLOSE_MIC;
+                if ((old & CAPTURE) && !(next & CAPTURE)) pending = CLOSE_MIC;
+            } while (!g_atomic_int_compare_and_exchange(&v->devices, old, next | pending));
             ok = 1;
         } else if (kind >= TURN && kind <= ICE && g_async_queue_length(v->commands) < 280) {
             enqueue(v->commands, kind, text);
@@ -630,7 +673,14 @@ void atrium_voice_close(uint64_t id) {
     g_mutex_unlock(&lock);
 }
 
-// Test-only: applied device flags, first failure and microphone starts.
+void atrium_voice_test_pause(uint64_t id, int32_t stage) {
+    g_mutex_lock(&lock);
+    Voice *v = lookup(id);
+    if (v && v->synthetic) g_atomic_int_set(&v->pause, stage);
+    g_mutex_unlock(&lock);
+}
+
+// Test-only: applied flags, first failure, starts, barrier and mic state.
 int32_t atrium_voice_test_state(uint64_t id, uint32_t field) {
     int result = -1;
     g_mutex_lock(&lock);
@@ -639,6 +689,8 @@ int32_t atrium_voice_test_state(uint64_t id, uint32_t field) {
         if (field == 0) result = g_atomic_int_get(&v->applied);
         if (field == 1) result = g_atomic_int_get(&v->failed);
         if (field == 2) result = g_atomic_int_get(&v->starts);
+        if (field == 3) result = g_atomic_int_get(&v->pause);
+        if (field == 4) result = g_atomic_int_get(&v->mic_state);
     }
     g_mutex_unlock(&lock);
     return result;
