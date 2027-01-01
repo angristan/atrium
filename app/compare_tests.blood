@@ -366,3 +366,98 @@ test "unconfigured QR requests are declined once and mixed invitations still use
         assert http.ClientStubCtrl.requests().len() == 3
     }
 }
+
+test "rejected cancellation interrupts capture without replaying a declined verification after refresh" {
+    for mode in ["qr", "unknown", "concurrent", "plain", "forbidden", "offline"] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
+            let st = compare_worker_fixture()
+            st.session = .Some(renewable())
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200,
+                compare_query_fixture(compare_record(compare_account("A", 10))?, compare_record(compare_account("B", 20))?))
+            let cancel = http.StubMatch.Prefix { prefix: "/_matrix/client/v3/sendToDevice/m.key.verification.cancel/" }
+            if mode == "offline" {
+                http.ClientStubCtrl.on_error(.Put, move cancel, .Timeout { phase: .Total })
+            } else {
+                let body = if mode == "plain" { r#"{"error":"M_UNKNOWN_TOKEN"}"# }
+                    else { r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private"}"# }
+                http.ClientStubCtrl.on(.Put, move cancel, if mode == "forbidden" { 403 } else { 401 }, body)
+            }
+            let event = compare_inbound("declined", compare_now())
+            if mode == "unknown" {
+                event.event_type = "m.key.verification.ready"
+            } else if mode == "concurrent" {
+                assert compare_deliver(mut st, compare_inbound("active", compare_now()))
+            } else {
+                event.content_json = event.content_json.replace("\"m.sas.v1\"", r#""m.qr_code.show.v1","m.reciprocate.v1""#)
+            }
+            let _ = compare_deliver(mut st, event.clone())
+            let rejected = mode == "qr" || mode == "unknown" || mode == "concurrent"
+            assert last_compare_event("cancel")?.content_json.contains("declined")
+            assert (st.capture == .Blocked) == rejected && st.refresh_required == rejected
+            assert st.comparisons.waiting.is_empty() && st.after_refresh.is_empty()
+            assert !st.comparisons.panel.notice.contains("private")
+            if mode == "concurrent" {
+                assert st.comparisons.live.is_none() && st.comparisons.retired.contains("active")
+            } else if mode != "unknown" {
+                assert st.comparisons.panel.phase is .Some(.Unsupported) && st.comparisons.retired.contains("declined")
+            }
+            if rejected {
+                let count = http.ClientStubCtrl.request_count()
+                let next = renewable()
+                next.access_token = "replacement"
+                st.pending_refresh = .Some(move next)
+                st.refresh_serial = 4
+                let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 4 })
+                assert !st.refresh_required && !compare_deliver(mut st, move event)
+                assert http.ClientStubCtrl.request_count() == count
+            }
+        }
+    }
+}
+
+test "rejected cancellation after Forget or Delete preserves retirement and the local reply" {
+    for forget in [false, true] {
+        provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+            let tmp = std.r#test.TempDir.with_prefix("peer-cancel-")?
+            defer tmp.close_quiet()
+            let st = offering_without_refresh()?
+            if forget { st.session = .Some(renewable()) }
+            let .Some(sess) = st.session.clone() else { assert false; return }
+            let a = atrium.local.unlock(sess, tmp.join("local")?)?
+            a.commit()?
+            st.account = .Some(a.clone())
+            st.crypto = .Some(matrix.crypto.CryptoMachine.new(compare_account("A", 10)))
+            finish_peer_comparison(mut st)?
+            assert compare_deliver(mut st, compare_inbound("removed", compare_now()))
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_delete("/_matrix/client/v3/devices/B", 200, "{}")
+            http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/_matrix/client/v3/sendToDevice/" }, 401,
+                r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private"}"#)
+            let request: atrium.DeviceRequest = if forget { .Forget { id: "B", revision: a.read_text(PEER_REVISION, 64)? } }
+                else { .Delete { id: "B", auth: .None } }
+            let events = trust_command(mut st, move request)
+            if forget { assert events[0] is .Devices { reply: .Forgotten("B"), cleared: .Some(_), .. } }
+            else { assert events[0] is .Devices { reply: .Deleted, cleared: .Some(_), .. } }
+            assert last_compare_event("cancel")?.content_json.contains("removed")
+            assert st.comparisons.retired.contains("removed") && st.comparisons.live.is_none()
+            assert st.capture == .Blocked && st.call.is_none() && st.refresh_required == forget
+            assert events.any { ev => ev is .CaptureInterrupted { session_gen: 7 } }
+            assert st.after_refresh.is_empty() && st.comparisons.waiting.is_empty()
+        }
+    }
+}
+
+test "teardown reports a rejected cancellation only to the outgoing session" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
+        let st = compare_worker_fixture()
+        st.session = .Some(renewable())
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200,
+            compare_query_fixture(compare_record(compare_account("A", 10))?, compare_record(compare_account("B", 20))?))
+        http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/_matrix/client/v3/sendToDevice/" }, 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        assert compare_deliver(mut st, compare_inbound("outgoing", compare_now()))
+        let events = dispatch_stubbed(mut st, .StopSession { session_gen: 8 })
+        assert last_compare_event("cancel")?.content_json.contains("outgoing")
+        assert events.any { ev => ev is .CaptureInterrupted { session_gen: 7 } }
+        assert st.active_session_gen == 8 && st.session.is_none() && !st.refresh_required && st.after_refresh.is_empty()
+    }
+}

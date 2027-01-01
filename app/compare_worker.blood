@@ -272,19 +272,28 @@ priv fn compare_command(
     st.comparisons = move c
 }
 
+// A cancellation is best effort. Report bearer rejection separately so
+// the worker can interrupt capture without retrying the PUT.
+priv fn send_cancellation(cfg: matrix.api.ClientConfig, m: matrix.crypto.SasMessage)
+    needs { http.Client, std.sys.Random } fails { ComparisonQueryError } {
+    let .Ok(id) = try random_32() else { fail .Unavailable }
+    matrix.api.send_to_device(cfg, m.event_type, std.enc.hex_32(id), m.payload()) catch {
+        matrix.types.MatrixError.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } => fail .Unauthorized
+        _ => fail .Unavailable
+    }
+}
+
 // Unknown IDs can only be answered when we have a destination device.
 // Never reply to a cancellation or misroute an unknown ID to the live peer.
 priv fn compare_decline(
-    cfg: matrix.api.ClientConfig, event: matrix.types.ToDeviceEvent, device: str, txn: str, code: str
+    mut c: Comparisons, cfg: matrix.api.ClientConfig, event: matrix.types.ToDeviceEvent, device: str, txn: str, code: str
 ) needs { http.Client, std.sys.Random } {
     if device.is_empty() || device == "*" { return }
-    let .Ok(id) = try random_32() else { return }
     let m = matrix.crypto.SasMessage {
         user_id: event.sender.clone(), device_id: device.clone(), event_type: "m.key.verification.cancel",
         content: "{\"code\":\"$code\",\"reason\":\"Comparison unavailable\",\"transaction_id\":${std.json.encode(txn)}}"
     }
-    // Best effort: this transaction has no local session to update or retry.
-    if (try matrix.api.send_to_device(cfg, m.event_type, std.enc.hex_32(id), m.payload())) is .Err(_) { return }
+    if (try send_cancellation(cfg, m)) is .Err(.Unauthorized) { c.renew = true }
 }
 
 priv fn Comparisons.receive(
@@ -320,7 +329,8 @@ priv fn Comparisons.receive(
     if from.is_empty() || from == "*" || from == account.device_id { return false }
     if event.event_type != "m.key.verification.request" {
         if event.event_type != "m.key.verification.cancel" && event.event_type != "m.key.verification.start" {
-            compare_decline(cfg, event, from, txn, "m.unknown_transaction")
+            compare_decline(mut c, cfg, event, from, txn, "m.unknown_transaction")
+            if c.renew { c.retired.insert(move txn, now) }
         }
         return false
     }
@@ -328,9 +338,10 @@ priv fn Comparisons.receive(
     if (now >= ts && now - ts >= 600000) || (ts > now && ts - now > 300000) { return false }
     if c.live.is_some() || c.qr.is_some() {
         c.retired.insert(txn.clone(), now)
-        compare_decline(cfg, event, from, txn, "m.unexpected_message")
+        compare_decline(mut c, cfg, event, from, txn, "m.unexpected_message")
         if c.panel.peer is .Some(peer) && peer.device_id == from {
-            if c.qr.is_some() { advance_qr(mut c, sess, account, .Cancel)? }
+            if c.renew { reset_comparison(mut c, "Check your sign-in, then start a new comparison.") }
+            else if c.qr.is_some() { advance_qr(mut c, sess, account, .Cancel)? }
             else { c.advance(cfg, account, .Cancel) }
             return true
         }
@@ -343,7 +354,7 @@ priv fn Comparisons.receive(
         if c.authenticated.is_none() {
             reset_comparison(mut c, "")
             c.retired.insert(txn.clone(), now)
-            compare_decline(cfg, event, from, txn, "m.unknown_method")
+            compare_decline(mut c, cfg, event, from, txn, "m.unknown_method")
             c.panel.txn = move txn
             c.panel.phase = .Some(.Unsupported)
             c.panel.notice = "Choose Find my devices, then Set up QR with your recovery key. Ask the other device to try again."
@@ -424,7 +435,7 @@ priv fn compare_batch(
         c.advance(cfg, cm.account, .Tick)
         changed = true
     }
-    if recheck {
+    if recheck && !c.renew {
         if c.panel.peer is .Some(peer) && (c.live.is_some() || c.panel.phase is .Some(.Verified)) {
             let checked = try recheck_device(cfg, cm.account, peer)
             if checked is .Err(.Unauthorized) { reject_capture_bearer(mut st, sink, wake) }
@@ -447,18 +458,16 @@ priv fn compare_batch(
         }
     }
     for i in 0..events.len {
+        // A timeout, decline or completed proof can reject the bearer.
+        // Resume only unprocessed events, never the PUT or approval.
+        if c.renew {
+            if !retried && sess.refresh_token.is_some() && !c.hold(sess.user_id, events[i..events.len]) { changed = true }
+            break
+        }
         match try c.receive(sess, cfg, cm.account, events[i]) {
             .Ok(updated) => if updated {
                 changed = true
                 save_comparison(mut c, st, sess, cm.account)
-                if c.renew {
-                    // The current transaction is retired. Only later events
-                    // may resume, and none may query with the rejected token.
-                    if !retried && sess.refresh_token.is_some() {
-                        let _ = c.hold(sess.user_id, events[i + 1..events.len])
-                    }
-                    break
-                }
             }
             .Err(.Unauthorized) if !retried && sess.refresh_token.is_some() => {
                 reject_capture_bearer(mut st, sink, wake)
@@ -482,7 +491,9 @@ priv fn compare_batch(
     st.comparisons = move c
 }
 
-priv fn stop_comparison(mut st: WorkerState) needs { std.sys.Random, std.sys.Clock, http.Client } {
+priv fn stop_comparison(
+    mut st: WorkerState, sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) needs { std.sys.Random, std.sys.Clock, http.Client } {
     let c = std.mem.replace(mut st.comparisons, Comparisons {})
     if c.qr.is_some() {
         let cancel = qr_cancel(mut c)
@@ -490,12 +501,11 @@ priv fn stop_comparison(mut st: WorkerState) needs { std.sys.Random, std.sys.Clo
         if !bearer_blocked(st, atrium.overlays.wall_time_ms()) && st.session is .Some(sess) {
             let _ = send_comparison(mut c, make_client_cfg(sess, 1500), cancel)
         }
-        return
-    }
-    if c.live.is_some() && !bearer_blocked(st, atrium.overlays.wall_time_ms())
+    } else if c.live.is_some() && !bearer_blocked(st, atrium.overlays.wall_time_ms())
         && st.session is .Some(sess) && st.crypto is .Some(cm) {
         c.advance(make_client_cfg(sess, 1500), cm.account, .Cancel)
     }
+    if c.renew { reject_capture_bearer(mut st, sink, wake) }
 }
 
 // Requests received during renewal have not yet been assigned a live flow.
@@ -537,13 +547,17 @@ priv fn forget_result(mut c: Comparisons, mut cancellation: Vec<matrix.crypto.Sa
 
 // The local reply and retirement are final. Never enqueue a cancellation
 // for replay with replacement credentials or change the panel on failure.
-priv fn notify_peer_cancel(st: WorkerState, messages: [matrix.crypto.SasMessage])
-    needs { std.sys.Clock, std.sys.Random, http.Client } {
+priv fn notify_peer_cancel(
+    mut st: WorkerState, messages: [matrix.crypto.SasMessage],
+    sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) needs { std.sys.Clock, std.sys.Random, http.Client } {
     if messages.len == 0 || bearer_blocked(st, atrium.overlays.wall_time_ms()) { return }
     let .Some(sess) = st.session else { return }
     let cfg = make_client_cfg(sess, 1500)
     for m in messages {
-        let .Ok(id) = try random_32() else { return }
-        if (try matrix.api.send_to_device(cfg, m.event_type, std.enc.hex_32(id), m.payload())).is_err() { return }
+        if (try send_cancellation(cfg, m)) is .Err(err) {
+            if err is .Unauthorized { reject_capture_bearer(mut st, sink, wake) }
+            return
+        }
     }
 }
