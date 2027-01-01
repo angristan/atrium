@@ -76,6 +76,38 @@ def exercise(binary, host=None):
             focus(main)
             wait_for(app, lambda: painted(host or main), "Blank workspace after docking")
 
+        def mixed_clipboard(thread):
+            # Queue both windows' keys while Atrium is stopped. Linux pumps
+            # the previously focused primary first on the next poll.
+            run("xdotool", "windowraise", main)
+            focus(main)
+            run("xdotool", "mousemove", "--window", main, "550", "589", "click", "1")
+            key("ctrl+a", *"room")
+            for operation in ("ctrl+x", "ctrl+v"):
+                focus(main)
+                key("ctrl+a", "ctrl+c")
+                wait_for(app, lambda: clipboard["read"](False, mime) == b"room", "Room lost focus")
+                with clipboard["selection"](False, mime, b"old") as owner:
+                    app.send_signal(signal.SIGSTOP)
+                    try:
+                        os.waitid(os.P_PID, app.pid, os.WSTOPPED)
+                        key("ctrl+c")
+                        focus(thread)
+                        if operation == "ctrl+v":
+                            key("End")
+                        key(operation)
+                    finally:
+                        app.send_signal(signal.SIGCONT)
+                    wait_for(app, lambda: owner.poll() is not None, "Primary copy did not run")
+                    if operation == "ctrl+x":
+                        wait_for(app, lambda: clipboard["read"](False, mime) == b"draft",
+                                 "Room copy overwrote detached Cut")
+                    else:
+                        key("End", "x", "ctrl+a", "ctrl+c")
+                        wait_for(app, lambda: clipboard["read"](False, mime) == b"roomx",
+                                 "Detached Paste missed the room copy or Cut left text behind")
+            run("xdotool", "windowraise", thread)
+
         def resources(stage):
             if not os.environ.get("ATRIUM_THREAD_RESOURCES"):
                 return
@@ -101,6 +133,8 @@ def exercise(binary, host=None):
             wait_for(app, lambda: clipboard["read"](wayland, mime) == expected,
                      f"Expected thread draft {expected!r}")
             if suffix == "draft":
+                if not wayland:
+                    mixed_clipboard(thread)
                 # Paste text from a separate process, then replace its
                 # selection while the detached window has focus.
                 external = "café — 🌍".encode()
