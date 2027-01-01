@@ -1,0 +1,162 @@
+namespace atrium
+
+@derive(Copy, Eq, Show)
+pub enum InboxAccountAction { Show, Previous, Next, Enable, Refresh, Switch }
+
+@derive(Copy, Eq)
+pub enum OverviewStep { Closed, Pick, Enable, Missing, Ready, Refresh, Switch, Unavailable, Stale, Expired, Manual }
+
+priv const OVERVIEW_NS: u64 = 120_000_000_000
+priv const SNAPSHOT_NS: u64 = 30_000_000_000
+
+// Lives only in the open Profiles dialog. Each direction has its own
+// snapshot: a refresh by the other window never populates this view.
+pub struct InboxOverview {
+    pub step: OverviewStep = .Closed
+    pub peer: str = ""
+    totals: Option<InboxTotals> = .None
+    pid: i32 = 0
+    approved_ns: u64 = 0
+    approved_host: u64 = 0
+    approved_ms: i64 = 0
+    requested_ns: u64 = 0
+    requested_ms: i64 = 0
+    sent_ns: u64 = 0
+    received_tag: u64 = 0
+    received_ns: u64 = 0
+    received_ms: i64 = 0
+    issued_ns: u64 = 0
+    issued_ms: i64 = 0
+    latest: u64 = 0
+}
+
+pub fn AppState.inbox_account(s: AppState, action: InboxAccountAction) -> Msg {
+    .InboxAccount { gen: s.session_gen, epoch: s.inbox_epoch, action }
+}
+
+priv fn inbox_panel_id() -> ui.Id {
+    ui.key("atrium-root").child("modal-overlay").child("modal-center").child("inbox-overview")
+}
+
+priv fn inbox_workspace(s: AppState) -> bool {
+    profile_can_search(s) && s.main_pane is .Inbox && s.drawer_tab is .None && !s.window_hidden
+        && !s.picker_open && s.context_menu.is_none() && !s.storage_failed() && !s.capture_blocked
+}
+
+priv fn inbox_panel(s: AppState) -> bool {
+    s.modal is .Profiles && s.profiles.generation == s.session_gen && s.profiles.review.is_none()
+        && s.profiles.overview.step != .Closed && inbox_workspace(s)
+}
+
+priv fn inbox_consent(s: AppState, now: u64) -> bool {
+    let a = s.profiles.overview
+    inbox_panel(s) && a.pid > 0 && a.approved_ns > 0 && now >= a.approved_ns
+        && now - a.approved_ns < OVERVIEW_NS && recent_search(s.wall_time_ms, a.approved_ms, 120_000)
+}
+
+priv fn fresh_inbox_stamp(now: u64, wall: i64, stamp: u64, opened: i64) -> bool {
+    stamp > 0 && now >= stamp && now - stamp < SNAPSHOT_NS && recent_search(wall, opened, 30_000)
+}
+
+pub fn AppState.visible_totals(s: AppState) -> Option<InboxTotals> {
+    let a = s.profiles.overview
+    let now = s.clock.now_ns()
+    if inbox_consent(s, now) && fresh_inbox_stamp(now, s.wall_time_ms, a.received_ns, a.received_ms) {
+        return a.totals
+    }
+    .None
+}
+
+priv fn inbox_step(mut s: AppState, step: OverviewStep) {
+    s.inbox_epoch += 1
+    s.profiles.overview.step = step
+    s.handoff.serial += 1
+}
+
+priv fn expire_inbox_panel(mut s: AppState) -> bool {
+    let a = s.profiles.overview
+    if a.step == .Closed || (a.step == .Expired && s.modal is .Profiles) { return false }
+    let now = s.clock.now_ns()
+    if !inbox_panel(s) || (a.pid > 0 && !inbox_consent(s, now)) {
+        s.profiles.overview = InboxOverview {}
+        if s.modal is .Profiles { inbox_step(mut s, .Expired) }
+        return true
+    }
+    if a.totals.is_some() && s.visible_totals().is_none() {
+        s.profiles.overview.totals = .None
+        inbox_step(mut s, .Stale)
+        return true
+    }
+    false
+}
+
+priv fn overview_due(a: InboxOverview) -> u64 {
+    if a.pid == 0 { return std.u64.MAX }
+    let due = std.u64.saturating_add(a.approved_ns, OVERVIEW_NS)
+    if a.totals.is_some() { return std.num.min(due, std.u64.saturating_add(a.received_ns, SNAPSHOT_NS)) }
+    due
+}
+
+// Search and Inbox share one Profiles modal. Reuse its presentation serial
+// for gestures; the socket epoch remains independent of incoming searches.
+priv fn first_inbox_frame(s: AppState, w: ui.Scene<Msg>) -> bool {
+    let a = s.profiles.overview
+    if s.handoff.presented == s.handoff.serial || !inbox_panel(s) { return false }
+    let key = if a.step is .Pick | .Missing { "enable" } else if a.totals.is_some() { "switch" } else { "refresh" }
+    w.control(inbox_panel_id().child("actions").child(key)).is_some()
+}
+
+priv fn choose_inbox_peer(mut s: AppState, forward: bool) {
+    let names = s.profiles.names
+    if names.is_empty() { return }
+    let current = s.profiles.current.name()
+    let index = for i in 0..names.len() {
+        if names[i] == s.profiles.overview.peer { break i }
+    } else { names.len() - 1 }
+    for _ in 0..names.len() {
+        index = (index + (if forward { 1 } else { names.len() - 1 })) % names.len()
+        if names[index] != current {
+            s.profiles.overview.peer = names[index].clone()
+            inbox_step(mut s, .Pick)
+            return
+        }
+    }
+}
+
+priv fn inbox_account_action(mut s: AppState, gen: u64, epoch: u64, action: InboxAccountAction, now: u64) {
+    if gen != s.session_gen || epoch != s.inbox_epoch || !inbox_workspace(s) || !s.window_focused { return }
+    if action == .Show {
+        if !(s.modal is .None) { return }
+        profile_action(mut s, .Show, now)
+        inbox_step(mut s, .Pick)
+        s.pending_focus = .InboxAccounts
+        return
+    }
+    if !inbox_panel(s) || s.profiles.refresh || s.profiles.pending.is_some() { return }
+    let a = s.profiles.overview
+    let picking = a.step is .Pick | .Missing
+    if picking && action is .Previous | .Next {
+        choose_inbox_peer(mut s, action == .Next)
+        return
+    }
+    // A held click or queued key must not consent to a newly selected peer.
+    if s.handoff.presented != s.handoff.serial || s.handoff.blocked
+        || !s.profiles.names.contains(a.peer) || !profile_error(s.profiles, a.peer).is_empty() { return }
+    if action == .Enable && picking {
+        s.profiles.overview.approved_host = s.handoff.poll_ns
+        s.profiles.overview.approved_ns = now
+        s.profiles.overview.approved_ms = s.wall_time_ms
+        inbox_step(mut s, .Enable)
+        return
+    }
+    if !inbox_consent(s, now) || !(a.step is .Ready | .Unavailable | .Stale) { return }
+    if action == .Switch && s.visible_totals().is_some() {
+        inbox_step(mut s, .Switch)
+    } else if action == .Refresh {
+        s.profiles.overview.totals = .None
+        inbox_step(mut s, .Refresh)
+    } else { return }
+    s.profiles.overview.requested_ns = now
+    s.profiles.overview.requested_ms = s.wall_time_ms
+    s.profiles.overview.sent_ns = 0
+}

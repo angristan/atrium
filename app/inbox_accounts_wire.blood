@@ -1,0 +1,187 @@
+namespace atrium
+
+priv const INBOX_PREFIX: str = "atrium-inbox-v1\n"
+
+// The shared host clock orders workspace openings and consent across
+// processes. The window clock is relative and must never go on the wire.
+@derive(Copy)
+priv struct InboxRequest {
+    workspace: u64
+    approved: u64
+    sent: u64
+    wall: i64
+    snapshot: u64 = 0
+}
+
+priv fn inbox_frame(p: InboxRequest) -> str {
+    "$INBOX_PREFIX${p.workspace}\n${p.approved}\n${p.sent}\n${p.wall}\n${p.snapshot}"
+}
+
+priv fn parse_inbox_request(frame: str) -> Option<InboxRequest> {
+    if frame.len() > 128 || !frame.starts_with(INBOX_PREFIX) { return .None }
+    let parts = frame.split("\n")
+    if parts.len() != 6 { return .None }
+    let p = InboxRequest {
+        workspace: std.num.parse_u64(parts[1]) ?? 0, approved: std.num.parse_u64(parts[2]) ?? 0,
+        sent: std.num.parse_u64(parts[3]) ?? 0, wall: std.num.parse_i64(parts[4]) ?? -1,
+        snapshot: std.num.parse_u64(parts[5]) ?? 0
+    }
+    if p.workspace == 0 || p.workspace >= p.approved || p.approved >= p.sent || p.wall < 0
+        || p.snapshot >= p.sent || frame != inbox_frame(p) { return .None }
+    .Some(move p)
+}
+
+priv fn overview_pid(fd: std.os.Fd) -> i32 needs { std.sys.Unix } {
+    let .Ok(peer) = try std.sys.Unix.peer(fd) else { return 0 }
+    peer.pid() ?? 0
+}
+
+// Pin the owner of the selected profile's private listener when the user
+// consents. No request or counts are sent by this connection.
+priv fn pin_inbox_peer(path: str) -> i32 needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if path.is_empty() { return 0 }
+    let .Ok(fd) = move (try std.os.unix_connect_nonblocking(path)) else { return 0 }
+    defer std.sys.Net.close_quiet(move fd)
+    if same_user(fd) { overview_pid(fd) } else { 0 }
+}
+
+priv fn inbox_peer_path(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(target) = profile_target(name) else { return "" }
+    let .Some(root) = atrium.platform.app_dir_for(std.os.target(), .State) else { return "" }
+    let dir = target.directory(root)
+    if !atrium.platform.profile_dir_exists(dir, target) { return "" }
+    profile_socket(dir, target)
+}
+
+priv fn start_inbox_request(mut wire: ProfileWire, mut s: AppState, current: DesktopProfile, host_ns: u64) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let a = s.profiles.overview
+    if !(a.step is .Enable | .Refresh | .Switch) || a.sent_ns != 0 || !inbox_panel(s) { return false }
+    let since = s.handoff.workspace_ns
+    // Enable was accepted while focused. A subsequent blur in the same
+    // batch is expected when moving to the other profile to consent.
+    let valid = since > 0 && since < a.approved_host && a.approved_host <= host_ns
+        && current.name() == s.profiles.current.name() && s.profiles.names.contains(a.peer)
+        && profile_error(s.profiles, a.peer).is_empty() && (a.step == .Enable || s.window_focused)
+    let path = if valid { inbox_peer_path(a.peer) } else { "" }
+    if a.step == .Enable {
+        let pid = pin_inbox_peer(path)
+        s.profiles.overview.pid = pid
+        inbox_step(mut s, if pid > 0 { .Ready } else { .Missing })
+        return true
+    }
+    let p = InboxRequest {
+        workspace: since, approved: a.approved_host,
+        sent: host_ns, wall: a.requested_ms, snapshot: if a.step == .Switch { a.received_tag } else { 0 }
+    }
+    if valid && inbox_consent(s, s.clock.now_ns()) && recent_search(s.wall_time_ms, p.wall, 1_000)
+        && (a.step != .Switch || s.visible_totals().is_some())
+        && begin_profile_forward(mut wire, path, inbox_frame(p), host_ns, false, a.pid) {
+        wire.inbox_epoch = s.inbox_epoch
+        if a.step == .Switch {
+            // Once the switch can reach the peer, only its ACK is pending.
+            // Never retain an approval or snapshot awaiting delivery. Fail
+            // closed on a short write instead of completing a stale switch.
+            s.profiles.overview = InboxOverview { step: .Switch, sent_ns: host_ns, requested_ms: p.wall }
+            if wire.sent != wire.output.len() {
+                cancel_inbox_request(mut wire)
+                inbox_step(mut s, .Expired)
+            }
+        } else {
+            s.profiles.overview.sent_ns = host_ns
+        }
+    } else if a.step == .Switch {
+        s.profiles.overview = InboxOverview {}
+        inbox_step(mut s, .Expired)
+    } else {
+        s.profiles.overview.totals = .None
+        inbox_step(mut s, .Unavailable)
+    }
+    true
+}
+
+priv fn cancel_inbox_request(mut wire: ProfileWire) needs { std.sys.Net } {
+    if wire.inbox_epoch == 0 { return }
+    let _ = finish_profile_forward(mut wire, 0)
+    wire.reply = std.bytes.Bytes.new()
+    wire.inbox_epoch = 0
+}
+
+priv fn finish_inbox_request(mut wire: ProfileWire, mut s: AppState, host_ns: u64) -> bool
+    needs { std.sys.Net, std.os.Libc } {
+    if wire.inbox_epoch == 0 { return false }
+    let a = s.profiles.overview
+    let now = s.clock.now_ns()
+    let switching = a.step == .Switch
+    if wire.inbox_epoch != s.inbox_epoch || !inbox_panel(s)
+        || (!switching && (a.step != .Refresh || !inbox_consent(s, now))) {
+        cancel_inbox_request(mut wire)
+        return false
+    }
+    let result = ProfileRead.Failed
+    if wire.outgoing is .Some(fd) && host_ns < wire.forward_until && recent_search(s.wall_time_ms, a.requested_ms, 1_000)
+        && (wire.sent == wire.output.len() || send_profile_frame(fd, wire.output, mut wire.sent)) {
+        if wire.sent < wire.output.len() { return false }
+        result = read_profile_frame(fd, mut wire.reply, if switching { 1 } else { 6 })
+    }
+    if result is .Pending { return false }
+    let bytes = wire.reply.view_of()
+    let ack = if result is .Complete && switching { bytes[0] } else { 0u8 }
+    let totals: Option<InboxTotals> = if result is .Complete && !switching { parse_totals(bytes) } else { .None }
+    cancel_inbox_request(mut wire)
+    if switching {
+        // The peer accepted the request. Only its compositor knows which
+        // window actually gained focus, so keep manual guidance available.
+        s.profiles.overview = InboxOverview {}
+        inbox_step(mut s, if ack == 2 { .Manual } else { .Expired })
+    } else if totals is .Some(t) {
+        let start = a.requested_ns
+        let wall = a.requested_ms
+        s.profiles.overview.received_tag = a.sent_ns
+        s.profiles.overview.received_ns = start
+        s.profiles.overview.received_ms = wall
+        s.profiles.overview.totals = .Some(t)
+        inbox_step(mut s, .Ready)
+    } else {
+        s.profiles.overview.totals = .None
+        inbox_step(mut s, .Unavailable)
+    }
+    true
+}
+
+priv fn accepts_inbox(s: AppState, p: InboxRequest, current: DesktopProfile, since: u64, now: u64, pid: i32) -> bool {
+    let a = s.profiles.overview
+    // Each process holds one profile lock. Check the kernel peer PID
+    // against the selected listener, never a self-reported profile name.
+    // Each workspace must predate the other window's consent. A new
+    // login under either unchanged profile name needs a new review.
+    inbox_consent(s, s.clock.now_ns()) && pid == a.pid && current.name() == s.profiles.current.name()
+        && !a.peer.is_empty() && current.name() != a.peer
+        && since > 0 && since < p.approved && p.workspace < a.approved_host && a.approved_host < p.sent
+        && p.sent > a.latest && p.sent <= now && now < profile_deadline(p.sent)
+        && now - p.approved < OVERVIEW_NS && recent_search(s.wall_time_ms, p.wall, 1_000)
+        && (p.snapshot == 0 || (p.snapshot == a.issued_ns && p.approved < p.snapshot
+            && fresh_inbox_stamp(now, s.wall_time_ms, p.snapshot, a.issued_ms)))
+}
+
+// Only answer on the authenticated request stream. A short send is
+// terminal; the receiver requires the complete six-byte frame and EOF.
+priv fn answer_inbox(mut wire: ProfileWire, mut s: AppState, p: InboxRequest, x11: bool) -> Option<WindowRequest>
+    needs { std.sys.Net, std.os.Libc, atrium.platform.LinuxShell } {
+    s.profiles.overview.latest = p.sent
+    if p.snapshot == 0 {
+        let bytes = totals_bytes(count_inbox(s))
+        if wire.incoming is .Some(fd) && (std.os.send(fd, bytes) ?? 0u64) == bytes.len() {
+            s.profiles.overview.issued_ns = p.sent
+            s.profiles.overview.issued_ms = p.wall
+        }
+        let _ = profile_answer(mut wire, 0)
+        return .None
+    }
+    // Both windows are still on Inbox. Dismiss this panel only after
+    // acknowledging a fresh explicit switch. Never open a room or launch.
+    if !profile_answer(mut wire, 2u8) { return .None }
+    if x11 && std.os.target() is .Linux { let _ = atrium.platform.focus_x11() }
+    let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>())
+    .Some(.Focus)
+}

@@ -2079,6 +2079,7 @@ priv fn lose_window_focus(mut app: AppState, hidden: bool) {
     }
     if hidden {
         app.window_hidden = true
+        let _ = expire_inbox_panel(mut app)
         app.media_view.layout = .None
         app.media_view.plan = MediaDemand {}
         app.media_view.publish = true
@@ -2097,7 +2098,7 @@ priv fn poll_inputs_scroll_aware(
     text: ui.OutlineText,
     mut guard: ScrollHoverGuard,
     mut secondary: Option<ThreadSurface>,
-    queued: Option<QueryBatch>,
+    queued: Option<ProfileInputBatch>,
 ) -> bool needs { ui.WindowHost, std.sys.Clock } {
     if w.quit { return false }
     let n = if queued is .Some(batch) { batch.count } else {
@@ -2109,14 +2110,15 @@ priv fn poll_inputs_scroll_aware(
     app.handoff.poll_ns = poll_ns
     // The first input after an idle wait can start a new review. Its
     // wall-clock deadline begins on this side of the wait as well.
-    if n != 0 || app.profiles.review.is_some() || app.handoff.incoming.is_some() {
+    if n != 0 || app.profiles.overview.step != .Closed || app.profiles.review.is_some() || app.handoff.incoming.is_some() {
         refresh_wall_time(mut app, mut w, atrium.overlays.wall_time_ms())
         if expire_profile_query(mut app) { w.invalidate() }
+        if expire_inbox_panel(mut app) { w.invalidate() }
     }
     refresh_sharing_time(mut app, mut w)
     let open = route_workspace_batch(mut sh, ev[0..n], mut w, mut app, mut guard, poll_ns, mut secondary)
     if queued is .Some(batch) && batch.serial == app.handoff.serial {
-        record_query_frame(mut app, w, batch.through_ns)
+        record_profile_frame(mut app, w, batch.through_ns)
     }
     open
 }
@@ -2174,6 +2176,9 @@ priv fn route_primary_input(
             continue
         }
         if repeated_activation(e) { continue }
+        // Holding Refresh must not turn a single snapshot into polling.
+        if app.profiles.overview.step != .Closed && e.kind == ui.engine.EV_KEY && (e.a == 114 || e.a == 111)
+            && (e.mods & ui.engine.MOD_REPEAT) != 0 && ui.engine.mac_mods(e.mods) == (ui.Mods { cmd: true }) { continue }
         // The review and the Inbox share the decline shortcut. A repeat
         // must never cross from the closed dialog to a room invitation.
         if e.kind == ui.engine.EV_KEY && e.a == 100 && (e.mods & ui.engine.MOD_REPEAT) != 0
@@ -2181,7 +2186,7 @@ priv fn route_primary_input(
         let entering = editor_event(e) && (app.pending_focus is .Composer | .ThreadComposer | .RoomSearch
             | .Switcher | .ProfileName | .PickerSearch | .CreateRoomName | .LocationInput | .JumpDateInput
             | .LoginInput | .UnlockKeyInput)
-        if !app.window_hidden && (entering || (app.pending_focus is .Binding(_) | .QueryReview(_) | .Navigate(_) | .RowMenu(_)
+        if !app.window_hidden && (entering || (app.pending_focus is .Binding(_) | .InboxAccounts | .QueryReview(_) | .Navigate(_) | .RowMenu(_)
             | .MenuItem(_) | .RestoreRow { .. })) {
             // Like ui's route_start_step, keep the first presented frame for
             // all pointer events, including across redraws inside focus reveal.
@@ -2214,14 +2219,14 @@ priv fn route_primary_input(
         if e.a == ui.engine.HOST_KEY_SPACE {
             if e.kind == ui.engine.EV_KEY_UP { app.button_space = false }
             if e.kind == ui.engine.EV_KEY {
-                let button = app.modal is .Profiles && app.profiles.review.is_some()
+                let button = app.modal is .Profiles && (app.profiles.review.is_some() || app.profiles.overview.step != .Closed)
                     && !ui.engine.mac_mods(e.mods).shift && w.eph.caret.is_none()
                     && w.control(w.focused()).is_some()
                 if (e.mods & ui.engine.MOD_REPEAT) == 0 { app.button_space = button }
                 else if app.button_space || button { continue }
             }
         }
-        query_input(mut app.handoff, e)
+        profile_input(mut app.handoff, e)
         defer { app.handoff.blocked = false }
         guard_link_layout(mut app, mut w)
         defer finish_field_event(mut w)
@@ -2505,7 +2510,7 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
     let last_composer_ime = ui.ImeCursor.inactive()
     let secondary: Option<ThreadSurface> = .None
     let scroll_hover = ScrollHoverGuard {}
-    let queued_review: Option<QueryBatch> = .None
+    let queued_review: Option<ProfileInputBatch> = .None
     let media_retries: Map<str, u8> = Map.new()
     let open = true
     let submission_quit_deadline = 0u64
@@ -2654,9 +2659,11 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
         // A new connection can have arrived while applying a sync.
         refresh_wall_time(mut app, mut w, atrium.overlays.wall_time_ms())
         if expire_profile_query(mut app) { w.invalidate() }
+        if expire_inbox_panel(mut app) { w.invalidate() }
         let workspace_since = search_workspace_since(mut app, wire_ns)
+        if finish_inbox_request(mut wire, mut app, wire_ns) { w.invalidate() }
         if finish_search_offer(mut wire, mut app, wire_ns) { w.invalidate() }
-        match move receive_link(mut wire, listener, mut app, busy, opts.profile, x11, workspace_since, wire_ns) {
+        match move receive_link(mut wire, listener, mut app, busy, opts.profile, x11, workspace_since, wire_ns, queued_review) {
             .Some(.Focus) => {
                 show_window(mut app, mut sh)
                 w.invalidate()
@@ -2810,8 +2817,11 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 atrium.platform.cancel_portal(false)
             }
             if expire_profile_query(mut app) { w.invalidate() }
+            if expire_inbox_panel(mut app) { w.invalidate() }
+            if wire.inbox_epoch != app.inbox_epoch || app.profiles.overview.step == .Closed { cancel_inbox_request(mut wire) }
             if handle_profiles(mut app, opts.profile, mut profiles) { w.invalidate() }
             if start_search_offer(mut wire, mut app, opts.profile, ui.WindowHost.now_ns()) { w.invalidate() }
+            if start_inbox_request(mut wire, mut app, opts.profile, ui.WindowHost.now_ns()) { w.invalidate() }
             for action in move take_host_actions(mut app) {
                 let .Some(action) = move ready_host_action(mut app, move action) else { continue }
                 if action is .DetachedClipboard(clip) {
@@ -2942,11 +2952,11 @@ fn run_app(opts: LaunchOptions) -> u8 needs {
                 presented_first = true
             }
             sync_composer_ime(app, mut sh, w, mut last_composer_ime)
-            if submit && app.profiles.review.is_some() {
+            if submit && (app.profiles.review.is_some() || app.profiles.overview.step != .Closed) {
                 if sh.has_pending_submit() { w.invalidate() }
                 else {
                     let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, WORKSPACE_EVENTS)
-                    queued_review = poll_query_frame(mut sh, mut into, mut w, app, text, mut secondary, linux && !x11)
+                    queued_review = poll_profile_frame(mut sh, mut into, mut w, app, text, mut secondary, linux && !x11)
                 }
             }
             render_thread_surface(mut secondary, mut app, host_ns)
