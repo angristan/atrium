@@ -4,6 +4,7 @@
 Requires Blood with frozen dependencies, Python 3 and matrix-synapse.
 No arguments: encrypted Atrium devices. --interop: threaded Atrium and a
 standalone Python Matrix client, including offline restore and sign-out.
+--sliding: experimental Simplified Sliding Sync on a fresh device.
 --vodozemac: encrypted interop with python-vodozemac 0.10.0.
 """
 
@@ -64,6 +65,8 @@ def register(port, name, password):
 
 def run(directory, interop):
     entry = "atrium.interop.main" if interop else "atrium.worker.main"
+    if interop == "--sliding":
+        entry = "atrium.sliding.main"
     client = directory / "scenario"
     subprocess.run(["blood", "--frozen", "build", entry,
                     "--dev", "-o", client], cwd=ROOT, check=True,
@@ -106,7 +109,7 @@ def run(directory, interop):
         subprocess.run([*command, "--generate-keys"], cwd=directory, check=True,
                        timeout=60, **QUIET)
 
-    if interop:
+    if interop and interop != "--sliding":
         sys.dont_write_bytecode = True
         scripts = ROOT / "scripts"
         exchange = runpy.run_path(str(scripts / "synapse_peer.py"))["exchange"]
@@ -117,17 +120,24 @@ def run(directory, interop):
         return
 
     with homeserver(command, directory, port):
-        alice, bob = secrets.token_hex(24), secrets.token_hex(24)
-        register(port, "alice", alice)
-        register(port, "bob", bob)
+        if interop == "--sliding":
+            password = secrets.token_hex(24)
+            register(port, "sliding", password)
+            payload = f"{port}\n{password}"
+        else:
+            alice, bob = secrets.token_hex(24), secrets.token_hex(24)
+            register(port, "alice", alice)
+            register(port, "bob", bob)
+            payload = f"{port}\n{alice}\n{bob}"
         # Only expose known progress markers, even on a runtime assertion failure.
         result = subprocess.run([client], cwd=directory, timeout=180,
-                                input=f"{port}\n{alice}\n{bob}".encode(),
+                                input=payload.encode(),
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         if result.returncode or not result.stdout.endswith(b"passed\n"):
             stage = "startup"
             for marker in result.stdout.splitlines():
-                if marker in (b"login", b"register", b"password", b"signing", b"signing-login", b"signing-keys",
+                if marker in (b"sliding-discovery", b"sliding-initial", b"sliding-update",
+                              b"login", b"register", b"password", b"signing", b"signing-login", b"signing-keys",
                               b"signing-device", b"signing-readback", b"signing-uia", b"join",
                               b"upgrade-room", b"upgrade-tags", b"upgrade-state", b"upgrade-redaction",
                               b"upgrade-save", b"upgrade-worker", b"upgrade-ui", b"upgrade-reopen",
@@ -172,8 +182,8 @@ def interrupted(signum, frame):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--interop"], ["--vodozemac"]) or [name for _, name in socket.if_nameindex()] != ["lo"]:
-        sys.exit("Requires an isolated loopback-only network and optionally --interop or --vodozemac.")
+    if sys.argv[1:] not in ([], ["--interop"], ["--vodozemac"], ["--sliding"]) or [name for _, name in socket.if_nameindex()] != ["lo"]:
+        sys.exit("Requires an isolated loopback-only network and optionally --interop, --sliding or --vodozemac.")
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     signal.signal(signal.SIGTERM, interrupted)
