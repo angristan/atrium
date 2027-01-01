@@ -128,3 +128,18 @@ python3 -IB scripts/desktop_results.py /tmp/desktop.jsonl /tmp/reversed.jsonl
 The [reader](../scripts/desktop_results.py) checks matching build, plan and calibration hashes, recorded environment, alternating launch order, complete cold/warm pairs and the original summaries. It requires an even pair count in each run, successful sync observations and clean exits. Use the same `--first-change` setting throughout.
 
 Each output line pools one client and cache mode. Median and p95 come from the individual observations. `run_medians` follows file order; `order_medians` separates pairs where this client ran first from pairs where it ran second. Use both to spot drift. Matching metadata cannot rule out changes in background load.
+
+### Compare two Atrium builds
+
+Use the same toolchain, release flags and libraries for both executables. To compare a proposed change with an earlier revision, create these plans in place of the two-client example:
+
+```sh
+python3 -B - <<'PY' > /tmp/plans.json
+import json, runpy
+plan = runpy.run_path("scripts/desktop-bench.py")["ATRIUM"]
+print(json.dumps([dict(plan, name="atrium-base", binary="/tmp/atrium-base"),
+                  dict(plan, binary="/tmp/atrium-release")]))
+PY
+```
+
+The two labels get separate synthetic accounts in the same rooms. The driver requires identical actions, flags and expected pixels. Run the same review, timed comparison and reversed run as above. The reader rejects identical binaries or mismatched crops. If the change intentionally alters a probe, inspect the new layout and measure it separately.

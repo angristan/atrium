@@ -59,7 +59,8 @@ def parse(records):
 
     left, right = read(), read()
     names = [left["client"], right["client"]]
-    check(len(set(names)) == 2 and set(names) <= {"atrium", "cinny", "element", "nheko"}, "Expected two clients")
+    paired = set(names) == bench["ATRIUM_PAIR"]
+    check(len(set(names)) == 2 and (set(names) <= bench["CLIENTS"] or paired), "Expected two clients")
     pairs = left["pairs"]
     check(type(pairs) is int and pairs > 0 and pairs % 2 == 0, "Expected balanced launch order")
     environment = ("kernel", "machine", "ticks_per_s", "cpus", "python", "idle_s", "settle_s",
@@ -82,6 +83,10 @@ def parse(records):
         calibration[name] = meta, probes, expected
         for mode in MODES:
             groups[name, mode] = []
+
+    if paired:
+        check(left["sha256"] != right["sha256"], "Identical Atrium binaries")
+        check(calibration[names[0]][1:] == calibration[names[1]][1:], "Atrium calibration changed")
 
     for i in range(1, pairs + 1):
         for position, name in enumerate(reversed(names) if i % 2 else names):

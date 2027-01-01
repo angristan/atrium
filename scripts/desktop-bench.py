@@ -709,9 +709,13 @@ def benchmark(root, plans, args, accounts):
             print(json.dumps(dict(client=name, mode=mode, summary=summary(rows))))
 
 
+CLIENTS = {"atrium", "element", "cinny", "nheko"}
+ATRIUM_PAIR = {"atrium", "atrium-base"}
+
+
 def validate(plans):
     names = {p["name"] for p in plans}
-    if not plans or len(names) != len(plans) or not names <= {"atrium", "element", "cinny", "nheko"}:
+    if not plans or len(names) != len(plans) or not (names <= CLIENTS or names == ATRIUM_PAIR):
         raise ValueError("Expected unique client names")
     for p in plans:
         p["binary"] = str(Path(p["binary"]).resolve(strict=True))
@@ -727,6 +731,13 @@ def validate(plans):
             if len(p[key]) < count:
                 raise ValueError(f"Missing {key} probe")
         p["query"] = "b"
+    if names == ATRIUM_PAIR:
+        # A layout or interaction change requires a separate experiment.
+        a, b = [{k: v for k, v in p.items() if k not in ("name", "binary")} for p in plans]
+        if a != b:
+            raise ValueError("Both Atrium builds must use the same plan")
+        if os.path.samefile(plans[0]["binary"], plans[1]["binary"]):
+            raise ValueError("Supply two different Atrium builds")
     return sorted(names)
 
 

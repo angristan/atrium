@@ -86,6 +86,38 @@ class ResultTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(results["combine"](a, b))
 
+    def test_compare_two_atrium_revisions(self):
+        def revision_run(reverse):
+            rows = self.run_rows(reverse, first=True)
+            for row in rows:
+                if row["client"] != "cinny":
+                    continue
+                row["client"] = "atrium-base"
+                if "plan_sha256" in row:
+                    row["sha256"] = "b"*64
+                data = row.get("summary", row)
+                if "chooser_ms" in data:
+                    del data["chooser_ms"]
+                    data["startup_ms"] = data.pop("assisted_workspace_ms")
+            return rows
+
+        a, b = [results["parse"](revision_run(rev)) for rev in (False, True)]
+        report = list(results["combine"](a, b))
+        self.assertEqual(report[2]["client"], "atrium-base")
+        self.assertEqual(report[2]["summary"]["startup_ms"]["median"], 950)
+        for field in ("client", "expected", "probe"):
+            rows = revision_run(False)
+            if field == "client":
+                rows[1]["sha256"] = rows[0]["sha256"]
+            else:
+                row = next(r for r in rows if field in r)
+                if field == "probe":
+                    row["sha256"] = ["f"*64]
+                else:
+                    row[field] = "f"*64
+            with self.assertRaises(ValueError):
+                results["parse"](rows)
+
 
 class DesktopTests(unittest.TestCase):
     def test_summary(self):
@@ -431,6 +463,16 @@ if sys.argv[2] == 'True':
         for bad in (dict(name="atrium"), dict(restore="other")):
             with self.assertRaisesRegex(ValueError, "saved-account"):
                 bench["validate"]([{**plan, **bad}])
+
+    def test_atrium_reference_requires_a_matching_second_plan(self):
+        plan = dict(bench["ATRIUM"], binary=__file__)
+        base = dict(plan, name="atrium-base", binary=sys.executable)
+        self.assertEqual(bench["validate"]([base, plan]), ["atrium", "atrium-base"])
+        for plans in ([base], [dict(base, scroll=[40, 100, 4]), plan],
+                      [dict(base, expected="d"*64), plan], [dict(base, binary=__file__), plan],
+                      [base, dict(plan, name="cinny")]):
+            with self.assertRaises(ValueError):
+                bench["validate"](plans)
 
     def test_assisted_launch_times_both_choices_and_handles_connecting_banner(self):
         restore = bench["restore_cinny"]
