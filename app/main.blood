@@ -569,6 +569,17 @@ priv fn pt_in_rect(r: ui.Rect, x: f32, y: f32) -> bool {
     x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
 }
 
+// Right clicks use app-owned row geometry. After a mid-poll layout, also
+// require a live hit on the same row (or a child) in the presented frame.
+priv fn presented_row_hit(w: ui.Scene<Msg>, row: ui.Id, x: f32, y: f32) -> bool {
+    if !w.routing.pointer_frozen { return true }
+    let .Some(hit) = w.pick(.Control, x, y) else { return false }
+    let d = w.slab.v.decl
+    let .Some(parent) = d.find(row) else { return false }
+    let .Some(node) = d.find(ui.Id { bits: hit.target.owner.key }) else { return false }
+    node >= parent && node < d.end[parent.to_u64()]
+}
+
 /// Keyboard anchors can lie on a shared row edge. Require an exact ID match too.
 priv fn hit_test_context_menu(app: AppState, w: ui.Scene<Msg>, x: f32, y: f32, origin: ui.Id = ui.NO_KEY) -> Option<ContextMenuState> {
     if !(app.screen is .Workspace) || !(app.modal is .None) { return .None }
@@ -597,11 +608,12 @@ priv fn hit_test_context_menu(app: AppState, w: ui.Scene<Msg>, x: f32, y: f32, o
             let row_id = tl_id.child("msg-${m.event.event_id}")
             if !origin.is_none() && origin != row_id { continue }
             if w.rect_of(row_id) is .Some(rr) && pt_in_rect(rr, x, y) {
+                if origin.is_none() && !presented_row_hit(w, row_id, x, y) { continue }
                 let is_own = m.event.sender == app.store.me_user_id
                 let is_text = !m.redacted && can_edit_message(m.event, app.store.me_user_id)
                 let is_echo = m.event.is_local_echo || m.event.event_id.starts_with("$$local_")
                 return .Some(ContextMenuState {
-                    origin
+                    return_focus: menu_return_focus(w, origin, tl_id)
                     target: .Message {
                         source: app.row_source()
                         event_id: m.event.event_id.clone()
@@ -626,11 +638,12 @@ priv fn hit_test_context_menu(app: AppState, w: ui.Scene<Msg>, x: f32, y: f32, o
     if w.rect_of(sb_list_id) is .Some(sb_r) && pt_in_rect(sb_r, x, y) {
         for r in app.store.rooms.values_view() {
             if r.membership != "join" || r.kind == .Space { continue }
-            let row_key = atrium.sidebar.room_row_key(r)
-            if !origin.is_none() && origin != sb_list_id.child(row_key) { continue }
-            if w.rect_of(sb_list_id.child(row_key)) is .Some(rr) && pt_in_rect(rr, x, y) {
+            let row_id = sb_list_id.child(atrium.sidebar.room_row_key(r))
+            if !origin.is_none() && origin != row_id { continue }
+            if w.rect_of(row_id) is .Some(rr) && pt_in_rect(rr, x, y) {
+                if origin.is_none() && !presented_row_hit(w, row_id, x, y) { continue }
                 return .Some(ContextMenuState {
-                    origin
+                    return_focus: menu_return_focus(w, origin, sb_list_id)
                     target: .Room {
                         room_id: r.room_id.clone()
                         room_name: matrix.store.room_display_name(app.store, r.room_id)
@@ -1148,8 +1161,16 @@ priv fn apply_pending_focus(
         kind = w.step_host_with(app, mut sh, draw)
         target = app.pending_focus
     }
-    if target is .RestoreRow(_) { app.pending_focus = .None }
-    let fid = if target is .Navigate(action) | .MenuItem(action) {
+    let fid = if target is .RestoreRow { id, list } {
+        app.pending_focus = .None
+        // A tag change can move a row across the entire sidebar or leave
+        // it in a collapsed section. Never activate a room to recover focus.
+        let row = if w.rect_of(id).is_some() { id } else { row_destination(app, w, list, .NextPane) }
+        if reveal_row(mut app, mut w, list, row, .NextPane) {
+            kind = redraw_scrolled(mut app, mut w, mut sh)
+        }
+        if w.control(row).is_some() { row } else { navigation_target(app, w, .NextPane).1 }
+    } else if target is .Navigate(action) | .MenuItem(action) {
         app.pending_focus = .None
         let (list, id) = if target is .MenuItem(_) {
             let menu = context_menu_id()
@@ -1836,6 +1857,8 @@ pub struct ScrollHoverGuard {
     pub pointer_x: f32 = -1.0
     pub pointer_y: f32 = -1.0
     pub pointer_down: bool = false
+    // A Control-click consumes the primary down; pair its up even if Control was released.
+    pub control_click: bool = false
 }
 
 const SCROLL_HOVER_SETTLE_NS: u64 = 200_000_000u64
@@ -1895,6 +1918,7 @@ pub fn ScrollHoverGuard.on_up(mut g: ScrollHoverGuard, x: f32, y: f32) {
 
 pub fn ScrollHoverGuard.on_blur(mut g: ScrollHoverGuard) {
     g.pointer_down = false
+    g.control_click = false
     g.phase = .Active
 }
 
@@ -2015,20 +2039,6 @@ priv fn lose_window_focus(mut app: AppState, hidden: bool) {
     if hidden && app.voice.step != .Closed { app.voice.intent = .Some(.Close) }
 }
 
-// One poll can contain Shift+F10, arrows and Enter. Resolve each pending
-// menu move before another key can activate the old row or menu item.
-priv fn route_key(mut app: AppState, mut w: ui.Scene<Msg>, mut sh: ui.Window, e: ui.engine.HostEvent) -> bool
-    needs { ui.WindowHost } {
-    if app.pending_focus is .RowMenu(_) | .MenuItem(_)
-        || (e.a == ui.engine.HOST_KEY_F10 && app.pending_focus is .Navigate(_)) {
-        let kind = w.step_host_with(app, mut sh, draw)
-        let _ = apply_pending_focus(mut app, mut w, mut sh, kind)
-        // The outer loop still owns presentation of the completed batch.
-        w.invalidate()
-    }
-    sh.route_event_with(e, mut w, mut app, draw, handle_msg)
-}
-
 /// Polls host window events and routes them with scroll-aware pointer hover suppression.
 priv fn poll_inputs_scroll_aware(
     mut sh: ui.Window,
@@ -2065,7 +2075,7 @@ priv fn route_input_batch(
     mut app: AppState, mut guard: ScrollHoverGuard, poll_ns: u64,
 ) -> bool needs { ui.WindowHost } {
     // The usual focus pass runs after the whole poll. A second event in the
-    // shortcut editor must see the previous event's focus and current choices.
+    // same batch must see the previous event's focus and current choices.
     // Intermediate layouts are not presented. Keep the final frame dirty.
     let stepped = false
     defer { if stepped { w.invalidate() } }
@@ -2078,7 +2088,15 @@ priv fn route_input_batch(
             discard_input(sh, e)
             continue
         }
-        if app.pending_focus is .Binding(_) && !app.window_hidden {
+        if !app.window_hidden && (app.pending_focus is .Binding(_) | .Navigate(_) | .RowMenu(_)
+            | .MenuItem(_) | .RestoreRow { .. }) {
+            // Like ui's route_start_step, keep the first presented frame for
+            // all pointer events, including across redraws inside focus reveal.
+            w.routing.freeze_pointer(w.latch.routes())
+            w.routing.preserve_pointer = true
+            defer { w.routing.preserve_pointer = false }
+            app.refresh_derived_cache()
+            prepare_lists(mut app, mut w)
             let kind = w.step_host_with(app, mut sh, draw)
             let _ = apply_pending_focus(mut app, mut w, mut sh, kind)
             stepped = true
@@ -2097,6 +2115,7 @@ priv fn route_input_batch(
             let dy = e.b.to_f32() / 16.0
             let btn = (e.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
             let is_right_click = btn == 1u32 || (btn == 0u32 && (e.mods & 8u32) != 0u32)
+            if btn == 0u32 { guard.control_click = is_right_click }
             if is_right_click {
                 if hit_test_context_menu(app, w, dx, dy) is .Some(cm) {
                     let _ = handle_msg(mut app, .OpenContextMenu(move cm), ui.Cmds.new<Msg>())
@@ -2118,6 +2137,7 @@ priv fn route_input_batch(
         } else if e.kind == ui.engine.EV_UP {
             let btn = (e.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT
             if btn == 1u32 { continue }
+            if btn == 0u32 && guard.control_click { guard.control_click = false; continue }
             guard.on_up(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
             if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
         } else if e.kind == ui.engine.EV_BLUR || e.kind == ui.EV_HIDDEN {
@@ -2168,9 +2188,7 @@ priv fn route_input_batch(
                 if app.window_hidden || (!app.window_focused && in_devices(app)) { w.invalidate() }
                 focus_window(mut app)
             }
-            if e.kind == ui.engine.EV_KEY {
-                if !route_key(mut app, mut w, mut sh, e) { return false }
-            } else if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
+            if !sh.route_event_with(e, mut w, mut app, draw, handle_msg) { return false }
         }
     }
     if guard.is_suppressed() && (!w.hovered().is_none() || w.eph.pointer_x >= 0.0 || w.eph.pointer_y >= 0.0) {
