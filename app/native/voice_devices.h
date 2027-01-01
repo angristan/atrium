@@ -225,6 +225,9 @@ static gpointer discover(gpointer data) {
 // Never join from the UI. One retiring scan cannot monopolize discovery.
 // If both slots are retiring, the UI retries within its original deadline.
 uint64_t atrium_voice_list(uint32_t synthetic) {
+#ifdef ATRIUM_TEST_CALL_X11
+    if (!synthetic) synthetic = 1;
+#endif
 #ifdef ATRIUM_TEST_VOICE_X11
     if (!synthetic) return 0;
 #endif

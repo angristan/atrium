@@ -389,6 +389,9 @@ static gboolean reconcile_device(Voice *v, GstElement *element, Endpoint *e, int
         if (!endpoints_live(v)) return FALSE;
         if (requested_device(v, bit)) {
             if (v->synthetic && bit == CAPTURE) g_atomic_int_inc(&v->starts);
+#ifdef ATRIUM_TEST_CALL_X11
+            if (bit == CAPTURE) g_print("atrium-test-call-x11:start\n");
+#endif
             if (gst_element_set_state(element, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) return FALSE;
             *active |= bit;
         }
@@ -423,6 +426,9 @@ static gboolean devices(Voice *v, int *active) {
         gst_element_get_state(v->mic, &state, NULL, 0);
         g_atomic_int_set(&v->mic_state, state);
         g_atomic_int_set(&v->applied, *active);
+#ifdef ATRIUM_TEST_CALL_X11
+        if (playback && !capture && state == GST_STATE_NULL) g_print("atrium-test-call-x11:muted\n");
+#endif
     }
     return TRUE;
 }
@@ -480,6 +486,9 @@ static gpointer run(gpointer data) {
     gst_clear_object(&v->receive);
     gst_clear_object(&v->peer);
     gst_clear_object(&v->pipe);
+#ifdef ATRIUM_TEST_CALL_X11
+    g_print("atrium-test-call-x11:closed\n");
+#endif
     release(v);
     g_mutex_lock(&lock);
     workers--;
@@ -533,6 +542,9 @@ static char *turn_url(const char *uri, const char *user, const char *password) {
 }
 
 static int32_t available(uint32_t synthetic) {
+#ifdef ATRIUM_TEST_CALL_X11
+    synthetic = 1;
+#endif
 #ifdef ATRIUM_TEST_VOICE_X11
     if (!synthetic) return 0;
 #endif
@@ -552,6 +564,10 @@ static int32_t available(uint32_t synthetic) {
 int32_t atrium_voice_available(void) { return available(0); }
 
 uint64_t atrium_voice_open_selected(uint32_t synthetic, uint64_t token, uint32_t input, uint32_t output) {
+#ifdef ATRIUM_TEST_CALL_X11
+    synthetic = 1;
+    g_print("atrium-test-call-x11:open\n");
+#endif
     if (!available(synthetic)) return 0;
     DeviceList *list = token ? take_snapshot(token, synthetic != 0, input, output) : NULL;
     if (!list && (token || input || output)) return 0;
@@ -654,6 +670,10 @@ int32_t atrium_voice_poll(uint64_t id, char *out, size_t cap, uint64_t *len) {
                 if (n) memcpy(out, m->text, n);
                 *len = n;
                 result = m->kind;
+#ifdef ATRIUM_TEST_CALL_X11
+                // AUDIO comes only from the non-silent decoded sink threshold.
+                if (result == AUDIO) g_print("atrium-test-call-x11:audio\n");
+#endif
             }
             discard(m);
         } else result = IDLE;
