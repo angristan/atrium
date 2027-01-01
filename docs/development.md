@@ -80,13 +80,17 @@ The [Synapse scenario](../app/synapse.blood) runs separately from the regular su
 
 The default and federated runs exercise three more paths through the worker and simulated desktop state:
 
-- [Presence](../app/synapse_presence.blood): another account reads the initial offline state, then checks Online with a status message and withdrawal through both sync and direct reads. The default launcher also restarts Synapse with presence disabled. An acknowledged but ignored update must leave sync offline.
+- [Presence](../app/synapse_presence.blood): another account reads the initial offline state, then checks Online with a status message and withdrawal through both sync and direct reads. The single-server run includes Away with a status message. It also restarts Synapse with presence disabled. An acknowledged but ignored update must leave sync offline.
 - [History visibility](../app/synapse_visibility.blood): two devices review the same state. The [worker](../app/room_policy_worker.blood) rechecks permission and the reviewed event ID before writing. One device saves `invited`. The other’s queued `world_readable` change fails, as does a member’s attempt without permission. All three devices then observe a fresh `joined` change.
 - [Message pins](../app/synapse_pins.blood): a second device adds a pin before the first syncs. A stale unpin rolls back; after sync the first device can remove each pin separately. Pinning [checks the target](../app/dispatch.blood) first. Pin and unpin both [recheck authority and the full list](../sdk/server_state.blood#L235-L259). Matrix offers no atomic conditional write for pins or visibility.
 
 The [receipt scenario](../app/synapse_receipts.blood) runs on one server and across federation. The reader’s second device and another account see public room and thread reads. Only the second device sees private reads. A local-only thread read advances neither observer. The second device marks the room unread and the first clears the flag.
 
-The single-server [search scenario](../app/synapse_search.blood) checks that typing queues no server request, then submits the query, requests a second page and opens an uncached hit through `/context`.
+The single-server run also checks:
+
+- [Typing](../app/synapse_typing.blood): a second account observes explicit start and stop. Both users then start typing and only one refreshes. The observer sees the other indicator expire first, then the refreshed indicator. Reported times include server scheduling and sync.
+- [Direct messages](../app/synapse_direct.blood): two devices create encrypted chats with the same person in sequence. The second device has yet to sync the first change. Both devices must receive the original room and both new associations in `m.direct`. Matrix replaces this whole account-data event, so truly concurrent writes can still lose updates.
+- [Search](../app/synapse_search.blood): typing queues no server request. An explicit submission fetches the first page, then the test requests a second page and opens an uncached hit through `/context`.
 
 The default run also exercises [interrupted enrollment](../app/synapse_enrollment.blood) and [cleanup after saving the verified identity](../app/synapse_enrollment_cleanup.blood). The [QR scenario](../app/synapse_qr.blood) uses a signed display and an unsigned reader. It converts the displayed modules to PNG in memory, bypassing the desktop file picker. The [sharing scenario](../app/synapse_sharing.blood) signs the second device separately, grants access on both sides, cancels and repeats a request, approves delivery, reopens the vault, restores history and forgets the key. It checks that replacement keys cannot inherit a grant.
 
