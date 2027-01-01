@@ -350,3 +350,153 @@ test "a pending panel open cannot acquire the next join stamp" {
         assert note_pump(mut h, mut s, .AfterInput) && note_current(mut h, s)
     }
 }
+
+test "voice playback time drops unknown and contradicted totals and keeps short previews visible" {
+    let n = NotePanel { elapsed: 61999 }
+    assert note_time(n) == "1:01"
+    n.total = 120000
+    assert note_time(n) == "1:01 / 2:00"
+    n.total = 120001
+    assert note_time(n) == "1:01"
+    n.total = 500
+    assert note_time(n) == "1:01"
+    n.elapsed = 0
+    assert note_time(n) == "0:00 / 0:01"
+}
+
+test "compact voice controls expose Pause and Resume to keyboard and reject stale releases" {
+    for lang in [Language.English, .French] {
+        for step in [NoteStep.Preview, .Playing] {
+            let s = note_fixture()
+            s.language = lang
+            s.note = NotePanel { step, joined: s.store.join_stamp(s.active_room_id), ticket: 4, phase: .Running, total: 120000 }
+            let w = ui.Scene.open<Msg>(2048, 480.0, 360.0)
+            let sh = ui.Window.headless(.Dark)
+            w.prefer(.Instant)
+            let text = ui.OutlineText { advance: 7.5 }
+            let root = ui.Id.root().child("atrium-root").child("note-overlay")
+            for paused in [false, true] {
+                let key = if paused { "resume" } else { "pause" }
+                let choice: NoteChoice = if paused { .Resume } else { .Pause }
+                let label = if !paused { "Pause" } else if lang == .French { "Reprendre" } else { "Resume" }
+                s.note.phase = if paused { .Paused } else { .Running }
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, text, draw)
+                let card = root.child("note-card:${s.note.ticket}")
+                let actions = card.child("actions")
+                let id = actions.child(key)
+                let .Some(box) = w.rect_of(card) else { fail NotFound {} }
+                assert box.x >= 0.0 && box.x + box.w <= 480.0 && box.y >= 0.0 && box.y + box.h <= 360.0
+                let .Some(button) = w.rect_of(id) else { fail NotFound {} }
+                let .Some(stop) = w.rect_of(actions.child("stop")) else { fail NotFound {} }
+                assert button.w > 0.0 && button.x + button.w <= stop.x && stop.x + stop.w <= box.x + box.w
+                assert w.a11y.speak(id).contains(label)
+                w.input_with(mut s, .Focus { id }, draw, handle_msg)
+                let _ = w.step_with(s, mut sh, text, draw)
+                assert_row_focus(w, id)
+                w.input_with(mut s, .Key { key: .Tab, mods: ui.Mods {} }, draw, handle_msg)
+                assert w.focused() == actions.child("stop")
+                w.input_with(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } }, draw, handle_msg)
+                assert w.focused() == id
+                for k in [ui.KeyIn.Enter, .Space] {
+                    w.input_with(mut s, .Key { key: k, mods: ui.Mods {} }, draw, handle_msg)
+                    assert s.note.intent == .Some(choice.clone())
+                    s.note.intent = .None
+                }
+                let x = button.x + button.w / 2.0
+                let y = button.y + button.h / 2.0
+                w.input_with(mut s, .Down { x, y }, draw, handle_msg)
+                assert w.pressed() == id
+                let stale = note_msg(s, choice.clone())
+                s.note.ticket += 1
+                w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw, handle_msg)
+                inbox_msg(mut s, move stale)
+                if lang == .French {
+                    w.invalidate()
+                    let _ = w.step_with(s, mut sh, text, draw)
+                }
+                w.input_with(mut s, .Up { x, y }, draw, handle_msg)
+                assert s.note.intent.is_none() && s.pending_worker_cmds.is_empty()
+            }
+        }
+    }
+}
+
+test "paused playback rechecks the source after input and ignores an earlier Play" {
+    provide { atrium.voice.Native, std.sys.Clock.Test } {
+        for reason in 0..7 {
+            let s = note_fixture()
+            let h = NoteRuntime {}
+            let ev = gallery_event("note", .Audio, 1)
+            ev.media_info.voice = .Some(matrix.types.VoiceNote { duration: 7200 })
+            s.store.apply_sync(matrix.types.SyncResponse { next_batch: "before", joined_rooms: [
+                matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [move ev] }
+            ] })
+            let replay = note_msg(s, .Play("note"))
+            inbox_msg(mut s, replay.clone())
+            assert note_pump(mut h, mut s, .AfterInput)
+            assert s.note.total == 7200 && s.pending_worker_cmds.len() == 1
+            let _ = s.pending_worker_cmds.pop()?
+            s.note.step = .Playing
+            s.note.phase = .Paused
+            press_note(mut s, .Resume)
+            assert !note_pump(mut h, mut s, .AfterInput)
+            assert s.note.intent == .Some(.Resume)
+            voice_choice(mut s, 0, .Open)
+            assert s.voice.intent.is_none()
+            if reason == 0 { s.session_gen += 1 }
+            if reason == 1 { let _ = push_sync(mut s, call_departure(true)) }
+            if reason == 2 { s.storage_blocked = true }
+            if reason == 3 { lose_window_focus(mut s, true) }
+            if reason == 4 { s.active_room_id = "!b:srv" }
+            if reason == 5 {
+                let revision = s.store_revision
+                gallery_edit(mut s, "note", r#"{"m.new_content":{"msgtype":"org.example.other","body":""}}"#)
+                // Force the direct Resume check even before the next revision.
+                s.store_revision = revision
+            }
+            let queued = s.pending_worker_cmds.len()
+            assert note_pump(mut h, mut s, if reason == 6 { .Quit } else { .AfterDrain })
+            assert s.toasts.is_empty() && s.note.step == .Closed
+            inbox_msg(mut s, move replay)
+            assert s.note.intent.is_none()
+            assert s.pending_worker_cmds.len() == queued && s.outgoing.is_empty()
+            assert !s.pending_worker_cmds.any { cmd => cmd is .DownloadNote { .. } }
+        }
+    }
+}
+
+test "paused preview retains the reviewed clip on Stop and releases it on quit without sending" {
+    provide { atrium.voice.Native, std.sys.Host } {
+        if std.sys.Env.var("ATRIUM_VOICE_LOOPBACK") != .Some("1") { return }
+        let bytes = atrium.voice.playback_bytes()?
+        for quit in [false, true] {
+            let s = note_fixture()
+            let h = NoteRuntime {}
+            press_note(mut s, .Open)
+            assert note_pump(mut h, mut s, .AfterInput)
+            h.clip = .Some(atrium.voice.Clip {
+                data: bytes.clone(), note: matrix.types.VoiceNote { duration: 1000 }
+            })
+            s.note.total = 1000
+            s.note.step = .Preview
+            h.audio = .Some(atrium.voice.playing_fixture(bytes)?)
+            defer cancel_note(mut h, mut s)
+            assert note_pump(mut h, mut s, .AfterDrain) && s.note.phase == .Running
+            press_note(mut s, .Pause)
+            assert note_pump(mut h, mut s, .AfterInput)
+            let .Some(player) = h.audio else { fail NotFound {} }
+            atrium.voice.wait_transport(player)
+            let _ = note_pump(mut h, mut s, .AfterDrain)
+            assert s.note.phase == .Paused && s.note.elapsed > 0 && s.note.elapsed < s.note.total
+            press_note(mut s, .Resume)
+            assert !note_pump(mut h, mut s, .AfterInput)
+            if !quit { press_note(mut s, .Stop) }
+            assert note_pump(mut h, mut s, if quit { .Quit } else { .AfterInput })
+            atrium.voice.wait_cancelled()
+            assert h.audio.is_none() && s.outgoing.is_empty() && s.pending_worker_cmds.is_empty()
+            if quit { assert h.clip.is_none() && s.note.step == .Closed }
+            else { assert h.clip.is_some() && s.note.step == .Review && s.note.elapsed == 1000 }
+        }
+    }
+}

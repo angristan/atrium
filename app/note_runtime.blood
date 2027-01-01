@@ -3,6 +3,7 @@ namespace atrium
 @derive(Eq)
 pub struct NoteSource {
     priv joined: str
+    priv duration: u64
     pub event: str
     pub url: str
     pub file: Option<matrix.types.EncryptedFile>
@@ -11,8 +12,10 @@ pub struct NoteSource {
 pub fn note_source(store: matrix.store.MatrixStore, room: str, event: str) -> Option<NoteSource> {
     let .Some(joined) = store.join_stamp(room) else { return .None }
     let .Some(ev) = store.current_attachment(room, event) else { return .None }
-    if ev.msgtype != .Audio || ev.media_info.voice.is_none() || ev.media_info.size > atrium.voice.NOTE_LIMIT { return .None }
-    .Some(NoteSource { joined, event: event.clone(), url: move ev.media_url, file: move ev.encrypted_file })
+    if ev.msgtype != .Audio || ev.media_info.size > atrium.voice.NOTE_LIMIT { return .None }
+    let .Some(note) = ev.media_info.voice else { return .None }
+    let duration = if note.duration <= 120000 { note.duration } else { 0u64 }
+    .Some(NoteSource { joined, duration, event: event.clone(), url: move ev.media_url, file: move ev.encrypted_file })
 }
 
 @derive(Eq, Show)
@@ -22,7 +25,7 @@ pub struct NoteAction {
 }
 
 @derive(Eq, Show)
-pub enum NoteChoice { Open, Record, Stop, Cancel, Preview, Send, Play(str) }
+pub enum NoteChoice { Open, Record, Stop, Cancel, Preview, Pause, Resume, Send, Play(str) }
 
 @derive(Copy, Eq)
 pub enum NoteStep { Closed, Ready, Recording, Finishing, Review, Preview, Loading, Playing }
@@ -30,6 +33,8 @@ pub enum NoteStep { Closed, Ready, Recording, Finishing, Review, Preview, Loadin
 pub struct NotePanel {
     pub step: NoteStep = .Closed
     pub ticket: u64 = 0
+    pub phase: atrium.voice.Playback = .Starting
+    pub total: u64 = 0
     pub elapsed: u64 = 0
     priv joined: Option<str> = .None
     pub intent: Option<NoteChoice> = .None
@@ -76,13 +81,16 @@ pub fn note_msg(s: AppState, move choice: NoteChoice) -> Msg {
 priv fn note_action(mut s: AppState, ticket: u64, control: NoteAction) {
     if ticket != s.note.ticket || s.store.join_stamp(s.active_room_id) != .Some(control.joined.clone()) { return }
     let action = control.choice
-    if s.note.intent.is_some() && !(action is .Cancel && s.note.intent is .Some(.Record)) { return }
+    if s.note.intent.is_some() && !(action is .Cancel) &&
+        !(action is .Stop && s.note.intent is .Some(.Resume) | .Some(.Pause)) { return }
     let allowed = match action {
         .Open => can_record_note(s)
         .Play(_) => s.note.step == .Closed && note_allowed(s)
         .Record => s.note.step == .Ready && note_allowed(s)
         .Stop => s.note.step == .Recording || s.note.step == .Preview || s.note.step == .Playing
         .Cancel => s.note.step != .Closed
+        .Pause => (s.note.step is .Playing | .Preview) && s.note.phase == .Running
+        .Resume => (s.note.step is .Playing | .Preview) && s.note.phase == .Paused && note_allowed(s)
         .Preview => s.note.step == .Review
         .Send => s.note.step == .Review && note_allowed(s)
     }
@@ -91,14 +99,27 @@ priv fn note_action(mut s: AppState, ticket: u64, control: NoteAction) {
     s.note.intent = .Some(action.clone())
 }
 
+// Invalidate queued controls even across repeated pauses or previews of
+// the same clip. A download keeps its original ticket through delivery.
+priv fn advance_note(mut h: NoteRuntime, mut s: AppState) {
+    h.serial += 1
+    s.note.ticket = h.serial
+}
+
+priv fn review_note(mut s: AppState) {
+    s.note.step = .Review
+    s.note.elapsed = s.note.total
+    s.note.phase = .Starting
+}
+
 priv fn cancel_note(mut h: NoteRuntime, mut s: AppState, message: str = "") needs { atrium.voice.Native } {
     if h.audio.take() is .Some(audio) { audio.cancel() }
     h = NoteRuntime { serial: h.serial }
-    s.note = NotePanel {}
+    s.note = NotePanel { ticket: h.serial }
     if !message.is_empty() { s.push_toast(message, true, s.clock.now_ns()) }
 }
 
-priv fn note_current(mut h: NoteRuntime, s: AppState, loading_result: bool = false) -> bool {
+priv fn note_current(mut h: NoteRuntime, s: AppState, recheck_source: bool = false) -> bool {
     let .Some(target) = h.target else { return false }
     // A leave and rejoin can retain the same room, encryption and timeline.
     if s.note.joined.is_none() || s.note.joined != s.store.join_stamp(target.room) { return false }
@@ -109,7 +130,7 @@ priv fn note_current(mut h: NoteRuntime, s: AppState, loading_result: bool = fal
         room_is_encrypted(s, target.room) != h.encrypted { return false }
     if h.source is .Some(src) {
         // Playback ticks must not scan room history. Always recheck before playing received bytes.
-        if !loading_result && h.source_revision == s.store_revision { return true }
+        if !recheck_source && h.source_revision == s.store_revision { return true }
         if note_source(s.store, target.room, src.event) != h.source { return false }
         h.source_revision = s.store_revision
         return true
@@ -151,7 +172,8 @@ priv fn deliver_note(mut h: NoteRuntime, mut s: AppState, generation: u64, ticke
 priv fn note_tick(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
     needs { atrium.voice.Native, std.sys.Clock } fails { atrium.voice.Error } {
     let timed_out = s.note.step == .Loading && std.sys.Clock.now() >= h.deadline
-    let cancelled = quit || (h.target.is_some() && !note_current(mut h, s)) || s.note.intent is .Some(.Cancel)
+    let cancelled = quit || s.note.intent is .Some(.Cancel) ||
+        (h.target.is_some() && !note_current(mut h, s, s.note.intent is .Some(.Resume)))
     if cancelled || timed_out {
         if s.note.step == .Loading && h.target is .Some(target) {
             s.pending_worker_cmds.push(.CancelNoteDownload { session_gen: target.generation, ticket: h.serial })
@@ -164,15 +186,15 @@ priv fn note_tick(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
         if action is .Open | .Play(_) {
             if !note_allowed(s) || s.note.joined != s.store.join_stamp(s.active_room_id)
                 || (action is .Open && !can_record_note(s)) { return false }
-            h.serial += 1
+            advance_note(mut h, mut s)
             h.target = .Some(desktop_target(s))
             h.encrypted = room_is_encrypted(s, s.active_room_id)
-            s.note.ticket = h.serial
         }
         match action {
             .Open => s.note.step = .Ready
             .Play(event) => {
                 let .Some(src) = note_source(s.store, s.active_room_id, event) else { fail .MediaFailed }
+                s.note.total = src.duration
                 h.source = .Some(src.clone())
                 h.source_revision = s.store_revision
                 h.deadline = std.sys.Clock.now() + 30000000000u64
@@ -194,12 +216,21 @@ priv fn note_tick(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
                     s.note.step = .Finishing
                 } else {
                     audio.cancel()
-                    if h.clip.is_some() { s.note.step = .Review } else { cancel_note(mut h, mut s) }
+                    if h.clip.is_some() { review_note(mut s) } else { cancel_note(mut h, mut s) }
                 }
+            }
+            .Pause | .Resume => {
+                if action is .Resume && !note_allowed(s) { return true }
+                let .Some(audio) = h.audio.take() else { fail .MediaFailed }
+                audio.pause(action is .Pause)
+                h.audio = .Some(move audio)
+                advance_note(mut h, mut s)
             }
             .Preview => {
                 let .Some(clip) = h.clip else { fail .MediaFailed }
                 h.audio = .Some(atrium.voice.play_note(clip.data)?)
+                advance_note(mut h, mut s)
+                s.note.elapsed = 0
                 s.note.step = .Preview
             }
             .Send => {
@@ -220,23 +251,36 @@ priv fn note_tick(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
         }
     }
     let .Some(audio) = h.audio.take() else { return changed }
-    match move audio.progress()? {
+    let progress = audio.progress()?
+    if progress is .Expired {
+        let msg = if s.language == .French { "Lecture arrêtée après cinq minutes de pause." }
+            else { "Playback stopped after five minutes on pause." }
+        s.push_toast(msg, false, s.clock.now_ns())
+    }
+    match move progress {
         .Busy => {
-            if s.note.step == .Recording || s.note.step == .Playing {
-                changed = changed || s.note.elapsed / 1000 != audio.elapsed / 1000
+            if s.note.step is .Recording | .Playing | .Preview {
+                changed = changed || s.note.elapsed / 1000 != audio.elapsed / 1000 || s.note.phase != audio.phase
+                s.note.phase = audio.phase
                 s.note.elapsed = audio.elapsed
+                if s.note.step == .Playing {
+                    let total = if audio.duration > 0 { audio.duration } else { s.note.total }
+                    let valid = if total >= audio.elapsed { total } else { 0u64 }
+                    changed = changed || s.note.total != valid
+                    s.note.total = valid
+                }
             }
             h.audio = .Some(move audio)
             changed
         }
         .Recorded(clip) => {
-            s.note.step = .Review
-            s.note.elapsed = clip.note.duration
+            s.note.total = clip.note.duration
+            review_note(mut s)
             h.clip = .Some(move clip)
             true
         }
-        .Played => {
-            if h.clip.is_some() { s.note.step = .Review } else { cancel_note(mut h, mut s) }
+        .Expired | .Played => {
+            if h.clip.is_some() { review_note(mut s) } else { cancel_note(mut h, mut s) }
             true
         }
     }
@@ -246,11 +290,12 @@ priv fn note_pump(mut h: NoteRuntime, mut s: AppState, phase: VoicePumpPhase) ->
     needs { atrium.voice.Native, std.sys.Clock } {
     if h.target.is_none() && s.note.intent.is_none() { return false }
     // A capture interruption can queue while the desktop polls input.
-    // Leave Record pending for the next drain; Stop and Cancel run now.
-    if phase is .AfterInput && s.note.intent is .Some(.Record) { return false }
+    // Revalidate Record and Resume after the next drain; Stop and Cancel run now.
+    if phase is .AfterInput && s.note.intent is .Some(.Record) | .Some(.Resume) { return false }
     note_tick(mut h, mut s, phase is .Quit) catch { err => {
         if h.clip.is_some() {
-            s.note.step = .Review
+            if h.audio.take() is .Some(audio) { audio.cancel() }
+            review_note(mut s)
             s.push_toast("Could not play the recording.", true, s.clock.now_ns())
         } else {
             let reason = if err is .Unavailable { "Voice messages need Ogg Opus support and an available audio device." }

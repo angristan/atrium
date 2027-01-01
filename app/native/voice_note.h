@@ -1,10 +1,11 @@
 // Included by voice.c to share its plugin gate, device checks and lock.
 // No paths, URIs or pipeline descriptions come from Matrix.
 #ifndef ATRIUM_WEBRTC
+void atrium_voice_note_pause(uint64_t id, uint32_t pause) {}
 int32_t atrium_voice_note_wait(uint64_t id, uint32_t minimum_ms) { return 0; }
 int32_t atrium_voice_note_supported(void) { return 0; }
 uint64_t atrium_voice_note_open(uint32_t mode, const uint8_t *bytes, size_t len) { return 0; }
-int32_t atrium_voice_note_poll(uint64_t id, uint64_t *ms, uint64_t *size) { return -1; }
+int32_t atrium_voice_note_poll(uint64_t id, uint64_t *ms, uint64_t *size, uint64_t *duration) { return -1; }
 int32_t atrium_voice_note_copy(uint64_t id, uint8_t *out, size_t len, uint8_t *peaks, size_t count) { return 0; }
 void atrium_voice_note_stop(uint64_t id, uint32_t cancel) {}
 #else
@@ -18,25 +19,40 @@ typedef struct {
     uint64_t id;
     gboolean playing, synthetic;
     gint cancel, stop, failed, samples;
-    gint status;
+    gint status, pause, phase;
+    guint position, duration, paused_ticks;
     GByteArray *data;
     guint8 peaks[NOTE_BUCKETS]; // one peak per 20 ms, reduced after EOS
 } VoiceNote;
 
 static VoiceNote *current_note;
 
-// Synthetic fixtures only. Wait on PCM progress or teardown, never a device.
+enum { NOTE_RUNNING = 2, NOTE_PAUSED, NOTE_PAUSING, NOTE_RESUMING };
+
+static gboolean note_reached(VoiceNote *n, guint minimum_ms) {
+    if (!minimum_ms) return FALSE;
+    if (!n->playing) return (guint)g_atomic_int_get(&n->samples) / (NOTE_RATE / 1000) >= minimum_ms;
+    if (n->phase == NOTE_PAUSED) return n->paused_ticks >= 3 && n->position >= minimum_ms;
+    return n->phase == NOTE_RUNNING && n->position >= minimum_ms;
+}
+
+// Synthetic fixtures only. Zero id waits for cancellation to drain.
 int32_t atrium_voice_note_wait(uint64_t id, uint32_t minimum_ms) {
     gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
     g_mutex_lock(&lock);
+    if (!id) {
+        while (note_busy && !current_note && g_cond_wait_until(&drained, &lock, deadline)) {}
+        gboolean idle = !note_busy;
+        g_mutex_unlock(&lock);
+        return idle;
+    }
     VoiceNote *n = current_note;
-    while (n && n->id == id && n->synthetic && !n->status &&
-           (!minimum_ms || (guint)g_atomic_int_get(&n->samples) / (NOTE_RATE / 1000) < minimum_ms)) {
+    if (n && n->id == id && n->synthetic) n->paused_ticks = 0;
+    while (n && n->id == id && n->synthetic && !n->status && !note_reached(n, minimum_ms)) {
         if (!g_cond_wait_until(&drained, &lock, deadline)) break;
         n = current_note;
     }
-    gboolean ok = n && n->id == id && n->synthetic &&
-        (n->status == 1 || (minimum_ms && (guint)g_atomic_int_get(&n->samples) / (NOTE_RATE / 1000) >= minimum_ms));
+    gboolean ok = n && n->id == id && n->synthetic && (n->status == 1 || note_reached(n, minimum_ms));
     g_mutex_unlock(&lock);
     return ok;
 }
@@ -93,11 +109,56 @@ static void note_ogg(GstElement *sink, GstBuffer *buf, GstPad *pad, gpointer use
     gst_buffer_unmap(buf, &m);
 }
 
+// Only the worker touches the pipeline. Acknowledge one transition at a
+// time, after preroll, without waiting on the UI thread.
+static gboolean note_update(VoiceNote *n, GstElement *pipe, GstState *target) {
+    GstState wanted = g_atomic_int_get(&n->pause) ? GST_STATE_PAUSED : GST_STATE_PLAYING;
+    if (*target != wanted) {
+        if (gst_element_set_state(pipe, wanted) == GST_STATE_CHANGE_FAILURE) return FALSE;
+        *target = wanted;
+    }
+    GstState actual;
+    GstStateChangeReturn result = gst_element_get_state(pipe, &actual, NULL, 0);
+    if (result == GST_STATE_CHANGE_FAILURE) return FALSE;
+    if (result == GST_STATE_CHANGE_ASYNC || actual != wanted) return TRUE;
+
+    // Decoded samples include preroll and sink buffering. Query stream time
+    // on the first paused tick, then freeze it until playback resumes.
+    gint64 pos = -1, duration = -1;
+    if (!gst_element_query_position(pipe, GST_FORMAT_TIME, &pos)) pos = -1;
+    if (!n->duration && !gst_element_query_duration(pipe, GST_FORMAT_TIME, &duration)) duration = -1;
+    g_mutex_lock(&lock);
+    if ((wanted == GST_STATE_PAUSED) == !!g_atomic_int_get(&n->pause)) {
+        if (n->phase != NOTE_PAUSED && pos >= 0 && pos <= NOTE_SECONDS * GST_SECOND)
+            n->position = MAX(n->position, (guint)(pos / GST_MSECOND));
+        if (duration > 0 && duration <= NOTE_SECONDS * GST_SECOND)
+            n->duration = duration / GST_MSECOND;
+        n->phase = wanted == GST_STATE_PAUSED ? NOTE_PAUSED : NOTE_RUNNING;
+        if (n->synthetic) {
+            n->paused_ticks = wanted == GST_STATE_PAUSED ? n->paused_ticks + 1 : 0;
+            g_cond_broadcast(&drained);
+        }
+    }
+    g_mutex_unlock(&lock);
+    return TRUE;
+}
+
+void atrium_voice_note_pause(uint64_t id, uint32_t pause) {
+    g_mutex_lock(&lock);
+    VoiceNote *n = current_note;
+    if (n && n->id == id && n->playing && !n->status &&
+        n->phase == (pause ? NOTE_RUNNING : NOTE_PAUSED)) {
+        n->phase = pause ? NOTE_PAUSING : NOTE_RESUMING;
+        g_atomic_int_set(&n->pause, !!pause);
+    }
+    g_mutex_unlock(&lock);
+}
+
 static gpointer note_run(gpointer user) {
     VoiceNote *n = user;
-    gboolean success = FALSE, finishing = FALSE;
+    gboolean success = FALSE, finishing = FALSE, expired = FALSE;
     const char *device = n->playing
-        ? (n->synthetic ? "fakesink sync=false" : "autoaudiosink")
+        ? (n->synthetic ? "fakesink sync=true" : "autoaudiosink")
         : (n->synthetic ? "audiotestsrc is-live=true" : "autoaudiosrc");
     char *desc = n->playing
         ? g_strdup_printf("appsrc name=input caps=application/ogg ! oggdemux ! opusdec ! "
@@ -141,8 +202,26 @@ static gpointer note_run(gpointer user) {
     }
     gint64 start = g_get_monotonic_time();
     gint64 deadline = start + (NOTE_SECONDS + 5) * G_TIME_SPAN_SECOND;
+    GstState target = GST_STATE_PLAYING;
+    gint64 last = start, pause_budget = 5 * G_TIME_SPAN_MINUTE;
     while (!g_atomic_int_get(&n->cancel) && !g_atomic_int_get(&n->failed)) {
         gint64 now = g_get_monotonic_time();
+        if (n->playing) {
+            // Spend at most five minutes paused across all transitions.
+            // Keep the original active-time and first-sample limits.
+            if (target == GST_STATE_PAUSED) {
+                gint64 delta = now - last;
+                pause_budget -= delta;
+                if (pause_budget <= 0) {
+                    expired = TRUE;
+                    break;
+                }
+                deadline += delta;
+                start += delta;
+            }
+            last = now;
+            if (!note_update(n, pipe, &target)) break;
+        }
         if (now >= deadline || (!g_atomic_int_get(&n->samples) && now - start > 8 * G_TIME_SPAN_SECOND)) break;
         if (!n->playing && !finishing && (g_atomic_int_get(&n->stop) || now - start >= NOTE_SECONDS * G_TIME_SPAN_SECOND)) {
             finishing = TRUE;
@@ -166,7 +245,7 @@ done:
     g_mutex_lock(&lock);
     note_busy = FALSE;
     g_cond_broadcast(&drained);
-    n->status = success && !g_atomic_int_get(&n->failed) && n->data->len &&
+    n->status = expired ? -2 : success && !g_atomic_int_get(&n->failed) && n->data->len &&
         g_atomic_int_get(&n->samples) >= (n->playing ? 1 : NOTE_RATE / 2) ? 1 : -1;
     g_mutex_unlock(&lock);
     g_atomic_rc_box_release_full(n, note_free);
@@ -198,13 +277,14 @@ uint64_t atrium_voice_note_open(uint32_t mode, const uint8_t *bytes, size_t len)
     return id;
 }
 
-int32_t atrium_voice_note_poll(uint64_t id, uint64_t *ms, uint64_t *size) {
+int32_t atrium_voice_note_poll(uint64_t id, uint64_t *ms, uint64_t *size, uint64_t *duration) {
     g_mutex_lock(&lock);
     VoiceNote *n = current_note;
     gint status = -1;
     if (n && n->id == id) {
-        status = n->status;
-        *ms = g_atomic_int_get(&n->samples) / (NOTE_RATE / 1000);
+        status = n->status ? n->status : n->phase;
+        *duration = n->duration;
+        *ms = n->playing && !n->status ? n->position : g_atomic_int_get(&n->samples) / (NOTE_RATE / 1000);
         *size = status == 1 ? n->data->len : 0;
     }
     g_mutex_unlock(&lock);
