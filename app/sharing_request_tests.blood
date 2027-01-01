@@ -1,0 +1,296 @@
+namespace atrium.worker
+
+// Run one actor turn, including the deferred .Sharing command and the
+// revision published to the desktop. A queued hint can invalidate the click.
+priv fn request_turn(
+    mut lane: SharingLane, mut st: WorkerState, move cmd: Option<atrium.WorkerCmd> = .None,
+) needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    let gate = new_login_gate()
+    defer release_login_gate(move gate)
+    let cache = matrix.store.ProtectedWriter.new()
+    defer cache.close()
+    let revision = lane.panel.revision
+    if move cmd is .Some(action) {
+        handle_cmd_http(gate, mut st, mut cache, tx, pulse, move action, false)
+    }
+    pump_sharing(gate, mut lane, mut st, mut cache, tx, pulse)
+    tx.release()
+    pulse.release()
+    let delivered: Vec<atrium.WorkerEvent> = []
+    let pulses: Vec<u8> = []
+    assert events.drain(mut delivered) == wake.drain(mut pulses)
+    events.release()
+    wake.release()
+    let published = revision
+    for ev in delivered {
+        if ev is .Sharing { session_gen, panel } {
+            assert session_gen == st.active_session_gen && panel.revision == published + 1
+            published = panel.revision
+            assert panel.incoming == lane.panel.incoming && panel.peer == lane.panel.peer
+        }
+    }
+    assert published == lane.panel.revision && st.sharing_action.is_none()
+}
+
+priv fn request_click(
+    lane: SharingLane, move action: atrium.SharingAction, move input: Option<std.Redacted<str>> = .None,
+) -> Option<atrium.WorkerCmd> {
+    .Some(.Sharing { control: lane.panel.control(lane.generation, move action), input })
+}
+
+priv fn collect_requests(
+    mut lane: SharingLane, st: WorkerState, move events: Vec<matrix.types.ToDeviceEvent>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(sess) = st.session else { assert false; return }
+    let resp = matrix.types.SyncResponse { next_batch: "batch", to_device_events: move events }
+    collect_sharing(mut lane, st, sess, resp, std.sys.Clock.now())
+}
+
+priv fn cancel_hint(id: str) -> matrix.types.ToDeviceEvent {
+    matrix.types.ToDeviceEvent {
+        sender: "@alice:srv", event_type: "m.secret.request",
+        content_json: """
+            {"action":"request_cancellation","request_id":"$id","requesting_device_id":"B"}
+            """
+    }
+}
+
+priv fn request_fixture(mut st: WorkerState, mut lane: SharingLane, path: str)
+    -> (atrium.local.Account, matrix.types.Session, matrix.crypto.SasDevice)
+    needs { ui.desktop.CredentialHost, http.Client, http.ClientStubCtrl, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { matrix.types.MatrixError, matrix.api.BackupError, std.json.Bad, std.Malformed } {
+    let .Some(sess) = st.session.clone() else { fail matrix.api.BackupError.InvalidAccount }
+    let a = atrium.local.unlock(sess, path)?
+    let local = compare_account("A", 10)
+    save_keys(a, matrix.crypto.CryptoMachine.new(local.clone()), .Both)?
+    a.commit()?
+    st.account = .Some(a.clone())
+    st.has_initial_sync = true
+    trust_signed_routes(trust_signed_device(local)?, trust_signed_device(compare_account("B", 20))?)?
+    trust_enroll(a, sess)?
+    request_turn(mut lane, mut st)
+    http.ClientStubCtrl.clear_requests()
+    collect_requests(mut lane, st, [approval_request("ungranted")])
+    request_turn(mut lane, mut st)
+    assert lane.panel.incoming.is_none() && lane.waiting.is_empty() && http.ClientStubCtrl.request_count() == 0
+    let list = request_click(lane, .List)
+    request_turn(mut lane, mut st, move list)
+    let .Some(peer) = sharing_peer(lane.panel.choices, "B") else { fail matrix.api.BackupError.InvalidAccount }
+    let grant = request_click(lane, .Allow("B"))
+    request_turn(mut lane, mut st, move grant)
+    assert lane.panel.allowed == [peer.clone()] && lane.panel.incoming.is_none()
+    assert !atrium.local.share_request_seen(a, sess, local, peer, "ungranted")?
+    approval_no_put()
+    http.ClientStubCtrl.clear_requests()
+    (move a, move sess, move peer)
+}
+
+test "sharing actor requires the current prompt and explicit key before sending and queues busy IDs without retiring them" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sharing-send-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let lane = SharingLane {}
+        defer close_sharing(move lane)
+        let (a, sess, peer) = request_fixture(mut st, mut lane, tmp.join("local")?)?
+        let local = compare_account("A", 10)
+        collect_requests(mut lane, st, [approval_request("one"), approval_request("one")])
+        assert lane.waiting.len() == 1
+        request_turn(mut lane, mut st)
+        assert lane.panel.incoming is .Some(first) && first.id == "one" && first.phase == .Consent
+        assert atrium.local.share_request_seen(a, sess, local, peer, "one")?
+        let stale = request_click(lane, .Approve, .Some(approval_input()))
+        collect_requests(mut lane, st, [approval_request("two")])
+        request_turn(mut lane, mut st, move stale)
+        assert lane.panel.incoming is .Some(second) && second.id == "two" && second.phase == .Consent
+        let revision = lane.panel.revision
+        collect_requests(mut lane, st, [approval_request("one")])
+        request_turn(mut lane, mut st)
+        assert lane.panel.revision == revision
+        let missing = request_click(lane, .Approve)
+        request_turn(mut lane, mut st, move missing)
+        assert lane.panel.incoming is .Some(waiting) && waiting.id == "two" && waiting.phase == .Consent
+        approval_no_put()
+        for req in http.ClientStubCtrl.requests() { assert !req.url.ends_with("/keys/claim") }
+
+        let remote = compare_account("B", 20)
+        remote.add_one_time_key("otk", [77u8; 32])
+        let uploaded = std.bytes.of_str(remote.build_keys_upload_json()?)
+        let keys = std.text.from_utf8_slice(std.json.Cursor.new(uploaded).field("one_time_keys")?.raw()?)?
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/claim", 200, "{\"one_time_keys\":{\"@alice:srv\":{\"B\":$keys}},\"failures\":{}}")
+        let prefix = "/_matrix/client/v3/sendToDevice/m.room.encrypted/"
+        http.ClientStubCtrl.on_error(.Put, .Prefix { prefix: prefix.clone() }, .Timeout { phase: .Header })
+        let approve = request_click(lane, .Approve, .Some(approval_input()))
+        request_turn(mut lane, mut st, move approve)
+        let .Some(sent) = lane.panel.incoming.clone() else { assert false; return }
+        assert sent.id == "two" && sent.phase == .Send && sent.attempted
+        assert read_keys(a, sess)?.olm_sessions.get(peer.curve25519)?[0].send_chain_index == 1
+        let puts = http.ClientStubCtrl.requests().filter { r => r.method == .Put }
+        assert puts.len() == 1 && puts[0].url.contains(prefix)
+        let .Json { data } = puts[0].body else { assert false; return }
+        let messages = std.json.Cursor.new(std.bytes.of_str(data)).field("messages")?.field(sess.user_id)?
+        assert messages.get_field("*")?.is_none() && messages.get_field("B")?.is_some()
+        assert !data.contains(std.enc.base64_str([6u8; 32], .StandardNoPad))
+        http.ClientStubCtrl.clear_requests()
+        collect_requests(mut lane, st, [approval_request("busy"), approval_request("busy")])
+        request_turn(mut lane, mut st)
+        assert lane.waiting.len() == 1 && lane.panel.incoming == .Some(sent.clone())
+        assert !atrium.local.share_request_seen(a, sess, local, peer, "busy")?
+        assert http.ClientStubCtrl.request_count() == 0
+        trust_signed_routes(trust_signed_device(local)?, trust_signed_device(remote)?)?
+        http.ClientStubCtrl.on(.Put, .Prefix { prefix: prefix.clone() }, 200, "{}")
+        let retry = request_click(lane, .RetrySend)
+        request_turn(mut lane, mut st, move retry)
+        let retries = http.ClientStubCtrl.requests().filter { r => r.method == .Put }
+        assert retries.len() == 1 && retries[0].url == puts[0].url
+        assert retries[0].body is .Json { data: repeated } && repeated == data
+        assert lane.panel.incoming.is_none() && !atrium.local.share_request_seen(a, sess, local, peer, "busy")?
+        request_turn(mut lane, mut st)
+        assert lane.panel.incoming is .Some(next) && next.id == "busy" && next.phase == .Consent
+        assert atrium.local.share_request_seen(a, sess, local, peer, "busy")?
+    }
+}
+
+test "sharing actor remembers prompts and reordered cancellations across a vault restart" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sharing-restart-")?
+        defer tmp.close_quiet()
+        let path = tmp.join("local")?
+        let st = compare_worker_fixture()
+        let lane = SharingLane {}
+        defer close_sharing(move lane)
+        let (a, sess, peer) = request_fixture(mut st, mut lane, path)?
+        let local = compare_account("A", 10)
+        collect_requests(mut lane, st, [
+            cancel_hint("before"), approval_request("before"),
+            approval_request("after"), cancel_hint("after")
+        ])
+        request_turn(mut lane, mut st)
+        assert lane.panel.incoming.is_none() && lane.waiting.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+        for id in ["before", "after"] { assert atrium.local.share_request_seen(a, sess, local, peer, id)? }
+        collect_requests(mut lane, st, [approval_request("live")])
+        request_turn(mut lane, mut st)
+        assert lane.panel.incoming is .Some(live) && live.id == "live"
+        let click = request_click(lane, .Approve, .Some(approval_input()))
+        http.ClientStubCtrl.clear_requests()
+        collect_requests(mut lane, st, [cancel_hint("live")])
+        request_turn(mut lane, mut st, move click)
+        assert lane.panel.incoming.is_none() && lane.live.is_none()
+        assert http.ClientStubCtrl.request_count() == 0
+        collect_requests(mut lane, st, [approval_request("shown")])
+        request_turn(mut lane, mut st)
+        assert lane.panel.incoming is .Some(shown) && shown.id == "shown"
+        approval_no_put()
+
+        // No in-memory SDK replay set or pending prompt survives restart.
+        let restarted = compare_worker_fixture()
+        let reopened = atrium.local.unlock(sess, path, true)?
+        restarted.account = .Some(reopened.clone())
+        restarted.crypto = .Some(read_keys(reopened, sess)?)
+        restarted.has_initial_sync = true
+        let fresh = SharingLane {}
+        defer close_sharing(move fresh)
+        request_turn(mut fresh, mut restarted)
+        http.ClientStubCtrl.clear_requests()
+        for id in ["before", "after", "live", "shown"] {
+            collect_requests(mut fresh, restarted, [approval_request(id)])
+        }
+        request_turn(mut fresh, mut restarted)
+        assert fresh.waiting.is_empty() && fresh.panel.incoming.is_none()
+        assert http.ClientStubCtrl.request_count() == 0
+        collect_requests(mut fresh, restarted, [approval_request("new")])
+        request_turn(mut fresh, mut restarted)
+        assert fresh.panel.incoming is .Some(current) && current.id == "new"
+        approval_no_put()
+    }
+}
+
+test "sharing actor charges queue delay to consent and rejects an expired approval" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sharing-expiry-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let lane = SharingLane {}
+        defer close_sharing(move lane)
+        let (a, sess, peer) = request_fixture(mut st, mut lane, tmp.join("local")?)?
+        let local = compare_account("A", 10)
+        provide { std.sys.Clock.Test } {
+            collect_requests(mut lane, st, [approval_request("expired")])
+            std.sys.Clock.sleep(std.time.millis(120000))
+            request_turn(mut lane, mut st)
+            assert lane.panel.incoming.is_none() && lane.waiting.is_empty()
+            assert !atrium.local.share_request_seen(a, sess, local, peer, "expired")?
+            assert http.ClientStubCtrl.request_count() == 0
+            let receipt = std.sys.Clock.now()
+            collect_requests(mut lane, st, [approval_request("delayed")])
+            std.sys.Clock.sleep(std.time.millis(119000))
+            request_turn(mut lane, mut st)
+            assert lane.panel.incoming is .Some(p) && p.deadline_ns == receipt + 120_000_000_000
+            let click = request_click(lane, .Approve, .Some(approval_input()))
+            std.sys.Clock.sleep(std.time.millis(1000))
+            http.ClientStubCtrl.clear_requests()
+            request_turn(mut lane, mut st, move click)
+            assert lane.panel.incoming.is_none() && lane.live.is_none()
+            assert atrium.local.share_request_seen(a, sess, local, peer, "delayed")?
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "sharing actor fails closed on changed grant revisions, unknown tokens and unreadable replay history" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sharing-denied-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let lane = SharingLane {}
+        defer close_sharing(move lane)
+        let (a, sess, peer) = request_fixture(mut st, mut lane, tmp.join("local")?)?
+        let local = compare_account("A", 10)
+        collect_requests(mut lane, st, [approval_request("old-grant")])
+        assert lane.waiting.len() == 1
+        revoke_sharing_peer(st, "B")?
+        authorize_sharing_peer(st, "B", .Some(peer.clone()))?
+        http.ClientStubCtrl.clear_requests()
+        request_turn(mut lane, mut st)
+        assert lane.live.is_none() && lane.waiting.is_empty() && lane.panel.incoming.is_none()
+        assert !atrium.local.share_request_seen(a, sess, local, peer, "old-grant")?
+        assert http.ClientStubCtrl.request_count() == 0
+
+        collect_requests(mut lane, st, [approval_request("undelivered")])
+        let bearer = sess.clone()
+        bearer.refresh_token = .Some("refresh")
+        st.session = .Some(move bearer)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        request_turn(mut lane, mut st)
+        assert st.refresh_required && st.force_sync_now && st.capture == .Blocked
+        assert lane.panel.incoming.is_none() && lane.waiting.is_empty()
+        assert !atrium.local.share_request_seen(a, sess, local, peer, "undelivered")?
+        assert http.ClientStubCtrl.request_count() == 1
+        approval_no_put()
+
+        let next = compare_worker_fixture()
+        next.account = .Some(a.clone())
+        next.has_initial_sync = true
+        let fresh = SharingLane {}
+        defer close_sharing(move fresh)
+        trust_signed_routes(trust_signed_device(local)?, trust_signed_device(compare_account("B", 20))?)?
+        request_turn(mut fresh, mut next)
+        collect_requests(mut fresh, next, [approval_request("undelivered")])
+        request_turn(mut fresh, mut next)
+        assert fresh.panel.incoming is .Some(prompt) && prompt.id == "undelivered"
+        let click = request_click(fresh, .Approve, .Some(approval_input()))
+        std.sys.Fs.write(a.path("sharing-requests-v1"), [1u8])?
+        http.ClientStubCtrl.clear_requests()
+        collect_requests(mut fresh, next, [approval_request("unreadable")])
+        request_turn(mut fresh, mut next, move click)
+        assert fresh.live.is_none() && fresh.waiting.is_empty() && fresh.panel.incoming.is_none()
+        assert http.ClientStubCtrl.request_count() == 0
+        assert (try atrium.local.share_request_seen(a, sess, local, peer, "unreadable")).is_err()
+    }
+}
