@@ -82,6 +82,12 @@ Wait for confirmation before replying or reacting to a pending message. Leaving 
 
 The outbox holds up to **128 MiB** of pending files across all rooms. After saving an upload’s media URL, Atrium can retry the message without uploading the file again. A crash before that save can repeat the upload. Only the message request carries a transaction ID.
 
+### Cancel an attachment
+
+The strip above the composer shows the file size and stage for uploads in this room, including thread replies. Use the counter to switch files. **Cancel** stops Atrium from sending the room message while the button is available. An upload already in progress can finish and leave a file on the homeserver.
+
+Wait for **Saving cancellation…** to clear. If you see **Cancel not saved**, choose **Retry** before quitting. Restarting with an older outbox can send the attachment. Once Atrium dispatches the room message, it can no longer cancel it. **Delivery unconfirmed** means the message may have arrived. Check the room before sending a new copy.
+
 If a room is upgraded, Atrium stops sending to the old room. Check the proposed replacement before joining. Drafts, interrupted edits and failed sends stay with the original room. Atrium never forwards them to the replacement.
 
 ## Catching up

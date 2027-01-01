@@ -10,7 +10,7 @@ For OAuth sessions, save the replacement from [`matrix.api.rotate_oauth`](oauth_
 
 ## Sync
 
-Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1648-L1696) before [calling `apply_sync`](../app/worker.blood#L4393-L4408). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
+Both examples omit end-to-end encryption. For encrypted sessions, [process `to_device_events` and decrypt the timeline](../app/worker.blood#L1853-L1901) before [calling `apply_sync`](../app/worker.blood#L4560-L4575). [Save key changes](../app/device_storage.blood#L61-L73) before persisting `next_batch`.
 
 Create a store with `matrix.store.MatrixStore.new(session.user_id)`. Set `homeserver` and `access_token` on [`ClientConfig`](api.blood). The first request uses an empty `next_batch`; `apply_sync` sets it for the next one.
 
@@ -23,6 +23,8 @@ pub fn sync_once(mut store: matrix.store.MatrixStore, client: matrix.api.ClientC
 ```
 
 For continuous polling use [`matrix.SyncLoop`](sync_loop.blood). Process and save each batch before returning `.Continue` or `.Stop`. A failed callback leaves that batch available for replay. See the [stop and resume example](../app/synapse.blood) and [retry tests](sync_loop_tests.blood).
+
+To try [Simplified Sliding Sync](../docs/sliding-sync.md), use a separate device. `matrix.api.open_sliding_sync` checks the homeserver’s experimental API. Pages contain partial room state. Keep them separate from `MatrixStore.apply_sync` and save device messages before accepting a page.
 
 ## Protected SQLite storage
 
@@ -88,7 +90,7 @@ blood --frozen test sdk
 | Classic `/sync`                        |  ✅   |  ✅   |  ✅   |
 | Managed sync loop                      |  ✅   |  ✅   |  ✅   |
 | Upload a sync filter                   |  ✅   |  ✅   |  ✅   |
-| Sliding Sync                           |  ❌   |  ✅   |  🧪   |
+| Sliding Sync                           |  🧪   |  ✅   |  🧪   |
 | Paginate room history                  |  ✅   |  ✅   |  ✅   |
 | Fetch an event by ID                   |  ✅   |  ✅   |  ✅   |
 | Load surrounding events                |  ✅   |  ✅   |  ✅   |
@@ -195,7 +197,9 @@ blood --frozen test sdk
 | Restore room keys from a backup        |  ✅   |  ✅   |  ✅   |
 | Import an encrypted key file           |  ✅   |  ✅   |  ❌   |
 
-The SDK can [recover keys](recovery.blood) from secret storage, a downloaded backup or an encrypted export. SAS and [QR verification](qr_verification.blood) compare devices on one account. The caller supplies independent identity expectations and QR display or scanning. Neither method changes cross-signing trust.
+SAS and [QR verification](qr_verification.blood) compare devices on one account. The caller handles QR display or scanning. Use [`verify_recovery`](verified_recovery.blood) to authenticate the signing identity with a saved recovery key or passphrase. [`PeerTrust`](peer_trust.blood) records comparisons separately from cross-signing trust.
+
+The SDK can [recover keys](recovery.blood) from secret storage, a downloaded backup or an encrypted export. For [backup-key sharing](../docs/comparisons.md#encryption-and-recovery), save the updated Olm state before sending an approved reply and store the verified key before accepting it.
 
 [auth]: ../docs/comparisons.md#sign-in-and-devices
 [sync]: ../docs/comparisons.md#sync-and-search

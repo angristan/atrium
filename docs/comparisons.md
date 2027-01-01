@@ -17,6 +17,7 @@ The tables compare public APIs in the [Blood package](../sdk/), [matrix-rust-sdk
 ## Sync and search
 
 - **Blood:** Fetch a [single batch][b-sync] or use the [managed sync loop][b-loop] with bounded retries. The loop advances its cursor after the callback succeeds. The app decides when to [apply a batch][b-apply] and persist it. See [filters][b-filter], [history][b-pages], [events and context][b-context], [relations][b-relations] and [timestamp lookup][b-time]. [Local search][b-local] can use an [in-memory index][b-index] of decrypted history. [Server search][b-search] is a separate request.
+  - **Sliding Sync:** [Discover the experimental endpoint][b-slide] and [poll a window or subscribe to rooms][b-slide-poll]. The SDK advances its in-memory cursors only after acceptance. Use a separate device and handle partial state in your own store. See [wire compatibility and limits](sliding-sync.md#wire-compatibility-and-limits).
 - **Rust:** [Single requests][r-once], [continuous sync][r-loop], [filters][r-filter], [Sliding Sync][r-slide] ([stable and unstable][r-slide-versions]), [history][r-pages], [events][r-event], [context][r-context] and [relations][r-relations]. [Message search][r-search] uses a local index behind [`experimental-search`][r-index]. It does not call `/search`.
 - **JS:** [Sync loop][j-loop], [filters][j-filter], [history][j-pages], [events][j-event], [relations][j-relations], [timestamp lookup][j-time] and [server search][j-search]. Enable `timelineSupport` for [`getEventTimeline`][j-context]. Its [initial `/context` request][j-initial-context] uses `limit: 0`. Call [`paginateEventTimeline`][j-paginate] to load neighboring events. [Sliding Sync][j-slide] uses the unstable endpoint.
 
@@ -65,9 +66,10 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 ## Encryption and recovery
 
 - **Blood:** [Megolm room events][b-room] and [Olm encryption][b-device] for [to-device messages][b-send-device]. [Start or accept SAS][b-sas] and [advance the exchange][b-sas-step]. The client displays the comparison and checks the [verified keys][b-sas-result] against the current device. [Save and recheck device evidence][b-trust] separately from account trust. For a new identity, [prepare cross-signing][b-cross], protect the seeds, then [publish and verify the signatures][b-publish].
-  - **QR verification:** [Check the session and both devices][b-qr-query] against independently supplied identity keys, [start or accept a request][b-qr], then [advance the exchange][b-qr-step]. The caller renders or scans a single binary segment and asks for in-person confirmation. The SDK supports comparisons between devices on the same account.
+  - **QR verification:** [Check the session and both devices][b-qr-query] against independently authenticated identity keys, [start or accept a request][b-qr], then [advance the exchange][b-qr-step]. The caller renders or scans a single binary segment and asks for in-person confirmation on the display side. [Record the comparison][b-remember-qr] against freshly checked keys on the same account.
   - **Recovery:** [Prepare secret storage][b-prepare-storage] and [publish after confirmation][b-advance-storage], or [coordinate first-time setup][b-enroll] with a saved recovery key and protected checkpoints. [Select a verified backup version][b-version], [upload encrypted sessions][b-upload-backup] or [resume incremental backup][b-sync-backup]. To restore, [read secret storage][b-secret], decrypt a [downloaded backup][b-restore] or [encrypted export][b-keyfile] and [import the sessions][b-backup-import]. The caller downloads the backup and persists checkpoints.
-  - **Key sharing:** [Request a backup key][b-request-key] from another cross-signed device on the same account. [Sending the encrypted reply][b-share-key] requires explicit approval. The caller stores the updated Olm state and handles replay across restarts.
+  - **Existing identity:** [Verify recovery][b-verify-recovery] with a saved recovery key or passphrase. The result reports the signing identity, whether it signed this device and any matching backup. This check leaves the device signatures and room keys unchanged.
+  - **Key sharing:** [Request a backup key][b-request-key] from another cross-signed device on the same account. After explicit approval, [prepare the encrypted reply][b-share-key], persist the updated Olm state, then [send the prepared transaction][b-share-send]. On receipt, [save the verified key before accepting it][b-share-receive]. The caller handles replay across restarts.
 - **Rust:** [Room encryption][r-room], [custom to-device messages][r-device], [cross-signing][r-cross], [SAS and QR verification][r-verify], [secret storage][r-secret], [backup uploads][r-backup], [backup restoration for one room][r-restore] or [all rooms][r-restore-all], and [encrypted key file import][r-keyfile]. Enable `qrcode` for QR verification and `experimental-send-custom-to-device` for custom encrypted sends. The lower-level `matrix-sdk-crypto` crate also exposes [per-device encryption][r-raw-device]. File import is unavailable on WebAssembly.
 - **JS:** [Initialize Rust crypto][j-crypto] for [room encryption][j-room], [to-device messages][j-device], [cross-signing][j-cross], [SAS and QR verification][j-verify], [secret storage][j-secret], [backup uploads][j-backup] and [restoration][j-recover]. The [room-key API][j-keyfile] accepts session objects or plaintext JSON. The caller decrypts exported key files.
 
@@ -78,40 +80,44 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-subscribe]: ../sdk/thread_subscriptions.blood#L98-L111
 [b-rtc]: ../sdk/rtc_store.blood#L262-L296
 [b-call]: ../sdk/calls.blood#L121-L166
-[b-cross]: ../sdk/cross_signing.blood#L333-L365
-[b-publish]: ../sdk/cross_signing.blood#L471-L539
-[b-trust]: ../sdk/peer_trust.blood#L169-L229
-[b-prepare-storage]: ../sdk/secret_storage.blood#L117-L163
-[b-advance-storage]: ../sdk/secret_storage.blood#L307-L315
+[b-cross]: ../sdk/cross_signing.blood#L337-L369
+[b-publish]: ../sdk/cross_signing.blood#L484-L555
+[b-trust]: ../sdk/peer_trust.blood#L177-L248
+[b-remember-qr]: ../sdk/peer_trust.blood#L186-L195
+[b-verify-recovery]: ../sdk/verified_recovery.blood#L179-L210
+[b-prepare-storage]: ../sdk/secret_storage.blood#L118-L164
+[b-advance-storage]: ../sdk/secret_storage.blood#L311-L319
 [b-qr-query]: ../sdk/qr_query.blood#L3-L30
-[b-qr]: ../sdk/qr_verification.blood#L103-L142
-[b-qr-step]: ../sdk/qr_verification.blood#L268-L303
-[b-enroll]: ../sdk/recovery_enrollment.blood#L423-L489
-[b-request-key]: ../sdk/secret_sharing.blood#L233-L249
-[b-share-key]: ../sdk/secret_sharing.blood#L310-L340
-[b-version]: ../sdk/backup.blood#L106-L147
-[b-upload-backup]: ../sdk/backup.blood#L253-L285
+[b-qr]: ../sdk/qr_verification.blood#L117-L156
+[b-qr-step]: ../sdk/qr_verification.blood#L282-L317
+[b-enroll]: ../sdk/recovery_enrollment.blood#L469-L530
+[b-request-key]: ../sdk/secret_sharing.blood#L283-L309
+[b-share-key]: ../sdk/secret_sharing.blood#L408-L441
+[b-share-send]: ../sdk/secret_sharing.blood#L260-L281
+[b-share-receive]: ../sdk/secret_sharing.blood#L473-L507
+[b-version]: ../sdk/backup.blood#L127-L168
+[b-upload-backup]: ../sdk/backup.blood#L274-L306
 [b-sync-backup]: ../sdk/backup_sync.blood#L208-L231
 [b-apply]: ../sdk/store.blood#L367-L394
 [b-at-rest]: ../sdk/secure_store_tests.blood#L48-L81
 [b-backup-import]: ../sdk/recovery.blood#L638-L660
-[b-ban]: ../sdk/api.blood#L1681-L1709
+[b-ban]: ../sdk/api.blood#L1687-L1715
 [b-cancel]: ../sdk/outbox_queue.blood#L6-L20
 [b-cancel-delay]: ../sdk/delayed.blood#L102-L111
 [b-context]: ../sdk/client.blood#L79-L98
-[b-data]: ../sdk/api.blood#L1738-L1763
+[b-data]: ../sdk/api.blood#L1744-L1769
 [b-db]: ../sdk/secure_store.blood#L442-L459
 [b-delay]: ../sdk/delayed.blood#L16-L50
 [b-delay-room]: ../sdk/delayed.blood#L113-L130
 [b-device]: ../sdk/crypto_megolm.blood#L757-L773
 [b-direct-invite]: ../sdk/direct.blood#L3-L33
-[b-discover]: ../sdk/api.blood#L657-L676
+[b-discover]: ../sdk/api.blood#L663-L682
 [b-dispatch]: ../sdk/outbox.blood#L83-L120
-[b-dm]: ../sdk/api.blood#L1617-L1646
-[b-download]: ../sdk/api.blood#L1872-L1905
+[b-dm]: ../sdk/api.blood#L1623-L1652
+[b-download]: ../sdk/api.blood#L1878-L1919
 [b-draft]: ../sdk/outbox_queue.blood#L30-L37
 [b-echo]: ../sdk/store.blood#L659-L692
-[b-edit]: ../sdk/api.blood#L1423-L1437
+[b-edit]: ../sdk/api.blood#L1429-L1443
 [b-file]: ../sdk/crypto_media.blood#L7-L58
 [b-filter]: ../sdk/client.blood#L46-L58
 [b-history]: ../sdk/room_policy.blood#L48-L56
@@ -121,39 +127,41 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-ignore]: ../sdk/store.blood#L145-L169
 [b-images]: ../sdk/image_registry.blood#L16-L40
 [b-loop]: ../sdk/sync_loop.blood#L56-L100
+[b-slide]: ../sdk/sliding.blood#L54-L78
+[b-slide-poll]: ../sdk/sliding.blood#L184-L211
 [b-oauth]: ../sdk/oauth.blood#L110-L177
-[b-register]: ../sdk/accounts.blood#L160-L236
-[b-invite]: ../sdk/api.blood#L1669-L1679
+[b-register]: ../sdk/accounts.blood#L165-L241
+[b-invite]: ../sdk/api.blood#L1675-L1685
 [b-join]: ../sdk/join.blood#L3-L39
 [b-keyfile]: ../sdk/recovery.blood#L545-L634
 [b-knock]: ../sdk/room_admin_api.blood#L82-L93
-[b-leave]: ../sdk/api.blood#L1600-L1614
+[b-leave]: ../sdk/api.blood#L1606-L1620
 [b-index]: ../sdk/local_search.blood#L207-L223
 [b-local]: ../sdk/store.blood#L1469-L1503
-[b-logout]: ../sdk/api.blood#L823-L829
+[b-logout]: ../sdk/api.blood#L829-L835
 [b-markdown]: ../sdk/format.blood#L2601-L2628
-[b-marker]: ../sdk/api.blood#L1562-L1588
+[b-marker]: ../sdk/api.blood#L1568-L1594
 [b-match]: ../sdk/store.blood#L768-L788
 [b-members]: ../sdk/client.blood#L68-L77
-[b-mentions]: ../sdk/api.blood#L1363-L1387
+[b-mentions]: ../sdk/api.blood#L1369-L1393
 [b-packs]: ../sdk/emote_registry.blood#L3-L14
 [b-pages]: ../sdk/client.blood#L19-L29
 [b-sso]: ../sdk/login.blood#L95-L106
 [b-devices]: ../sdk/devices.blood#L45-L75
-[b-delete-device]: ../sdk/devices.blood#L120-L144
-[b-password]: ../sdk/api.blood#L717-L741
+[b-delete-device]: ../sdk/devices.blood#L122-L146
+[b-password]: ../sdk/api.blood#L723-L747
 [b-power]: ../sdk/room_admin.blood#L175-L200
 [b-presence]: ../sdk/presence_api.blood#L9-L26
-[b-public]: ../sdk/api.blood#L1942-L1962
+[b-public]: ../sdk/api.blood#L1956-L1976
 [b-push]: ../sdk/push_rules.blood#L224-L241
 [b-pusher]: ../sdk/push_api.blood#L236-L264
-[b-reaction]: ../sdk/api.blood#L1439-L1457
-[b-receipts]: ../sdk/api.blood#L1541-L1559
+[b-reaction]: ../sdk/api.blood#L1445-L1463
+[b-receipts]: ../sdk/api.blood#L1547-L1565
 [b-recent]: ../sdk/emote_registry.blood#L223-L238
-[b-redact]: ../sdk/api.blood#L1492-L1517
-[b-refresh]: ../sdk/api.blood#L770-L821
+[b-redact]: ../sdk/api.blood#L1498-L1523
+[b-refresh]: ../sdk/api.blood#L776-L827
 [b-relations]: ../sdk/client.blood#L99-L110
-[b-reply]: ../sdk/api.blood#L1389-L1401
+[b-reply]: ../sdk/api.blood#L1395-L1407
 [b-report]: ../sdk/report.blood#L15-L29
 [b-restore]: ../sdk/recovery.blood#L482-L537
 [b-room]: ../sdk/crypto_megolm.blood#L1188-L1212
@@ -168,23 +176,23 @@ A persistent store can restore unsent messages after restart. An SDK that resume
 [b-sas-step]: ../sdk/sas.blood#L473-L502
 [b-search]: ../sdk/client.blood#L228-L237
 [b-secret]: ../sdk/recovery.blood#L189-L251
-[b-send-device]: ../sdk/api.blood#L2130-L2141
+[b-send-device]: ../sdk/api.blood#L2144-L2155
 [b-set-ignore]: ../sdk/inbox_api.blood#L38-L59
 [b-set-unread]: ../sdk/inbox_api.blood#L3-L9
 [b-shortcode]: ../sdk/format_tests.blood#L264-L274
 [b-space]: ../sdk/client.blood#L123-L133
-[b-state]: ../sdk/api.blood#L1711-L1728
-[b-sticker]: ../sdk/api.blood#L1459-L1490
+[b-state]: ../sdk/api.blood#L1717-L1734
+[b-sticker]: ../sdk/api.blood#L1465-L1496
 [b-sync]: ../sdk/client.blood#L3-L17
-[b-tag]: ../sdk/api.blood#L1765-L1782
-[b-thread]: ../sdk/api.blood#L1403-L1421
+[b-tag]: ../sdk/api.blood#L1771-L1788
+[b-thread]: ../sdk/api.blood#L1409-L1427
 [b-time]: ../sdk/client.blood#L218-L226
-[b-token]: ../sdk/api.blood#L744-L767
-[b-typing]: ../sdk/api.blood#L1519-L1539
+[b-token]: ../sdk/api.blood#L750-L773
+[b-typing]: ../sdk/api.blood#L1525-L1545
 [b-unread]: ../sdk/store.blood#L3022-L3038
 [b-upgrade]: ../sdk/room_policy_store.blood#L114-L123
-[b-upload]: ../sdk/api.blood#L1802-L1826
-[b-users]: ../sdk/api.blood#L1996-L2012
+[b-upload]: ../sdk/api.blood#L1808-L1832
+[b-users]: ../sdk/api.blood#L2010-L2026
 
 [r-account]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/account.rs#L1078-L1090
 [r-alias]: https://github.com/matrix-org/matrix-rust-sdk/blob/760b18645c2f97d95d2c878ecf7e2cdea8ce04bc/crates/matrix-sdk/src/client/mod.rs#L1824-L1829

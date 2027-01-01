@@ -13,7 +13,7 @@ If the account already has signing keys, secret storage or a backup, use [Unlock
 3. Choose **Continue setup**. If prompted, enter your Matrix password and choose **Authorize**. Atrium publishes signing keys, signs this device, creates the first encrypted backup and saves encrypted secrets.
 4. Wait for **Recovery configured on this device.** To upload room keys, [enable automatic encrypted backup](messaging.md#back-up-room-keys) separately.
 
-**Cancel** pauses publication after the current step. Reopen **Account recovery** on the same device, enter your saved key and choose **Resume**. If a write is uncertain, choose **Check status only**. Wait if the server accepted it. Use **Retry missing write and continue** only when Atrium reports it missing. If cleanup was interrupted, resume to finish removing the setup files.
+**Cancel** pauses publication after the current step. Reopen **Account recovery** on the same device, enter your saved key and choose **Resume**. If a write is uncertain, choose **Check status only**, including after a restart. Wait if the server accepted the write but it is still missing from the account. Once it appears, choose **Continue setup**. Use **Retry missing write and continue** only when Atrium offers it. If cleanup was interrupted, resume to finish removing the setup files.
 
 If you lose the saved key, keep any device that can still read your history signed in. **Stay signed in** preserves unfinished setup. **Delete setup and sign out** removes this device’s setup and can cost you access to encrypted history. It cannot undo records already published to the server. A Matrix password alone cannot resume setup.
 

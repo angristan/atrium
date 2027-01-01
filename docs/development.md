@@ -58,7 +58,7 @@ The default run also exercises [interrupted enrollment](../app/synapse_enrollmen
 
 A separate [upgrade check](../app/synapse_upgrade.blood) reopens a saved cursor with missing notice tags, MatrixRTC slots and pin identifiers. It sends a message during recovery and checks the worker, the desktop and the reopened database. [Startup tests](../app/rtc_upgrade_tests.blood) cover the fallback to incremental sync when the server cannot return full state.
 
-The attachment test reloads the sender’s state from disk twice: after the upload, then after sending the event and discarding the response. Sync must clear the outbox, and the recipient must decrypt exactly one copy. Both reloads happen in one client process.
+The [attachment test](../app/synapse.blood) delays an encrypted upload acknowledgement until the sender cancels. It then sends a second attachment and reloads the sender’s state from disk after upload and again after discarding the room event response. Sync must clear the outbox. The recipient must decrypt exactly one copy of the second file and see no message for the cancelled upload. Both reloads happen in one client process.
 
 On Linux, use a fresh network namespace with only loopback, Python 3 and `synapse_homeserver` on `PATH`. Fetch the locked Blood packages first. With unprivileged user namespaces and `iproute2`:
 
@@ -73,6 +73,7 @@ The [launcher](../scripts/test-synapse.py) refuses other interfaces, runs Synaps
 
 | Command inside the namespace | What it checks |
 | --- | --- |
+| `exec python3 -PB scripts/test-synapse.py --sliding` | A fresh device [opens a Sliding Sync window](../app/synapse_sliding.blood), subscribes to a room and expands the timeline. See [protocol limits](sliding-sync.md). The desktop uses classic sync. |
 | `exec python3 -IB scripts/test-synapse.py --interop` | A [separate Python peer](../scripts/synapse_peer.py) exchanges messages, edits, mentions, reactions and thread replies with [Atrium’s worker and reducer](../app/interop.blood). Checks ordering after offline restore and resumed sync. |
 | `exec python3 -PB scripts/test-synapse.py --vodozemac` | The same exchange with encrypted rooms and [python-vodozemac 0.10.0](../scripts/synapse_vodozemac.py) in the peer. Use a private environment containing that module. |
 | `exec python3 -IB scripts/test-federation.py` | Two [local Synapse servers](../scripts/test-federation.py) federate over TLS with temporary certificates. Checks joins by remote alias and invitation in v12 rooms, then encrypted messaging and key delivery. Requires OpenSSL 3. |
