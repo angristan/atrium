@@ -1,0 +1,178 @@
+namespace atrium
+
+test "profile readiness contains only a canonical destination and clock bounds" {
+    let frame = probe_frame(SearchProbe { target: "work", reviewed_ns: 7, sent_ns: 9, sent_ms: 10 })
+    assert frame == "atrium-search-ready-v1\nwork\n7\n9\n10\n\n"
+    assert parse_probe(frame).is_some()
+    for bad in [
+        "", frame.trim(), frame.replace("v1", "v2"), frame.replace("work", "../work"),
+        frame.replace("\n7\n", "\n07\n"), frame.replace("\n9\n", "\n-9\n"), frame.replace("10", "10\nextra")
+    ] { assert parse_probe(bad).is_none() }
+}
+
+test "no search bytes reach a profile socket before that workspace confirms continuity" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("pq-")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "Atrium")
+        let current = DesktopProfile.default()
+        let .Some(target) = named_profile("work") else { fail NotFound {} }
+        let dir = target.directory(root)
+        std.sys.Fs.make_dir_all(dir)?
+        let path = profile_socket(dir, target)
+        let .Some(server) = move open_links(path) else { fail NotFound {} }
+        defer close_links(path, .Some(move server))
+        let wire = profile_wire()
+        defer close_profile_wire(move wire)
+        let source = search_window(current)?
+        choose_test_profile(mut source, target)
+        profile_test_action(mut source, .Send)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_STATE_HOME", tmp.path())
+            assert start_search_offer(mut wire, mut source, current, 10)
+        }
+        let peer = std.sys.Net.accept_nonblocking(server)?
+        defer std.sys.Net.close_quiet(move peer)
+        let buf = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut buf, LINK_LIMIT + 1)? > 0
+        let first = buf.to_str()?
+        assert !first.contains("/local") && !first.contains("café") && !first.contains("@me")
+        assert !finish_search_offer(mut wire, mut source, 11)
+        assert !profile_answer(mut wire, 1)
+        assert finish_search_offer(mut wire, mut source, 1_000_000_010)
+        assert std.sys.Net.recv_upto(peer, mut buf, 1)? == 0
+        assert source.toasts.len() == 1 && source.toasts[0].is_error
+    }
+}
+
+test "a filter prepared before a destination signs in cannot be offered to its replacement" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, std.os.Libc, atrium.platform.LinuxShell } {
+        let tmp = std.r#test.TempDir.with_prefix("pq-")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "Atrium")
+        let target = DesktopProfile.default()
+        let .Some(current) = named_profile("work") else { fail NotFound {} }
+        std.sys.Fs.make_dir_all(current.directory(root))?
+        let path = profile_socket(root, target)
+        let listener = open_links(path)
+        defer close_links(path, move listener)
+        let a = profile_wire()
+        defer close_profile_wire(move a)
+        let b = profile_wire()
+        defer close_profile_wire(move b)
+        let source = search_window(current)?
+        let dest = search_window(target)?
+        choose_test_profile(mut source, target)
+        profile_test_action(mut source, .Send)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_STATE_HOME", tmp.path())
+            assert start_search_offer(mut a, mut source, current, 10)
+        }
+        // The destination opened at 9, after review began but before Send.
+        assert receive_link(mut b, listener, mut dest, false, target, false, 9, 11).is_none()
+        assert finish_search_offer(mut a, mut source, 12) && !dest.waiting_search()
+        assert source.toasts.len() == 1 && source.toasts[0].is_error
+        assert !profile_wire_busy(a) && !profile_wire_busy(b)
+    }
+}
+
+test "queued requests during sign-in cannot inherit the generation allocated at submission" {
+    if !(std.os.target() is .Linux) { return }
+    for restoring in [false, true] {
+        provide { std.sys.Host, ui.desktop.CredentialHost.Memory, std.os.Libc, atrium.platform.LinuxShell } {
+            let tmp = std.r#test.TempDir.with_prefix("pq-")?
+            defer tmp.close_quiet()
+            let path = std.path.join(tmp.path(), "p")
+            let listener = open_links(path)
+            defer close_links(path, move listener)
+            let target = DesktopProfile.default()
+            let dest = init_login_state()
+            dest.session_gen = 7
+            dest.login_op = if restoring { .Restoring("") } else { .Submitting }
+            assert search_workspace_since(mut dest, 1) == 0
+            let a = profile_wire()
+            defer close_profile_wire(move a)
+            let b = profile_wire()
+            defer close_profile_wire(move b)
+            let probe = probe_frame(SearchProbe { target: "default", reviewed_ns: 8, sent_ns: 10, sent_ms: 0 })
+            assert begin_profile_forward(mut a, path, probe, 10, true)
+            provide { std.sys.MemFs } {
+                let sess = journal_session()
+                let account = atrium.local.unlock(sess, "/me.sqlite")?
+                let saved = load_journal(account, sess.user_id)?
+                account.commit()?
+                receive(mut dest, .LoginOk {
+                    session_gen: 7, session: sess, device_fingerprint: "",
+                    cached_store: .Some(live_room().store), local_state: .Some((account, move saved))
+                })
+            }
+            dest.wall_time_ms = 0
+            assert dest.session_gen == 7 && profile_can_search(dest)
+            let since = search_workspace_since(mut dest, 20)
+            assert since == 20 && search_workspace_since(mut dest, 21) == since
+            assert receive_link(mut b, listener, mut dest, false, target, false, since, 21).is_none()
+            assert profile_ack(mut a, 22, query_frame(profile_test_query())) == .Some(0)
+            assert !profile_wire_busy(b) && !dest.waiting_search()
+        }
+    }
+}
+
+test "profile readiness expires across suspend or session changes and never authorizes other commands" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, std.os.Libc, atrium.platform.LinuxShell } {
+        let tmp = std.r#test.TempDir.with_prefix("pq-")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "Atrium")
+        let current = DesktopProfile.default()
+        let .Some(target) = named_profile("work") else { fail NotFound {} }
+        let dir = target.directory(root)
+        std.sys.Fs.make_dir_all(dir)?
+        let path = profile_socket(dir, target)
+        let listener = open_links(path)
+        defer close_links(path, move listener)
+        for mode in ["queued", "changed", "away", "sender", "receiver", "rewind", "rejoin", "retired", "focus", "serial"] {
+            let source = search_window(current)?
+            let dest = search_window(target)?
+            let a = profile_wire()
+            defer close_profile_wire(move a)
+            let b = profile_wire()
+            defer close_profile_wire(move b)
+            choose_test_profile(mut source, target)
+            profile_test_action(mut source, .Send)
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("XDG_STATE_HOME", tmp.path())
+                assert start_search_offer(mut a, mut source, current, 10)
+            }
+            if mode == "queued" { dest.wall_time_ms += 1_000 }
+            assert receive_link(mut b, listener, mut dest, false, target, false, 1, 11).is_none()
+            if mode == "queued" {
+                assert b.permit.is_none() && finish_search_offer(mut a, mut source, 12)
+                assert source.toasts[0].is_error && !dest.waiting_search()
+                continue
+            }
+            assert b.permit.is_some() && !dest.waiting_search()
+            if mode == "focus" || mode == "serial" {
+                let body = if mode == "focus" { profile_signal(target) }
+                    else { query_frame(ProfileQuery { source: "default", target: "work", sent_ns: 11, body: "other" }) }
+                assert profile_ack(mut a, 12, body).is_none()
+                assert receive_link(mut b, listener, mut dest, false, target, false, 1, 13).is_none()
+                assert profile_ack(mut a, 14) == .Some(0)
+            } else {
+                if mode == "sender" { source.wall_time_ms += 1_000 }
+                if mode == "rewind" { source.wall_time_ms -= 1 }
+                if mode == "changed" { source.room_search_query = "/local something else" }
+                if mode == "away" { source.window_hidden = true }
+                let done = finish_search_offer(mut a, mut source, 12)
+                if mode == "receiver" { dest.wall_time_ms += 1_000 }
+                if mode == "retired" { retire_search_offers(mut b, mut dest) }
+                let since = if mode == "rejoin" || mode == "retired" { 12u64 } else { 1u64 }
+                assert receive_link(mut b, listener, mut dest, false, target, false, since, 13).is_none()
+                if !done { assert finish_search_offer(mut a, mut source, 14) }
+                assert source.toasts.len() == 1 && source.toasts[0].is_error
+            }
+            assert !profile_wire_busy(a) && !profile_wire_busy(b) && !dest.waiting_search()
+        }
+    }
+}

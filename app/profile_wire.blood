@@ -6,12 +6,15 @@ priv linear struct ProfileWire {
     incoming: Option<std.os.Fd>
     input: std.bytes.Bytes
     receive_until: u64 = 0
+    received_ms: i64 = 0
+    permit: Option<SearchProbe> = .None
     delivered: bool = false
     outgoing: Option<std.os.Fd>
     output: Vec<u8> = []
     sent: u64 = 0
     reply: std.bytes.Bytes
     forward_until: u64 = 0
+    probing: bool = false
 }
 
 priv fn profile_wire() -> ProfileWire {
@@ -55,7 +58,7 @@ priv fn read_profile_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes, limit: u64) 
     .Pending
 }
 
-priv fn profile_receive(mut w: ProfileWire, listener: Option<std.os.Fd>, now_ns: u64) -> Option<str>
+priv fn profile_receive(mut w: ProfileWire, listener: Option<std.os.Fd>, now_ns: u64, wall_ms: i64 = 0) -> Option<str>
     needs { std.sys.Unix, std.sys.Net } {
     if w.incoming.is_none() {
         let .Some(server) = listener else { return .None }
@@ -66,14 +69,27 @@ priv fn profile_receive(mut w: ProfileWire, listener: Option<std.os.Fd>, now_ns:
         }
         close_profile_stream(std.mem.replace(mut w.incoming, .Some(move fd)))
         w.receive_until = profile_deadline(now_ns)
+        w.received_ms = wall_ms
+        w.permit = .None
         w.input.clear()
         w.delivered = false
     }
     let .Some(peer) = w.incoming else { return .None }
-    if now_ns < w.receive_until {
+    if now_ns < w.receive_until && recent_search(wall_ms, w.received_ms, 1_000) {
         if w.delivered { return .None }
         match read_profile_frame(peer, mut w.input, LINK_LIMIT) {
-            .Pending => return .None
+            .Pending => {
+                // Only the non-disclosing probe ends in a blank line. The
+                // subsequent filter and ordinary open requests require EOF.
+                let bytes = w.input.view_of()
+                let n = bytes.len()
+                if w.permit.is_none() && n >= 2 && bytes[n - 1] == 10 && bytes[n - 2] == 10
+                    && (try w.input.to_str()) is .Ok(probe) && probe.starts_with(PROBE_PREFIX) {
+                    w.delivered = true
+                    return .Some(move probe)
+                }
+                return .None
+            }
             .Complete => {
                 if (try w.input.to_str()) is .Ok(frame) {
                     w.delivered = true
@@ -84,6 +100,7 @@ priv fn profile_receive(mut w: ProfileWire, listener: Option<std.os.Fd>, now_ns:
         }
     }
     close_profile_stream(std.mem.replace(mut w.incoming, .None))
+    w.permit = .None
     w.input.clear()
     .None
 }
@@ -91,13 +108,25 @@ priv fn profile_receive(mut w: ProfileWire, listener: Option<std.os.Fd>, now_ns:
 priv fn profile_answer(mut w: ProfileWire, ack: u8) -> bool needs { std.sys.Net, std.os.Libc } {
     let .Some(fd) = move std.mem.replace(mut w.incoming, .None) else { return false }
     defer std.sys.Net.close_quiet(move fd)
+    w.permit = .None
     w.input.clear()
     w.delivered && ack != 0 && (std.os.send(fd, [ack]) ?? 0u64) == 1
 }
 
+// Keep the same descriptor and original deadline. A replacement listener
+// cannot inherit this permission, even at the same socket path.
+priv fn permit_search(mut w: ProfileWire, move probe: SearchProbe) -> bool needs { std.os.Libc } {
+    let .Some(fd) = w.incoming else { return false }
+    if !w.delivered || w.permit.is_some() || (std.os.send(fd, [SEARCH_READY]) ?? 0u64) != 1 { return false }
+    w.permit = .Some(move probe)
+    w.delivered = false
+    w.input.clear()
+    true
+}
+
 // Byte offsets may split UTF-8. Only half-close after the last byte, then
 // keep reading until the peer closes with exactly one acknowledgement.
-priv fn send_profile_frame(fd: std.os.Fd, payload: [u8], mut sent: u64) -> bool needs { std.os.Libc } {
+priv fn send_profile_frame(fd: std.os.Fd, payload: [u8], mut sent: u64, more: bool = false) -> bool needs { std.os.Libc } {
     match try std.os.send(fd, payload[sent..payload.len()]) {
         .Err(e) => return e.code == std.os.EAGAIN
         .Ok(n) => {
@@ -105,38 +134,59 @@ priv fn send_profile_frame(fd: std.os.Fd, payload: [u8], mut sent: u64) -> bool 
             sent += n
         }
     }
-    sent < payload.len() || (try std.os.shutdown_write(fd)).is_ok()
+    more || sent < payload.len() || (try std.os.shutdown_write(fd)).is_ok()
 }
 
-priv fn begin_profile_forward(mut w: ProfileWire, path: str, payload: str, now_ns: u64) -> bool
+priv fn begin_profile_forward(mut w: ProfileWire, path: str, payload: str, now_ns: u64, probe: bool = false) -> bool
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     if w.outgoing.is_some() || path.is_empty() || payload.is_empty() || payload.len() > LINK_LIMIT { return false }
     let .Ok(fd) = move (try std.os.unix_connect_nonblocking(path)) else { return false }
     w.output = std.bytes.of_str(payload)
     w.sent = 0
-    if !same_user(fd) || !send_profile_frame(fd, w.output, mut w.sent) {
+    if !same_user(fd) || !send_profile_frame(fd, w.output, mut w.sent, probe) {
         w.output = []
         std.sys.Net.close_quiet(move fd)
         return false
     }
     w.forward_until = profile_deadline(now_ns)
+    w.probing = probe
     w.reply.clear()
     close_profile_stream(std.mem.replace(mut w.outgoing, .Some(move fd)))
     true
 }
 
-priv fn profile_ack(mut w: ProfileWire, now_ns: u64) -> Option<u8> needs { std.sys.Net, std.os.Libc } {
-    let .Some(fd) = w.outgoing else { return .None }
-    let ack = 0u8
-    if now_ns < w.forward_until && (w.sent == w.output.len() || send_profile_frame(fd, w.output, mut w.sent)) {
-        if w.sent < w.output.len() { return .None }
-        match read_profile_frame(fd, mut w.reply, 1) {
-            .Pending => return .None
-            .Complete => { ack = w.reply.view_of()[0] }
-            .Failed => {}
-        }
-    }
+priv fn finish_profile_forward(mut w: ProfileWire, ack: u8) -> Option<u8> needs { std.sys.Net } {
     close_profile_stream(std.mem.replace(mut w.outgoing, .None))
     w.output = []
+    w.probing = false
     .Some(ack)
+}
+
+priv fn profile_ack(mut w: ProfileWire, now_ns: u64, continuation: str = "") -> Option<u8> needs { std.sys.Net, std.os.Libc } {
+    let .Some(fd) = w.outgoing else { return .None }
+    if now_ns >= w.forward_until { return finish_profile_forward(mut w, 0) }
+    if w.sent < w.output.len() && !send_profile_frame(fd, w.output, mut w.sent, w.probing) {
+        return finish_profile_forward(mut w, 0)
+    }
+    if w.sent < w.output.len() { return .None }
+    if w.probing {
+        if continuation.is_empty() || continuation.len() > LINK_LIMIT { return finish_profile_forward(mut w, 0) }
+        match try std.sys.Net.recv_upto(fd, mut w.reply, 2) {
+            .Err(e) if e.kind == .WouldBlock => return .None
+            .Ok(1) if w.reply.view_of()[0] == SEARCH_READY => {}
+            _ => return finish_profile_forward(mut w, 0)
+        }
+        w.reply.clear()
+        w.output = std.bytes.of_str(continuation)
+        w.sent = 0
+        w.probing = false
+        if !send_profile_frame(fd, w.output, mut w.sent) { return finish_profile_forward(mut w, 0) }
+        return .None
+    }
+    let ack = match read_profile_frame(fd, mut w.reply, 1) {
+        .Pending => return .None
+        .Complete => w.reply.view_of()[0]
+        .Failed => 0u8
+    }
+    finish_profile_forward(mut w, ack)
 }

@@ -1,21 +1,29 @@
 namespace atrium
 
-// Unlike the profile switcher, this path never creates directories, probes
-// an account, takes a lock, launches a process or raises the other window.
+// Check again after readiness: the user can edit the filter, leave the
+// room or change accounts while the other process handles the probe.
+priv fn current_offer(s: AppState, p: PendingQuery) -> bool {
+    p.gen == s.session_gen && p.expires > s.clock.now_ns() && recent_search(s.wall_time_ms, p.opened_ms, 1_000)
+        && !s.window_hidden && s.modal is .None && !s.picker_open && s.context_menu.is_none()
+        && s.drawer_tab == .Search && profile_can_search(s)
+        && p.query.source == s.profiles.current.name() && p.query.source != p.query.target
+        && local_search_body(s) == .Some(p.query.body.clone()) && s.store.join_stamp(p.room) == p.stamp
+        && !s.leaving_rooms.contains_str(p.room)
+}
+
+// Use only an existing same-user socket. Never start or raise a window.
 priv fn offer_search(
-    mut wire: ProfileWire, s: AppState, root: str, current: DesktopProfile, move p: PendingQuery, host_ns: u64,
+    mut wire: ProfileWire, s: AppState, root: str, current: DesktopProfile, p: PendingQuery,
 ) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
-    if p.gen != s.session_gen || p.expires <= s.clock.now_ns() || !recent_search(s.wall_time_ms, p.opened_ms, 1_000)
-        || s.window_hidden || !(s.modal is .None)
-        || s.picker_open || s.context_menu.is_some() || !s.can_forward_search() || p.query.source != current.name()
-        || p.query.source != s.profiles.current.name() || p.query.source == p.query.target
-        || local_search_body(s) != .Some(p.query.body.clone()) || s.store.join_stamp(p.room) != p.stamp
-        || s.leaving_rooms.contains_str(p.room) { return false }
+    if !current_offer(s, p) || !s.can_forward_search() || p.query.source != current.name()
+        || p.reviewed_ns == 0 || p.reviewed_ns > p.query.sent_ns { return false }
     let .Some(target) = profile_target(p.query.target) else { return false }
     let dir = target.directory(root)
     if !atrium.platform.profile_dir_exists(dir, target) { return false }
-    p.query.sent_ns = host_ns
-    begin_profile_forward(mut wire, profile_socket(dir, target), query_frame(p.query), host_ns)
+    let probe = SearchProbe {
+        target: p.query.target.clone(), reviewed_ns: p.reviewed_ns, sent_ns: p.query.sent_ns, sent_ms: p.opened_ms
+    }
+    begin_profile_forward(mut wire, profile_socket(dir, target), probe_frame(probe), p.query.sent_ns, true)
 }
 
 priv fn start_search_offer(
@@ -23,9 +31,10 @@ priv fn start_search_offer(
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let .Some(p) = move s.handoff.outgoing.take() else { return false }
     if p.gen != s.session_gen || !profile_can_search(s) { return true }
+    p.query.sent_ns = host_ns
     if atrium.platform.app_dir_for(std.os.target(), .State) is .Some(root)
-        && offer_search(mut wire, s, root, current, move p, host_ns) {
-        s.handoff.sending = .Some(s.session_gen)
+        && offer_search(mut wire, s, root, current, p) {
+        s.handoff.sending = .Some(move p)
     } else {
         s.push_toast(s.language.text(.ProfileSearchUnconfirmed), true, s.clock.now_ns())
     }
@@ -34,8 +43,14 @@ priv fn start_search_offer(
 
 priv fn finish_search_offer(mut wire: ProfileWire, mut s: AppState, host_ns: u64) -> bool
     needs { std.sys.Net, std.os.Libc } {
-    let .Some(ack) = profile_ack(mut wire, host_ns) else { return false }
-    if s.handoff.sending.take() == .Some(s.session_gen) && profile_can_search(s) {
+    let .Some(p) = s.handoff.sending else { return false }
+    let gen = p.gen
+    let continuation = if wire.probing { query_frame(p.query) } else { "" }
+    let result = if !current_offer(s, p) { finish_profile_forward(mut wire, 0) }
+        else { profile_ack(mut wire, host_ns, continuation) }
+    let .Some(ack) = move result else { return false }
+    s.handoff.sending = .None
+    if gen == s.session_gen && profile_can_search(s) {
         let ok = ack == SEARCH_OFFERED
         let message = s.language.text(if ok { .ProfileSearchOffered } else { .ProfileSearchUnconfirmed })
         s.push_toast(message, !ok, s.clock.now_ns())
