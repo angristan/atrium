@@ -150,12 +150,19 @@ class Peer(Client):
         events = [e for e in self.events if e["type"] in (MESSAGE, "m.reaction", STICKER)]
         require(len(events) == 5 and len({e["event_id"] for e in events}) == 5,
                 "worker event count")
-        original, edit, reaction, reply, sticker = events
+        # A queued sync holds reactions until the worker has checked for a
+        # leave/rejoin. The durable reply and sticker keep their own order.
+        original, edit = events[:2]
+        reactions = [e for e in events[2:] if e["type"] == "m.reaction"]
+        require(len(reactions) == 1, "worker reaction count")
+        reaction = reactions[0]
+        reply, sticker = [e for e in events[2:] if e["type"] != "m.reaction"]
         require(sticker["type"] == STICKER and sticker["content"] == {
             "body": "Café **bonjour** 🦊", "url": self.worker_url,
             "info": STICKER_INFO, "m.mentions": {},
         }, "worker sticker")
-        require(original["event_id"] == hello and original["content"]["msgtype"] == "m.text"
+        require(original["type"] == MESSAGE and original["event_id"] == hello
+                and original["content"]["msgtype"] == "m.text"
                 and original["content"]["m.mentions"] == {},
                 "original message")
         content = edit["content"]
@@ -166,7 +173,7 @@ class Peer(Client):
                 and content["m.new_content"]["msgtype"] == "m.text"
                 and content["m.relates_to"] == {"rel_type": "m.replace", "event_id": hello},
                 "edit")
-        require(reaction["type"] == "m.reaction" and reaction["content"]["m.relates_to"] == {
+        require(reaction["content"]["m.relates_to"] == {
             "rel_type": "m.annotation", "event_id": self.root, "key": "👍",
         }, "reaction")
         require(reply["type"] == MESSAGE and reply["content"]["body"] == "worker reply"
