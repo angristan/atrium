@@ -1,0 +1,134 @@
+namespace atrium.worker
+
+priv fn profile_edit(mode: str) -> atrium.WorkerCmd {
+    match mode {
+        "name" => .SetDisplayName { display_name: "New" }
+        "clear" => .ClearAvatar
+        _ => .UploadAndSetAvatar { filename: "avatar.png", mime_type: "image/png", data: [1, 2, 3] }
+    }
+}
+
+priv fn profile_routes(mode: str, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    let path = "/_matrix/client/v3/profile/%40alice%3Asrv"
+    let upload = "/_matrix/media/v3/upload?filename=avatar.png"
+    if mode == "post" {
+        http.ClientStubCtrl.on(.Post, .Target { target: upload }, status, body)
+    } else {
+        http.ClientStubCtrl.on(.Post, .Target { target: upload }, 200, r#"{"content_uri":"mxc://srv/new"}"#)
+    }
+    http.ClientStubCtrl.on_put("$path/displayname", status, body)
+    http.ClientStubCtrl.on_put("$path/avatar_url", status, body)
+}
+
+priv fn profile_completion(events: Vec<atrium.WorkerEvent>, success: bool) -> atrium.AppState {
+    let app = atrium.AppState {
+        session_gen: 7, demo_mode: false, profile_busy: true, my_display_name: "Old", my_avatar_url: "mxc://srv/old"
+    }
+    let retries: Map<str, u8> = Map.new()
+    for event in events {
+        if event is .ProfileErr { .. } | .ProfileUpdated { .. } {
+            let _ = atrium.apply_worker_event(mut app, event.clone(), 1, mut retries)
+        }
+    }
+    assert !app.profile_busy && app.toasts.len() == 1 && app.toasts[0].is_error == !success
+    assert !app.toasts[0].message.is_empty() && !app.toasts[0].message.contains("private-body")
+    if !success {
+        assert app.my_display_name == "Old" && app.my_avatar_url == "mxc://srv/old"
+        assert !events.any { ev => ev is .MediaDecoded { .. } | .ProfileUpdated { .. } }
+    }
+    move app
+}
+
+test "profile rejection stops capture and settles the editor without replaying uploads" {
+    for mode in ["name", "post", "put", "clear"] {
+        for grant in [false, true] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = offering_without_refresh()?
+                st.force_sync_now = false
+                if grant { st.session = .Some(renewable()) }
+                profile_routes(mode, 401, PROBE_DENIED)
+                let events = dispatch_stubbed(mut st, profile_edit(mode))
+                let count = if mode == "put" { 2u64 } else { 1u64 }
+                assert http.ClientStubCtrl.request_count() == count
+                assert st.capture == .Blocked && st.call.is_none() && st.refresh_required == grant && st.force_sync_now
+                assert events.filter { ev => ev is .CaptureInterrupted { session_gen: 7 } }.len() == 1
+                let _ = profile_completion(events, false)
+                let _ = profile_completion(dispatch_stubbed(mut st, profile_edit(mode)), false)
+                assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty()
+                assert st.call.is_none() && st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == count
+            }
+        }
+    }
+}
+
+test "profile errors hide server messages and only explicit bearer rejection stops capture" {
+    for mode in ["name", "post", "put", "clear"] {
+        for (status, body) in [(403u16, PROBE_DENIED), (401u16, r#"{"errcode":"M_FORBIDDEN","error":"private-body"}"#)] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = offering_without_refresh()?
+                st.force_sync_now = false
+                profile_routes(mode, status, body)
+                let events = dispatch_stubbed(mut st, profile_edit(mode))
+                assert events.len() == 1 && st.capture == .Allowed && st.call.is_some() && !st.refresh_required && !st.force_sync_now
+                let _ = profile_completion(events, false)
+                assert st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == if mode == "put" { 2u64 } else { 1u64 }
+            }
+        }
+    }
+}
+
+test "profile edits complete with the saved name, uploaded avatar or cleared avatar" {
+    for mode in ["name", "put", "clear"] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            profile_routes(mode, 200, "{}")
+            let app = profile_completion(dispatch_stubbed(mut st, profile_edit(mode)), true)
+            assert app.my_display_name == if mode == "name" { "New" } else { "Old" }
+            assert app.my_avatar_url == match mode { "put" => "mxc://srv/new", "clear" => "", _ => "mxc://srv/old" }
+        }
+    }
+}
+
+test "avatar POST is never repeated on credential save or confirming sync" {
+    for mode in ["post", "put"] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = call_fixture_worker()
+            st.session = .Some(renewable())
+            profile_routes(mode, 401, PROBE_DENIED)
+            stub_call_room("")
+            let _ = profile_completion(dispatch_stubbed(mut st, profile_edit(mode)), false)
+            assert st.refresh_required && st.capture == .Blocked
+            st.pending_refresh = .Some(renewable())
+            let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+            assert st.capture == .Rotated && st.after_refresh.is_empty()
+            let _ = profile_completion(dispatch_stubbed(mut st, profile_edit(mode)), false)
+            assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty()
+            assert st.call.is_none()
+            let polls = std.sync.Channel.unbounded<SyncReq>()
+            let sink = polls.sink()
+            defer { sink.release(); polls.release() }
+            maybe_launch_sync(mut st, sink)
+            assert polls.try_recv().is_ok()
+            let _ = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "n" } })
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == if mode == "post" { 1u64 } else { 2u64 }
+            assert requests[0].method == .Post && requests.filter { r => r.method == .Post }.len() == 1
+            assert st.capture == .Allowed && st.after_refresh.is_empty()
+            assert call_dispatch(mut st, watch())?.phase == .Idle
+        }
+    }
+}
+
+test "an ambiguous avatar upload fails once without sending a profile PUT or interrupting capture" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = offering_without_refresh()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_error(.Post, .Target { target: "/_matrix/media/v3/upload?filename=avatar.png" }, .Timeout { phase: .Header })
+        let _ = profile_completion(dispatch_stubbed(mut st, profile_edit("post")), false)
+        assert st.capture == .Allowed && st.call.is_some() && !st.refresh_required
+        assert st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == 1
+    }
+}
