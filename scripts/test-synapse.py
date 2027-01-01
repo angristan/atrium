@@ -149,6 +149,7 @@ def run(directory, interop):
                               b"origin membership", b"tablet sync", b"joining device sync", b"joined room",
                               b"joining device membership", b"joined encryption", b"direct echo",
                               b"origin roster", b"exchange", b"restore",
+                              b"receipts-main", b"receipts-thread", b"receipts-private", b"receipts-local",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke",
                               b"guest-register", b"guest-preview", b"guest-history", b"guest-poll",
                               b"guest-hidden", b"guest-join", b"guest-revoke",
