@@ -38,13 +38,23 @@ Choose **English** or **Français** at sign-in or under **Settings → Appearanc
 
 Press **F6** to cycle through the room list, timeline, open thread or split pane, and composer. **Shift+F6** goes back. In a list, use **↑**, **↓**, **Home** or **End** to move. Press **Enter** to open the focused room or reply to a focused timeline message.
 
+With a sidebar room or timeline message focused, press **Shift+F10** for its menu. Opening the menu preserves the room’s unread status. Use **↑** and **↓** or **Shift+Tab** and **Tab** to cycle through actions, **Home** or **End** to jump, **Enter** to choose and **Esc** to return to the row.
+
 Choose **Select Message** or press **Space** on a focused message. Click more rows or use **Space** to toggle up to 100 messages in one timeline or thread. With a message focused, `⌘C` copies the current text in display order, skipping removed messages. **Esc** clears the selection after dismissing active editor modes.
 
 ### Customize shortcuts
 
 Press `⌘/` and choose **Customize**, or open **Settings → Sync & Shortcuts**. Use **↑** and **↓** to find an action and **Enter** to edit it. Choose a letter or **Off**, then **Apply**. If another action uses that letter, **Swap** exchanges their shortcuts. **Restore default shortcuts** resets this profile.
 
-The eleven [workspace actions](../app/bindings.blood) use `⌘⇧` on macOS and `Ctrl+Shift` on Linux. The shortcuts in this guide are the defaults.
+The eleven [workspace actions](../app/bindings.blood) use `⌘⇧` on macOS and `Ctrl+Shift` on Linux. Only the letters already assigned by default are available. The shortcuts in this guide are the defaults.
+
+### Open a thread in its own window
+
+Choose **Pop out** in the thread drawer or **Open thread in new window** in the Command Palette. You can detach one thread from the current room. Switching rooms closes the thread window. If the editor pauses, dismiss the menu or dialog in the main window.
+
+The window shows text only. Choose **Load earlier replies** to browse back. Type a reply, use `@` for mentions and press **Enter** to send. Your room draft stays separate. Choose **Return to room**, press **Esc** or close the thread window to move the thread and its draft back to the drawer.
+
+Atrium keeps your place when you move the thread. If the reply disappears during sync, Atrium tries to show a nearby one. Neither scrolling in the detached window nor docking it marks replies read. **Mark read** advances the thread’s read position to the latest confirmed reply Atrium has loaded, even if it’s offscreen. Your receipt settings still apply.
 
 ### Split view
 
@@ -68,6 +78,10 @@ Choose **Preview link…** from a message’s menu. Review the full URL and home
 In a joined room, choose **Room media and files** or press `⌘⇧G`. The gallery lists attachments in locally loaded history, including thread replies. Use **←** and **→** to filter by type, **↑** and **↓** to select, **Enter** to open and **Shift+Enter** to jump to the source message.
 
 Atrium can fetch image previews as you browse. Open audio and files explicitly. Voice messages require the [Linux voice build](development.md#voice-messages-on-linux). Opening an attachment can leave a [decrypted copy on disk](#what-stays-on-disk).
+
+When you open a file, audio attachment or video, the download panel shows the file name, stage and bytes received, with a total when available. Choose **Cancel** or press **Shift+F8** before Atrium hands the file to the viewer. Open the attachment again to retry. **F8** still toggles bullets.
+
+The [download limit](../app/transfer_worker.blood) is 256 MiB for unencrypted files streamed directly to disk and 32 MiB for encrypted or buffered downloads. Atrium verifies and decrypts encrypted files in memory before writing them. It moves the temporary file into the cache only after a successful download. After an interruption, Atrium checks for abandoned temporary files when it reopens the account and before the next download.
 
 ### Locations and audio
 
@@ -131,11 +145,11 @@ If a room is upgraded, Atrium stops sending to the old room. Check the proposed 
 
 Open a joined room and press `⌘⇧A` for the Command Palette.
 
-- **Pin conversation** puts the room at the top of the quick switcher (`⌘K`) when the search field is empty. You can pin up to 12 conversations.
-- **Create collection…** lets you name a group. Choose **Add current conversation** to put the open room in it.
+- **Pin conversation** puts the room at the top of the quick switcher (`⌘K`) when the search field is empty. Pinned rooms keep their unread and mention badges. Choose **Unpin conversation** to free one of the 12 slots.
+- **Create collection…** lets you name a private group (up to 64 UTF-8 bytes). Choose **Add current conversation** to put the open room in it.
 - **My collections** opens your groups. Choose one to open a room, add or remove the current conversation, or rename or delete the collection. Deleting a collection keeps every conversation. You can create up to 16 collections with 64 rooms each.
 
-Atrium keeps [pins and collections](../app/room_library.blood) in the encrypted journal for this Matrix device. Favourites, spaces and pinned messages stay unchanged. Leaving a room or confirming an upgrade removes the old room from your pins and collections.
+Atrium keeps [pins and collections](../app/room_library.blood) in this Matrix device’s encrypted journal. Other devices don’t receive them. Favourites, spaces and pinned messages stay unchanged. Leaving a room or confirming an upgrade removes the old room from your pins and collections.
 
 ## Catching up
 
@@ -206,6 +220,8 @@ Atrium saves the session and a separate random storage key in macOS Keychain or 
 Preferences, ordinary image caches and files opened for viewing can be readable on disk. Encrypted image downloads stay encrypted in the cache, but opening an attachment or playing a video can create a decrypted copy. Notifications can show message previews. Restoring an older, internally consistent copy of the account can roll back its state.
 
 ## Save and sign-in errors
+
+To share desktop details, open **Settings → Sync & Shortcuts → Local diagnostics**. Review the two lines showing the Atrium version, platform and zoom support. **Copy diagnostics** puts just those lines on the clipboard. Atrium sends nothing automatically.
 
 If Atrium cannot open a saved account, unlock the system credential store and check directory permissions and free space. Atrium won’t generate replacement keys for an existing device. Restore the matching credentials and files together. A Matrix recovery key cannot replace the [local storage key](../app/local.blood#L65-L83) in the credential store.
 

@@ -33,6 +33,9 @@ Pass a linked file to `./scripts/test.sh`, for example `./scripts/test.sh app/sh
 - [QR controls](../app/qr_controls_tests.blood) cover expiry and clearing input. [Raster tests](../app/qr_raster_tests.blood) exercise screenshot limits and malformed images. [Comparison tests](../app/compare_tests.blood) cover QR requests before recovery setup.
 - [Sharing permissions](../app/sharing_trust_tests.blood), [approval controls](../app/sharing_panel_tests.blood) and [delivery](../app/sharing_approval_tests.blood) cover revocation, expired consent and retries. Separate tests check [protected receipt](../app/sharing_receive_tests.blood) and [explicit history import](../app/sharing_import_tests.blood).
 - [Gallery navigation](../app/gallery_tests.blood), [encrypted downloads](../app/gallery_worker_tests.blood), [visible media](../app/media_viewport_tests.blood) and [texture limits](../app/media_tests.blood) use fixtures. Check desktop file handlers separately.
+- [Download controls](../app/transfer_tests.blood), [worker tests](../app/transfer_worker_tests.blood) and [cache recovery](../app/transfer_cache_tests.blood) check cancellation, late results, source changes and cleanup. See [desktop integration tests](#desktop-integration-tests) for process interruption.
+- [Thread windows](../app/thread_window_tests.blood) and [reading positions](../app/thread_position_tests.blood) cover draft ownership, explicit reads and missing replies after limited sync.
+- [Keyboard menus](../app/keyboard_tests.blood) and [batched input](../app/menu_batch_tests.blood) check focus and action targets. [Profile shortcuts](../app/bindings_tests.blood), [diagnostic copy](../app/platform_shortcuts_tests.blood) and [local collections](../app/room_library_tests.blood) cover swaps, clipboard contents and journal recovery.
 - [Sync backoff](../app/sync_wait_tests.blood) checks that an idle worker waits for input or the earliest deadline, including calls, backup and sharing session expiry. [Typing tests](../app/typing_idle_tests.blood) check that hidden indicators don’t schedule animation frames.
 - [Split view tests](../app/split_tests.blood) check keyboard and pointer navigation, draft preservation and spoiler handling. They also check that browsing the side pane queues no receipts, downloads or history requests.
 - [Message selection](../app/message_selection_tests.blood), [mixed-direction text](../app/reading_tests.blood), [caret movement](../app/reading_editor_tests.blood), [language switching](../app/language_tests.blood) and [motion preferences](../app/motion_tests.blood) cover specific interactions. Check native text input and screen readers on each desktop.
@@ -169,8 +172,20 @@ binary="$(nix build --no-link --print-out-paths -f .)/bin/atrium"
 | `python3 -PB scripts/test-keyring-bus.py` | Dismissed and stalled prompts on a private D-Bus. |
 | `python3 -PB scripts/test-services.py` | Desktop portals and notifications with test services on a private D-Bus. |
 | `python3 -IB scripts/test-desktop.py "$binary"` | Graphical sign-in, room navigation, replies, sign-out and bidirectional encrypted messages between two desktops. Checks offline restoration after shutdown. |
+| `python3 -IB scripts/test-thread-window.py "$binary"` | [Demo thread](../scripts/test-thread-window.py) on X11 and Wayland: detach, edit, dock, reopen and check clipboard ownership. |
+| `python3 -IB scripts/test-desktop.py "$binary" --thread-window` | Separate [X11 Synapse scenario](../scripts/test-desktop.py): a second account receives the detached reply with the correct `m.thread` root, then the original room draft as an ordinary message. |
+| `python3 -IB scripts/test-desktop-transfer.py "$binary"` | [X11 Synapse download](../scripts/test-desktop-transfer.py): cancel with Shift+F8, retry, kill the client mid-request, restart and retry. A stand-in for `xdg-open` checks the complete file at handoff. |
 
-The display tests use Xvfb, `xvfb-run`, `xdotool`, `xprop`, Weston, Mesa’s Vulkan driver, ImageMagick, `wl-clipboard` and `xclip`. The service tests build probes with Blood. Install D-Bus, GNOME Keyring and Python with Jeepney for the private services. The end-to-end test also requires Synapse. Use synthetic profiles only.
+The display tests use Xvfb, `xvfb-run`, `xdotool`, `xprop`, Weston, Mesa’s Vulkan driver, ImageMagick, `wl-clipboard` and `xclip`. The service tests build probes with Blood. Install D-Bus, GNOME Keyring and Python with Jeepney for the private services. The signed-in desktop tests also require Synapse. Check native macOS window and clipboard behavior separately. Use synthetic profiles only.
+
+To sample idle cost, run `ATRIUM_THREAD_IDLE=1 python3 -IB scripts/test-desktop.py "$binary" --thread-window`. With the thread docked and again with it detached, the script waits four seconds, then samples Linux `/proc` for ten seconds. It reports process CPU use and voluntary context switches per second on the main thread. These X11 timings are specific to this workload.
+
+The Synapse download test pauses the response halfway through. The loopback client buffers responses, so the temporary file can still be empty. To check that partial bytes reach disk and a second writer cannot interfere, run the [native Linux test](../app/transfer_integration_tests.blood) with stubbed HTTP:
+
+```sh
+ATRIUM_TRANSFER_INTEGRATION=1 BLOOD_NO_VERDICT_CACHE=1 \
+  ./scripts/test.sh app/transfer_integration_tests.blood --engine native
+```
 
 For a repeatable CPU measurement of room and timeline layout, run `blood --frozen run --release atrium.list_bench.main` in the same graphical build environment. This uses synthetic headless scenes and excludes GPU presentation and server activity. Use the [desktop workload](desktop-benchmarks.md) to measure visible changes.
 
