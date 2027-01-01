@@ -136,3 +136,113 @@ test "replacement ordering: a redaction and duplicate in one batch keep the surv
         }
     }
 }
+
+priv fn empty_replacement() -> matrix.types.TimelineEvent fails { matrix.types.MatrixError } {
+    matrix.types.parse_timeline_event_str("!private:example.org", r#"{
+        "event_id":"$source","type":"m.room.message","sender":"@a:x","origin_server_ts":1,
+        "content":{"body":"original","msgtype":"m.text","format":"org.matrix.custom.html","formatted_body":"<b>original</b>"},
+        "unsigned":{"m.relations":{"m.replace":{
+            "event_id":"$empty","origin_server_ts":30,"sender":"@a:x","type":"m.room.message",
+            "content":{"msgtype":"m.text","body":"* ","m.relates_to":{"rel_type":"m.replace","event_id":"$source"},
+                "m.new_content":{"msgtype":"m.text","body":"","m.mentions":{"user_ids":["@me:x"]}}}
+        }}}
+    }"#)?
+}
+
+test "empty replacement wins on first decode and duplicate pages until redacted" {
+    let source = empty_replacement()?
+    let rid = source.room_id
+    let bare = make_msg_ev("$$source", rid, "@a:x", 1i64, "original")
+    for path in ["context", "history", "thread", "sync", "first"] {
+        let s = MatrixStore.new("@me:x")
+        if path != "first" { cache_sync(mut s, bare.clone()) }
+        match path {
+            "context" => { assert s.merge_room_page(rid, [source.clone()]).changed() }
+            "history" => s.prepend_history(rid, matrix.types.MessagesPage { chunk: [source.clone()] })
+            "thread" => { assert s.merge_thread_page(rid, [source.clone()]) }
+            _ => cache_sync(mut s, source.clone())
+        }
+        let .Some(row) = s.resolved_message(rid, "$$source") else { assert false; return }
+        assert row.edited && row.edited_ts == 30 && row.event.bundled_edit_id == "$$empty"
+        assert row.event.body.is_empty() && row.event.formatted_body.is_empty()
+        cache_sync(mut s, ordered_source()?)
+        cache_sync(mut s, ordered_delta("$$z", 29))
+        assert s.aggregated_timeline(rid)[0].event.body.is_empty()
+        assert s.rooms.get(rid)?.last_message_body.is_empty()
+        assert s.recent_activity(rid)[0].preview.is_empty()
+        assert s.search_local_events("original", .None, 5).is_empty()
+        let edit = s.push_previews(rid, [bare.clone()]).edits.get("$$source")?
+        assert edit.event_id == "$$empty" && edit.body.is_empty()
+        cache_sync(mut s, matrix.types.TimelineEvent {
+            event_id: "$$r", room_id: rid.clone(), sender: "@a:x", event_type: "m.room.redaction", redacts: "$$empty"
+        })
+        let _ = s.merge_room_page(rid, [source.clone()])
+        assert s.resolved_message(rid, "$$source") is .Some(restored) && restored.event.body == "mention $$z"
+    }
+}
+
+test "omitted or invalid plaintext is distinct from explicit empty text with or without HTML" {
+    let rid = "!private:example.org"
+    let template = r#"{
+        "event_id":"$source","type":"m.room.message","sender":"@a:x","origin_server_ts":1,
+        "content":{"body":"original","msgtype":"m.text"},
+        "unsigned":{"m.relations":{"m.replace":{
+            "event_id":"$empty","origin_server_ts":30,"sender":"@a:x","type":"m.room.message",
+            "content":{"body":"* fallback","m.new_content":{"msgtype":"m.text",FIELDS}}
+        }}}
+    }"#
+    for fields in [r#""body":null"#, r#""body":false"#, r#""m.mentions":{"room":true}"#,
+        r#""format":"org.matrix.custom.html","formatted_body":"<i>new</i>""#] {
+        let partial = matrix.types.parse_timeline_event_str(rid, template.replace("FIELDS", fields))?
+        let s = MatrixStore.new("@me:x")
+        cache_sync(mut s, make_msg_ev("$$source", rid, "@a:x", 1, "original"))
+        assert s.merge_room_page(rid, [partial.clone()]).changed()
+        let row = s.aggregated_timeline(rid)[0]
+        assert row.event.body == "original" && row.event.bundled_edit_id == "$$empty"
+        assert row.edited == fields.contains("formatted_body") && !row.mentions.room
+        let rich = matrix.types.parse_timeline_event_str(rid, template.replace("FIELDS",
+            r#""body":"","format":"org.matrix.custom.html","formatted_body":"<i>new</i>""#))?
+        assert s.merge_room_page(rid, [rich.clone()]).changed()
+        cache_sync(mut s, partial.clone())
+        assert !s.merge_room_page(rid, [partial.clone()]).changed()
+        let edited = s.aggregated_timeline(rid)[0]
+        assert edited.edited && edited.event.body.is_empty() && edited.event.formatted_body == "<i>new</i>"
+        assert s.rooms.get(rid)?.last_message_body.is_empty()
+    }
+}
+
+test "legacy caches retain replacement identity without inventing empty text and accept a complete page" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("empty-edit-")?
+        defer dir.close_quiet()
+        let key = matrix.vault.Key.from_bytes([6u8; 32])?
+        let source = empty_replacement()?
+        let rid = source.room_id
+        let old = std.json.encode(source).replace(r#""bundled_empty_body":true,"#, "")
+        assert !old.contains("bundled_empty_body")
+        for secure in [true, false] {
+            let path = std.path.join(dir.path(), "store-$secure.sqlite")
+            let s = MatrixStore.new("@me:x")
+            cache_sync(mut s, std.json.decode<matrix.types.TimelineEvent>(old)?)
+            if secure { save_protected_sqlite(mut s, path, key)? }
+            else {
+                save_to_sqlite(s, path)?
+                let _ = cache_probe(path, "ALTER TABLE timeline_events DROP COLUMN bundled_empty_body")?
+            }
+            s = if secure { load_protected_sqlite(path, "@me:x", key)? } else { load_from_sqlite(path, "@me:x")? }
+            let before = s.aggregated_timeline(rid)[0]
+            assert !before.edited && before.event.body == "original" && before.event.bundled_edit_id == "$$empty"
+            assert before.mentions.user_ids.is_empty()
+            s.prepare_local_search(.None)
+            assert s.search_local_events("original", .None, 5).len() == 1
+            assert s.merge_room_page(rid, [source.clone()]).changed()
+            s.prepare_local_search(.None)
+            assert s.search_local_events("original", .None, 5).is_empty()
+            if secure { save_protected_sqlite(mut s, path, key)? } else { save_incremental_to_sqlite(mut s, path)? }
+            s = if secure { load_protected_sqlite(path, "@me:x", key)? } else { load_from_sqlite(path, "@me:x")? }
+            let after = s.aggregated_timeline(rid)[0]
+            assert after.edited && after.event.body.is_empty() && after.event.formatted_body.is_empty()
+            assert after.mentions.user_ids == ["@me:x"] && s.rooms.get(rid)?.last_message_body.is_empty()
+        }
+    }
+}
