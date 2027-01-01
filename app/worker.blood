@@ -2639,6 +2639,19 @@ priv fn begin_upload(
     true
 }
 
+@derive(Copy)
+priv struct InteractionBearerRejected {}
+
+// These synchronous requests use the actor's current credentials. Preserve all
+// other failures for the operation's own rejection and uncertainty handling.
+priv fn checked_interaction<T>(move result: Result<T, matrix.types.MatrixError>)
+    -> Result<T, matrix.types.MatrixError> fails { InteractionBearerRejected } {
+    if result is .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. }) {
+        fail InteractionBearerRejected {}
+    }
+    move result
+}
+
 priv fn handle_cmd_http(
     login_gate: LoginGate,
     mut st: WorkerState,
@@ -2692,6 +2705,30 @@ priv fn handle_cmd_http(
         return
     }
     let wait_for_identity = wait_for_token || st.refreshed_since_sync || st.capture != .Allowed
+    // Never queue a new disclosure or room change behind a rejected identity.
+    // A routine, proactive rotation can still carry a pending presence save.
+    if cmd is .Presence { .. } | .ApplyPolicy(_) | .SendTyping { .. } {
+        let unavailable = st.capture != .Allowed
+            || !(st.session is .Some(sess) && matrix.api.valid_access_token(sess.access_token))
+        let error = "Wait for sign-in and sync, then try again."
+        if cmd is .Presence { session_gen, update, .. } {
+            if session_gen != st.active_session_gen { return }
+            // Withdraw before any deferral, failure or confirming poll.
+            if update is .Some(change) && change.state == .Offline { st.sync_presence = .Offline }
+            if unavailable {
+                emit_event(ev_sink, wake_tx, .PresenceResult { session_gen, result: .Err(error) })
+                return
+            }
+        } else if cmd is .ApplyPolicy(req) {
+            if req.session_gen != st.active_session_gen { return }
+            if unavailable || wait_for_identity {
+                emit_event(ev_sink, wake_tx, .PolicyResult { req: req.clone(), error })
+                return
+            }
+        } else if cmd is .SendTyping { session_gen, .. } {
+            if session_gen != st.active_session_gen || unavailable || wait_for_identity { return }
+        }
+    }
     if cmd is .RecoverFromBackup { session_gen, .. } {
         if session_gen != st.active_session_gen { return }
         if wait_for_identity {
@@ -3164,8 +3201,11 @@ priv fn handle_cmd_http(
             emit_event(ev_sink, wake_tx, .ScheduleResult { room, gen, serial, reply })
         }
         .ApplyPolicy(req) => {
-            if req.session_gen != st.active_session_gen { return }
-            match move submit_policy(mut st, req) {
+            let result = submit_policy(mut st, req) catch { InteractionBearerRejected {} => {
+                reject_capture_bearer(mut st, ev_sink, wake_tx)
+                PolicyWrite.Rejected("Check your sign-in, then review the room settings again.")
+            } }
+            match move result {
                 .Reviewed(plan) => emit_event(ev_sink, wake_tx, .UpgradeReviewed { req, plan })
                 .Applied(event_id) => {
                     atrium.track_upgrade(mut st.pending_upgrades, st.store, req, .Accepted)
@@ -3418,16 +3458,15 @@ priv fn handle_cmd_http(
             })
         }
 
-        .SendTyping { session_gen, room_id, typing, timeout_ms } => {
-            if session_gen != st.active_session_gen { return }
+        .SendTyping { room_id, typing, timeout_ms, .. } => {
             if st.pending_upgrades.contains_str(room_id) { return }
             if typing && st.store.rooms.get_view_str(room_id) is .Some(room) && room.upgraded() { return }
             let .Some(sess) = st.session.clone() else { return }
             if room_id.is_empty() { return }
             let cfg = make_client_cfg(sess, 6_000u64)
-            match try matrix.api.send_typing(cfg, room_id, sess.user_id, typing, timeout_ms) {
-                .Ok(_) => {}
-                .Err(_) => {}
+            if (try matrix.api.send_typing(cfg, room_id, sess.user_id, typing, timeout_ms))
+                is .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. }) {
+                reject_capture_bearer(mut st, ev_sink, wake_tx)
             }
         }
 
@@ -3449,8 +3488,10 @@ priv fn handle_cmd_http(
             emit_event(ev_sink, wake_tx, .MutualResult { request, result })
         }
         .Presence { session_gen, update, requested_ms } => {
-            if session_gen != st.active_session_gen { return }
-            let result = presence_request(mut st, move update, requested_ms)
+            let result: Result<matrix.types.PresenceEvent, str> = presence_request(mut st, move update, requested_ms) catch { _ => {
+                reject_capture_bearer(mut st, ev_sink, wake_tx)
+                .Err("Check your sign-in, then refresh presence.")
+            } }
             emit_event(ev_sink, wake_tx, .PresenceResult { session_gen, result })
         }
         .Sharing { control, input } => {
