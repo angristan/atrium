@@ -1,0 +1,126 @@
+namespace atrium.worker
+
+test "rejected event PUT fences fresh capture until a later live poll even without a grant" {
+    for encrypted in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = offering_without_refresh()?
+            st.force_sync_now = false
+            if encrypted {
+                let rooms = st.store.rooms.values_view_mut()
+                rooms[0].is_encrypted = true
+                st.crypto = .Some(fixture_identity(storage_session()))
+                st.peer_keys.insert("@alice:srv", [])
+                let _ = st.loaded_member_rooms.insert("room")
+            }
+            let kind = if encrypted { "m.room.encrypted" } else { "m.room.message" }
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/$kind/t", 401, PROBE_DENIED)
+            let events = dispatch_stubbed(mut st, if encrypted { live_encrypted_send("t") } else { held_send("t") })
+            assert http.ClientStubCtrl.request_count() == 1
+            assert st.call.is_none() && events[0] is .CallUpdate { update, .. } && update.phase == .Invalid
+            assert st.capture == .Blocked && st.force_sync_now && !st.refresh_required
+            assert events.len() == 3 && events[1] is .CaptureInterrupted { session_gen: 7 }
+            assert events[2] is .SendFailed { txn_id: "t", transient: false, error, .. } && !error.contains("private-body")
+            assert st.after_refresh.is_empty() && st.rejected_put.is_none()
+            let ok = SyncOutcome.Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "n" } }
+            let _ = finish_poll(mut st, ok.clone())
+            assert st.capture == .Blocked
+            let polls = std.sync.Channel.unbounded<SyncReq>()
+            let sink = polls.sink()
+            defer { sink.release(); polls.release() }
+            maybe_launch_sync(mut st, sink)
+            assert polls.try_recv().is_ok() && st.capture == .Confirming
+            assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty()
+            assert st.call.is_none() && http.ClientStubCtrl.request_count() == 1
+            let confirmed = finish_poll(mut st, move ok)
+            assert confirmed.any { e => e is .CaptureConfirmed { session_gen: 7 } } && st.capture == .Allowed
+            assert http.ClientStubCtrl.request_count() == 1
+            assert call_dispatch(mut st, watch())?.phase == .Idle
+        }
+    }
+}
+
+test "key lookup, claim and delivery rejection block capture without replaying key work" {
+    let bob = matrix.crypto.OlmAccount.from_seeds("@bob:remote", "B", [3u8; 32], [4u8; 32])
+    bob.add_one_time_key("one", [5u8; 32])
+    let data = std.bytes.of_str(bob.build_keys_upload_json()?)
+    let upload = std.json.Cursor.new(data.view_of())
+    let identity = std.text.from_utf8_slice(upload.field("device_keys")?.raw()?)?
+    let otks = std.text.from_utf8_slice(upload.field("one_time_keys")?.raw()?)?
+    for stage in ["query", "claim", "delivery"] {
+        for (status, grant, other) in [(401u16, false, false), (401u16, true, false), (403u16, true, false), (401u16, true, true)] {
+            provide { std.sys.Host, http.Client.Stub(.empty()) } {
+                let body = if other { r#"{"errcode":"M_FORBIDDEN","error":"private-body"}"# } else { PROBE_DENIED }
+                let st = offering_without_refresh()?
+                if grant { st.session = .Some(renewable()) }
+                let rooms = st.store.rooms.values_view_mut()
+                rooms[0].is_encrypted = true
+                st.crypto = .Some(fixture_identity(storage_session()))
+                st.peer_keys.insert("@alice:srv", [])
+                http.ClientStubCtrl.clear_requests()
+                peer_send_state()
+                let base = "/_matrix/client/v3"
+                if stage == "query" { http.ClientStubCtrl.on_post("$base/keys/query", status, body) }
+                else {
+                    http.ClientStubCtrl.on_post("$base/keys/query", 200, "{\"device_keys\":{\"@bob:remote\":{\"B\":${identity}}}}")
+                    if stage == "claim" { http.ClientStubCtrl.on_post("$base/keys/claim", status, body) }
+                    else {
+                        http.ClientStubCtrl.on_post("$base/keys/claim", 200, "{\"one_time_keys\":{\"@bob:remote\":{\"B\":${otks}}}}")
+                        http.ClientStubCtrl.on(.Put, .Prefix { prefix: "$base/sendToDevice/m.room.encrypted/" }, status, body)
+                    }
+                }
+                let out = dispatch_stubbed(mut st, recovered_encrypted_send())
+                let count = match stage { "query" => 2u64, "claim" => 3u64, _ => 4u64 }
+                assert http.ClientStubCtrl.request_count() == count
+                assert st.crypto.is_some() && st.shared_sessions.is_empty()
+                assert st.rejected_put.is_none() && st.after_refresh.is_empty()
+                let denied = status == 401 && !other
+                assert (st.capture == .Blocked) == denied && st.call.is_none() == denied
+                assert st.refresh_required == (denied && grant)
+                assert out.filter { e => e is .CaptureInterrupted { session_gen: 7 } }.len() == if denied { 1u64 } else { 0u64 }
+                assert out.filter { e => e is .SendFailed { txn_id: "retry", transient: false, error, .. } && !error.contains("private-body") }.len() == 1
+                assert out.filter { e => e is .SessionError { message, .. } && !message.contains("private-body") }.len() == 1
+                if denied {
+                    assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty()
+                    assert st.call.is_none() && http.ClientStubCtrl.request_count() == count
+                    if grant {
+                        assert finish_sync(mut st, 7)
+                        st.pending_refresh = .Some(renewable())
+                        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 }).is_empty()
+                        assert st.capture == .Rotated && st.after_refresh.is_empty()
+                        assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty()
+                        assert st.call.is_none()
+                        let polls = std.sync.Channel.unbounded<SyncReq>()
+                        let sink = polls.sink()
+                        defer { sink.release(); polls.release() }
+                        maybe_launch_sync(mut st, sink)
+                        assert polls.try_recv().is_ok()
+                        let _ = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "n" } })
+                        assert st.capture == .Allowed && http.ClientStubCtrl.request_count() == count
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "event PUT permission and transport failures retain their outbox disposition and active call" {
+    for mode in ["permission", "other 401", "timeout"] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = offering_without_refresh()?
+            st.session = .Some(renewable())
+            let path = "/_matrix/client/v3/rooms/room/send/m.room.message/t"
+            http.ClientStubCtrl.clear_requests()
+            match mode {
+                "permission" => http.ClientStubCtrl.on_put(path, 403, PROBE_DENIED)
+                "other 401" => http.ClientStubCtrl.on_put(path, 401, r#"{"errcode":"M_FORBIDDEN","error":"private-body"}"#)
+                _ => http.ClientStubCtrl.on_error(.Put, .Exact { path }, .Timeout { phase: .Header })
+            }
+            let out = dispatch_stubbed(mut st, held_send("t"))
+            assert st.capture == .Allowed && st.call.is_some() && !st.refresh_required
+            assert st.after_refresh.is_empty() && st.rejected_put.is_none() && http.ClientStubCtrl.request_count() == 1
+            assert out.len() == 1 && out[0] is .SendFailed { txn_id: "t", transient, error, .. }
+                && transient == (mode == "timeout") && !error.contains("private-body")
+        }
+    }
+}
