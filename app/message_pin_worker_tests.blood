@@ -1,0 +1,110 @@
+namespace atrium.worker
+
+priv fn pin_request(room: str, id: str, pinned: bool, move before: Vec<str>) -> atrium.WorkerCmd {
+    .SetPinnedEvents(atrium.MessagePin {
+        source: atrium.RowSource { room: room.clone(), gen: 7, user: "@alice:srv", device: "A", root: "" }
+        id: id.clone(), sender: "@bob:srv", pinned, before
+    })
+}
+
+priv fn pin_worker() -> WorkerState {
+    let st = signed_in_worker()
+    st.has_initial_sync = true
+    st.store.rooms.insert("!r", matrix.types.RoomSummary { room_id: "!r", membership: "join" })
+    let _ = st.store.merge_room_events("!r", [matrix.types.TimelineEvent {
+        room_id: "!r", event_id: "$$m", sender: "@bob:srv", event_type: "m.room.message", body: "message"
+    }])
+    st
+}
+
+test "queued pin rechecks session, sender, redactions and the entire local pin list before HTTP" {
+    provide { http.Client.Stub(.empty()) } {
+        for change in ["device", "session", "ignored", "redacted", "pins", "left"] {
+            let st = pin_worker()
+            match change {
+                "device" => {
+                    let .Some(sess) = st.session else { assert false; return }
+                    sess.device_id = "B"
+                    st.session = .Some(move sess)
+                }
+                "session" => st.active_session_gen += 1
+                "ignored" => { let _ = st.store.ignored_users.insert("@bob:srv") }
+                "redacted" => st.store.record_redaction("!r", "$$m", "$$redaction")
+                "pins" => st.store.rooms.insert("!r", matrix.types.RoomSummary {
+                    room_id: "!r", membership: "join", pinned_event_ids: ["$$new"]
+                })
+                _ => { let _ = st.store.rooms.remove("!r") }
+            }
+            let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", true, []))
+            if change == "session" { assert events.is_empty() }
+            else { assert events.len() == 1 && events[0] is .PinsRejected { .. } }
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn pin_routes(state: str) needs { http.ClientStubCtrl } {
+    upgrade_routes(state)
+    http.ClientStubCtrl.on(.Get, .Exact { path: "/_matrix/client/v3/rooms/%21r/event/%24m" }, 200u16,
+        r#"{"type":"m.room.message","sender":"@bob:srv","event_id":"$m","content":{"body":"message","msgtype":"m.text"}}"#)
+}
+
+test "a redaction ahead of the long poll blocks a pin before PUT" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = pin_worker()
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/_matrix/client/v3/rooms/%21r/event/%24m" }, 200u16,
+            r#"{"type":"m.room.message","sender":"@bob:srv","event_id":"$m","content":{},"unsigned":{"redacted_because":{}}}"#)
+        let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", true, []))
+        assert events.len() == 1 && events[0] is .PinsRejected { .. }
+        assert http.ClientStubCtrl.request_count() == 1 && st.force_sync_now
+    }
+}
+
+priv fn pinned_state() -> str {
+    upgrade_state().replace("]", r#",{"type":"m.room.pinned_events","state_key":"","event_id":"$pins","content":{"pinned":["$m"]}}]"#)
+}
+
+test "unsynced pin or authority changes prevent a room state PUT" {
+    provide { http.Client.Stub(.empty()) } {
+        for state in [pinned_state(), upgrade_state().replace("join", "leave"), upgrade_state().replace("75", "10")] {
+            let st = pin_worker()
+            pin_routes(state)
+            let count = http.ClientStubCtrl.request_count()
+            let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", true, []))
+            assert events.len() == 1 && events[0] is .PinsRejected { .. }
+            assert http.ClientStubCtrl.request_count() == count + 2 && st.force_sync_now
+        }
+    }
+}
+
+test "successive pin writes use the accepted list and discard the earlier poll" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = pin_worker()
+        st.sync_in_flight_gen = .Some(7)
+        let path = "/_matrix/client/v3/rooms/%21r/state/m.room.pinned_events"
+        pin_routes(upgrade_state())
+        http.ClientStubCtrl.on(.Put, .Exact { path: path.clone() }, 200u16, r#"{"event_id":"$pins"}"#)
+        assert dispatch_stubbed(mut st, pin_request("!r", "$$m", true, [])).is_empty()
+        assert !finish_sync(mut st, 7) && st.store.rooms.get("!r")?.pinned_event_ids == ["$$m"]
+        assert http.ClientStubCtrl.requests()[2].body is .Json { data } && data == r#"{"pinned":["$m"]}"#
+        upgrade_routes(pinned_state())
+        http.ClientStubCtrl.on_error(.Put, .Exact { path }, .Timeout { phase: .Header })
+        let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", false, ["$$m"]))
+        assert events[0] is .PinsRejected { current, .. } && current == ["$$m"]
+        assert http.ClientStubCtrl.requests()[4].body is .Json { data } && data == r#"{"pinned":[]}"#
+        assert http.ClientStubCtrl.request_count() == 5 && st.force_sync_now
+    }
+}
+
+test "an old unpin cannot overwrite a second remote pin" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = pin_worker()
+        st.store.rooms.insert("!r", matrix.types.RoomSummary {
+            room_id: "!r", membership: "join", pinned_event_ids: ["$$m"]
+        })
+        upgrade_routes(pinned_state().replace(r#"["$m"]"#, r#"["$m","$new"]"#))
+        let events = dispatch_stubbed(mut st, pin_request("!r", "$$m", false, ["$$m"]))
+        assert events.len() == 1 && events[0] is .PinsRejected { .. }
+        assert http.ClientStubCtrl.request_count() == 1 && st.force_sync_now
+    }
+}
