@@ -1256,7 +1256,7 @@ pub fn AppState.reaction_room_available(s: AppState, room_id: str) -> bool {
 
 // The rendered card or open picker can outlive a redaction, ignore change or local echo.
 priv fn reaction_target_available(s: AppState, room_id: str, event_id: str) -> bool {
-    if !s.reaction_room_available(room_id) || event_id.is_empty() || event_id.starts_with("~local:") { return false }
+    if !s.reaction_room_available(room_id) || s.store.known_redaction(room_id, event_id) || event_id.is_empty() || event_id.starts_with("~local:") { return false }
     let .Some(events) = s.store.timelines.get_view_str(room_id) else { return false }
     let found = false
     for ev in events {
@@ -1290,8 +1290,8 @@ priv fn close_picker(mut s: AppState, now: u64) {
 }
 
 priv fn picker_target_available(s: AppState, target: PickerTarget) -> bool {
-    if target is .Reaction { room_id, event_id } {
-        return reaction_target_available(s, room_id, event_id)
+    if target is .Reaction { source, event_id } {
+        return current_mutation(s, source) && reaction_target_available(s, source.room, event_id)
     }
     (s.main_pane is .Room) && !s.room_read_only()
 }
@@ -2793,14 +2793,15 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.pending_focus = .Composer
             }
         }
-        .ToggleReaction { room_id, event_id, key } => {
-            if key.is_empty() || !reaction_target_available(s, room_id, event_id) { return move cmds }
-            let existing_id = find_my_reaction_event_id(s.store, room_id, event_id, key)
-            if !existing_id.is_empty() && is_pending_in(s, room_id, existing_id) { return move cmds }
+        .ToggleReaction { source, event_id, key } => {
+            if key.is_empty() || !current_mutation(s, source) || !reaction_target_available(s, source.room, event_id) { return move cmds }
+            let rid = source.room.clone()
+            let existing_id = find_my_reaction_event_id(s.store, rid, event_id, key)
+            if !existing_id.is_empty() && is_pending_in(s, rid, existing_id) { return move cmds }
             let txn_id = s.alloc_txn_id()
-            let rid = move room_id
             if !s.demo_mode {
                 s.pending_worker_cmds.push(.ToggleReaction {
+                    source
                     encrypted_room: room_is_encrypted(s, rid)
                     room_id: rid.clone()
                     txn_id: txn_id.clone()
@@ -3176,9 +3177,9 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
             atrium.theme.trigger_picker(mut s, s.picker_open, now)
         }
-        .OpenReactionPicker { room_id, event_id } => {
-            if !reaction_target_available(s, room_id, event_id) { return move cmds }
-            s.picker_target = .Reaction { room_id, event_id }
+        .OpenReactionPicker { source, event_id } => {
+            if !current_mutation(s, source) || !reaction_target_available(s, source.room, event_id) { return move cmds }
+            s.picker_target = .Reaction { source, event_id }
             s.picker_open = true
             s.picker_anchor = .None
             s.picker_query = ""
@@ -3240,8 +3241,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     thread_draft_replace(mut s, sel.lo(), sel.hi(), emoji)
                     refresh_mentions(mut s, true)
                 }
-                .Reaction { room_id, event_id } => {
-                    return handle_msg(mut s, .ToggleReaction { room_id, event_id, key: move emoji }, move cmds)
+                .Reaction { source, event_id } => {
+                    return handle_msg(mut s, .ToggleReaction { source, event_id, key: move emoji }, move cmds)
                 }
             }
         }
@@ -3268,8 +3269,8 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                     thread_draft_replace(mut s, sel.lo(), sel.hi(), "${prefix}:${emote.shortcode}: ")
                     refresh_mentions(mut s, true)
                 }
-                .Reaction { room_id, event_id } => {
-                    return handle_msg(mut s, .ToggleReaction { room_id, event_id, key: emote.url }, move cmds)
+                .Reaction { source, event_id } => {
+                    return handle_msg(mut s, .ToggleReaction { source, event_id, key: emote.url }, move cmds)
                 }
             }
         }
@@ -3943,33 +3944,37 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .CloseContextMenu => {
             s.context_menu = .None
         }
-        .RequestDeleteMessage { room_id, event_id, preview } => {
+        .RequestDeleteMessage { source, event_id, preview } => {
             s.context_menu = .None
-            if room_id != s.active_room_id || is_pending_target(s, event_id) { return move cmds }
-            s.modal = .ConfirmDelete { room_id: move room_id, event_id: move event_id, preview: move preview }
+            if !can_remove_message(s, source, event_id) { return move cmds }
+            s.modal = .ConfirmDelete { source, event_id: move event_id, preview: move preview }
             atrium.theme.trigger_modal_pop(mut s, now)
         }
-        .ConfirmDeleteMessage => {
-            if send_blocked(mut s, now) { return move cmds }
-            if std.mem.replace(mut s.modal, .None) is .ConfirmDelete { room_id, event_id, .. } {
-                if room_id != s.active_room_id || is_pending_target(s, event_id) { return move cmds }
-                let txn_id = s.alloc_txn_id()
-                let rid = s.active_room_id.clone()
-                if !s.demo_mode {
-                    s.pending_worker_cmds.push(.RedactEvent { room_id: rid.clone(), txn_id: txn_id.clone(), event_id: event_id.clone() })
-                }
-                let ev = matrix.types.TimelineEvent {
-                    event_id: echo_id(s, "red", txn_id)
-                    room_id: rid.clone()
-                    sender: s.store.me_user_id.clone()
-                    event_type: "m.room.redaction"
-                    origin_server_ts: ts_ms
-                    txn_id: move txn_id
-                    redacts: move event_id
-                    is_local_echo: !s.demo_mode
-                }
-                append_local_event(mut s, rid, move ev)
+        .ConfirmDeleteMessage { source, event_id } => {
+            if !(s.modal is .ConfirmDelete { source: shown, event_id: id, .. } && shown == source && id == event_id) {
+                return move cmds
             }
+            s.modal = .None
+            if !can_remove_message(s, source, event_id) || send_blocked(mut s, now) { return move cmds }
+            let txn_id = s.alloc_txn_id()
+            let rid = source.room.clone()
+            if !s.demo_mode {
+                s.pending_worker_cmds.push(.RedactEvent {
+                    source, encrypted_room: room_is_encrypted(s, rid)
+                    room_id: rid.clone(), txn_id: txn_id.clone(), event_id: event_id.clone()
+                })
+            }
+            let ev = matrix.types.TimelineEvent {
+                event_id: echo_id(s, "red", txn_id)
+                room_id: rid.clone()
+                sender: s.store.me_user_id.clone()
+                event_type: "m.room.redaction"
+                origin_server_ts: ts_ms
+                txn_id: move txn_id
+                redacts: move event_id
+                is_local_echo: !s.demo_mode
+            }
+            append_local_event(mut s, rid, move ev)
         }
         .Mutual(action) => {
             if mutual_action(mut s, move action) is .Some(id) {
@@ -5437,6 +5442,7 @@ priv fn dispatch_profile_avatar(mut app: AppState, move fname: str, move bytes: 
 priv fn protect_read_only_room(mut s: AppState, now: u64) {
     let _ = preserve_invalid_edit(mut s)
     if s.picker_open && !picker_target_available(s, s.picker_target) { close_picker(mut s, now) }
+    if s.modal is .ConfirmDelete { source, event_id, .. } && !can_remove_message(s, source, event_id) { s.modal = .None }
     if s.room_read_only() {
         if !s.location.room.is_empty() { clear_location(mut s) }
         if !s.typing_sent_room.is_empty() { stop_live_typing(mut s) }

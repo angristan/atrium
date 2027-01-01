@@ -2708,6 +2708,16 @@ priv fn handle_cmd_http(
             return
         }
     }
+    if cmd is .ToggleReaction { source, .. } | .RedactEvent { source, .. } {
+        // Never enqueue an old session's click or roll back an echo in its replacement.
+        if source.gen != st.active_session_gen || st.session.is_none() { return }
+        // Reject already stale actions before any refresh or sync can make
+        // the room appear writable again. Repeat when the command resumes.
+        if check_outgoing(st, cmd) is .Some(rejection) {
+            emit_event(ev_sink, wake_tx, move rejection)
+            return
+        }
+    }
     let retried_check = check is .Retried
     let now_ms = atrium.overlays.wall_time_ms()
     if cmd is .SetPinnedEvents(pin) {
@@ -2913,10 +2923,10 @@ priv fn handle_cmd_http(
         && (st.rejected_put.is_some() || !st.after_refresh.is_empty()
             || cmd is .SendComposed { mode: .Edit { .. }, .. } | .SetPinnedEvents(_)
             || (cmd is .SendPoll { target, .. } && !target.is_empty()))
-    // A live /state can show the same membership and pins after a leave
+    // A live /state can show the same membership after a leave
     // and rejoin. Wait for the timeline before checking the join stamp.
-    let wait_for_pin = st.sync_barrier != .Ready && cmd is .SetPinnedEvents(_)
-    if wait_for_pin || wait_after_refresh || waits_for_poll_sync(st, cmd) {
+    let wait_for_join = st.sync_barrier != .Ready && join_bound(cmd)
+    if wait_for_join || wait_after_refresh || waits_for_poll_sync(st, cmd) {
         st.after_refresh.push(HeldCommand { cmd: move cmd, retried_check })
         return
     }
@@ -3177,7 +3187,7 @@ priv fn handle_cmd_http(
             })
         }
 
-        .ToggleReaction { room_id, txn_id, event_id, key, remove_event_id, .. } => {
+        .ToggleReaction { source, room_id, txn_id, event_id, key, remove_event_id, .. } => {
             let sgen = st.active_session_gen
             let .Some(sess) = st.session.clone() else {
                 emit_event(ev_sink, wake_tx, .SendFailed {
@@ -3186,8 +3196,10 @@ priv fn handle_cmd_http(
                 return
             }
             let cfg = make_client_cfg(sess, 12_000u64)
-            // Keep each opaque identifier distinct even if it contains a separator.
-            let cache_key = "${room_id.len()}:$room_id${event_id.len()}:$event_id${atrium.normalize_reaction_key(key)}"
+            // An undo may use a pre-sync confirmation only within the same join.
+            let identity: Vec<str> = ["${source.gen}", source.user.clone(), source.device.clone(),
+                room_id.clone(), source.joined ?? "", event_id.clone(), atrium.normalize_reaction_key(key)]
+            let cache_key = std.json.encode(identity)
             let fallback = remove_event_id.is_empty()
             if fallback {
                 let sent = try atrium.overlays.live_send_reaction(sess, room_id, txn_id, event_id, key)
@@ -3249,7 +3261,7 @@ priv fn handle_cmd_http(
             }
         }
 
-        .RedactEvent { room_id, txn_id, event_id } => {
+        .RedactEvent { room_id, txn_id, event_id, .. } => {
             let sgen = st.active_session_gen
             let .Some(sess) = st.session.clone() else {
                 emit_event(ev_sink, wake_tx, .SendFailed {
@@ -4974,11 +4986,11 @@ priv fn apply_sync_and_resume_http(
     login_gate: LoginGate, mut st: WorkerState, mut cache: matrix.store.ProtectedWriter,
     move done: SyncDone, ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let pending_pins = st.sync_barrier != .Ready && (st.after_refresh.any { held => held.cmd is .SetPinnedEvents(_) })
+    let pending_join = st.sync_barrier != .Ready && (st.after_refresh.any { held => join_bound(held.cmd) })
     let catching_up = (st.refreshed_since_sync || st.capture == .Confirming || !st.poll_sync_rooms.is_empty())
         && (done.outcome is .Ok { .. })
     apply_sync_done_gated(login_gate, mut st, mut cache, move done, ev_sink, wake_tx)
-    if (catching_up || (pending_pins && st.sync_barrier == .Ready))
+    if (catching_up || (pending_join && st.sync_barrier == .Ready))
         && !st.refreshed_since_sync && st.poll_sync_rooms.is_empty() && !st.refresh_required && !bearer_rejected(st)
         && (st.rejected_put.is_some() || !st.after_refresh.is_empty()) {
         let local = st.allow_local_http

@@ -1,0 +1,188 @@
+namespace atrium.worker
+
+priv fn mutation_worker() -> WorkerState {
+    let st = pin_worker()
+    st.store.next_batch = "before"
+    let _ = st.store.merge_room_events("!r", [matrix.types.TimelineEvent {
+        room_id: "!r", event_id: "$$own", sender: "@alice:srv", event_type: "m.room.message", body: "private"
+    }])
+    move st
+}
+
+priv fn mutation_app(st: WorkerState) -> atrium.AppState {
+    atrium.AppState {
+        store: st.store.clone(), session: st.session.clone(), session_gen: st.active_session_gen,
+        active_room_id: "!r", demo_mode: false, screen: .Workspace, window_focused: false
+    }
+}
+
+priv fn request_removal(mut app: atrium.AppState) {
+    let request = app.row_source().action("$$own", .Delete)
+    compose_action(mut app, move request)
+    assert app.modal is .ConfirmDelete { .. }
+}
+
+priv fn mutation_command(st: WorkerState, delete: bool) -> atrium.WorkerCmd fails { NotFound } {
+    let app = mutation_app(st)
+    if delete {
+        request_removal(mut app)
+        compose_action(mut app, app.confirm_delete_action())
+    } else {
+        compose_action(mut app, .ToggleReaction { source: app.room_source("!r"), event_id: "$$m", key: "x" })
+    }
+    app.pending_worker_cmds.retain { cmd => cmd is .ToggleReaction { .. } | .RedactEvent { .. } }
+    assert app.pending_worker_cmds.len() == 1
+    app.pending_worker_cmds.pop()?
+}
+
+test "delete confirmation cannot cross a leave and rejoin with the same message" {
+    let app = mutation_app(mutation_worker())
+    request_removal(mut app)
+    let .Ok { resp, .. } = pin_rejoin().outcome else { assert false; return }
+    app.store.apply_sync(resp)
+    assert app.store.join_stamp("!r") != .Some("") && app.store.find_event_index("!r", "$$own").is_some()
+    compose_action(mut app, app.confirm_delete_action())
+    assert !app.pending_worker_cmds.any { cmd => cmd is .RedactEvent { .. } }
+    assert app.modal is .None
+}
+
+test "picker choice cannot cross a rejoin even if the same row is visible" {
+    let app = mutation_app(mutation_worker())
+    compose_action(mut app, .OpenReactionPicker { source: app.room_source("!r"), event_id: "$$m" })
+    assert app.picker_open
+    let choice = atrium.Msg.PickUnicodeEmoji { target: app.picker_target.clone(), emoji: "🔥" }
+    let .Ok { resp, .. } = pin_rejoin().outcome else { assert false; return }
+    app.store.apply_sync(resp)
+    compose_action(mut app, move choice)
+    assert app.pending_worker_cmds.is_empty() && !app.picker_open
+}
+
+priv fn rollback(out: [atrium.WorkerEvent]) {
+    let failures = 0u64
+    for event in out {
+        assert !(event is .SendConfirmed { .. } | .ReactionFallbackRedacted { .. })
+        if event is .SendFailed { error, session_gen, remove_echo, .. } {
+            assert session_gen == 7 && remove_echo && !error.contains("private")
+            failures += 1
+        }
+    }
+    assert failures == 1
+}
+
+priv fn mutation_routes() needs { http.ClientStubCtrl } {
+    stub_send_state(false, "!r")
+    http.ClientStubCtrl.on(.Put, .Any, 200, r#"{"event_id":"$unexpected"}"#)
+}
+
+test "queued rejoin fences reducer reactions and deletion before unchanged live state" {
+    for delete in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = mutation_worker()
+            let cmd = mutation_command(st, delete)?
+            st.sync_in_flight_gen = .Some(7)
+            mutation_routes()
+            let out = drain_voice_events(mut st, [move cmd], .Some(pin_rejoin()))
+            assert !http.ClientStubCtrl.requests().any { req => req.method == .Put }
+            assert st.store.next_batch == "roundtrip"
+            rollback(out)
+        }
+    }
+}
+
+test "held and replayed polls revalidate reducer mutations against the new join" {
+    for delete in [true, false] {
+        for replay in [false, true] {
+            provide { std.sys.Host, http.Client.Stub(.empty()) } {
+                let st = mutation_worker()
+                let cmd = mutation_command(st, delete)?
+                st.sync_in_flight_gen = .Some(7)
+                mutation_routes()
+                if replay { replay_sync(mut st) } else { st.sync_barrier = .Held }
+                let early = dispatch_stubbed(mut st, move cmd)
+                assert http.ClientStubCtrl.request_count() == 0 && early.is_empty()
+                if replay {
+                    assert finish_sync_reply(mut st, pin_rejoin()).is_empty()
+                    assert st.store.next_batch == "before"
+                    st.sync_in_flight_gen = .Some(7)
+                }
+                let out = finish_sync_reply(mut st, pin_rejoin())
+                rollback(out)
+                assert http.ClientStubCtrl.request_count() == 0 && st.after_refresh.is_empty()
+            }
+        }
+    }
+}
+
+test "renewed delete verifies live membership before redaction" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = mutation_worker()
+        let cmd = mutation_command(st, true)?
+        st.pending_refresh = .Some(renewable())
+        assert dispatch_stubbed(mut st, move cmd).is_empty()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r/state", 200, send_state().replace("join", "leave"))
+        http.ClientStubCtrl.on(.Put, .Any, 200, r#"{"event_id":"$unexpected"}"#)
+        let out = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.requests()[0].url.ends_with("/state")
+        rollback(out)
+    }
+}
+
+test "superseded sessions drop reducer mutations before holding or writing" {
+    for delete in [false, true] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = mutation_worker()
+            let cmd = mutation_command(st, delete)?
+            st.active_session_gen += 1
+            mutation_routes()
+            assert dispatch_stubbed(mut st, move cmd).is_empty()
+            assert http.ClientStubCtrl.request_count() == 0 && st.after_refresh.is_empty()
+        }
+    }
+}
+
+test "credential renewal rejects a different device before checking state or writing" {
+    for delete in [false, true] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = mutation_worker()
+            let cmd = mutation_command(st, delete)?
+            let next = renewable()
+            next.device_id = "B"
+            st.pending_refresh = .Some(move next)
+            assert dispatch_stubbed(mut st, move cmd).is_empty()
+            mutation_routes()
+            let out = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+            rollback(out)
+            assert http.ClientStubCtrl.request_count() == 0 && st.after_refresh.is_empty()
+        }
+    }
+}
+
+test "same device renewal checks and writes queued mutations in order" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = mutation_worker()
+        st.pending_refresh = .Some(renewable())
+        for delete in [false, true] {
+            let cmd = mutation_command(st, delete)?
+            assert dispatch_stubbed(mut st, move cmd).is_empty()
+        }
+        mutation_routes()
+        let out = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 4 && requests[0].url.ends_with("/state") && requests[2].url.ends_with("/state")
+        assert requests[1].url.contains("/send/m.reaction/") && requests[3].url.contains("/redact/%24own/")
+        assert out.len() == 2 && out[0] is .SendConfirmed { .. } && out[1] is .SendConfirmed { .. }
+    }
+}
+
+test "a stale confirmation cannot accept a newer dialog for the same event" {
+    let app = mutation_app(mutation_worker())
+    request_removal(mut app)
+    let old = app.confirm_delete_action()
+    let .Ok { resp, .. } = pin_rejoin().outcome else { assert false; return }
+    app.store.apply_sync(resp)
+    app.modal = .None
+    request_removal(mut app)
+    compose_action(mut app, move old)
+    assert app.modal is .ConfirmDelete { .. }
+    assert !app.pending_worker_cmds.any { cmd => cmd is .RedactEvent { .. } }
+}
