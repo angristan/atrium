@@ -1,0 +1,140 @@
+namespace atrium
+
+// blood --frozen run --release atrium.room_switch_bench.main
+// Exercise the signed-in path without starting a worker or presenting a window.
+priv fn switch_fixture() -> AppState {
+    let s = list_fixture(200, 0)
+    s.demo_mode = false
+    s.sec_dms_open = false
+    s.session = .Some(matrix.types.Session {
+        homeserver: "https://example.org", user_id: "@me:example.org", device_id: "BENCH", access_token: "fixture"
+    })
+    s.sync_phase = .Live { megolm_in: 0, megolm_out: 0 }
+    s.window_focused = true
+    s.media_view.attached = true
+    for n in [0u64, 2u64] {
+        let room = "!project$n:example.org"
+        let events: Vec<matrix.types.TimelineEvent> = []
+        for i in 0u64..(240 + n * 60) {
+            let id = "$$project${n}-message-${i}:example.org"
+            let sender = "@member${i / 2 % 12}:example.org"
+            let ts = s.wall_time_ms - (240 + n * 60 - i).to_i64() * 60000
+            events.push(matrix.types.TimelineEvent {
+                event_id: id.clone(), room_id: room.clone(), sender: sender.clone(),
+                event_type: "m.room.message", origin_server_ts: ts,
+                body: if i % 4 == 0 { "Please review the migration instructions for release $i before we publish the notes. Can we verify the upgrade on both platforms?" }
+                    else { "Release $i is ready for review." }
+            })
+            if i % 10 == 0 {
+                events.push(matrix.types.TimelineEvent {
+                    event_id: "$$edit$n-$i", room_id: room.clone(), sender, event_type: "m.room.message",
+                    origin_server_ts: ts + 5000, body: "* Revised release $i",
+                    relation: matrix.types.EventRelation { kind: .Replace, event_id: id },
+                    raw_content: r#"{"m.new_content":{"msgtype":"m.text","body":"Revised release notes are ready."}}"#
+                })
+            }
+        }
+        s.store.apply_sync(matrix.types.SyncResponse { next_batch: "batch$n", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: room, timeline_events: move events }
+        ] })
+    }
+    s.store_revision += 1
+    s.refresh_derived_cache()
+    move s
+}
+
+pub fn room_switch_run() -> bool needs { std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+    let s = switch_fixture()
+    let w = ui.Scene.open<Msg>(2048, 1200.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    // Isolate one SDK pass over the same pair outside the switch samples.
+    let rows = 0u64
+    let start = std.sys.Clock.now()
+    for _ in 0u64..50u64 {
+        for n in [2u64, 0u64] {
+            rows += s.store.aggregated_timeline("!project$n:example.org").len()
+        }
+    }
+    let elapsed = std.sys.Clock.now() - start
+    std.sys.Stdio.eprintln("100 aggregations ns=$elapsed rows=$rows")
+    if rows != 30000 { return false }
+    let last = ""
+    // Alternate uneven histories. Move focus to the target sidebar row before
+    // activation to include the normal return to the composer in every sample.
+    for batch in 0u64..6u64 {
+        let times = Vec.filled(5u64, 0u64)
+        let checksum = 0u64
+        for i in 0u64..20u64 {
+            let n = if i % 2 == 0 { 2u64 } else { 0u64 }
+            let room = "!project$n:example.org"
+            let row = room_list_id().child("rm-$room")
+            let _ = update_chat_pane_width(mut s, mut w)
+            let _ = w.step_host_with(s, mut sh, draw)
+            w.input_with(mut s, .Focus { id: row }, draw, handle_msg)
+            let _ = w.step_host_with(s, mut sh, draw)
+            if w.focused() != row { std.sys.Stdio.eprintln("missing sidebar focus $room at $i control=${w.control(row).is_some()}"); return false }
+            s.pending_worker_cmds.clear()
+            let start = std.sys.Clock.now()
+            let _ = handle_msg(mut s, .SelectRoom(room.clone()), ui.Cmds.new<Msg>())
+            w.invalidate()
+            let activated = std.sys.Clock.now()
+            let anchor = update_chat_pane_width(mut s, mut w)
+            s.refresh_derived_cache()
+            let prepared = std.sys.Clock.now()
+            let kind = step_timeline(mut s, mut w, mut sh, mut last, false, anchor)
+            let laid = std.sys.Clock.now()
+            kind = sync_thread_scroll(mut s, mut w, mut sh, kind)
+            if reveal_result(mut s, mut w) { kind = w.step_host_with(s, mut sh, draw) }
+            kind = apply_pending_focus(mut s, mut w, mut sh, kind)
+            let focused = std.sys.Clock.now()
+            update_media_viewport(mut s, w)
+            let end = std.sys.Clock.now()
+            times[0] += activated - start
+            times[1] += prepared - activated
+            times[2] += laid - prepared
+            times[3] += focused - laid
+            times[4] += end - focused
+            let y = w.scroll_of(timeline_scroll_id())
+            if kind is .Idle || last != room || s.cache.timeline_room_id != room || s.cache.active_timeline.len() != 240 + n * 60
+                || s.cache.active_timeline[0].event.body != "Revised release notes are ready."
+                || w.focused() != focus_target_id(.Composer) || y < 100.0 || std.f32.abs(y - s.prev_timeline_max_scroll) > 0.5 {
+                std.sys.Stdio.eprintln("invalid switch $i rows=${s.cache.active_timeline.len()} scroll=$y")
+                return false
+            }
+            // Offscreen descendants can be replaced by spacers. Compare the
+            // visible row identities, accessible text and geometry instead.
+            let list = timeline_scroll_id()
+            let .Some(port) = w.rect_of(list) else { return false }
+            let d = w.slab.v.decl
+            let .Some(parent) = d.find(list) else { return false }
+            let j = parent.to_u64() + 1
+            let visible = 0u64
+            while j < d.end[parent.to_u64()].to_u64() {
+                let r = w.slab.shown.presented[j]
+                if r.y < port.y + port.h && r.y + r.h > port.y && s.cache.active_row_ids.lookup(d.id[j].bits) is .Some(ix) {
+                    if w.control(d.id[j]).is_none() { return false }
+                    visible += 1
+                    checksum += ix * 31 + (r.y + 1000.0).to_u64() + r.h.to_u64()
+                    for byte in std.bytes.of_str(w.a11y.speak(d.id[j])) { checksum += byte.to_u64() }
+                }
+                j = d.end[j].to_u64()
+            }
+            if visible == 0 { std.sys.Stdio.eprintln("empty viewport"); return false }
+            checksum += y.to_u64() + s.pending_worker_cmds.len()
+        }
+        if batch > 0 {
+            let total = 0u64
+            for t in times { total += t }
+            std.sys.Stdio.eprintln("20 switches ns: activate prepare timeline focus media ${std.text.show(times)} total=$total checksum=$checksum")
+        }
+    }
+    true
+}
+
+namespace atrium.room_switch_bench
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.Clock.Live, ui.WindowHost } {
+        if atrium.room_switch_run() { 0 } else { 1 }
+    }
+}
