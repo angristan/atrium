@@ -196,13 +196,13 @@ class Desktop:
         self.wait(lambda: not self.recovery_visible() and sum(self.region(rail)) > dimmed * 1.1,
                   "Recovery prompt did not release the workspace")
 
-    def login(self, port, password, user_name="alice"):
+    def login(self, port, password, user_name="alice", *, https=False):
         server, user, secret = self.wait(self.login_fields, "Login form missing")
         if self.recovery_visible():
             raise RuntimeError("Recovery detector matched the sign-in form")
         self.click(480, server)
         self.x("key", "ctrl+a")
-        self.type(f"http://127.0.0.1:{port}")
+        self.type(f"{'https' if https else 'http'}://127.0.0.1:{port}")
         self.click(480, user)
         self.type(user_name)
         self.click(480, secret)
@@ -240,9 +240,9 @@ class Desktop:
 
 
 @contextmanager
-def launch(binary, env):
+def launch(binary, env, *, client_env=None):
     with daemon([binary, "--dark", "--width", "960", "--height", "720"],
-                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as child:
+                env=client_env or env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as child:
         yield Desktop(child, env)
 
 
