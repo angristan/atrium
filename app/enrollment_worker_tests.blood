@@ -271,3 +271,111 @@ test "History never treats an available backup as a successful device check" {
         assert label.contains("Could not check") && w.rect_of(status.child("retry")).is_some()
     }
 }
+
+// Echo the worker's own uploads through the stub homeserver after each step.
+priv fn enrollment_upload(path: str) -> str needs { http.ClientStubCtrl } {
+    for req in http.ClientStubCtrl.requests() {
+        if req.url.ends_with(path) && req.body is .Json { data } { return data.clone() }
+    }
+    assert false
+    ""
+}
+
+priv fn enrollment_storage_routes(query: str, version: str = "", visible: str = "", status: u16 = 502)
+    needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    let base = "/_matrix/client/v3"
+    http.ClientStubCtrl.on_post("$base/keys/query", 200, query)
+    if !version.is_empty() { http.ClientStubCtrl.on_get("$base/room_keys/version", 200, version) }
+    let prefix = "$base/user/%40alice%3Asrv/account_data/m.secret_storage.key."
+    if visible.is_empty() {
+        http.ClientStubCtrl.on(.Get, .Prefix { prefix }, 404, r#"{"errcode":"M_NOT_FOUND"}"#)
+    } else {
+        http.ClientStubCtrl.on(.Get, .Prefix { prefix }, 200, visible)
+    }
+    http.ClientStubCtrl.on(.Put, .Prefix { prefix: "$base/user/" }, status, "{}")
+    enrollment_routes_test("{}")
+}
+
+test "resumed storage waits for observation and explicit choice after an interrupted write" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs } {
+        let st = enrollment_fixture()?
+        let lane = EnrollmentLane {}
+        defer close_enrollment(move lane)
+        let .Some(cm) = st.crypto else { assert false; return }
+        let device = compare_record(cm.account)?
+        enrollment_routes_test(device)
+        let base = "/_matrix/client/v3"
+        http.ClientStubCtrl.on_post("$base/keys/device_signing/upload", 200, "{}")
+        let display = synapse_enrollment_draft(st)?
+        assert enrollment_run(mut lane, st, 1, .Resume(display.clone())) is .Progress(.PublishKeys)
+        assert enrollment_run(mut lane, st, 2, .Next) is .Progress(.CheckKeys)
+        let keys = std.json.Cursor.new(std.bytes.of_str(enrollment_upload("/device_signing/upload")))
+        let query = "{\"device_keys\":{\"@alice:srv\":{\"A\":$device}}"
+        for role in ["master", "self_signing", "user_signing"] {
+            let key = std.text.from_utf8_lossy(keys.field("${role}_key")?.raw()?)
+            query.push(",\"${role}_keys\":{\"@alice:srv\":$key}")
+        }
+        query.push("}")
+        enrollment_storage_routes(query)
+        http.ClientStubCtrl.on_post("$base/keys/signatures/upload", 200, "{}")
+        assert enrollment_run(mut lane, st, 3, .Next) is .Progress(.CheckSignatures)
+        let signed = std.json.Cursor.new(std.bytes.of_str(enrollment_upload("/signatures/upload"))).field("@alice:srv")?
+        let master_keys = keys.field("master_key")?.field("keys")?
+        let .Some(master) = master_keys.next_field()? else { assert false; return }
+        let sigs = signed.field("A")?.field("signatures")?.field("@alice:srv")?
+        let .Some(sig) = sigs.next_field()? else { assert false; return }
+        let original = std.json.Cursor.new(std.bytes.of_str(device)).field("signatures")?.field("@alice:srv")?.field("ed25519:A")?.as_str()?
+        query = query.replace(std.text.from_utf8_lossy(keys.field("master_key")?.raw()?),
+            std.text.from_utf8_lossy(signed.field(master.value.as_str()?)?.raw()?))
+        query = query.replace("\"$original\"", "\"$original\",\"${sig.key_str()?}\":\"${sig.value.as_str()?}\"")
+        enrollment_storage_routes(query)
+        assert enrollment_run(mut lane, st, 4, .Next) is .Progress(.CreateBackup)
+        http.ClientStubCtrl.on_post("$base/room_keys/version", 502, "{}")
+        assert enrollment_run(mut lane, st, 5, .Next) is .Failed(_)
+        let version = enrollment_upload("/room_keys/version").replace("\"algorithm\":", "\"version\":\"1\",\"count\":0,\"etag\":\"tag\",\"algorithm\":")
+        enrollment_storage_routes(query, version)
+        assert enrollment_run(mut lane, st, 6, .Resume(display.clone())) is .Progress(.CheckBackup)
+        assert enrollment_run(mut lane, st, 7, .Next) is .Progress(.PrepareStorage)
+        assert enrollment_run(mut lane, st, 8, .Next) is .Progress(.StoreSecrets)
+        assert enrollment_run(mut lane, st, 9, .Resume(display.clone())) is .Progress(.StoreSecrets)
+        assert enrollment_run(mut lane, st, 10, .Next) is .Uncertain
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[sent.len() - 1].method == .Put
+        let .Json { data } = sent[sent.len() - 1].body else { assert false; return }
+        assert enrollment_run(mut lane, st, 11, .Cancel) is .Idle
+        assert lane.live.is_none() && lane.bearer.eq_str("")
+        let restarted = EnrollmentLane {}
+        defer close_enrollment(move restarted)
+        http.ClientStubCtrl.clear_requests()
+        assert enrollment_run(mut restarted, st, 1, .Inspect) is .Resume
+        assert enrollment_run(mut restarted, st, 2, .Resume(display.clone())) is .Uncertain
+        assert enrollment_run(mut restarted, st, 3, .Next) is .Failed(_)
+        assert enrollment_run(mut restarted, st, 4, .Retry) is .Failed(_)
+        assert http.ClientStubCtrl.request_count() == 0
+        assert enrollment_run(mut restarted, st, 5, .Observe) is .Observed(.Missing)
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get || req.url.ends_with("/keys/query") }
+        enrollment_storage_routes(query, version, data)
+        assert enrollment_run(mut restarted, st, 6, .Observe) is .Observed(.Visible)
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get || req.url.ends_with("/keys/query") }
+        assert enrollment_run(mut restarted, st, 7, .Next) is .Uncertain
+        let next = http.ClientStubCtrl.requests()
+        assert next[next.len() - 1].method == .Put && next[next.len() - 1].url != sent[sent.len() - 1].url
+
+        // Cancel again. Only a fresh Missing observation permits a retry.
+        assert enrollment_run(mut restarted, st, 8, .Cancel) is .Idle
+        enrollment_storage_routes(query, version, data, 200)
+        assert enrollment_run(mut restarted, st, 9, .Resume(display.clone())) is .Uncertain
+        assert enrollment_run(mut restarted, st, 10, .Observe) is .Observed(.Missing)
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get || req.url.ends_with("/keys/query") }
+        assert enrollment_run(mut restarted, st, 11, .Retry) is .Progress(.StoreSecrets)
+        let retry = http.ClientStubCtrl.requests()
+        assert retry[retry.len() - 1].method == .Put && retry[retry.len() - 1].url == next[next.len() - 1].url
+        http.ClientStubCtrl.clear_requests()
+        assert enrollment_run(mut restarted, st, 12, .Resume(display.clone())) is .Uncertain
+        assert enrollment_run(mut restarted, st, 13, .Observe) is .Observed(.Accepted)
+        assert enrollment_run(mut restarted, st, 14, .Retry) is .Failed(_)
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get || req.url.ends_with("/keys/query") }
+    }
+}

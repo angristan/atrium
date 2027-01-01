@@ -4,6 +4,9 @@ pub const ENROLLMENT: str = "recovery-enrollment-v1"
 priv const ENROLL_STORAGE: str = "Check protected storage and resume with your saved key."
 priv const ENROLL_SESSION: str = "Session changed. Wait for sign-in, then check setup again."
 
+@derive(Copy, Eq)
+priv enum EnrollmentGate { Continue, Observe, Retry }
+
 // Linear secrets stay in the actor, outside copyable WorkerState and UI snapshots.
 priv linear struct EnrollmentLane {
     generation: u64 = 0
@@ -11,7 +14,7 @@ priv linear struct EnrollmentLane {
     bearer: std.Redacted<str> = std.Redacted.new("")
     draft: Option<matrix.api.RecoveryDraft> = .None
     live: Option<matrix.api.RecoveryEnrollment> = .None
-    retry: bool = false
+    gate: EnrollmentGate = .Continue
     revealed: bool = false
     rejected: bool = false
 }
@@ -20,7 +23,7 @@ priv fn clear_enrollment(mut lane: EnrollmentLane) {
     if move std.mem.replace(mut lane.draft, .None) is .Some(draft) { draft.wipe() }
     if move std.mem.replace(mut lane.live, .None) is .Some(live) { live.wipe() }
     lane.bearer = std.Redacted.new("")
-    lane.retry = false
+    lane.gate = .Continue
     lane.revealed = false
     lane.rejected = false
 }
@@ -78,10 +81,11 @@ priv fn enrollment_step(
     password: Option<std.Redacted<str>>, retry: bool,
 ) -> atrium.EnrollmentReply needs { std.sys.Random, std.sys.Fs, http.Client } {
     let .Some(live) = move std.mem.replace(mut lane.live, .None) else { return .Failed(ENROLL_SESSION) }
-    lane.retry = false
+    lane.gate = .Continue
     let result = live.advance(sess, olm, account.key, password, retry) catch { e => {
         if e is .Storage { reason: .Unconfirmed } {
             if move std.mem.replace(mut lane.live, .Some(move live)) is .Some(old) { old.wipe() }
+            lane.gate = .Observe
             return .Uncertain
         }
         live.wipe()
@@ -177,18 +181,23 @@ priv fn enrollment_run(
             }
             let phase = live.phase()
             if identity.is_some() && phase != .Complete { live.wipe(); return .Failed(ENROLL_STORAGE) }
+            if live.pending_at_resume() { lane.gate = .Observe }
             if move std.mem.replace(mut lane.live, .Some(move live)) is .Some(old) { old.wipe() }
-            .Progress(phase)
+            if lane.gate == .Observe { .Uncertain } else { .Progress(phase) }
         }
-        .Observe => {
+        .Observe if lane.gate != .Continue => {
             let .Some(active) = lane.live else { return .Failed(ENROLL_SESSION) }
             let status = active.observe_storage(sess, cm.account, a.key) catch { e => return enrollment_failure(mut lane, e) }
-            lane.retry = status == .Missing
+            lane.gate = match status {
+                .Missing => .Retry
+                .Accepted => .Observe
+                .Visible => .Continue
+            }
             .Observed(status)
         }
-        .Next => enrollment_step(mut lane, a, sess, cm.account, .None, false)
-        .Retry if lane.retry => enrollment_step(mut lane, a, sess, cm.account, .None, true)
-        .Password(pw) => enrollment_step(mut lane, a, sess, cm.account, .Some(move pw), false)
+        .Next if lane.gate == .Continue => enrollment_step(mut lane, a, sess, cm.account, .None, false)
+        .Retry if lane.gate == .Retry => enrollment_step(mut lane, a, sess, cm.account, .None, true)
+        .Password(pw) if lane.gate == .Continue => enrollment_step(mut lane, a, sess, cm.account, .Some(move pw), false)
         _ => .Failed(ENROLL_SESSION)
     }
 }
