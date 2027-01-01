@@ -713,6 +713,15 @@ CLIENTS = {"atrium", "element", "cinny", "nheko"}
 ATRIUM_PAIR = {"atrium", "atrium-base"}
 
 
+def harness_digest():
+    """Pin the driver and its local fixture helpers, even outside a Git checkout."""
+    digest = hashlib.sha256()
+    for name in ("desktop-bench.py", "desktop_fixture.py", "test-synapse.py", "test-keyring.py"):
+        with Path(__file__).with_name(name).open("rb") as f:
+            digest.update(hashlib.file_digest(f, "sha256").digest())
+    return digest.hexdigest()
+
+
 def validate(plans):
     names = {p["name"] for p in plans}
     if not plans or len(names) != len(plans) or not (names <= CLIENTS or names == ATRIUM_PAIR):
@@ -794,6 +803,7 @@ def main():
         else:
             plans = [dict(CINNY, binary=args.cinny) if args.cinny else dict(ATRIUM, binary=args.atrium)]
         names = validate(plans)
+    harness = harness_digest()
     for p in plans:
         with open(p["binary"], "rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
@@ -803,6 +813,7 @@ def main():
                               machine=platform.machine(), cpus=len(os.sched_getaffinity(0)),
                               python=platform.python_version(), idle_s=args.idle,
                               settle_s=args.settle, sync_timeout_s=args.sync_timeout,
+                              calibrate_s=args.calibrate, timeout_s=args.timeout, harness_sha256=harness,
                               pairs=args.runs, size=[WIDTH, HEIGHT],
                               icd=Path(os.getenv("VK_DRIVER_FILES", "")).name,
                               lp_threads=os.getenv("LP_NUM_THREADS"))), flush=True)

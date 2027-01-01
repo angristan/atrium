@@ -37,7 +37,7 @@ class ResultTests(unittest.TestCase):
         for pair in (1, 2):
             for position, name in enumerate(names[::-1] if pair == 1 else names):
                 for mode in ("cold", "warm"):
-                    data = dict(sync_200=2, sync_errors=0, sync_body_bytes=200, sync_window_ms=42000,
+                    data = dict(sync_200=2, sync_errors=0, sync_body_bytes=200, sync_window_ms=44000,
                                 forced_exit=0, cpu_percent=0, processes=1, rss_KiB=200, pss_KiB=150,
                                 sync_observed_ms=1000, input_ms=10, search_ms=15, scroll_ms=130,
                                 room_ms=20 + position * 8 + reverse * 2)
@@ -85,6 +85,37 @@ class ResultTests(unittest.TestCase):
         for b in (a, results["parse"](changed), results["parse"](self.run_rows(True, True))):
             with self.assertRaises(ValueError):
                 list(results["combine"](a, b))
+
+    def test_complete_workload_fits_the_observation_window(self):
+        row = next(r for r in self.run_rows() if "pair" in r)
+        data = {k: v for k, v in row.items() if k not in ("pair", "client", "mode")}
+        meta = self.run_rows()[0 if "startup_ms" in data else 1]
+        sample = results["sample"]
+        end = 41000 + 2100 + sum(data[k + "_ms"] for k in results["ACTIONS"])
+        for extra in (0, 200):
+            if extra:
+                data.update(dict.fromkeys(results["FIRST"], 8))
+            data["sync_window_ms"] = end + extra
+            sample(data, meta)
+            with self.assertRaisesRegex(ValueError, "window"):
+                sample(dict(data, room_ms=data["room_ms"] + 1), meta)
+        with self.assertRaisesRegex(ValueError, "Late sync"):
+            sample(dict(data, sync_observed_ms=45001, sync_window_ms=90000), meta)
+        with self.assertRaisesRegex(ValueError, "action timing"):
+            sample(dict(data, room_ms=21001, sync_window_ms=90000), dict(meta, timeout_s=21))
+
+    def test_match_harness_version_and_deadlines(self):
+        rows = self.run_rows()
+        settings = dict(harness_sha256=bench["harness_digest"](), calibrate_s=10, timeout_s=21)
+        for meta in rows[:2]:
+            meta.update(settings)
+        results["parse"](rows)
+        for bad in (dict(calibrate_s=3), dict(timeout_s=15), dict(harness_sha256="b"*64)):
+            with self.assertRaisesRegex(ValueError, "environment"):
+                results["parse"]([dict(rows[0], **bad)] + rows[1:])
+        del rows[0]["timeout_s"]
+        with self.assertRaisesRegex(ValueError, "Incomplete harness"):
+            results["parse"](rows)
 
     def test_compare_two_atrium_revisions(self):
         def revision_run(reverse):

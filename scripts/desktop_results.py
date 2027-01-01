@@ -41,11 +41,19 @@ def sample(row, meta):
     check(not row["sync_errors"] and not row["forced_exit"], "Failed sync or unclean shutdown")
     ready = row.get("startup_ms", row.get("assisted_workspace_ms"))
     check(0 < row.get("chooser_ms", ready) <= ready <= row["sync_observed_ms"], "Invalid startup timing")
-    check(row["sync_window_ms"] >= row["sync_observed_ms"] +
-          1000 * (meta["idle_s"] + meta["settle_s"]), "Incomplete idle interval")
+    check(row["sync_observed_ms"] <= 1000 * meta["sync_timeout_s"], "Late sync observation")
+    deadline = 1000 * meta.get("timeout_s", math.inf)
+    check(ready <= deadline, "Late startup")
+    # replay() prepares five inputs plus at least one reset. With first-change
+    # enabled it also waits twice for each of the four stable baselines.
+    minimum = row["sync_observed_ms"] + 1000 * (meta["idle_s"] + meta["settle_s"]) + 6 * 350
+    if FIRST <= fields:
+        minimum += len(ACTIONS) * 50
     for action in ACTIONS:
         end = row[f"{action}_ms"]
-        check(0 < row.get(f"{action}_first_change_ms", end) <= end, "Invalid action timing")
+        check(0 < row.get(f"{action}_first_change_ms", end) <= end <= deadline, "Invalid action timing")
+        minimum += end
+    check(row["sync_window_ms"] >= minimum, "Incomplete observation window")
 
 
 def parse(records):
@@ -65,8 +73,16 @@ def parse(records):
     check(type(pairs) is int and pairs > 0 and pairs % 2 == 0, "Expected balanced launch order")
     environment = ("kernel", "machine", "ticks_per_s", "cpus", "python", "idle_s", "settle_s",
                    "sync_timeout_s", "pairs", "size", "icd", "lp_threads")
+    durations = ("idle_s", "settle_s", "ticks_per_s", "cpus", "sync_timeout_s")
+    # Historical logs predate these fields. Accept only complete groups.
+    settings = ("calibrate_s", "timeout_s", "harness_sha256")
+    if any(k in left or k in right for k in settings):
+        check(all(k in left and k in right for k in settings), "Incomplete harness settings")
+        check(digest(left["harness_sha256"]), "Invalid harness digest")
+        durations += ("calibrate_s", "timeout_s")
+        environment += settings
     check(all(left[k] == right[k] for k in environment), "Unmatched environments")
-    for k in ("idle_s", "settle_s", "ticks_per_s", "cpus", "sync_timeout_s"):
+    for k in durations:
         check(type(left[k]) in (int, float) and math.isfinite(left[k]) and left[k] > 0, f"Invalid {k}")
     calibration = {}
     groups = {}
