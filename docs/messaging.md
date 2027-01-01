@@ -28,9 +28,19 @@ The room and thread editors share formatting tools. Select text and use `⌘B` f
 
 To attach a local file, copy one file in your file manager, focus the room or thread and press `⌘⇧O` (**Paste file**). Check the destination and file name before confirming. Pasting a path as text leaves it in the editor. Linux file drag and drop is unavailable.
 
-Open **Settings → Appearance** to adjust zoom, contrast, text size, motion and density. Zoom ranges from 75% to 160%. Press `⌘0` to reset it.
+Choose **English** or **Français** at sign-in or under **Settings → Appearance** for this profile. Localization is partial in both languages. In messages and drafts, the first strong character sets paragraph direction. In mixed right-to-left and left-to-right text, arrow keys move visually and Shift extends the selection in text order. The surrounding interface stays left-to-right.
 
-Press **F6** to cycle between the room list, timeline and composer, or **Shift+F6** to go back. In a list, use **↑**, **↓**, **Home** or **End** to move. Press **Enter** to open the focused room or reply to the focused message.
+**Appearance** also controls contrast, text size, density and zoom (75% to 160%; `⌘0` resets it). Under **Motion**, **Reduced** keeps some fades and **Instant** skips transitions. Both pause GIF playback in Atrium. These settings don’t control external players.
+
+Press **F6** to cycle between the room list, timeline, open thread and composer, or **Shift+F6** to go back. In a list, use **↑**, **↓**, **Home** or **End** to move. Press **Enter** to open the focused room or reply to the focused message.
+
+Choose **Select Message** or press **Space** on a focused message. Click more rows or use **Space** to toggle up to 100 messages in one timeline or thread. With a message focused, `⌘C` copies the current text in display order, skipping removed messages. **Esc** clears the selection after dismissing active editor modes.
+
+### Media and files
+
+In a joined room, choose **Room media and files** or press `⌘⇧G`. The gallery lists attachments in locally loaded history, including thread replies. Use **←** and **→** to filter by type, **↑** and **↓** to select, **Enter** to open and **Shift+Enter** to jump to the source message.
+
+Atrium can fetch image previews as you browse. Open audio and files explicitly. Voice messages require the [Linux voice build](development.md#voice-messages-on-linux). Opening an attachment can leave a [decrypted copy on disk](#what-stays-on-disk).
 
 ### Locations and audio
 
@@ -107,15 +117,15 @@ Choose **Shared rooms…** from a member’s actions to see rooms you both belon
 
 ## Compare device keys
 
-Open **Settings → Security & E2EE → Compare device keys**. Choose another device on your own account. Accept the request on the other screen only if you initiated it. Compare all seven emoji or all three numbers, in order, and choose **They match** on both devices. If anything differs, choose **They differ**.
+Open **Settings → Security & E2EE → Compare device keys**. Choose **Find my devices**, then **Compare** beside another device on your account. On the other screen, choose **Accept request** only if you initiated it. Choose **Start comparison** if prompted. Compare all seven emoji or all three numbers, in order, and choose **They match** on both devices. If anything differs, choose **They differ**.
 
 Atrium saves the comparison in this device’s protected storage. **Saved comparisons** lists those records even when you’re offline. Open a device’s details online to check whether both keys still match. If they changed, verify the cause with the other device before choosing **Forget comparison** and starting again.
 
-Comparing a device leaves the account’s cross-signing identity unchanged. To read earlier encrypted messages, use **Unlock History**.
+You can also [compare by QR](recovery.md#compare-by-qr) with a cropped PNG. Comparing a device leaves the account’s cross-signing identity unchanged. To read earlier encrypted messages, use **Unlock History** or [request a backup key](recovery.md#share-a-backup-key) from another signed device.
 
 ## Back up room keys
 
-Under **Settings → Security & E2EE → Automatic encrypted backup**, choose **Use existing backup…**. Enter the Matrix recovery key for that backup, then choose **Verify and enable**. Atrium checks the destination before uploading encrypted copies of your existing and future room keys. Keep the recovery key somewhere safe. Atrium saves a protected progress record so uploads can resume after restart.
+If your account has no recovery setup, [create the first backup](recovery.md#set-up-recovery-for-the-first-time). Under **Settings → Security & E2EE → Automatic encrypted backup**, choose **Use existing backup…**. Enter the Matrix recovery key for that backup, then choose **Verify and enable**. Atrium checks the destination before uploading encrypted copies of your existing and future room keys. Keep the recovery key somewhere safe. Atrium saves a protected progress record so uploads can resume after restart.
 
 Choose **Stop backup** to stop future uploads from this device. Wait for **Off on this device** before quitting. If Atrium cannot save the change, retry it before restarting. Keys already uploaded stay on the server.
 

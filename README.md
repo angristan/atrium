@@ -13,7 +13,8 @@
   <a href="#build-and-run">Build</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
-  <a href="docs/messaging.md">Delivery and recovery</a> ·
+  <a href="docs/messaging.md">Messaging</a> ·
+  <a href="docs/recovery.md">Account recovery</a> ·
   <a href="sdk/README.md">Matrix SDK</a>
 </p>
 
@@ -49,7 +50,9 @@ Build a release with `./scripts/build-app.sh`.
 
 ### Sign in
 
-Omit `--demo` to sign in or reopen your saved account. Enter your homeserver’s HTTPS address. You can use a password, browser SSO or OAuth if your provider supports it. [Account setup and recovery](docs/messaging.md#sign-in-and-registration)
+Omit `--demo` to sign in or reopen your saved account. Enter your homeserver’s HTTPS address. You can use a password, browser SSO or OAuth if your provider supports it. [Sign-in and registration](docs/messaging.md#sign-in-and-registration)
+
+In **Settings → Security & E2EE**, [set up recovery](docs/recovery.md), compare your devices by QR or request a backup key from another signed device on your account. Choose **Restore history** separately to import room keys from a shared backup.
 
 Before upgrading, back up your data and recovery keys. Reopen your saved session to [migrate the existing device](docs/messaging.md#upgrading). A fresh password login creates a new device.
 
@@ -76,6 +79,9 @@ On Linux, use `Ctrl` for `⌘`, `Alt` for `⌥` and `Shift` for `⇧`.
 | `⌥↑` / `⌥↓` | Previous / next room |
 | `⌥⇧↑` / `⌥⇧↓` | Previous / next unread room |
 | `⌘⇧T` | Show threads across rooms |
+| `⌘⇧G` | Browse [media and files](docs/messaging.md#media-and-files) in this room |
+| `F6` / `Shift+F6` | Move between panes, including the open thread |
+| `Space` / `⌘C` | Toggle a focused message / copy selected messages |
 | `⌘F` / `⌘⇧F` | Search this room / all rooms |
 | `⌘G` / `⌘⇧J` | Jump to a date / latest message |
 | `⌘E` / `⌘⇧E` | Open the emoji picker / Emoji Studio |

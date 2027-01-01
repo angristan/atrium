@@ -25,6 +25,16 @@ Explicit arguments override Git selection. A source file selects sibling tests a
 
 For quick feedback, keep the same checkout and Blood cache. Use `-k` with part of a test name. Selecting a widely used file can take as long as running the full suite.
 
+### Focused desktop checks
+
+Pass a linked file to `./scripts/test.sh`, for example `./scripts/test.sh app/sharing_panel_tests.blood`.
+
+- [Enrollment controls](../app/enrollment_tests.blood) cover readback, uncertain writes and sign-out. [Worker tests](../app/enrollment_worker_tests.blood) check password authorization, resume and refusal to overwrite existing recovery data.
+- [QR controls](../app/qr_controls_tests.blood) cover expiry and clearing input. [Raster tests](../app/qr_raster_tests.blood) exercise screenshot limits and malformed images. [Comparison tests](../app/compare_tests.blood) cover QR requests before recovery setup.
+- [Sharing permissions](../app/sharing_trust_tests.blood), [approval controls](../app/sharing_panel_tests.blood) and [delivery](../app/sharing_approval_tests.blood) cover revocation, expired consent and retries. Separate tests check [protected receipt](../app/sharing_receive_tests.blood) and [explicit history import](../app/sharing_import_tests.blood).
+- [Gallery navigation](../app/gallery_tests.blood), [encrypted downloads](../app/gallery_worker_tests.blood), [visible media](../app/media_viewport_tests.blood) and [texture limits](../app/media_tests.blood) use fixtures. Check desktop file handlers separately.
+- [Message selection](../app/message_selection_tests.blood), [mixed-direction text](../app/reading_tests.blood), [caret movement](../app/reading_editor_tests.blood), [language switching](../app/language_tests.blood) and [motion preferences](../app/motion_tests.blood) cover specific interactions. Check native text input and screen readers on each desktop.
+
 ### Local timings
 
 These baseline measurements predate the Linux graphical client and the expanded protocol suite.
@@ -43,6 +53,8 @@ These medians used four workers on the [Linux benchmark machine](benchmarks.md#r
 ## Test against Synapse
 
 The [Synapse scenario](../app/synapse.blood) runs separately from the regular suite. Two disposable accounts and three devices exercise direct invitations and `m.direct`, encrypted messages and threads, transaction replay, key rotation, offline recovery, key delivery after a member leaves and single-device sign-out. The scenario also [compares device keys](../app/compare_synapse.blood) and [exchanges poll events](../app/poll_synapse.blood) between Atrium instances.
+
+The default run also exercises [interrupted enrollment](../app/synapse_enrollment.blood) and [cleanup after saving the verified identity](../app/synapse_enrollment_cleanup.blood). The [QR scenario](../app/synapse_qr.blood) uses a signed display and an unsigned reader. It converts the displayed modules to PNG in memory, bypassing the desktop file picker. The [sharing scenario](../app/synapse_sharing.blood) signs the second device separately, grants access on both sides, cancels and repeats a request, approves delivery, reopens the vault, restores history and forgets the key. It checks that replacement keys cannot inherit a grant.
 
 A separate [upgrade check](../app/synapse_upgrade.blood) reopens a saved cursor with missing notice tags, MatrixRTC slots and pin identifiers. It sends a message during recovery and checks the worker, the desktop and the reopened database. [Startup tests](../app/rtc_upgrade_tests.blood) cover the fallback to incremental sync when the server cannot return full state.
 
