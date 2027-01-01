@@ -81,6 +81,13 @@ def exercise(binary, host=None):
             if len(views) == 2 and views.get(main) == MAIN and THREAD in views.values():
                 return next(w for w in views if w != main)
 
+        def composer_ink(geometry):
+            # White glyphs in the dark fixture, excluding muted placeholders,
+            # the pink focus border and the blinking caret alone.
+            pixels = run("magick", "import", "-window", host or main, "-crop", geometry,
+                         "-depth", "8", "rgb:-")
+            return sum(min(r, g, b) > 190 for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3])) > 45
+
         def dock():
             key("Escape")
             wait_for(app, lambda: windows() == {main: MAIN}, "Dock did not restore main window")
@@ -168,7 +175,33 @@ def exercise(binary, host=None):
                 key("ctrl+a", "ctrl+c")
                 wait_for(app, lambda: clipboard["read"](wayland, mime) == previous,
                          "Room Paste did not use the previous external selection")
-            switch(thread)
+
+            # The destination has focus at both ends of a single buffered
+            # round trip. Copy from the other editor during the visit.
+            for destination, source, text in ((main, thread, "thread"), (thread, main, "room")):
+                if destination == thread:
+                    switch(thread)
+                key("ctrl+a", *"target", "ctrl+a", "ctrl+c")
+                wait_for(app, lambda: clipboard["read"](wayland, mime) == b"target", "Destination not selected")
+                if destination == main:
+                    key("BackSpace")
+                    wait_for(app, lambda: not composer_ink("90x32+400+578"), "Room did not clear")
+                with clipboard["selection"](wayland, mime, b"external") as owner:
+                    if wayland:
+                        wait_for(app, lambda: list(windows()) == [destination, source], "Wrong initial focus")
+                    with stopped(app):
+                        switch(source)
+                        key("ctrl+a", *text, "ctrl+a", "ctrl+c")
+                        switch(destination)
+                        key("ctrl+v")
+                    wait_for(app, lambda: owner.poll() is not None, "Copy did not replace external selection")
+                    wait_for(app, lambda: clipboard["read"](wayland, mime) == text.encode(), "Wrong source draft")
+                if destination == main:
+                    wait_for(app, lambda: composer_ink("90x32+400+578"), "Room Paste did not render")
+                key("End", "q", "ctrl+a", "ctrl+c")
+                # The marker makes a stale source selection unable to pass.
+                wait_for(app, lambda: clipboard["read"](wayland, mime) == text.encode() + b"q",
+                         f"Expected {text}q after round trip")
 
         def resources(stage):
             if not os.environ.get("ATRIUM_THREAD_RESOURCES"):
@@ -225,7 +258,12 @@ def exercise(binary, host=None):
             resources("docked after cut")
             # Clear any selection before pasting. A copy without a deletion
             # would now append a second copy, instead of replacing its source.
-            key("End", "ctrl+v", "End", "x", "ctrl+a", "ctrl+c")
+            key("End")
+            wait_for(app, lambda: not composer_ink("110x36+920+580"), "Cut left text in the docked composer")
+            key("ctrl+v")
+            # A pending Linux Paste is cancelled by an intervening edit.
+            wait_for(app, lambda: composer_ink("110x36+920+580"), "Docked Paste did not render")
+            key("End", "x", "ctrl+a", "ctrl+c")
             wait_for(app, lambda: clipboard["read"](wayland, mime) == expected + b"x",
                      "Cut text did not paste in the docked composer")
 
