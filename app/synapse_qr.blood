@@ -1,0 +1,164 @@
+namespace atrium.worker
+
+// Synthetic device pair, using a local Synapse. Convert the actual panel's
+// modules to PNG and decode in memory. Never write the picture or its payload.
+priv fn qr_synapse_picture(grid: atrium.qr.Grid) -> std.Redacted<Vec<u8>> fails { matrix.types.MatrixError } {
+    let n = 4 * (grid.side + 8)
+    let rgba = Vec.filled<u8>(n * n * 4, 255)
+    for y in 0u64..grid.side {
+        for x in 0u64..grid.side {
+            if grid.cells[y * grid.side + x] == 0 { continue }
+            for dy in 0u64..4 {
+                for dx in 0u64..4 {
+                    let at = ((16 + y * 4 + dy) * n + 16 + x * 4 + dx) * 4
+                    rgba[at] = 0
+                    rgba[at + 1] = 0
+                    rgba[at + 2] = 0
+                }
+            }
+        }
+    }
+    let img = image.Image { w: n.to_u32(), h: n.to_u32(), pixels: move rgba }
+    defer img.pixels.zeroize()
+    let png = image.png_encode(img) catch { _ => fail .Store { message: "QR fixture failed" } }
+    defer png.zeroize()
+    let .Some(data) = move atrium.qr.decode_png(png) else { fail .Store { message: "QR read failed" } }
+    std.Redacted.new(move data)
+}
+
+priv fn qr_synapse_app(sess: matrix.types.Session) -> atrium.AppState {
+    atrium.AppState {
+        session: .Some(sess.clone()), session_gen: 1, demo_mode: false, modal: .Settings, settings_tab: .Security
+    }
+}
+
+priv fn qr_synapse_setup(
+    mut st: WorkerState, mut app: atrium.AppState, key: std.Redacted<str>,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    compare_synapse_click(mut st, mut app, .List)?
+    synapse_check(!app.compare.qr_ready && app.compare.choices.len() == 1)?
+    let setup = app.compare.request(app.session_gen, .SetupQr)
+    let _ = atrium.handle_msg(mut app, .Compare(move setup), ui.Cmds.new<atrium.Msg>())
+    synapse_check(app.compare_input.is_some() && app.pending_worker_cmds.is_empty())?
+    let serial = app.compare_input_serial
+    let edit = atrium.SecretEdit { value: key.clone() }
+    let _ = atrium.handle_msg(mut app, .SecretEdited(.Comparison(app.session_gen, serial), move edit), ui.Cmds.new<atrium.Msg>())
+    compare_synapse_click(mut st, mut app, .CheckRecovery(serial))?
+    synapse_check(app.compare.qr_ready && app.compare_input.is_none())?
+}
+
+priv fn qr_synapse_restart(
+    st: WorkerState, sess: matrix.types.Session, id: str
+) needs { http.Client, std.sys.Fs } fails { matrix.types.MatrixError } {
+    let .Some(a) = st.account else { fail .Store { message: "Missing test account" } }
+    let reopened = WorkerState {
+        session: .Some(sess.clone()), active_session_gen: 2, account: .Some(a.clone()), crypto: .Some(read_keys(a, sess)?)
+    }
+    synapse_check(comparison_status(reopened, sess, id) is .Compared(_))?
+    synapse_check(reopened.comparisons.qr.is_none() && reopened.comparisons.panel.qr_grid.is_none())?
+}
+
+priv fn synapse_qr(
+    mut a: WorkerState, sess: matrix.types.Session, other: matrix.types.Session,
+    olm: matrix.crypto.OlmAccount, saved: std.Redacted<str>,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { matrix.types.MatrixError } {
+    synapse_check((try std.sys.Stdio.write_out("qr-recovery\n")).is_ok())?
+    let vault = matrix.vault.Key.from_bytes(random_32()?)?
+    defer vault.clear()
+    let account = atrium.local.Account {
+        id: atrium.local.account_id(other), dir: "./qr-scanner", key: vault.clone(), ready: true, allow_legacy: false
+    }
+    std.sys.Fs.create_dir_mode(account.dir, 0o700) catch { _ => fail .Store { message: "Missing scanner" } }
+    let b = WorkerState {
+        session: .Some(other.clone()), active_session_gen: 1, account: .Some(account.clone())
+        crypto: .Some(matrix.crypto.CryptoMachine.new(olm.clone())), store: matrix.store.MatrixStore.new(other.user_id.clone())
+    }
+    a.store = matrix.store.MatrixStore.new(sess.user_id.clone())
+    let .Some(owner) = a.account.clone() else { fail .Store { message: "Missing display" } }
+    if a.crypto is .Some(cm) { save_keys(owner, cm, .Both)? }
+    if b.crypto is .Some(cm) { save_keys(account, cm, .Both)? }
+    let first = qr_synapse_app(sess)
+    let second = qr_synapse_app(other)
+    qr_synapse_setup(mut b, mut second, saved)?
+    synapse_check(atrium.local.load_recovery_identity(account, other, olm)?.is_some())?
+    synapse_check(second.device_verification is .Unknown && b.backup.sync.is_none())?
+    compare_synapse_click(mut a, mut first, .List)?
+    synapse_check(first.compare.qr_ready && first.compare.choices.len() == 1)?
+    for mode in ["cancel", "expire", "confirm"] {
+        synapse_check((try std.sys.Stdio.write_out("qr-request\n")).is_ok())?
+        compare_synapse_click(mut a, mut first, .ShowQr(other.device_id.clone()))?
+        synapse_check(first.compare.qr_phase is .Some(.Requested) && first.compare.qr_grid.is_none())?
+        wait_comparison(mut b, mut second, .Qr(.Invited))?
+        synapse_check(second.compare.txn == first.compare.txn && second.compare.qr_grid.is_none())?
+        if mode == "cancel" {
+            synapse_check((try std.sys.Stdio.write_out("qr-cancel\n")).is_ok())?
+            compare_synapse_click(mut b, mut second, .Cancel)?
+            compare_synapse_receive(mut a, mut first, .Cancelled { code: "m.user" })?
+            synapse_check(first.compare.qr_grid.is_none() && second.compare.qr_grid.is_none())?
+            synapse_check(comparison_status(a, sess, other.device_id) is .Absent)?
+            compare_synapse_click(mut a, mut first, .List)?
+            continue
+        }
+        synapse_check((try std.sys.Stdio.write_out("qr-read\n")).is_ok())?
+        compare_synapse_click(mut b, mut second, .Approve)?
+        synapse_check(second.compare.qr_phase is .Some(.Scanning))?
+        wait_comparison(mut a, mut first, .Qr(.Showing))?
+        let .Some(grid) = first.compare.qr_grid else { fail .Store { message: "Missing symbol" } }
+        if mode == "expire" {
+            synapse_check((try std.sys.Stdio.write_out("qr-expire\n")).is_ok())?
+            // Only the display's local clock advances. The other device
+            // must actually receive the timeout through the homeserver.
+            provide { std.sim.SimClockStore, std.sim.SimClock } {
+                std.sim.ClockCtrl.set_wall_base(first.compare.deadline_ms.to_i64() * 1_000_000)
+                compare_synapse_click(mut a, mut first, .Expire)?
+            }
+            synapse_check(first.compare.qr_grid.is_none() && first.compare.phase is .Some(.Cancelled { code: "m.timeout" }))?
+            compare_synapse_receive(mut b, mut second, .Cancelled { code: "m.timeout" })?
+            synapse_check(comparison_status(b, other, sess.device_id) is .Absent)?
+            compare_synapse_click(mut a, mut first, .List)?
+            continue
+        }
+        let data = qr_synapse_picture(grid)?
+        let request = second.compare.request(1, .ReadQr)
+        synapse_apply(mut second, synapse_dispatch(mut b, .ScanQr { request, data })?)
+        synapse_check(second.compare.qr_phase is .Some(.WaitingDone))?
+        wait_comparison(mut a, mut first, .Qr(.ConfirmScan))?
+        synapse_check(first.compare.qr_grid.is_none() && comparison_status(a, sess, other.device_id) is .Absent)?
+        synapse_check(comparison_status(b, other, sess.device_id) is .Absent)?
+        synapse_check((try std.sys.Stdio.write_out("qr-confirm\n")).is_ok())?
+        compare_synapse_click(mut a, mut first, .ConfirmQr)?
+        compare_synapse_receive(mut b, mut second, .Verified)?
+        compare_synapse_receive(mut a, mut first, .Verified)?
+    }
+    synapse_check((try std.sys.Stdio.write_out("qr-restart\n")).is_ok())?
+    qr_synapse_restart(a, sess, other.device_id)?
+    qr_synapse_restart(b, other, sess.device_id)?
+    synapse_check(first.device_verification is .Unknown && second.device_verification is .Unknown)?
+    let verified = matrix.api.verify_recovery(other, olm, saved) catch { _ => fail .Crypto { message: "Recovery unavailable" } }
+    synapse_check(!verified.device_signed())?
+    account.files().erase()?
+}
+
+// Keep the device picker open across a logout and the legitimate reuse
+// of the same Matrix device ID. Its old key selection must no longer work.
+priv fn synapse_qr_replacement(
+    mut st: WorkerState, sess: matrix.types.Session, other: matrix.types.Session, login: matrix.api.LoginRequest,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { matrix.types.MatrixError } {
+    synapse_check((try std.sys.Stdio.write_out("qr-replace\n")).is_ok())?
+    let app = qr_synapse_app(sess)
+    app.compare = st.comparisons.panel.clone()
+    compare_synapse_click(mut st, mut app, .List)?
+    synapse_check(app.compare.choices.len() == 1 && app.compare.choices[0].device_id == other.device_id)?
+    matrix.api.logout(make_client_cfg(other))?
+    let again = login.clone()
+    again.device_id = other.device_id.clone()
+    let fresh = matrix.api.login_password(sess.homeserver, again)?
+    synapse_check(fresh.device_id == other.device_id)?
+    let keys = matrix.crypto.OlmAccount.create(fresh.user_id, fresh.device_id)?
+    let _ = matrix.api.upload_keys(make_client_cfg(fresh), keys.build_keys_upload_json()?)?
+    synapse_check((try std.sys.Stdio.write_out("qr-changed\n")).is_ok())?
+    compare_synapse_click(mut st, mut app, .ShowQr(other.device_id.clone()))?
+    synapse_check(app.compare.qr_phase.is_none() && !app.compare.notice.is_empty() && st.comparisons.qr.is_none())?
+    synapse_check(comparison_status(st, sess, other.device_id) is .Changed(_))?
+    matrix.api.logout(make_client_cfg(fresh))?
+}
