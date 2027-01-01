@@ -1,0 +1,206 @@
+namespace matrix.api
+
+/// A single experimental connection, pinned to the credentials verified at open.
+/// Use one serial poller per (homeserver, user, device, conn_id).
+pub struct SlidingConnection {
+    priv cfg: ClientConfig
+    priv conn_id: str
+    priv pos: str = ""
+    priv device_since: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct SlidingRange {
+    pub first: u64
+    pub last: u64
+}
+
+pub struct SlidingStateKey {
+    pub event_type: str
+    pub state_key: str = ""
+}
+
+pub struct SlidingRoomConfig {
+    pub timeline_limit: u64 = 10
+    pub required_state: Vec<SlidingStateKey> = []
+}
+
+pub struct SlidingSubscription {
+    pub room_id: str
+    pub config: SlidingRoomConfig = SlidingRoomConfig {}
+}
+
+@derive(Copy)
+pub struct SlidingExtensions {
+    pub account_data: bool = false
+    pub receipts: bool = false
+    pub typing: bool = false
+    pub e2ee: bool = false
+    pub to_device: bool = false
+}
+
+/// One named list ("main") and/or explicit room subscriptions. Resent on every poll.
+pub struct SlidingRequest {
+    pub ranges: Vec<SlidingRange> = []
+    pub config: SlidingRoomConfig = SlidingRoomConfig {}
+    pub subscriptions: Vec<SlidingSubscription> = []
+    pub extensions: SlidingExtensions = SlidingExtensions {}
+    pub timeout_ms: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum SlidingOutcome { Accepted, Rejected, Expired }
+
+/// Require the authenticated feature flag. Neither classic API versions nor
+/// the legacy proxy flag imply support for this wire format.
+pub fn open_sliding_sync(session: matrix.types.Session, conn_id: str)
+    -> SlidingConnection needs { http.Client } fails { matrix.types.MatrixError } {
+    if !valid_device_session(session) || conn_id.trim().is_empty() || conn_id.len() > 64 {
+        fail .InvalidId { kind: "sliding sync connection", raw: "" }
+    }
+    let base = validated_base_url(session.homeserver)?
+    let cfg = ClientConfig { homeserver: base.clone(), access_token: session.access_token.clone() }
+    let req = build_request(.Get, "${base}/_matrix/client/versions", cfg.access_token, cfg.timeout_ms, 1_048_576)?
+    let resp = execute_checked(req)?
+    let json = response_text(resp)?
+    let supported = sliding_supported(json) catch {
+        std.json.Bad { .. } => fail .Parse { message: "Invalid sliding sync advertisement" }
+        e => fail e
+    }
+    if !supported {
+        fail .Unsupported { what: "org.matrix.simplified_msc3575" }
+    }
+    let (user, device) = whoami(cfg)?
+    if user != session.user_id || device != session.device_id {
+        fail .InvalidId { kind: "sliding sync owner", raw: "" }
+    }
+    SlidingConnection { cfg, conn_id: conn_id.clone() }
+}
+
+priv fn sliding_supported(json: str) -> bool fails { std.json.Bad, matrix.types.MatrixError } {
+    let doc = std.json.Doc.parse(json)?
+    let root = std.json.Cursor.new(doc.raw())
+    sliding_object(root)?
+    let versions = root.field("versions")?
+    let any = false
+    loop {
+        let .Some(v) = versions.next_elem()? else { break }
+        if !v.as_str()?.is_empty() { any = true }
+    }
+    let .Some(features) = root.opt_field("unstable_features")? else { return false }
+    sliding_object(features)?
+    let .Some(flag) = features.opt_field("org.matrix.simplified_msc3575")? else { return false }
+    any && flag.as_bool()?
+}
+
+priv fn sliding_config(mut w: std.json.Writer, config: SlidingRoomConfig) fails { matrix.types.MatrixError } {
+    if config.timeline_limit > 1000 || config.required_state.len() > 100 {
+        fail .Parse { message: "Sliding room configuration exceeds limits" }
+    }
+    w.field_u64("timeline_limit", config.timeline_limit)
+    w.key("required_state")
+    w.begin_array()
+    for key in config.required_state {
+        if key.event_type.trim().is_empty() || key.event_type.len() > 255 || key.state_key.len() > 255 {
+            fail .Parse { message: "Invalid sliding state selector" }
+        }
+        w.begin_array()
+        w.str(key.event_type)
+        w.str(key.state_key)
+        w.end_array()
+    }
+    w.end_array()
+}
+
+priv fn sliding_body(s: SlidingConnection, request: SlidingRequest) -> str fails { matrix.types.MatrixError } {
+    if request.timeout_ms > 60_000 || request.subscriptions.len() > 100 || request.ranges.len() > 100
+        || (request.ranges.is_empty() && request.subscriptions.is_empty()) {
+        fail .Parse { message: "Invalid sliding sync request" }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("conn_id", s.conn_id)
+    if !request.ranges.is_empty() {
+        w.key("lists")
+        w.begin_object()
+        w.key("main")
+        w.begin_object()
+        sliding_config(mut w, request.config)?
+        w.key("ranges")
+        w.begin_array()
+        let next = 0u64
+        let total = 0u64
+        for r in request.ranges {
+            if r.first < next || r.first > r.last || r.last > 2_147_483_647 {
+                fail .Parse { message: "Expected sorted disjoint inclusive sliding ranges" }
+            }
+            next = r.last + 1
+            total += next - r.first
+            if total > 1000 { fail .Parse { message: "Sliding window exceeds 1000 rooms" } }
+            w.begin_array()
+            w.u64(r.first)
+            w.u64(r.last)
+            w.end_array()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+    }
+    w.key("room_subscriptions")
+    w.begin_object()
+    let ids = Set.new<str>()
+    for sub in request.subscriptions {
+        matrix.types.validate_room_id(sub.room_id)?
+        if sub.room_id.len() > 255 || !ids.insert(sub.room_id.clone()) {
+            fail .Parse { message: "Invalid or duplicate sliding subscription" }
+        }
+        w.key(sub.room_id)
+        w.begin_object()
+        sliding_config(mut w, sub.config)?
+        w.end_object()
+    }
+    w.end_object()
+    let ext = request.extensions
+    w.key("extensions")
+    w.begin_object()
+    for (name, enabled) in [("account_data", ext.account_data), ("receipts", ext.receipts),
+        ("typing", ext.typing), ("e2ee", ext.e2ee), ("to_device", ext.to_device)] {
+        if !enabled { continue }
+        w.key(name)
+        w.begin_object()
+        w.field_bool("enabled", true)
+        if name == "to_device" && !s.device_since.is_empty() { w.field_str("since", s.device_since) }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Return true only after consuming the complete batch, including any device
+/// messages. False or failure preserves both cursors. Expired requires restart.
+pub fn SlidingConnection.poll(
+    mut s: SlidingConnection, request: SlidingRequest, accept: (move SlidingPage) -> bool fails E,
+) -> SlidingOutcome needs { http.Client } fails { matrix.types.MatrixError, E } {
+    let body = sliding_body(s, request)?
+    let timeout = if s.pos.is_empty() { 0u64 } else { request.timeout_ms }
+    let url = "${s.cfg.homeserver}/_matrix/client/unstable/org.matrix.simplified_msc3575/sync?timeout=${timeout}"
+    if !s.pos.is_empty() { url.push("&pos=${matrix.types.url_encode_component(s.pos)}") }
+    let req = build_request(.Post, url, s.cfg.access_token, timeout + 30_000, 16_777_216)?.with_json_body(body)
+    let resp = execute_checked(req) catch {
+        matrix.types.MatrixError.Http { status: 400, errcode: "M_UNKNOWN_POS", .. } => return .Expired
+        e => fail e
+    }
+    let page = parse_sliding(response_text(resp)?, request)?
+    let next = page.pos.clone()
+    let device = page.device_next.clone()
+    if !accept(move page)? { return .Rejected }
+    s.pos = move next
+    if request.extensions.to_device { s.device_since = move device }
+    .Accepted
+}
+
+/// Discard list/room continuity after expiry. Device delivery has a separate cursor.
+pub fn SlidingConnection.restart(mut s: SlidingConnection) {
+    s.pos = ""
+}

@@ -1,0 +1,183 @@
+namespace matrix.api
+
+priv const SLIDING_PATH: str = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
+priv const SLIDING_VERSIONS: str = r#"{"versions":["v1.20"],"unstable_features":{"org.matrix.simplified_msc3575":true}}"#
+
+priv fn sliding_session() -> matrix.types.Session {
+    matrix.types.Session {
+        homeserver: test_config().homeserver, user_id: "@alice:s", device_id: "A", access_token: "fixture"
+    }
+}
+
+priv fn sliding_subscription() -> SlidingRequest {
+    SlidingRequest { subscriptions: [SlidingSubscription { room_id: "!r:s" }], timeout_ms: 500 }
+}
+
+test "sliding sync requires authenticated advertisement and a matching device" {
+    for (versions, malformed) in [
+        (r#"{"versions":["v1.20"]}"#, false),
+        (r#"{"versions":["v1.20"],"unstable_features":{"org.matrix.simplified_msc3575":true,"org.matrix.simplified_msc3575":false}}"#, true),
+        (r#"{"versions":["v1.20"],"unstable_features":{"org.matrix.msc3575":true,"org.matrix.simplified_msc3575":false}}"#, false),
+        (r#"{"versions":["v1.20"],"unstable_features":{"org.matrix.simplified_msc3575":"true"}}"#, true)
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/versions" }, 200, versions)
+            let result = try open_sliding_sync(sliding_session(), "main")
+            if malformed { assert result is .Err(.Parse { .. }) }
+            else { assert result is .Err(.Unsupported { .. }) }
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+    for owner in [r#"{"user_id":"@alice:s","device_id":"B"}"#, r#"{"user_id":"@bob:s","device_id":"A"}"#] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/versions" }, 200, SLIDING_VERSIONS)
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/account/whoami" }, 200, owner)
+            assert (try open_sliding_sync(sliding_session(), "main")) is .Err(.InvalidId { .. })
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "sliding sync keeps partial rooms, device data and sparse windows separate from classic sync" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/versions" }, 200, SLIDING_VERSIONS)
+        http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/account/whoami" }, 200,
+            r#"{"user_id":"@alice:s","device_id":"A"}"#)
+        http.ClientStubCtrl.on(.Post, .Target { target: "${SLIDING_PATH}?timeout=0" }, 200,
+            r#"{"pos":"p&/?","lists":{"main":{"count":3,"ops":[{"op":"SYNC","range":[0,0],"room_ids":["!a"]},{"op":"SYNC","range":[2,4],"room_ids":["!b"]}]}},"rooms":{"!a":{"initial":true,"limited":true,"prev_batch":"history","required_state":[{"event_id":"$s","sender":"@a:s","type":"m.room.name","state_key":"","content":{"name":"A"}}]},"!b":{"invite_state":[]},"!r:s":{"timeline":[{"event_id":"$m","type":"m.room.message","sender":"@a:s","content":{"msgtype":"m.text","body":"hello"}}]}},"extensions":{"to_device":{"next_batch":"7","events":[{"sender":"@a:s","type":"m.room.encrypted","content":{"opaque":1}}]},"e2ee":{"device_lists":{"left":["@a:s"]}},"future":{"x":1}}}"#)
+        http.ClientStubCtrl.on(.Post, .Target { target: "${SLIDING_PATH}?timeout=500&pos=p%26%2F%3F" }, 200,
+            r#"{"pos":"next","rooms":{},"extensions":{"to_device":{"next_batch":"8","events":[]}}}"#)
+        let conn = open_sliding_sync(sliding_session(), "work")?
+        let req = sliding_subscription()
+        req.ranges = [SlidingRange { first: 0, last: 0 }, SlidingRange { first: 2, last: 4 }]
+        req.config.required_state = [SlidingStateKey { event_type: "m.room.name" }]
+        req.extensions = SlidingExtensions { to_device: true, e2ee: true }
+        let first = conn.poll(req) { move page =>
+            assert page.count == .Some(3) && page.windows[1].room_ids == ["!b"]
+            assert page.rooms[0].initial && page.rooms[0].limited && page.rooms[0].prev_batch == .Some("history")
+            assert page.rooms[0].required_state[0].state_key == .Some("")
+            assert page.rooms[1].raw_json.contains("invite_state")
+            assert page.rooms[2].timeline[0].body == "hello"
+            assert page.extensions_json.contains("opaque") && page.extensions_json.contains("future")
+            assert page.extensions_json.contains("device_lists")
+            true
+        }?
+        assert first == .Accepted
+        req.ranges = []
+        let second = conn.poll(req) { move page => page.rooms.is_empty() }?
+        assert second == .Accepted
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4
+        for request in sent { assert request.headers.get("Authorization") == .Some("Bearer fixture") }
+        assert body_str(sent[2]).contains(r#""ranges":[[0,0],[2,4]]"#)
+        assert body_str(sent[2]).contains(r#""required_state":[["m.room.name",""]]"#)
+        assert body_str(sent[3]).contains(r#""since":"7""#)
+        assert body_str(sent[3]).contains(r#""room_subscriptions":{"!r:s":"#)
+        assert !body_str(sent[3]).contains("lists")
+    }
+}
+
+test "sliding sync rejects invalid windows, limits and subscriptions before sending" {
+    let conn = SlidingConnection { cfg: test_config(), conn_id: "test" }
+    let one = SlidingRange { first: 1, last: 1 }
+    let invalid: Vec<Vec<SlidingRange>> = [
+        [SlidingRange { first: 2, last: 1 }], [one, one],
+        [SlidingRange { first: 0, last: std.u64.MAX }], [SlidingRange { first: 0, last: 1000 }]
+    ]
+    for ranges in invalid {
+        assert (try sliding_body(conn, SlidingRequest { ranges: ranges.clone() })).is_err()
+    }
+    let req = sliding_subscription()
+    req.subscriptions.push(SlidingSubscription { room_id: "!r:s" })
+    assert (try sliding_body(conn, req)).is_err()
+    req.subscriptions[1].room_id = "bad"
+    assert (try sliding_body(conn, req)).is_err()
+    req.subscriptions[1].room_id = "!other"
+    req.subscriptions[1].config.timeline_limit = 1001
+    assert (try sliding_body(conn, req)).is_err()
+    assert (try sliding_body(conn, SlidingRequest {})).is_err()
+}
+
+test "sliding sync refuses ambiguous pages, unsupported operations and invalid room deltas" {
+    let req = sliding_subscription()
+    for raw in [
+        r#"{"rooms":{}}"#, r#"{"pos":"","rooms":{}}"#, r#"{"pos":"x","pos":"y","rooms":{}}"#,
+        r#"{"pos":"x","rooms":{"!other":{}}}"#, r#"{"pos":"x","rooms":{},"extensions":{"e2ee":[]}}"#,
+        r#"{"pos":"x","rooms":{"bad":{}}}"#, r#"{"pos":"x","rooms":{"!r:s":{"timeline":{}}}}"#,
+        r#"{"pos":"x","rooms":{"!r:s":{"required_state":[{}]}}}"#,
+        r#"{"pos":"x","rooms":{},"extensions":{"to_device":{"next_batch":"1","events":[{}]}}}"#
+    ] { assert (try parse_sliding(raw, req)).is_err() }
+    req.ranges = [SlidingRange { first: 0, last: 0 }]
+    for op in [
+        r#"{"op":"SYNC","range":[0,0],"room_ids":[]}"#,
+        r#"{"op":"INSERT","range":[0,0],"room_ids":["!a"]}"#,
+        r#"{"op":"SYNC","range":[1,1],"room_ids":["!a"]}"#,
+        r#"{"op":"SYNC","range":[0,0],"room_ids":["!a","!b"]}"#
+    ] {
+        let raw = r#"{"pos":"x","rooms":{},"lists":{"main":{"count":2,"ops":["#
+        raw.push(op)
+        raw.push("]}}}")
+        assert (try parse_sliding(raw, req)).is_err()
+    }
+}
+
+@derive(Copy)
+priv struct SlidingSaveFailed {}
+
+test "sliding sync preserves both cursors on rejection, failed storage, malformed or retryable replies" {
+    for (status, body) in [
+        (429u16, r#"{"errcode":"M_LIMIT_EXCEEDED","retry_after_ms":2000}"#),
+        (200u16, r#"{"pos":"bad","rooms":{}}"#),
+        (200u16, r#"{"pos":"next","rooms":{},"extensions":{"to_device":{"next_batch":"9","events":[]}}}"#)
+    ] {
+        provide { http.Client.Stub(.empty()) } {
+            let conn = SlidingConnection { cfg: test_config(), conn_id: "work", pos: "old", device_since: "7" }
+            let req = sliding_subscription()
+            req.extensions.to_device = true
+            http.ClientStubCtrl.on(.Post, .Target { target: "${SLIDING_PATH}?timeout=500&pos=old" }, status, body)
+            let result = try conn.poll(req) { move page => page.pos.is_empty() }
+            if status == 429 {
+                assert result is .Err(.Http { retry_after_ms: 2000, .. })
+            } else if body.contains("next_batch") {
+                assert result is .Ok(.Rejected)
+                let failed = false
+                let _ = conn.poll(req) { move page =>
+                    if !page.pos.is_empty() { fail SlidingSaveFailed {} }
+                    true
+                } catch {
+                    SlidingSaveFailed {} => { failed = true; .Rejected }
+                    err => fail err
+                }
+                assert failed
+            } else {
+                assert result is .Err(.Parse { .. })
+            }
+            assert conn.pos == "old" && conn.device_since == "7"
+        }
+    }
+}
+
+test "sliding sync keeps the accepted position through a transport failure" {
+    provide { http.Client.Stub(.empty()) } {
+        let conn = SlidingConnection { cfg: test_config(), conn_id: "work", pos: "old" }
+        http.ClientStubCtrl.on_error(.Post, .Exact { path: SLIDING_PATH }, .Connect { detail: "offline" })
+        let result = try conn.poll(sliding_subscription()) { move page => !page.pos.is_empty() }
+        assert result is .Err(.Transport { .. })
+        assert conn.pos == "old"
+    }
+}
+
+test "sliding sync expiry requires explicit restart and retains the independent inbox cursor" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Target { target: "${SLIDING_PATH}?timeout=500&pos=old" },
+            400, r#"{"errcode":"M_UNKNOWN_POS","error":"expired"}"#)
+        http.ClientStubCtrl.on(.Post, .Target { target: "${SLIDING_PATH}?timeout=0" },
+            200, r#"{"pos":"fresh","rooms":{}}"#)
+        let conn = SlidingConnection { cfg: test_config(), conn_id: "work", pos: "old", device_since: "7" }
+        let result = conn.poll(sliding_subscription()) { move page => !page.pos.is_empty() }?
+        assert result == .Expired && conn.pos == "old"
+        conn.restart()
+        let fresh = conn.poll(sliding_subscription()) { move page => page.pos == "fresh" }?
+        assert fresh == .Accepted && conn.pos == "fresh" && conn.device_since == "7"
+    }
+}

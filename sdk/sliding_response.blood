@@ -1,0 +1,175 @@
+namespace matrix.api
+
+/// A SYNC replacement for the inclusive range. A short tail clears unused slots.
+pub struct SlidingWindow {
+    pub bounds: SlidingRange
+    pub room_ids: Vec<str> = []
+}
+
+/// Even an initial room has only the requested state. Missing fields are deltas.
+pub struct SlidingRoom {
+    pub room_id: str
+    pub initial: bool = false
+    pub limited: bool = false
+    pub expanded_timeline: bool = false
+    pub prev_batch: Option<str> = .None
+    pub num_live: Option<u64> = .None
+    pub timeline: Vec<matrix.types.TimelineEvent> = []
+    pub required_state: Vec<matrix.types.TimelineEvent> = []
+    /// Includes invite_state, heroes, counts and any unmodelled metadata.
+    pub raw_json: str
+}
+
+pub struct SlidingPage {
+    pub pos: str
+    pub count: Option<u64> = .None
+    pub windows: Vec<SlidingWindow> = []
+    pub rooms: Vec<SlidingRoom> = []
+    pub extensions_json: str = "{}"
+    pub device_next: str = ""
+}
+
+priv fn sliding_object(c: std.json.Cursor) fails { std.json.Bad, matrix.types.MatrixError } {
+    let fields = c
+    let keys = Set.new<str>()
+    loop {
+        let .Some(f) = fields.next_field()? else { break }
+        if keys.len() >= 128 || !keys.insert(f.key_str()?) {
+            fail .Parse { message: "Oversized or ambiguous sliding sync object" }
+        }
+    }
+}
+
+priv fn sliding_windows(list: std.json.Cursor, ranges: [SlidingRange], mut page: SlidingPage)
+    fails { std.json.Bad, matrix.types.MatrixError } {
+    sliding_object(list)?
+    let count = list.field("count")?.as_u64()?
+    page.count = .Some(count)
+    let ops = list.field("ops")?
+    let seen = Set.new<str>()
+    for r in ranges {
+        let .Some(op) = ops.next_elem()? else { fail .Parse { message: "Missing sliding range" } }
+        sliding_object(op)?
+        if op.field("op")?.as_str()? != "SYNC" { fail .Unsupported { what: "Sliding list operation" } }
+        let pair = op.field("range")?
+        let .Some(lo) = pair.next_elem()? else { fail .Parse { message: "Missing range start" } }
+        let .Some(hi) = pair.next_elem()? else { fail .Parse { message: "Missing range end" } }
+        if lo.as_u64()? != r.first || hi.as_u64()? != r.last || pair.next_elem()?.is_some() {
+            fail .Parse { message: "Unexpected sliding range" }
+        }
+        let ids = op.field("room_ids")?
+        let window = SlidingWindow { bounds: r }
+        loop {
+            let .Some(item) = ids.next_elem()? else { break }
+            let id = item.as_str()?
+            matrix.types.validate_room_id(id)?
+            let index = r.first + window.room_ids.len()
+            if index > r.last || index >= count || id.len() > 255 || !seen.insert(id.clone()) {
+                fail .Parse { message: "Inconsistent sliding list" }
+            }
+            window.room_ids.push(move id)
+        }
+        if r.first + window.room_ids.len() < std.num.min(count, r.last + 1) {
+            fail .Parse { message: "Truncated sliding range" }
+        }
+        page.windows.push(move window)
+    }
+    if ops.next_elem()?.is_some() { fail .Parse { message: "Extra sliding range" } }
+}
+
+priv fn sliding_events(id: str, c: std.json.Cursor, state: bool)
+    -> Vec<matrix.types.TimelineEvent> fails { std.json.Bad, matrix.types.MatrixError } {
+    let arr = c
+    let events: Vec<matrix.types.TimelineEvent> = []
+    loop {
+        let .Some(item) = arr.next_elem()? else { break }
+        sliding_object(item)?
+        let event = matrix.types.parse_timeline_event(id, item)?
+        matrix.types.validate_event_id(event.event_id)?
+        matrix.types.validate_user_id(event.sender)?
+        if event.event_type.is_empty() || (state && event.state_key.is_none()) || item.field("content")?.kind()? != .Object {
+            fail .Parse { message: "Malformed sliding event" }
+        }
+        events.push(move event)
+    }
+    events
+}
+
+priv fn sliding_room(id: str, c: std.json.Cursor)
+    -> SlidingRoom fails { std.json.Bad, matrix.types.MatrixError } {
+    sliding_object(c)?
+    let raw = std.text.from_utf8_slice(c.raw()?) catch { _ => fail .Parse { message: "Invalid sliding room" } }
+    let room = SlidingRoom { room_id: id.clone(), raw_json: move raw }
+    if c.opt_field("initial")? is .Some(v) { room.initial = v.as_bool()? }
+    if c.opt_field("limited")? is .Some(v) { room.limited = v.as_bool()? }
+    if c.opt_field("unstable_expanded_timeline")? is .Some(v) { room.expanded_timeline = v.as_bool()? }
+    if c.opt_field("prev_batch")? is .Some(v) { room.prev_batch = .Some(v.as_str()?) }
+    if c.opt_field("num_live")? is .Some(v) { room.num_live = .Some(v.as_u64()?) }
+    if c.opt_field("timeline")? is .Some(v) { room.timeline = sliding_events(id, v, false)? }
+    if c.opt_field("required_state")? is .Some(v) { room.required_state = sliding_events(id, v, true)? }
+    move room
+}
+
+priv fn sliding_decode(json: str, request: SlidingRequest)
+    -> SlidingPage fails { std.json.Bad, matrix.types.MatrixError } {
+    let doc = std.json.Doc.parse(json)?
+    let root = std.json.Cursor.new(doc.raw())
+    sliding_object(root)?
+    let pos = root.field("pos")?.as_str()?
+    if pos.trim().is_empty() || pos.len() > 4096 || root.opt_field("errcode")?.is_some() {
+        fail .Parse { message: "Invalid sliding response" }
+    }
+    let page = SlidingPage { pos }
+    if !request.ranges.is_empty() {
+        let lists = root.field("lists")?
+        sliding_object(lists)?
+        sliding_windows(lists.field("main")?, request.ranges, mut page)?
+    }
+    let requested = Set.new<str>()
+    for window in page.windows {
+        for id in window.room_ids { let _ = requested.insert(id.clone()) }
+    }
+    for sub in request.subscriptions { let _ = requested.insert(sub.room_id.clone()) }
+    let rooms = root.field("rooms")?
+    let seen = Set.new<str>()
+    loop {
+        let .Some(f) = rooms.next_field()? else { break }
+        let id = f.key_str()?
+        matrix.types.validate_room_id(id)?
+        if id.len() > 255 || !requested.contains(id) || !seen.insert(id.clone()) {
+            fail .Parse { message: "Unexpected or duplicate sliding room" }
+        }
+        page.rooms.push(sliding_room(id, f.value)?)
+    }
+    if root.opt_field("extensions")? is .Some(ext) {
+        sliding_object(ext)?
+        page.extensions_json = extract_raw_object_field(root, "extensions")?
+        for name in ["e2ee", "account_data", "typing", "receipts"] {
+            if ext.opt_field(name)? is .Some(value) { sliding_object(value)? }
+        }
+        if ext.opt_field("to_device")? is .Some(device) {
+            sliding_object(device)?
+            page.device_next = device.field("next_batch")?.as_str()?
+            let events = device.field("events")?
+            loop {
+                let .Some(event) = events.next_elem()? else { break }
+                sliding_object(event)?
+                matrix.types.validate_user_id(event.field("sender")?.as_str()?)?
+                if event.field("type")?.as_str()?.is_empty() || event.field("content")?.kind()? != .Object {
+                    fail .Parse { message: "Invalid sliding device message" }
+                }
+            }
+        }
+    }
+    if request.extensions.to_device && (page.device_next.trim().is_empty() || page.device_next.len() > 4096) {
+        fail .Parse { message: "Invalid sliding device cursor" }
+    }
+    move page
+}
+
+priv fn parse_sliding(json: str, request: SlidingRequest) -> SlidingPage fails { matrix.types.MatrixError } {
+    sliding_decode(json, request) catch {
+        std.json.Bad { .. } => fail .Parse { message: "Malformed sliding sync response" }
+        e => fail e
+    }
+}
