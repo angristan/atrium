@@ -1931,8 +1931,80 @@ priv fn replace_workspace(mut s: AppState, move next: AppState) {
     s = move next
 }
 
+priv fn send_thread_draft(mut s: AppState, now: u64, ts_ms: i64) {
+    if send_blocked(mut s, now) { return }
+    let raw = s.thread_draft.trim().clone()
+    if !raw.is_empty() && !s.active_room_id.is_empty() && !s.active_thread_root_id.is_empty() {
+        let draft_key = thread_draft_key(s.active_room_id, s.active_thread_root_id)
+        let .Some(emotes) = resolve_draft_shortcodes(s, raw, draft_key) else {
+            s.push_toast("A selected image changed. Choose it again or remove its shortcode.", true, now)
+            return
+        }
+        let images = s.draft_images.remove(draft_key) ?? Map.new()
+        let targets = selected_mentions(s, s.thread_draft, s.thread_marks.view_of())
+        let composed = matrix.format.compose_with_mentions(raw, emotes.view_of(), targets.user_ids.view_of())
+        let html = if composed.has_html { composed.formatted_body.clone() } else { "" }
+        let txn_id = s.alloc_txn_id()
+        let rid = s.active_room_id.clone()
+        let root_id = s.active_thread_root_id.clone()
+        let reply = std.mem.replace(mut s.thread_reply_to, .None)
+        let reply_target = match reply {
+            .Some(t) => t.event_id.clone()
+            .None => ""
+        }
+        let is_fallback = reply_target.is_empty()
+        let in_reply_to = if is_fallback { root_id.clone() } else { reply_target.clone() }
+        let is_enc = room_is_encrypted(s, rid)
+        let ev = matrix.types.TimelineEvent {
+            event_id: echo_id(s, "thr", txn_id)
+            room_id: rid.clone()
+            sender: s.store.me_user_id.clone()
+            event_type: "m.room.message"
+            origin_server_ts: ts_ms
+            txn_id: txn_id.clone()
+            msgtype: .Text
+            body: composed.body.clone()
+            formatted_body: html.clone()
+            relation: matrix.types.EventRelation {
+                kind: .Thread
+                event_id: root_id.clone()
+                is_falling_back: is_fallback
+                reply_to_event_id: in_reply_to
+            }
+            is_encrypted: is_enc
+            is_local_echo: !s.demo_mode
+        }
+        prepare_message(mut ev, s, move targets, reply is .Some(rt) && rt.silent)
+        if !s.demo_mode {
+            queue_message(mut s, rid, txn_id, raw, ev, .SendThreadReply {
+                content_json: ev.raw_content.clone()
+                room_id: rid.clone()
+                txn_id: txn_id.clone()
+                root_event_id: root_id.clone()
+                reply_to_event_id: move reply_target
+                body: composed.body
+                formatted_body: move html
+                encrypted: is_enc
+            }, move reply, move images)
+        }
+        append_local_event(mut s, rid.clone(), move ev)
+        s.thread_draft = ""
+        s.thread_marks = []
+        s.mention_menu = MentionMenu {}
+        let _ = s.saved_marks.remove(thread_draft_key(rid, root_id))
+        reset_thread_editor(mut s)
+        let _ = s.thread_drafts.remove(thread_draft_key(rid, root_id))
+        s.pending_thread_scroll_bottom = true
+        s.pending_focus = .ThreadComposer
+    }
+}
+
 /// Pure state reducer + spring/focus/worker trigger handler for every Atrium `Msg`.
 fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    // The drawer can still have events queued when its editor moves windows.
+    if s.thread_window.target.is_some() && (msg is .ThreadComposer { .. } | .SendThreadDraft
+        | .SetThreadDraft(_) | .PasteClipboard(.Thread) | .OpenThreadEmojiPicker
+        | .ClearThreadReplyTo | .ToggleReplyPing { thread: true }) { return move cmds }
     if s.pending_final_save.is_some() && !(msg is .ResolveFinalSave(_)) && !(msg is .Quit) {
         return move cmds
     }
@@ -1987,11 +2059,12 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         dismiss_devices_if_hidden(mut s)
         reconcile_link(mut s)
         reconcile_split(mut s)
+        reconcile_thread_window(mut s)
         reconcile_follow(mut s)
         reconcile_selection(mut s)
         refresh_sticker_lightbox(mut s)
         // Removing the drawer can unmount its editor before a blur event.
-        if !thread_editor_visible(s) {
+        if !thread_editor_visible(s) && s.thread_window.target.is_none() {
             s.thread_composer_focused = false
             s.thread_composer_dragging = false
         }
@@ -2443,7 +2516,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 .Focus(on) => {
                     s.composer_focused = on
                     if on {
-                        s.thread_composer_focused = false
+                        if s.thread_window.target.is_none() { s.thread_composer_focused = false }
                         if s.choosing_mention(true) { s.mention_menu = MentionMenu {} }
                     }
                     if !on { s.draft_preedit = ""; s.press_hold = .Idle; s.composer_dragging = false }
@@ -2929,6 +3002,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         .SetThreadQuiet { target, revision, quiet } => set_thread_quiet(mut s, target, revision, quiet, now)
         .FollowThread { target, serial, action } => click_follow(mut s, target, serial, action)
         .OpenThread(root_id) => open_thread(mut s, root_id, now, true)
+        .DetachThread(target) => detach_thread(mut s, move target, now)
         .LoadEarlierReplies => request_thread_replies(mut s, true)
         .SetThreadDraft(text) => {
             if text != s.thread_draft || !s.thread_marks.is_empty() {
@@ -2966,73 +3040,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 })
             }
         }
-        .SendThreadDraft => {
-            if send_blocked(mut s, now) { return move cmds }
-            let raw = s.thread_draft.trim().clone()
-            if !raw.is_empty() && !s.active_room_id.is_empty() && !s.active_thread_root_id.is_empty() {
-                let draft_key = thread_draft_key(s.active_room_id, s.active_thread_root_id)
-                let .Some(emotes) = resolve_draft_shortcodes(s, raw, draft_key) else {
-                    s.push_toast("A selected image changed. Choose it again or remove its shortcode.", true, now)
-                    return move cmds
-                }
-                let images = s.draft_images.remove(draft_key) ?? Map.new()
-                let targets = selected_mentions(s, s.thread_draft, s.thread_marks.view_of())
-                let composed = matrix.format.compose_with_mentions(raw, emotes.view_of(), targets.user_ids.view_of())
-                let html = if composed.has_html { composed.formatted_body.clone() } else { "" }
-                let txn_id = s.alloc_txn_id()
-                let rid = s.active_room_id.clone()
-                let root_id = s.active_thread_root_id.clone()
-                let reply = std.mem.replace(mut s.thread_reply_to, .None)
-                let reply_target = match reply {
-                    .Some(t) => t.event_id.clone()
-                    .None => ""
-                }
-                let is_fallback = reply_target.is_empty()
-                let in_reply_to = if is_fallback { root_id.clone() } else { reply_target.clone() }
-                let is_enc = room_is_encrypted(s, rid)
-                let ev = matrix.types.TimelineEvent {
-                    event_id: echo_id(s, "thr", txn_id)
-                    room_id: rid.clone()
-                    sender: s.store.me_user_id.clone()
-                    event_type: "m.room.message"
-                    origin_server_ts: ts_ms
-                    txn_id: txn_id.clone()
-                    msgtype: .Text
-                    body: composed.body.clone()
-                    formatted_body: html.clone()
-                    relation: matrix.types.EventRelation {
-                        kind: .Thread
-                        event_id: root_id.clone()
-                        is_falling_back: is_fallback
-                        reply_to_event_id: in_reply_to
-                    }
-                    is_encrypted: is_enc
-                    is_local_echo: !s.demo_mode
-                }
-                prepare_message(mut ev, s, move targets, reply is .Some(rt) && rt.silent)
-                if !s.demo_mode {
-                    queue_message(mut s, rid, txn_id, raw, ev, .SendThreadReply {
-                        content_json: ev.raw_content.clone()
-                        room_id: rid.clone()
-                        txn_id: txn_id.clone()
-                        root_event_id: root_id.clone()
-                        reply_to_event_id: move reply_target
-                        body: composed.body
-                        formatted_body: move html
-                        encrypted: is_enc
-                    }, move reply, move images)
-                }
-                append_local_event(mut s, rid.clone(), move ev)
-                s.thread_draft = ""
-                s.thread_marks = []
-                s.mention_menu = MentionMenu {}
-                let _ = s.saved_marks.remove(thread_draft_key(rid, root_id))
-                reset_thread_editor(mut s)
-                let _ = s.thread_drafts.remove(thread_draft_key(rid, root_id))
-                s.pending_thread_scroll_bottom = true
-                s.pending_focus = .ThreadComposer
-            }
-        }
+        .SendThreadDraft => send_thread_draft(mut s, now, ts_ms)
         .SavedSearch { gen, action } => search_action(mut s, move action, gen, now)
         .EditDeviceSearch(body) => {
             if s.device_search() && s.can_save_search() {
@@ -4275,6 +4283,7 @@ fn apply_worker_event(
     defer {
         enrollment_visibility(mut s); dismiss_devices_if_hidden(mut s)
         reconcile_link(mut s)
+        reconcile_thread_window(mut s)
         reconcile_follow(mut s); reconcile_selection(mut s)
         refresh_sticker_lightbox(mut s)
     }
@@ -4643,8 +4652,9 @@ fn apply_worker_event(
             if !s.store.rooms.contains(room_id) { return move eff }
             if s.pending_dm is .Some(dm) && dm.target is .Existing(room) && room.id == room_id { s.pending_dm = .None }
             s.store.apply_member_events(room_id, member_events.view_of())
-            if room_id == s.active_room_id && (s.composer_focused || s.thread_composer_focused) {
-                refresh_mentions(mut s, s.thread_composer_focused)
+            let drawer = s.thread_composer_focused && s.thread_window.target.is_none()
+            if room_id == s.active_room_id && (s.composer_focused || drawer) {
+                refresh_mentions(mut s, drawer)
             }
             bump_store_rev(mut s)
             eff.queue_media = true

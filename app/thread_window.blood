@@ -1,0 +1,146 @@
+namespace atrium
+
+/// One thread can move between the drawer and its own native surface.
+/// This is a view of the current profile, never a second session writer.
+@derive(Eq, Show)
+pub struct ThreadWindowTarget {
+    generation: u64
+    demo: bool
+    room: str
+    root: str
+    joined: str
+    serial: u64
+}
+
+@derive(Copy, Eq)
+priv enum ThreadClipboard { None, Copy, Cut, Paste }
+
+pub struct ThreadWindowState {
+    target: Option<ThreadWindowTarget> = .None
+    serial: u64 = 0
+    focus: bool = false
+    clipboard: ThreadClipboard = .None
+}
+
+pub fn thread_window_title(lang: Language) -> str {
+    if lang == .French { "Ouvrir le fil dans une fenêtre" } else { "Open thread in new window" }
+}
+
+priv fn current_thread_view(s: AppState) -> bool {
+    s.screen is .Workspace && s.main_pane is .Room && s.signout is .Idle
+        && (s.demo_mode || s.session.is_some()) && !s.window_hidden && s.pending_final_save.is_none()
+        && eligible_thread_room(s, s.active_room_id) && !s.room_upgraded()
+        && !is_pending_target(s, s.active_thread_root_id)
+        && !s.store.known_redaction(s.active_room_id, s.active_thread_root_id)
+        && !s.store.hidden_notice(s.active_room_id, s.active_thread_root_id)
+}
+
+pub fn thread_window_request(s: AppState) -> Option<ThreadWindowTarget> {
+    if !(s.drawer_tab is .Thread) || s.thread_window.target.is_some() || !current_thread_view(s)
+        || !(s.modal is .None | .QuickSwitcher) || s.picker_open || s.context_menu.is_some()
+        || !s.thread_editor.preedit.is_empty() || !s.pending_context_thread.is_empty() { return .None }
+    let .Some(joined) = s.store.join_stamp(s.active_room_id) else { return .None }
+    .Some(ThreadWindowTarget {
+        generation: s.session_gen, demo: s.demo_mode, room: s.active_room_id.clone(),
+        root: s.active_thread_root_id.clone(), joined, serial: s.thread_window.serial + 1,
+    })
+}
+
+priv fn thread_window_current(s: AppState) -> bool {
+    let .Some(t) = s.thread_window.target else { return false }
+    t.generation == s.session_gen && t.demo == s.demo_mode && t.serial == s.thread_window.serial
+        && t.room == s.active_room_id && t.root == s.active_thread_root_id
+        && (s.drawer_tab is .None) && current_thread_view(s)
+        && s.store.join_stamp(t.room) is .Some(stamp) && stamp == t.joined
+}
+
+priv fn clear_thread_window(mut s: AppState) {
+    s.thread_window = ThreadWindowState { serial: s.thread_window.serial }
+    s.thread_composer_focused = false
+    s.thread_composer_dragging = false
+    s.thread_editor.preedit = ""
+    if s.choosing_mention(true) { s.mention_menu = MentionMenu {} }
+}
+
+priv fn reconcile_thread_window(mut s: AppState) {
+    if s.thread_window.target.is_some() && !thread_window_current(s) { clear_thread_window(mut s) }
+}
+
+priv fn detach_thread(mut s: AppState, move target: ThreadWindowTarget, now: u64) {
+    if !(s.modal is .None) || !(thread_window_request(s) is .Some(current) && current == target) { return }
+    cancel_thread_jump(mut s)
+    clear_thread_window(mut s)
+    s.thread_window.serial = target.serial
+    s.thread_window.target = .Some(move target)
+    s.thread_window.focus = true
+    s.thread_stick_bottom = false
+    s.pending_thread_scroll_bottom = false
+    s.last_drawer_tab = .Thread
+    s.drawer_tab = .None
+    // Do not leave a second copy of the editor mounted during the close animation.
+    s.drawer_w = ui.motion.Track.rest(0.0)
+    s.pending_focus = .Composer
+    atrium.theme.trigger_drawer(mut s, false, now)
+}
+
+priv fn dock_thread(mut s: AppState) {
+    let dock = thread_window_current(s)
+    clear_thread_window(mut s)
+    if !dock { return }
+    s.drawer_tab = .Thread
+    s.last_drawer_tab = .Thread
+    s.thread_stick_bottom = false
+    s.pending_thread_scroll_bottom = true
+    if s.modal is .None && !s.picker_open { s.pending_focus = .ThreadComposer }
+    atrium.theme.trigger_drawer(mut s, true, s.clock.now_ns())
+}
+
+/// Only the secondary scene calls this reducer. The owner checks the native
+/// instance before every input batch. Never route a room action from here.
+priv fn thread_window_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if !thread_window_current(s) { return move cmds }
+    if msg is .Quit { cmds.quit(); return move cmds }
+    if msg is .CloseDrawer { dock_thread(mut s); return move cmds }
+    if !(s.modal is .None) || s.picker_open || s.context_menu.is_some() { return move cmds }
+    match move msg {
+        .ThreadComposer { first_line, op } => {
+            if s.room_read_only() { return move cmds }
+            if op is .Copy { cut } {
+                s.thread_window.clipboard = if cut { .Cut } else { .Copy }
+            } else {
+                // A window can retain a focused field while another has the keyboard.
+                let primary = s.composer_focused
+                let pending = s.pending_focus
+                handle_thread_composer_op(mut s, first_line, move op)
+                s.composer_focused = primary
+                s.pending_focus = pending
+            }
+        }
+        .PasteClipboard(.Thread) => if !s.room_read_only() && s.thread_composer_focused {
+            s.thread_window.clipboard = .Paste
+        }
+        .SendThreadDraft => {
+            if !s.thread_editor.preedit.is_empty() || !s.send_block_reason().is_empty() { return move cmds }
+            if s.thread_reply_to is .Some(reply) && (is_pending_target(s, reply.event_id)
+                || s.store.known_redaction(s.active_room_id, reply.event_id)) { return move cmds }
+            let pending = s.pending_focus
+            let now = s.clock.now_ns()
+            let ts = effective_ts_ms(s)
+            send_thread_draft(mut s, now, ts)
+            s.thread_window.focus = true
+            s.pending_focus = pending
+        }
+        .ClearThreadReplyTo => {
+            s.thread_reply_to = .None
+            s.thread_window.focus = true
+        }
+        .LoadEarlierReplies => request_thread_replies(mut s, true)
+        .MarkThreadRead { room_id, root_event_id } => {
+            if room_id == s.active_room_id && root_event_id == s.active_thread_root_id {
+                emit_latest_thread_read_receipt(mut s, room_id, root_event_id)
+            }
+        }
+        _ => {}
+    }
+    move cmds
+}
