@@ -4,15 +4,8 @@ test "saved sessions recover unchanged room state on the live cursor even with a
     provide { std.sys.Host } {
         for tags in [false, true] {
             provide { http.Client.Stub(.empty()) } {
-                let st = signed_in_worker()
-                st.auth_media_probed = true
-                st.filter_attempted = true
-                st.store.next_batch = "stored"
+                let st = saved_state_worker()?
                 st.store.needs_notice_tags = tags
-                st.store.rooms.insert("room", std.json.decode<matrix.types.RoomSummary>(r#"{
-                    "room_id":"room","policy":{"create_id":"$create","version":"11","version_checked":true}
-                }"#)?)
-                st.store.power_levels.insert("room", matrix.store.RoomPowerLevels { redact: 50 })
                 let queue = std.sync.Channel.unbounded<SyncReq>()
                 let tx = queue.sink()
                 defer { tx.release(); queue.release() }
@@ -43,6 +36,188 @@ test "saved sessions recover unchanged room state on the live cursor even with a
                 maybe_launch_sync(mut st, tx)
                 assert queue.try_recv() is .Ok(next) && next.is_initial && !next.full_state && !next.fetch_notice_tags && next.since == "live"
             }
+        }
+    }
+}
+
+priv fn saved_state_worker() -> WorkerState fails { std.json.Bad } {
+    let st = signed_in_worker()
+    st.auth_media_probed = true
+    st.filter_attempted = true
+    st.store.next_batch = "stored"
+    st.store.rooms.insert("room", std.json.decode<matrix.types.RoomSummary>(r#"{
+        "room_id":"room","policy":{"create_id":"$create","version":"11","version_checked":true}
+    }"#)?)
+    st.store.power_levels.insert("room", matrix.store.RoomPowerLevels { redact: 50 })
+    st
+}
+
+test "failed automatic full state yields to live sync with pending tags and retries only once" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        provide { std.sys.Clock.Test } {
+            let st = saved_state_worker()?
+            let queue = std.sync.Channel.unbounded<SyncReq>()
+            let tx = queue.sink()
+            defer { tx.release(); queue.release() }
+            st.store.needs_notice_tags = true
+            maybe_launch_sync(mut st, tx)
+            assert queue.try_recv() is .Ok(tags) && tags.fetch_notice_tags
+            let snapshot: Map<str, str> = Map.new()
+            snapshot.insert("room", r#"{"tags":{"m.server_notice":{}}}"#)
+            assert finish_poll(mut st, .NoticeTags(.Some(move snapshot))).is_empty()
+            maybe_launch_sync(mut st, tx)
+            let .Ok(first) = queue.try_recv() else { assert false; return }
+            assert first.is_initial && first.full_state && !first.fetch_notice_tags
+            let path = "/_matrix/client/v3/sync"
+            http.ClientStubCtrl.on_get(path, 503, r#"{"errcode":"M_UNKNOWN","retry_after_ms":2000}"#)
+            let failed = exec_sync_req_http(first)
+            assert finish_poll(mut st, move failed.outcome)[0] is .SyncErr { retry_after_ms: 2000, .. }
+            assert !st.has_initial_sync && st.store.next_batch == "stored" && st.notice_tags.snapshot.is_some()
+            maybe_launch_sync(mut st, tx)
+            assert queue.try_recv().is_err()
+            // Even a long stall must not make another recovery poll jump the queue.
+            std.sys.Clock.Test.advance(std.time.millis(120000))
+            maybe_launch_sync(mut st, tx)
+            let .Ok(live) = queue.try_recv() else { assert false; return }
+            assert live.is_initial && !live.full_state && !live.fetch_notice_tags && live.since == "stored"
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v3/sync?timeout=0&full_state=false&since=stored&set_presence=offline" },
+                200, r#"{"next_batch":"live","rooms":{"join":{"room":{}}}}"#)
+            let ui = st.store.clone()
+            let done = exec_sync_req_http(live)
+            let events = finish_poll(mut st, move done.outcome)
+            let .SyncOk { sync, .. } = events[0] else { assert false; return }
+            ui.apply_sync(sync)
+            assert st.has_initial_sync && st.store.next_batch == "live" && st.store.needs_room_state()
+            assert ui.rooms.get("room")?.is_server_notice && st.store.rooms.get("room")?.is_server_notice
+            assert !ui.needs_notice_tags && !st.store.needs_notice_tags && ui.needs_room_state()
+            maybe_launch_sync(mut st, tx)
+            assert queue.try_recv() is .Ok(next) && !next.full_state && next.since == "live"
+            let _ = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "later" }, filter_id: "" })
+            std.sys.Clock.Test.advance(std.time.millis(60000))
+            maybe_launch_sync(mut st, tx)
+            let .Ok(retry) = queue.try_recv() else { assert false; return }
+            assert retry.full_state && !retry.is_initial && retry.since == "later"
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_error(.Get, .Target { target: "/_matrix/client/v3/sync?timeout=10000&full_state=true&since=later&set_presence=offline" },
+                .Timeout { phase: .Header })
+            let timeout = exec_sync_req_http(retry)
+            assert finish_poll(mut st, move timeout.outcome)[0] is .SyncErr { .. }
+            for _ in 0..3 {
+                std.sys.Clock.Test.advance(std.time.millis(120000))
+                maybe_launch_sync(mut st, tx)
+                assert queue.try_recv() is .Ok(next) && !next.full_state && !next.fetch_notice_tags
+                let _ = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "end" }, filter_id: "" })
+            }
+            assert st.store.needs_room_state() && st.has_initial_sync
+        }
+    }
+}
+
+test "recovery timeout keeps the cursor for incremental sync and the next session can retry" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        provide { std.sys.Clock.Test } {
+            let st = saved_state_worker()?
+            let queue = std.sync.Channel.unbounded<SyncReq>()
+            let tx = queue.sink()
+            defer { tx.release(); queue.release() }
+            maybe_launch_sync(mut st, tx)
+            let .Ok(first) = queue.try_recv() else { assert false; return }
+            http.ClientStubCtrl.on_error(.Get, .Target { target: "/_matrix/client/v3/sync?timeout=0&full_state=true&since=stored&set_presence=offline" },
+                .Timeout { phase: .Header })
+            let timeout = exec_sync_req_http(first)
+            assert finish_poll(mut st, move timeout.outcome)[0] is .SyncErr { retry_after_ms: 1000, .. }
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            maybe_launch_sync(mut st, tx)
+            assert queue.try_recv() is .Ok(next) && next.is_initial && !next.full_state && next.since == "stored"
+            let _ = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "live" }, filter_id: "" })
+            assert st.has_initial_sync && st.store.needs_room_state()
+            let dir = std.r#test.TempDir.with_prefix("rtc-fallback-")?
+            defer dir.close_quiet()
+            let path = std.path.join(dir.path(), "rooms.sqlite")
+            let key = matrix.vault.Key.from_bytes([8u8; 32])?
+            matrix.store.save_protected_sqlite(mut st.store, path, key)?
+            let sess = st.session.clone()
+            clear_worker_session_state(mut st)
+            st.active_session_gen = 8
+            st.session = move sess
+            st.store = matrix.store.load_protected_sqlite(path, "@alice:srv", key)?
+            maybe_launch_sync(mut st, tx)
+            assert queue.try_recv() is .Ok(fresh) && fresh.full_state && fresh.since == "live" && fresh.session_gen == 8
+            assert finish_poll(mut st, .UnknownToken { soft_logout: false }, 7).is_empty()
+            assert st.session.is_some() && st.sync_in_flight_gen == .Some(8)
+        }
+    }
+}
+
+test "state recovery preserves authentication failures and mandatory visibility refreshes" {
+    provide { std.sys.Host } {
+        for status in [401u16, 403u16, 503u16] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = saved_state_worker()?
+                st.refresh_visibility = status == 503
+                let queue = std.sync.Channel.unbounded<SyncReq>()
+                let tx = queue.sink()
+                defer { tx.release(); queue.release() }
+                maybe_launch_sync(mut st, tx)
+                let .Ok(first) = queue.try_recv() else { assert false; return }
+                assert first.full_state
+                http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", status,
+                    if status == 401 { r#"{"errcode":"M_UNKNOWN_TOKEN","soft_logout":true}"# } else { "{}" })
+                let done = exec_sync_req_http(first)
+                let events = finish_poll(mut st, move done.outcome)
+                if status == 401 {
+                    assert events[0] is .SessionExpired { soft_logout: true, .. } && st.session.is_none()
+                    maybe_launch_sync(mut st, tx)
+                    assert queue.try_recv().is_err()
+                } else {
+                    assert events[0] is .SyncErr { .. } && !st.has_initial_sync
+                    st.force_sync_now = true
+                    maybe_launch_sync(mut st, tx)
+                    assert queue.try_recv() is .Ok(next) && next.full_state && next.since == "stored"
+                    assert st.refresh_visibility == (status == 503)
+                }
+            }
+        }
+    }
+}
+
+test "recovery waits through incremental errors and a successful retry settles the room" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        provide { std.sys.Clock.Test } {
+            let st = saved_state_worker()?
+            let queue = std.sync.Channel.unbounded<SyncReq>()
+            let tx = queue.sink()
+            defer { tx.release(); queue.release() }
+            maybe_launch_sync(mut st, tx)
+            let .Ok(first) = queue.try_recv() else { assert false; return }
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200, "malformed")
+            let failed = exec_sync_req_http(first)
+            assert finish_poll(mut st, move failed.outcome)[0] is .SyncErr { .. }
+            for ok in [false, true] {
+                std.sys.Clock.Test.advance(std.time.millis(120000))
+                maybe_launch_sync(mut st, tx)
+                assert queue.try_recv() is .Ok(next) && !next.full_state && next.since == "stored"
+                if !ok {
+                    let _ = finish_poll(mut st, .Err { message: "offline", retry_after_ms: 0 })
+                } else {
+                    let _ = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "live" }, filter_id: "" })
+                }
+            }
+            std.sys.Clock.Test.advance(std.time.millis(60000))
+            maybe_launch_sync(mut st, tx)
+            let .Ok(retry) = queue.try_recv() else { assert false; return }
+            assert retry.full_state && retry.since == "live"
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200, r#"{"next_batch":"repaired","rooms":{"join":{"room":{"state":{"events":[
+                {"type":"m.room.create","state_key":"","event_id":"$create","content":{"room_version":"11"}}
+            ]}}}}}"#)
+            let done = exec_sync_req_http(retry)
+            let _ = finish_poll(mut st, move done.outcome)
+            assert !st.store.needs_room_state() && st.store.next_batch == "repaired"
+            std.sys.Clock.Test.advance(std.time.millis(120000))
+            maybe_launch_sync(mut st, tx)
+            assert queue.try_recv() is .Ok(next) && !next.full_state && next.since == "repaired"
         }
     }
 }

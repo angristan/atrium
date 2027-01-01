@@ -52,6 +52,7 @@ priv linear struct MediaWorkerLaunch {
 /// Stateless `/sync` HTTP request executed on the dedicated `atrium-sync` OS thread.
 priv struct SyncReq {
     priv fetch_notice_tags: bool = false
+    priv recover_room_state: bool = false
     pub sync_presence: matrix.types.Presence = .Offline
     pub session_gen: u64
     pub sess: matrix.types.Session
@@ -72,7 +73,7 @@ priv enum SyncOutcome {
     Refreshed(matrix.types.Session)
     UnknownToken { soft_logout: bool }
     Ok { resp: matrix.types.SyncResponse, filter_id: str }
-    Err { message: str, retry_after_ms: u64 }
+    Err { message: str, retry_after_ms: u64, recovery_failed: bool = false }
 }
 
 /// Completed `/sync` result posted back to the single-owner `atrium-matrix` actor.
@@ -189,6 +190,7 @@ priv struct WorkerState {
     pub filter_id: str = ""
     pub filter_attempted: bool = false
     priv notice_tags: NoticeTagRefresh = NoticeTagRefresh {}
+    priv room_recovery: RoomRecovery = .Startup
     pub authenticated_media: bool = true
     pub auth_media_probed: bool = false
     pub has_initial_sync: bool = false
@@ -2293,6 +2295,7 @@ priv fn activate_session_http(
     st.filter_id = ""
     st.filter_attempted = false
     st.notice_tags = NoticeTagRefresh {}
+    st.room_recovery = .Startup
     st.authenticated_media = true
     st.auth_media_probed = false
     st.has_initial_sync = false
@@ -3935,6 +3938,7 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     st.filter_id = ""
     st.filter_attempted = false
     st.notice_tags = NoticeTagRefresh {}
+    st.room_recovery = .Startup
     st.authenticated_media = true
     st.auth_media_probed = false
     st.has_initial_sync = false
@@ -4054,11 +4058,18 @@ priv fn is_empty_incremental_sync(resp: matrix.types.SyncResponse) -> bool {
         && resp.left_device_lists.is_empty()
 }
 
-priv fn sync_failure(err: matrix.types.MatrixError) -> SyncOutcome {
+// The store retains missing state across restarts. Only this session's
+// automatic recovery is bounded; explicit state refreshes remain mandatory.
+@derive(Copy)
+priv enum RoomRecovery { Startup, AwaitLive, RetryAt(u64), Finished }
+
+priv fn sync_failure(err: matrix.types.MatrixError, recovery: bool = false) -> SyncOutcome {
     match err {
         .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", soft_logout, .. } => .UnknownToken { soft_logout }
-        .Http { retry_after_ms, .. } => .Err { message: "${err}", retry_after_ms }
-        _ => .Err { message: "${err}", retry_after_ms: 0 }
+        .Http { status, retry_after_ms, .. } => .Err {
+            message: "${err}", retry_after_ms, recovery_failed: recovery && status != 401 && status != 403
+        }
+        _ => .Err { message: "${err}", retry_after_ms: 0, recovery_failed: recovery }
     }
 }
 
@@ -4117,7 +4128,7 @@ priv fn exec_sync_req_http(req: SyncReq) -> SyncDone needs { http.Client, std.sy
     let cfg = make_client_cfg(req.sess, req.timeout_ms + 15_000u64)
     let outcome: SyncOutcome = match try matrix.sync(cfg, req.since, req.timeout_ms, fid, req.full_state, .Some(req.sync_presence)) {
         .Ok(resp) => .Ok { resp: move resp, filter_id: move fid }
-        .Err(err) => sync_failure(err)
+        .Err(err) => sync_failure(err, req.recover_room_state)
     }
     SyncDone {
         received_mono_ms: call_now()
@@ -4198,16 +4209,27 @@ priv fn maybe_launch_sync(
     let sync_timeout_ms: u64 = if is_initial || was_manual { 0u64 } else { 10_000u64 }
     // Use the ordinary poll slot so token rotation, session changes and
     // membership replay also gate the migration. Never starve live sync.
-    let fetch_tags = st.store.needs_notice_tags && !st.store.next_batch.is_empty()
+    let fetch_tags = !(st.room_recovery is .AwaitLive) && st.store.needs_notice_tags && !st.store.next_batch.is_empty()
         && st.notice_tags.snapshot.is_none() && st.notice_tags.attempts < 3 && now_ns >= st.notice_tags.retry_at_ns
+    let required = st.refresh_visibility || (was_manual && !st.pending_upgrades.is_empty())
+    let due = match st.room_recovery {
+        .Startup => is_initial
+        .RetryAt(at) => now_ns >= at
+        .AwaitLive | .Finished => false
+    }
+    let recover = false
+    if due && !fetch_tags && !required {
+        recover = !st.store.next_batch.is_empty() && st.store.needs_room_state()
+        if !recover { st.room_recovery = .Finished }
+    }
     let req = SyncReq {
         fetch_notice_tags: fetch_tags
         sync_presence: st.sync_presence
         session_gen: st.active_session_gen
         sess: move sess
         allow_local_http: st.allow_local_http
-        full_state: st.refresh_visibility || (was_manual && !st.pending_upgrades.is_empty())
-            || (is_initial && !st.store.next_batch.is_empty() && st.store.needs_room_state())
+        full_state: required || recover
+        recover_room_state: recover
         since: st.store.next_batch.clone()
         timeout_ms: sync_timeout_ms
         filter_id: st.filter_id.clone()
@@ -4317,7 +4339,15 @@ priv fn apply_sync_done_gated(
             st.poll_sync_rooms = Set.new()
             st.wait_for_note_sync = false
             st.recheck_sends = false
-            if resp.full_state { st.refresh_visibility = false }
+            if resp.full_state {
+                st.refresh_visibility = false
+                st.room_recovery = .Finished
+            } else if st.room_recovery is .AwaitLive {
+                // Start the delay only after an incremental sync succeeds.
+                // A failed retry after startup exhausts this session's budget.
+                st.room_recovery = if st.has_initial_sync { .Finished }
+                    else { .RetryAt(std.sys.Clock.now() + 60_000_000_000) }
+            }
             st.refreshed_since_sync = false
             st.filter_attempted = true
             if !filter_id.is_empty() {
@@ -4398,7 +4428,8 @@ priv fn apply_sync_done_gated(
                 probe_key_backup_http(mut st, ev_sink, wake_tx)
             }
         }
-        .Err { message, retry_after_ms } => {
+        .Err { message, retry_after_ms, recovery_failed } => {
+            if recovery_failed { st.room_recovery = .AwaitLive }
             st.last_sync_errored = true
             let raw_retry = if retry_after_ms > 0u64 { retry_after_ms } else { st.backoff.next_delay_ms() }
             // Clamp retry delay to 5 minutes so malicious/malformed Retry-After headers cannot overflow u64 ns.
