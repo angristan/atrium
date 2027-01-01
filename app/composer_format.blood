@@ -8,22 +8,49 @@ priv fn inline_start(line: str) -> u64 {
     if ui.edit_snap(bytes, 0, bytes.len(), marker.width) == marker.width { marker.width } else { 0 }
 }
 
+@derive(Copy)
+priv struct UnsafeDelimiter {}
+
+/// A closing pair can touch the next opening pair or triple. Only accept
+/// the extra run when it has a matching partner on the same line. The SDK
+/// requires an isolated closing star for italic, and counts all code ticks.
+priv fn adjacent_span(text: str, edge: u64, mark: str, right: bool) -> bool {
+    let b = mark.byte(0)
+    let pos = edge
+    let width: u64 = 0
+    while if right { pos < text.len() && text.byte(pos) == b } else { pos > 0 && text.byte(pos - 1) == b } {
+        if right { pos += 1 } else { pos -= 1 }
+        width += 1
+        if width > 3 { return false }
+    }
+    if width == 0 { return true }
+    if mark == "`" || mark == "*" || width < 2 || (b == '~' && width != 2) { return false }
+    let other = if width == 3 { "***" } else if b == '~' { "~~" } else { "**" }
+    while if right { pos < text.len() } else { pos > 0 } {
+        let c = text.byte(if right { pos } else { pos - 1 })
+        if c == '\n' || c == '\\' { return false }
+        if c == b {
+            return if right { text[pos..text.len()].starts_with(other) } else { text[0..pos].ends_with(other) }
+        }
+        if right { pos += 1 } else { pos -= 1 }
+    }
+    false
+}
+
 /// Recognize either complete marked lines or the inner selection left by
 /// markdown_wrap. Never treat a single star of a bold pair as italic.
-priv fn unmarked(text: str, lo: u64, hi: u64, mark: str) -> Option<str> {
+priv fn unmarked(text: str, lo: u64, hi: u64, mark: str) -> Option<str> fails { UnsafeDelimiter } {
     let n = mark.len()
     let b = mark.byte(0)
     if lo > 0 && text.byte(lo - 1) == '\\' { return .None }
-    // The SDK consumes the first closing pair in **a****b**. A single
-    // extra star instead belongs to the bold-italic delimiter.
-    if lo > 0 && text.byte(lo - 1) == b
-        && !(mark == "**" && text[0..lo].ends_with("**") && !text[0..lo].ends_with("***")) { return .None }
-    if hi < text.len() && text.byte(hi) == b
-        && !(mark == "**" && text[hi..text.len()].starts_with("**") && !text[hi..text.len()].starts_with("***")) { return .None }
+    if !adjacent_span(text, lo, mark, false) || !adjacent_span(text, hi, mark, true) { return .None }
+    if !text[lo..hi].starts_with(mark) && text.byte(lo) != '\n' { return .None }
+    let bytes = std.bytes.of_str(text)
+    let pos = lo
     let parts: Vec<str> = []
     let found = false
     for line in text[lo..hi].clone().split("\n") {
-        if line.is_empty() { parts.push(""); continue }
+        if line.is_empty() { parts.push(""); pos += 1; continue }
         let start = if parts.is_empty() { 0 } else { inline_start(line) }
         if line.len() <= start + 2 * n || !line[start..line.len()].starts_with(mark) || !line.ends_with(mark) { return .None }
         let inner = line[start + n..line.len() - n]
@@ -31,6 +58,13 @@ priv fn unmarked(text: str, lo: u64, hi: u64, mark: str) -> Option<str> {
         if inner.contains(mark) || inner.byte(0) == b || inner.byte(inner.len() - 1) == b || inner.ends_with("\\") {
             return .None
         }
+        // Check the original draft, including the bytes *inside* the edit.
+        // Slicing first would turn a partial keycap into a new grapheme.
+        let end = pos + line.len()
+        for edge in [pos + start, pos + start + n, end - n, end] {
+            if ui.edit_snap(bytes, 0, bytes.len(), edge) != edge { fail UnsafeDelimiter {} }
+        }
+        pos = end + 1
         parts.push("${line[0..start]}${inner}")
         found = true
     }
@@ -63,7 +97,7 @@ priv fn exact_boundaries(text: str, range: DraftSel) -> bool {
         && ui.edit_snap(bytes, 0, bytes.len(), range.hi()) == range.hi()
 }
 
-priv fn markdown_edit(text: str, sel: DraftSel, prefix: str, suffix: str, history: [DraftSnap]) -> (DraftSel, str, DraftSel) {
+priv fn markdown_edit(text: str, sel: DraftSel, prefix: str, suffix: str, history: [DraftSnap]) -> (DraftSel, str, DraftSel) fails { UnsafeDelimiter } {
     let lo = sel.lo()
     let hi = sel.hi()
     if lo < hi && prefix == suffix && (prefix is "*" | "**" | "~~" | "`") {
@@ -81,32 +115,47 @@ priv fn markdown_edit(text: str, sel: DraftSel, prefix: str, suffix: str, histor
             let next = directed_selection(sel, range.lo(), range.lo() + (hi - lo))
             return (range, text[lo..hi].clone(), next)
         }
+        // Follow complete, symmetric layers from the selection outwards.
+        // At most three independent styles (bold, italic, strike) can be
+        // active. Combined emphasis is one layer in the SDK's parser.
+        if prefix != "`" && !text[lo..hi].contains("\n") {
+            let a = lo
+            let b = hi
+            for _ in 0..3 {
+                let matched = for mark in ["***", "**", "*", "~~"] {
+                    if !text[0..a].ends_with(mark) || !text[b..text.len()].starts_with(mark) { continue }
+                    let start = a - mark.len()
+                    let end = b + mark.len()
+                    let .Some(inner) = unmarked(text, start, end, mark)? else { continue }
+                    if mark == prefix || (mark == "***" && (prefix == "*" || prefix == "**")) {
+                        let keep = mark[n..mark.len()]
+                        // The remaining italic star must close in isolation.
+                        if keep == "*" && text[end..text.len()].starts_with("*") { fail UnsafeDelimiter {} }
+                        let next = directed_selection(sel, lo - n, hi - n)
+                        return (DraftSel { anchor: start, caret: end }, "${keep}${inner}${keep}", next)
+                    }
+                    a = start
+                    b = end
+                    break true
+                } else { false }
+                if !matched {
+                    if text[0..a].ends_with(prefix) && text[b..text.len()].starts_with(prefix) { fail UnsafeDelimiter {} }
+                    break
+                }
+            }
+        }
         // A combined emphasis span can be selected with or without its
         // delimiters. Preserve the style that wasn't toggled.
         if prefix == "*" || prefix == "**" {
             let outer = text[0..lo].ends_with("***") && text[hi..text.len()].starts_with("***")
             let a = if outer { lo - 3 } else { lo }
             let b = if outer { hi + 3 } else { hi }
-            if unmarked(text, a, b, "***") is .Some(plain) {
+            if unmarked(text, a, b, "***")? is .Some(plain) {
                 let keep = if n == 1 { "**" } else { "*" }
+                if keep == "*" && text[b..text.len()].starts_with("*") { fail UnsafeDelimiter {} }
                 let (wrapped, inner) = markdown_wrap(plain, DraftSel { anchor: 0, caret: plain.len() }, keep, keep)
                 let next = directed_selection(sel, a + inner.lo(), a + inner.hi())
                 return (DraftSel { anchor: a, caret: b }, move wrapped, next)
-            }
-        }
-        // Look through one intact inner style, e.g. **~~selection~~**.
-        // Never interpret formatting inside a literal code span.
-        if prefix != "`" && !text[lo..hi].contains("\n") {
-            for inner in ["~~", "***", "**", "*"] {
-                if inner == prefix || !text[0..lo].ends_with(inner) || !text[hi..text.len()].starts_with(inner) { continue }
-                let width = inner.len()
-                let a = lo - width
-                let b = hi + width
-                if !text[0..a].ends_with(prefix) || !text[b..text.len()].starts_with(prefix) { continue }
-                if unmarked(text, a, b, inner).is_none() { continue }
-                if unmarked(text, a - n, b + n, prefix) is .Some(plain) {
-                    return (DraftSel { anchor: a - n, caret: b + n }, move plain, directed_selection(sel, lo - n, hi - n))
-                }
             }
         }
         // markdown_wrap leaves the selection outside a leading or trailing
@@ -115,12 +164,12 @@ priv fn markdown_edit(text: str, sel: DraftSel, prefix: str, suffix: str, histor
         let right = if text.byte(hi - 1) == '\n' { 0 } else { n }
         if (left > 0 || right > 0) && (left == 0 || text[0..lo].ends_with(prefix))
             && (right == 0 || text[hi..text.len()].starts_with(prefix)) {
-            if unmarked(text, lo - left, hi + right, prefix) is .Some(plain) {
+            if unmarked(text, lo - left, hi + right, prefix)? is .Some(plain) {
                 let next = directed_selection(sel, lo - left, lo - left + plain.len())
                 return (DraftSel { anchor: lo - left, caret: hi + right }, move plain, next)
             }
         }
-        if unmarked(text, lo, hi, prefix) is .Some(plain) {
+        if unmarked(text, lo, hi, prefix)? is .Some(plain) {
             let next = directed_selection(sel, lo, lo + plain.len())
             return (directed_selection(sel, lo, hi), move plain, next)
         }
