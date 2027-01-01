@@ -2,6 +2,8 @@
 
 Use `scripts/desktop-bench.py` to measure a release executable from process launch to visible content, then replay input on X11. The offline Atrium demo is a smoke test. Use the shared Synapse workload for client comparisons. Both are opt-in and separate from CI and [SDK benchmarks](benchmarks.md).
 
+See [Atrium and Cinny Desktop on Linux](desktop-results.md) for measurements, launch-order effects and the raw data from 160 signed-in launches.
+
 ## Run the demo
 
 Run everything below in a **fresh, disposable Linux sandbox** with only loopback, private process and network namespaces, private `/tmp` and home, no host sockets, accounts, credentials or other workloads. The script checks network interfaces, clears inherited desktop session variables, creates Xvfb with TCP disabled and assigns private HOME and XDG directories. It relies on the sandbox to isolate local X sockets and applications. Never point it at a personal profile.
