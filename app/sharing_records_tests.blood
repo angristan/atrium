@@ -135,15 +135,114 @@ test "full and corrupt sharing history never evicts a request" {
         let (binding, _) = sharing_binding(a, sess, olm)?
         let history = sharing_history(a, std.enc.hex_32(binding))?
         for i in 1..REPLAY_COUNT { history.ids.push(std.enc.hex_32(std.crypto.sha256("$i"))) }
-        a.write(REPLAY_FILE, std.json.encode(history), REPLAY_BYTES)?
+        save_sharing_history(a, history)?
         let full = std.sys.Fs.read(a.path(REPLAY_FILE))?
+        assert share_request_seen(a, sess, olm, peer, "first")?
+        assert (try share_request_seen(a, sess, olm, peer, "overflow")).is_err()
         let overflow = try remember_share_request(a, sess, olm, peer, "overflow")
         assert overflow is .Err(.Store { message }) && message == SHARING_FULL
         assert !remember_share_request(a, sess, olm, peer, "first")?
         assert std.sys.Fs.read(a.path(REPLAY_FILE))? == full
         let duplicate = history.ids[0].clone()
         history.ids[1] = move duplicate
-        a.write(REPLAY_FILE, std.json.encode(history), REPLAY_BYTES)?
+        assert (try save_sharing_history(a, history)).is_err()
         assert (try remember_share_request(a, sess, olm, peer, "first")).is_err()
+    }
+}
+
+test "independent local devices keep the same peer request and backup through removal of one device" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.MemFs, std.sys.Random.Live } {
+        let first = device()
+        let second = first.clone()
+        second.device_id = "C"
+        let a = unlock(first, "/alias.sqlite")?
+        let c = unlock(second, "/alias.sqlite")?
+        a.commit()?
+        c.commit()?
+        assert a.id != c.id && a.dir != c.dir
+        let one = matrix.crypto.OlmAccount.from_seeds(first.user_id, first.device_id, [1u8; 32], [2u8; 32])
+        let two = matrix.crypto.OlmAccount.from_seeds(second.user_id, second.device_id, [9u8; 32], [10u8; 32])
+        a.write(RECOVERY_FILE, std.json.encode(sharing_fixture(first, one)), 4096)?
+        c.write(RECOVERY_FILE, std.json.encode(sharing_fixture(second, two)), 4096)?
+        let peer = sharing_peer("B")
+        let secret = std.Redacted.new([6u8; 32])
+        save_shared_backup(a, first, one, secret)?
+        assert remember_share_request(a, first, one, peer, "same")?
+        assert load_shared_backup(c, second, two)?.is_none()
+        assert !share_request_seen(c, second, two, peer, "same")?
+        save_shared_backup(c, second, two, secret)?
+        assert remember_share_request(c, second, two, peer, "same")?
+        assert remember_share_request(c, second, two, peer, "cancel-first")?
+        assert !share_request_seen(a, first, one, peer, "cancel-first")?
+        assert (try share_request_seen(a, second, two, peer, "same")).is_err()
+        forget_key(a.id)?
+        a.files().erase()?
+        assert (try unlock(first, "/alias.sqlite", true)).is_err()
+        let reopened = unlock(second, "/alias.sqlite", true)?
+        assert load_shared_backup(reopened, second, two)? is .Some(saved) && saved.eq_bytes([6u8; 32])
+        assert share_request_seen(reopened, second, two, peer, "same")?
+        assert !remember_share_request(reopened, second, two, peer, "cancel-first")?
+        forget_shared_backup(reopened)?
+        let remaining = unlock(second, "/alias.sqlite", true)?
+        assert load_shared_backup(remaining, second, two)?.is_none()
+        assert share_request_seen(remaining, second, two, peer, "same")?
+        assert share_request_seen(remaining, second, two, peer, "cancel-first")?
+    }
+}
+
+test "read only replay checks leave busy IDs fresh and peer key replacement cannot revive cancellations" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.MemFs, std.sys.Random.Fixed } {
+        let sess = device()
+        let a = unlock(sess, "/alias.sqlite")?
+        a.commit()?
+        let olm = matrix.crypto.OlmAccount.from_seeds(sess.user_id, sess.device_id, [1u8; 32], [2u8; 32])
+        let peer = sharing_peer("B")
+        assert (try share_request_seen(a, sess, olm, peer, "busy")).is_err()
+        a.write(RECOVERY_FILE, std.json.encode(sharing_fixture(sess, olm)), 4096)?
+        assert (try share_request_seen(a, sess, olm, peer, " ")).is_err()
+        assert (try share_request_seen(a, sess, olm, sharing_peer("A"), "id")).is_err()
+        assert !share_request_seen(a, sess, olm, peer, "busy")?
+        assert !a.exists(REPLAY_FILE)? && !a.exists(REPLAY_MARKER)?
+        assert remember_share_request(a, sess, olm, peer, "cancel-first")?
+        let history = std.sys.Fs.read(a.path(REPLAY_FILE))?
+        let revision = std.sys.Fs.read(a.path(REPLAY_MARKER))?
+        let replacement = sharing_peer("B")
+        replacement.ed25519 = std.enc.base64_str(std.crypto.ed25519_public([11u8; 32]), .StandardNoPad)
+        replacement.curve25519 = std.enc.base64_str(std.crypto.x25519_public([12u8; 32]), .StandardNoPad)
+        let reopened = unlock(sess, "/alias.sqlite", true)?
+        assert share_request_seen(reopened, sess, olm, replacement, "cancel-first")?
+        assert !remember_share_request(reopened, sess, olm, replacement, "cancel-first")?
+        assert !share_request_seen(reopened, sess, olm, replacement, "busy")?
+        assert std.sys.Fs.read(a.path(REPLAY_FILE))? == history
+        assert std.sys.Fs.read(a.path(REPLAY_MARKER))? == revision
+        assert remember_share_request(reopened, sess, olm, replacement, "busy")?
+        assert share_request_seen(reopened, sess, olm, peer, "busy")?
+    }
+}
+
+test "interrupted history updates block lookup and edits until the matching revision is restored" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.MemFs, std.sys.Random.Fixed } {
+        let sess = device()
+        let a = unlock(sess, "/alias.sqlite")?
+        a.commit()?
+        let olm = matrix.crypto.OlmAccount.from_seeds(sess.user_id, sess.device_id, [1u8; 32], [2u8; 32])
+        a.write(RECOVERY_FILE, std.json.encode(sharing_fixture(sess, olm)), 4096)?
+        let peer = sharing_peer("B")
+        assert remember_share_request(a, sess, olm, peer, "first")?
+        let old = std.sys.Fs.read(a.path(REPLAY_MARKER))?
+        assert remember_share_request(a, sess, olm, peer, "second")?
+        let current = std.sys.Fs.read(a.path(REPLAY_MARKER))?
+        let history = std.sys.Fs.read(a.path(REPLAY_FILE))?
+        std.sys.Fs.write(a.path(REPLAY_MARKER), old)?
+        let reopened = unlock(sess, "/alias.sqlite", true)?
+        assert (try share_request_seen(reopened, sess, olm, peer, "second")).is_err()
+        assert (try remember_share_request(reopened, sess, olm, peer, "third")).is_err()
+        std.sys.Fs.remove(a.path(REPLAY_MARKER))?
+        assert (try share_request_seen(reopened, sess, olm, peer, "third")).is_err()
+        assert (try remember_share_request(reopened, sess, olm, peer, "third")).is_err()
+        assert std.sys.Fs.read(a.path(REPLAY_FILE))? == history
+        std.sys.Fs.write(a.path(REPLAY_MARKER), current)?
+        assert share_request_seen(reopened, sess, olm, peer, "second")?
+        assert remember_share_request(reopened, sess, olm, peer, "third")?
     }
 }

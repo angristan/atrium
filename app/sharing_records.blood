@@ -53,19 +53,21 @@ pub fn save_shared_backup(
 ) needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
     let (binding, recipient) = sharing_binding(a, sess, olm)?
     check_shared_key(secret.expose(), recipient)?
-    if sharing_file_present(a, SHARED_FILE)? {
-        let saved = read_shared_key(a, binding, recipient)?.into_inner()
-        defer std.mem.volatile_zero(mut saved)
-        if !secret.eq_bytes(saved) { fail .Store { message: SHARING_ERROR } }
-        return
+    if !sharing_file_present(a, SHARED_FILE)? {
+        let raw = [0u8; 64]
+        defer std.mem.volatile_zero(mut raw)
+        for i in 0..32 {
+            raw[i] = binding[i]
+            raw[32 + i] = secret.expose()[i]
+        }
+        a.write(SHARED_FILE, raw, 64)?
     }
-    let raw = [0u8; 64]
-    defer std.mem.volatile_zero(mut raw)
-    for i in 0..32 {
-        raw[i] = binding[i]
-        raw[32 + i] = secret.expose()[i]
-    }
-    a.write(SHARED_FILE, raw, 64)?
+    // A previous attempt may have committed before readback failed. Verify
+    // through the normal reader on both paths; never overwrite on retry.
+    let .Some(stored) = move load_shared_backup(a, sess, olm)? else { fail .Store { message: SHARING_ERROR } }
+    let saved = stored.into_inner()
+    defer std.mem.volatile_zero(mut saved)
+    if !secret.eq_bytes(saved) { fail .Store { message: SHARING_ERROR } }
 }
 
 pub fn load_shared_backup(
@@ -91,15 +93,17 @@ priv struct SharingHistory {
 }
 
 priv fn sharing_history(a: Account, binding: str) -> SharingHistory needs { std.sys.Fs } fails { matrix.types.MatrixError } {
-    // Once a prompt was possible, a missing history is a storage failure.
-    // The marker is written after the first history flush and before prompting.
+    // History and revision must agree. An interrupted update must never
+    // implicitly reset the history or authorize the next prompt.
     let started = sharing_file_present(a, REPLAY_MARKER)?
-    if started && a.read_text(REPLAY_MARKER, 64)? != binding { fail .Store { message: SHARING_ERROR } }
     if !sharing_file_present(a, REPLAY_FILE)? {
         if started { fail .Store { message: SHARING_ERROR } }
         return SharingHistory { binding: binding.clone(), ids: [] }
     }
     let raw = a.read_text(REPLAY_FILE, REPLAY_BYTES)?
+    if !started || a.read_text(REPLAY_MARKER, 64)? != std.enc.hex_32(std.crypto.sha256(raw)) {
+        fail .Store { message: SHARING_ERROR }
+    }
     let history = std.json.decode<SharingHistory>(raw) catch { _ => fail .Store { message: SHARING_ERROR } }
     if history.binding != binding || history.ids.is_empty() || history.ids.len() > REPLAY_COUNT
         || std.json.encode(history) != raw { fail .Store { message: SHARING_ERROR } }
@@ -111,12 +115,9 @@ priv fn sharing_history(a: Account, binding: str) -> SharingHistory needs { std.
     move history
 }
 
-/// Single account worker: call for requests and cancellations before prompting.
-/// Only a fresh request returning true may prompt. Always honor cancellation,
-/// even if the request was already retired. Never evict older IDs.
-pub fn remember_share_request(
+priv fn pending_share_request(
     a: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, peer: matrix.crypto.SasDevice, id: str,
-) -> bool needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+) -> Option<(SharingHistory, str)> needs { std.sys.Fs } fails { matrix.types.MatrixError } {
     if peer.user_id != sess.user_id || peer.device_id == sess.device_id || peer.device_id == "*"
         || peer.device_id.trim().is_empty() || id.len() > 128 || id.trim().is_empty() { fail .Store { message: SHARING_ERROR } }
     let (binding, _) = sharing_binding(a, sess, olm)?
@@ -125,10 +126,36 @@ pub fn remember_share_request(
     // not make an old ID fresh. Encode both fields to avoid delimiter aliases.
     let fields: Vec<str> = [peer.device_id.clone(), id.clone()]
     let token = std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
-    if history.ids.contains(token) { return false }
+    if history.ids.contains(token) { return .None }
     if history.ids.len() >= REPLAY_COUNT { fail .Store { message: SHARING_FULL } }
+    .Some((move history, move token))
+}
+
+/// Read-only replay check before observing a request. A busy observation
+/// leaves the ID available; this check alone never authorizes a prompt.
+pub fn share_request_seen(
+    a: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, peer: matrix.crypto.SasDevice, id: str,
+) -> bool needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    pending_share_request(a, sess, olm, peer, id)?.is_none()
+}
+
+priv fn save_sharing_history(a: Account, history: SharingHistory)
+    needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let raw = std.json.encode(history)
+    a.write(REPLAY_FILE, raw, REPLAY_BYTES)?
+    a.write(REPLAY_MARKER, std.enc.hex_32(std.crypto.sha256(raw)), 64)?
+    if std.json.encode(sharing_history(a, history.binding)?) != raw { fail .Store { message: SHARING_ERROR } }
+}
+
+/// Single account worker: call for accepted requests and cancellations before
+/// prompting. Only a fresh request returning true may prompt. Always honor
+/// cancellation, even if the request was already retired.
+pub fn remember_share_request(
+    a: Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, peer: matrix.crypto.SasDevice, id: str,
+) -> bool needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let .Some(pending) = move pending_share_request(a, sess, olm, peer, id)? else { return false }
+    let (history, token) = move pending
     history.ids.push(move token)
-    a.write(REPLAY_FILE, std.json.encode(history), REPLAY_BYTES)?
-    if !sharing_file_present(a, REPLAY_MARKER)? { a.write(REPLAY_MARKER, history.binding, 64)? }
+    save_sharing_history(a, history)?
     true
 }
