@@ -297,6 +297,28 @@ if sys.argv[2] == 'True':
         with self.assertRaisesRegex(RuntimeError, "Already at input RGB target"):
             bench["response_channels"]([b"abc0"], [b"abc1"], "input")
 
+    def test_intermediate_pixels_are_timed_before_process_checks(self):
+        wait = bench["wait_for_pixels"]
+        now = 0
+
+        def poll():
+            nonlocal now
+            now += 1 / 64
+
+        def read():
+            nonlocal now
+            now += 1 / 8
+            return now > 1 / 8
+
+        client, screen, observed = Mock(), Mock(), Mock()
+        client.poll.side_effect = screen.server.poll.side_effect = poll
+        with patch.dict(wait.__globals__, clock=lambda: now), patch.object(time, "sleep"):
+            final = wait(read, True, "scroll", client, screen, 0, 1, on_miss=observed)
+        client.poll.assert_called_once_with()
+        screen.server.poll.assert_called_once_with()
+        observed.assert_called_once_with(False, 125)
+        self.assertEqual(final, 281.25)
+
     def test_reset_waits_for_exact_pixels_and_rejects_late_frames(self):
         wait = bench["wait_for_pixels"]
         client, screen = Mock(), Mock()

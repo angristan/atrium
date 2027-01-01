@@ -403,9 +403,9 @@ def response_channels(before, expected, name):
 
 def wait_for_pixels(read, expected, name, client, screen, start, timeout, on_miss=None):
     while (current := read()) != expected:
+        elapsed = clock() - start
         if client.poll() is not None or screen.server.poll() is not None:
             raise RuntimeError(f"Process exited during {name}")
-        elapsed = clock() - start
         if elapsed > timeout:
             raise RuntimeError(f"Timeout waiting for {name} pixels")
         if on_miss is not None:
