@@ -1,0 +1,260 @@
+namespace atrium.worker
+
+priv fn moderation_auth_case(mut st: WorkerState, op: str, status: u16, body: str) -> (atrium.WorkerCmd, u64)
+    needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    st.force_sync_now = false
+    st.store.rooms.insert("!a:srv", matrix.types.RoomSummary { room_id: "!a:srv" })
+    st.store.rooms.insert("!r", matrix.types.RoomSummary { room_id: "!r" })
+    match op {
+        "member" | "state" | "ban" | "kick" | "unban" => {
+            if op == "state" || op == "member" {
+                http.ClientStubCtrl.on(.Get, .Any, status, body)
+                return (safety_cmd(if op == "member" { .Member } else { .Moderate(.Ban) }), 1)
+            }
+            let state = if op == "unban" { moderation_state().replace(r#""@bob:srv","content":{"membership":"join""#, r#""@bob:srv","content":{"membership":"ban""#) }
+                else { moderation_state() }
+            http.ClientStubCtrl.on(.Get, .Any, 200, state)
+            http.ClientStubCtrl.on(.Post, .Any, status, body)
+            let action: matrix.MemberAction = match op { "kick" => .Kick, "ban" => .Ban, _ => .Unban }
+            (safety_cmd(.Moderate(action)), 2)
+        }
+        "user" | "room" | "event" => {
+            http.ClientStubCtrl.on(.Post, .Any, status, body)
+            if op != "event" { return (safety_cmd(if op == "room" { .ReportRoom } else { .ReportUser }), 1) }
+            st.store.apply_sync(matrix.types.SyncResponse { next_batch: "n", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!r", timeline_events: [matrix.types.TimelineEvent {
+                    room_id: "!r", event_id: "$$msg", sender: "@bob:srv", event_type: "m.room.message", body: "hello"
+                }]
+            }] })
+            (.Safety { request: atrium.SafetyRequest {
+                action: .ReportEvent, room_id: "!r", target: "$$msg", session_gen: 7, request_id: 1
+            }, reason: "spam" }, 1)
+        }
+        "mutual" => {
+            http.ClientStubCtrl.on(.Get, .Any, status, body)
+            (.Mutual(shared_request()), 1)
+        }
+        "versions" | "invite" | "compare" | "save" => {
+            if op == "versions" {
+                http.ClientStubCtrl.on_get("/_matrix/client/versions", status, body)
+                return (invite_command(.None), 1)
+            }
+            http.ClientStubCtrl.on_get("/_matrix/client/versions", 200, r#"{"versions":["v1.20"]}"#)
+            if op == "save" {
+                http.ClientStubCtrl.on_get(INVITE_CONFIG_PATH, 404, r#"{"errcode":"M_NOT_FOUND"}"#)
+                http.ClientStubCtrl.on(.Put, .Any, status, body)
+                return (invite_command(.Some(true)), 3)
+            }
+            http.ClientStubCtrl.on_get(INVITE_CONFIG_PATH, status, body)
+            (invite_command(if op == "invite" { .None } else { .Some(true) }), 2)
+        }
+        _ => schedule_auth_case(op, status, body)
+    }
+}
+
+priv fn schedule_auth_case(op: str, status: u16, body: str) -> (atrium.WorkerCmd, u64) needs { http.ClientStubCtrl } {
+    let item = atrium.ScheduledRef { room_id: "!a:srv", id: "d" }
+    let job: atrium.ScheduleJob = match op {
+        "probe" => .Probe
+        "review" => .Review(item.clone())
+        "cancel" => .Cancel(item.clone())
+        "release" | "recheck" | "release-state" => .Release(matrix.api.DelayedText {
+            room_id: "!a:srv", delay_id: "d", delay_ms: 10000, delayed_since_ts: 200
+            raw_content: r#"{"body":"hello","msgtype":"m.text"}"#
+            content: matrix.api.DelayedContent { body: "hello", msgtype: "m.text" }
+        })
+        _ => .Create { txn: "t", delay: 10000, body: "hello", html: "", mentions: matrix.types.Mentions {} }
+    }
+    let cmd = atrium.WorkerCmd.ScheduleJob { room: "!a:srv", gen: 7, serial: 1, job: job.clone() }
+    let count = 1u64
+    if job is .Create { .. } | .Probe {
+        if op == "probe" || op == "limits" {
+            http.ClientStubCtrl.on(.Get, .Any, status, body)
+            return (move cmd, count)
+        }
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/capabilities",
+            200, r#"{"capabilities":{"m.delayed_events":{"max_delay_ms":30000,"max_scheduled":2}}}"#)
+        count += 1
+    }
+    if job is .Create { .. } | .Release(_) {
+        let base = "/_matrix/client/v3/rooms/%21a%3Asrv/state"
+        for kind in ["member/%40alice%3Asrv", "tombstone", "encryption"] {
+            let path = "$base/m.room.$kind"
+            if op == kind || op == "release-state" {
+                http.ClientStubCtrl.on_get(path, status, body)
+                return (move cmd, count)
+            }
+            if kind.starts_with("member") { http.ClientStubCtrl.on_get(path, 200, r#"{"membership":"join"}"#) }
+            else { http.ClientStubCtrl.on_get(path, 404, r#"{"errcode":"M_NOT_FOUND"}"#) }
+            count += 1
+        }
+    }
+    if op == "release" {
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/delayed_events/d", 200,
+            r#"{"room_id":"!a:srv","delay_id":"d","type":"m.room.message","delay_ms":10000,"delayed_since_ts":200,"content":{"body":"hello","msgtype":"m.text"}}"#)
+        count += 1
+    }
+    if op == "review" || op == "recheck" { http.ClientStubCtrl.on_get("/_matrix/client/v1/delayed_events/d", status, body) }
+    else if op == "create" { http.ClientStubCtrl.on(.Put, .Any, status, body) }
+    else { http.ClientStubCtrl.on(.Post, .Any, status, body) }
+    (move cmd, count)
+}
+
+priv fn moderation_auth_failure(cmd: atrium.WorkerCmd, events: Vec<atrium.WorkerEvent>) {
+    let results = 0u64
+    for ev in events {
+        let message = match ev {
+            .SafetyFinished { request, error, .. } => {
+                assert cmd is .Safety { request: req, .. } && req == request
+                error.clone()
+            }
+            .InvitePermissionResult { action, reply: .Failed(error) } => {
+                assert cmd is .InvitePermission { action: expected, .. } && expected == action
+                error.clone()
+            }
+            .MutualResult { request, result: .Err(reason) } => {
+                assert cmd is .Mutual(expected) && expected == request
+                if reason is .Failed(error) { error.clone() } else { "Unavailable" }
+            }
+            .ScheduleResult { room: "!a:srv", gen: 7, serial: 1, reply: .Err(error) } => {
+                assert cmd is .ScheduleJob { .. }
+                error.clone()
+            }
+            .CallUpdate { .. } | .CaptureInterrupted { .. } => continue
+            _ => { assert false; return }
+        }
+        assert !message.is_empty() && !message.contains("private-body")
+        results += 1
+    }
+    assert results == 1
+}
+
+priv fn check_moderation_auth(op: str) fails { NotFound } {
+    for grant in [false, true] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = offering_without_refresh()?
+            if grant { st.session = .Some(renewable()) }
+            let (cmd, count) = moderation_auth_case(mut st, op, 401, PROBE_DENIED)
+            let events = dispatch_stubbed(mut st, cmd.clone())
+            assert http.ClientStubCtrl.request_count() == count
+            let requests = http.ClientStubCtrl.requests()
+            assert requests[count - 1].headers.get("Authorization").is_some()
+            moderation_auth_failure(cmd, events)
+            membership_capture(st, events, true, grant)
+            assert st.force_sync_now && !st.store.account_data.contains_str(matrix.api.INVITE_PERMISSION)
+            assert events.filter { ev => ev is .CallUpdate { update, .. } && update.phase == .Invalid }.len() == 1
+            let blocked = dispatch_stubbed(mut st, cmd.clone())
+            moderation_auth_failure(cmd, blocked)
+            assert st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == count
+        }
+    }
+}
+
+test "moderation and reports stop capture at the rejected authenticated step without replay" {
+    for op in ["member", "state", "kick", "ban", "unban", "user", "room", "event"] { check_moderation_auth(op)? }
+}
+
+test "mutual rooms stop capture on bearer rejection without replay" {
+    check_moderation_auth("mutual")?
+}
+
+test "invite permission reads, comparisons and writes stop capture on bearer rejection without replay" {
+    for op in ["invite", "compare", "save"] { check_moderation_auth(op)? }
+}
+
+test "scheduling stops on rejected capabilities, state, review and changes without replay" {
+    for op in ["probe", "limits", "member/%40alice%3Asrv", "tombstone", "encryption", "create",
+        "review", "release-state", "recheck", "release", "cancel"] { check_moderation_auth(op)? }
+}
+
+test "anonymous versions, non-token 401 and other HTTP errors never reject the bearer" {
+    for op in ["state", "ban", "user", "mutual", "versions", "invite", "save", "probe", "create", "release", "cancel"] {
+        for (status, raw) in [(403u16, PROBE_DENIED), (401u16, r#"{"errcode":"M_FORBIDDEN","error":"M_UNKNOWN_TOKEN"}"#),
+            (401u16, PROBE_DENIED)] {
+            if status == 401 && raw == PROBE_DENIED && op != "versions" { continue }
+            provide { http.Client.Stub(.empty()) } {
+                let st = offering_without_refresh()?
+                st.session = .Some(renewable())
+                let (cmd, count) = moderation_auth_case(mut st, op, status, raw)
+                let events = dispatch_stubbed(mut st, cmd.clone())
+                assert http.ClientStubCtrl.request_count() == count
+                if op == "versions" { assert http.ClientStubCtrl.requests()[0].headers.get("Authorization").is_none() }
+                moderation_auth_failure(cmd, events)
+                membership_capture(st, events, false, true)
+                assert !st.force_sync_now
+            }
+        }
+    }
+}
+
+test "stale and unauthenticated moderation, mutual, invite and schedule requests never enter the refresh queue" {
+    for mode in ["stale", "stale blocked", "empty", "rotated"] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            st.has_initial_sync = true
+            let session = renewable()
+            if mode == "empty" { session.access_token = "" }
+            st.session = .Some(move session)
+            if mode.starts_with("stale") { st.active_session_gen = 8 }
+            if mode == "stale blocked" { st.capture = .Blocked }
+            if mode == "rotated" { st.capture = .Rotated }
+            for op in ["state", "user", "mutual", "save", "create", "release", "cancel"] {
+                let (cmd, _) = moderation_auth_case(mut st, op, 401, PROBE_DENIED)
+                let events = dispatch_stubbed(mut st, cmd.clone())
+                if mode.starts_with("stale") { assert events.is_empty() }
+                else { moderation_auth_failure(cmd, events) }
+                assert http.ClientStubCtrl.request_count() == 0 && st.after_refresh.is_empty()
+                assert !events.any { e => e is .CaptureInterrupted { .. } }
+                assert !st.refresh_required && !st.force_sync_now
+            }
+        }
+    }
+}
+
+test "ambiguous scheduling PUT stays unconfirmed without interrupting capture or replaying" {
+    for status in [408u16, 500u16, 200u16] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = offering_without_refresh()?
+            let (cmd, count) = moderation_auth_case(mut st, "create", status, PROBE_DENIED)
+            let events = dispatch_stubbed(mut st, move cmd)
+            assert events.len() == 1 && events[0] is .ScheduleResult { reply: .Unknown, .. }
+            membership_capture(st, events, false, false)
+            assert !st.force_sync_now && http.ClientStubCtrl.request_count() == count
+        }
+    }
+}
+
+test "only a new live sync restores capture and never replays moderation, reports, preferences or schedules" {
+    for op in ["ban", "user", "mutual", "save", "create", "release", "cancel"] {
+        for grant in [false, true] {
+            provide { std.sys.Host, http.Client.Stub(.empty()) } {
+                let st = call_fixture_worker()
+                if grant { st.session = .Some(renewable()) }
+                st.sync_in_flight_gen = .Some(7)
+                let (cmd, count) = moderation_auth_case(mut st, op, 401, PROBE_DENIED)
+                let out = dispatch_stubbed(mut st, cmd.clone())
+                moderation_auth_failure(cmd, out)
+                let ok = SyncOutcome.Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "n" } }
+                let _ = finish_poll(mut st, ok.clone())
+                assert st.capture == .Blocked
+                if grant {
+                    st.pending_refresh = .Some(renewable())
+                    let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+                    assert st.capture == .Rotated
+                }
+                let polls = std.sync.Channel.unbounded<SyncReq>()
+                let sink = polls.sink()
+                defer { sink.release(); polls.release() }
+                maybe_launch_sync(mut st, sink)
+                assert polls.try_recv().is_ok()
+                let blocked = dispatch_stubbed(mut st, cmd.clone())
+                moderation_auth_failure(cmd, blocked)
+                let _ = finish_poll(mut st, move ok)
+                assert st.capture == .Allowed && st.after_refresh.is_empty()
+                assert http.ClientStubCtrl.request_count() == count
+            }
+        }
+    }
+}
