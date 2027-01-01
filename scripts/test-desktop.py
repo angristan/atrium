@@ -23,6 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from unittest.mock import patch
 from urllib.parse import quote
 
@@ -455,6 +456,27 @@ def reopen_saved_profile(binary, env, state, marker):
         launcher.quit()
 
 
+def idle_sample(app, count):
+    """Opt-in only: measure CPU and main-thread scheduling on a private display."""
+    if not os.environ.get("ATRIUM_THREAD_IDLE"):
+        return
+
+    def snapshot():
+        proc = Path("/proc") / str(app.pid)
+        stat = (proc / "stat").read_bytes().rsplit(b") ", 1)[1].split()
+        status = (proc / "status").read_text().splitlines()
+        switches, = [int(line.split()[1]) for line in status if line.startswith("voluntary_ctxt_switches:")]
+        return time.monotonic(), int(stat[11]) + int(stat[12]), switches
+
+    time.sleep(4)
+    start, ticks, switches = snapshot()
+    time.sleep(10)
+    end, later, after = snapshot()
+    cpu = 100 * (later - ticks) / os.sysconf("SC_CLK_TCK") / (end - start)
+    print(f"X11: {count} window(s), idle {cpu:.2f}% CPU, "
+          f"{(after - switches)/(end - start):.1f} voluntary switches/s", flush=True)
+
+
 def thread_window(app, port, path, bob, alice_id, root_id, marker):
     # Give Bob's root a reply so it appears in Room Threads.
     request(port, "PUT", path + "send/m.room.message/seed", {
@@ -486,10 +508,12 @@ def thread_window(app, port, path, bob, alice_id, root_id, marker):
     command("room threads")
     app.wait(lambda: app.shows(marker, left=700), "Missing root in Room Threads")
     app.click(1050, 130)
+    idle_sample(app.process, 1)
     command("open thread in new window")
     thread = Desktop(app.process, app.env, exclude=app.window)
     app.wait(lambda: run("xdotool", "getwindowname", thread.window, env=app.env).decode().strip()
              == "Atrium — Thread", "Missing native thread title")
+    idle_sample(app.process, 2)
     thread.type(reply)
     thread.x("key", "Return")
     sent, = app.wait(lambda: received(1), "Bob did not receive the detached reply")
