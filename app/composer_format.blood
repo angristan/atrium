@@ -13,8 +13,13 @@ priv fn inline_start(line: str) -> u64 {
 priv fn unmarked(text: str, lo: u64, hi: u64, mark: str) -> Option<str> {
     let n = mark.len()
     let b = mark.byte(0)
-    if lo > 0 && (text.byte(lo - 1) == b || text.byte(lo - 1) == '\\') { return .None }
-    if hi < text.len() && text.byte(hi) == b { return .None }
+    if lo > 0 && text.byte(lo - 1) == '\\' { return .None }
+    // The SDK consumes the first closing pair in **a****b**. A single
+    // extra star instead belongs to the bold-italic delimiter.
+    if lo > 0 && text.byte(lo - 1) == b
+        && !(mark == "**" && text[0..lo].ends_with("**") && !text[0..lo].ends_with("***")) { return .None }
+    if hi < text.len() && text.byte(hi) == b
+        && !(mark == "**" && text[hi..text.len()].starts_with("**") && !text[hi..text.len()].starts_with("***")) { return .None }
     let parts: Vec<str> = []
     let found = false
     for line in text[lo..hi].clone().split("\n") {
@@ -33,7 +38,32 @@ priv fn unmarked(text: str, lo: u64, hi: u64, mark: str) -> Option<str> {
     .Some(std.text.join(parts, "\n"))
 }
 
-priv fn markdown_edit(text: str, sel: DraftSel, prefix: str, suffix: str) -> (DraftSel, str, DraftSel) {
+/// An undo step records the exact extent of an inserted fence, including
+/// any separators needed around a partial line. Pasted fences have no such
+/// provenance, so their surrounding line breaks always belong to the user.
+priv fn remember_fence(mut history: Vec<DraftSnap>, prefix: str, range: DraftSel, wrapped: str) {
+    if prefix != "`" || history.is_empty() || wrapped.len() <= range.hi() - range.lo()
+        || !(wrapped.starts_with("```\n") || wrapped.starts_with("\n```\n")) { return }
+    let i = history.len() - 1
+    history[i].fence = .Some(DraftSel { anchor: range.lo(), caret: range.lo() + wrapped.len() })
+}
+
+priv fn fence_range(history: [DraftSnap], lo: u64, hi: u64) -> DraftSel {
+    let literal = DraftSel { anchor: lo - 4, caret: hi + 4 }
+    if history.is_empty() { return literal }
+    let .Some(range) = history[history.len() - 1].fence else { return literal }
+    if (range.lo() == literal.lo() || range.lo() + 1 == literal.lo())
+        && (range.hi() == literal.hi() || range.hi() == literal.hi() + 1) { return range }
+    literal
+}
+
+priv fn exact_boundaries(text: str, range: DraftSel) -> bool {
+    let bytes = std.bytes.of_str(text)
+    ui.edit_snap(bytes, 0, bytes.len(), range.lo()) == range.lo()
+        && ui.edit_snap(bytes, 0, bytes.len(), range.hi()) == range.hi()
+}
+
+priv fn markdown_edit(text: str, sel: DraftSel, prefix: str, suffix: str, history: [DraftSnap]) -> (DraftSel, str, DraftSel) {
     let lo = sel.lo()
     let hi = sel.hi()
     if lo < hi && prefix == suffix && (prefix is "*" | "**" | "~~" | "`") {
@@ -47,23 +77,47 @@ priv fn markdown_edit(text: str, sel: DraftSel, prefix: str, suffix: str) -> (Dr
         if prefix == "`" && lo >= 4 && text[0..lo].ends_with("```\n") && text[hi..text.len()].starts_with("\n```")
             && (lo == 4 || text.byte(lo - 5) == '\n') && (hi + 4 == text.len() || text.byte(hi + 4) == '\n')
             && !text[lo..hi].contains("```") {
-            return (DraftSel { anchor: lo - 4, caret: hi + 4 }, text[lo..hi].clone(), directed_selection(sel, lo - 4, hi - 4))
+            let range = fence_range(history, lo, hi)
+            let next = directed_selection(sel, range.lo(), range.lo() + (hi - lo))
+            return (range, text[lo..hi].clone(), next)
         }
-        // Chaining bold and italic creates a run of three stars. Remove
-        // only the requested style and keep the inner text selected.
-        if (prefix == "*" || prefix == "**") && text[0..lo].ends_with("***") && text[hi..text.len()].starts_with("***") {
-            if unmarked(text, lo - 3, hi + 3, "***") is .Some(plain) {
+        // A combined emphasis span can be selected with or without its
+        // delimiters. Preserve the style that wasn't toggled.
+        if prefix == "*" || prefix == "**" {
+            let outer = text[0..lo].ends_with("***") && text[hi..text.len()].starts_with("***")
+            let a = if outer { lo - 3 } else { lo }
+            let b = if outer { hi + 3 } else { hi }
+            if unmarked(text, a, b, "***") is .Some(plain) {
                 let keep = if n == 1 { "**" } else { "*" }
-                let (wrapped, _) = markdown_wrap(plain, DraftSel { anchor: 0, caret: plain.len() }, keep, keep)
-                let a = lo - n
-                let b = lo - 3 + wrapped.len() - keep.len()
-                return (DraftSel { anchor: lo - 3, caret: hi + 3 }, move wrapped, directed_selection(sel, a, b))
+                let (wrapped, inner) = markdown_wrap(plain, DraftSel { anchor: 0, caret: plain.len() }, keep, keep)
+                let next = directed_selection(sel, a + inner.lo(), a + inner.hi())
+                return (DraftSel { anchor: a, caret: b }, move wrapped, next)
             }
         }
-        if lo >= n && text[0..lo].ends_with(prefix) && text[hi..text.len()].starts_with(prefix) {
-            if unmarked(text, lo - n, hi + n, prefix) is .Some(plain) {
-                let next = directed_selection(sel, lo - n, lo - n + plain.len())
-                return (DraftSel { anchor: lo - n, caret: hi + n }, move plain, next)
+        // Look through one intact inner style, e.g. **~~selection~~**.
+        // Never interpret formatting inside a literal code span.
+        if prefix != "`" && !text[lo..hi].contains("\n") {
+            for inner in ["~~", "***", "**", "*"] {
+                if inner == prefix || !text[0..lo].ends_with(inner) || !text[hi..text.len()].starts_with(inner) { continue }
+                let width = inner.len()
+                let a = lo - width
+                let b = hi + width
+                if !text[0..a].ends_with(prefix) || !text[b..text.len()].starts_with(prefix) { continue }
+                if unmarked(text, a, b, inner).is_none() { continue }
+                if unmarked(text, a - n, b + n, prefix) is .Some(plain) {
+                    return (DraftSel { anchor: a - n, caret: b + n }, move plain, directed_selection(sel, lo - n, hi - n))
+                }
+            }
+        }
+        // markdown_wrap leaves the selection outside a leading or trailing
+        // empty line, so the two ends can have different marker offsets.
+        let left = if text.byte(lo) == '\n' { 0 } else { n }
+        let right = if text.byte(hi - 1) == '\n' { 0 } else { n }
+        if (left > 0 || right > 0) && (left == 0 || text[0..lo].ends_with(prefix))
+            && (right == 0 || text[hi..text.len()].starts_with(prefix)) {
+            if unmarked(text, lo - left, hi + right, prefix) is .Some(plain) {
+                let next = directed_selection(sel, lo - left, lo - left + plain.len())
+                return (DraftSel { anchor: lo - left, caret: hi + right }, move plain, next)
             }
         }
         if unmarked(text, lo, hi, prefix) is .Some(plain) {
@@ -149,6 +203,7 @@ priv fn thread_history(mut s: AppState, redo: bool) {
         s.thread_editor.undo.pop() catch { std.NotFound {} => return }
     }
     let current = thread_snapshot(s)
+    current.fence = snap.fence
     if redo { s.thread_editor.undo.push(move current) } else { s.thread_editor.redo.push(move current) }
     s.thread_marks = snap.marks
     s.thread_draft = snap.text
