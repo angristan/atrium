@@ -154,18 +154,82 @@ class Screen:
                 self.xt.XTestFakeKeyEvent(self.conn, code, 0, 0)
         self.x.XFlush(self.conn)
 
+    def fit_window(self, client, timeout):
+        # Cinny opens a smaller window on bare Xvfb. Include placement in
+        # the launch interval, and never query the user's desktop.
+        deadline = clock() + timeout
+        while clock() < deadline and client.poll() is None:
+            found = sp.run(["xdotool", "search", "--onlyvisible", "--class", "."],
+                           capture_output=True, timeout=3).stdout.splitlines()
+            if found:
+                break
+            time.sleep(.02)
+        else:
+            raise RuntimeError("No visible client window")
+        if len(found) != 1 or not found[0].isdigit():
+            raise RuntimeError("Expected one client window on private Xvfb")
+        window = found[0].decode("ascii")
+        protocols = sp.check_output(["xprop", "-id", window, "WM_PROTOCOLS"], timeout=3)
+        if b"WM_DELETE_WINDOW" not in protocols:
+            raise RuntimeError("No clean window close available")
+        for action in (["windowsize", "--sync", window, str(WIDTH), str(HEIGHT)],
+                       ["windowmove", "--sync", window, "0", "0"], ["windowfocus", window]):
+            sp.run(["xdotool", *action], check=True, timeout=5, **QUIET)
+        return int(window)
+
+    def close_window(self, window):
+        # Deliver the same WM_PROTOCOLS message as a window manager. Killing
+        # or destroying the window directly can corrupt a saved profile.
+        class ClientMessage(C.Structure):
+            _fields_ = [("type", C.c_int), ("serial", C.c_ulong), ("send_event", C.c_int),
+                        ("display", C.c_void_p), ("window", C.c_ulong), ("message_type", C.c_ulong),
+                        ("format", C.c_int), ("data", C.c_long * 5)]
+
+        self.x.XInternAtom.restype = C.c_ulong
+        protocols = self.x.XInternAtom(self.conn, b"WM_PROTOCOLS", 1)
+        delete = self.x.XInternAtom(self.conn, b"WM_DELETE_WINDOW", 1)
+        event = ClientMessage(type=33, display=self.conn, window=window,
+                              message_type=protocols, format=32, data=(delete, 0, 0, 0, 0))
+        # A window can disappear between the device check and this event.
+        # X errors are asynchronous; the default BadWindow handler exits
+        # Python before its profile and child-process guards can run.
+        errors = []
+
+        @C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_void_p)
+        def on_error(_display, _event):
+            errors.append(True)
+            return 0
+
+        self.x.XSetErrorHandler.argtypes = [C.c_void_p]
+        self.x.XSetErrorHandler.restype = C.c_void_p
+        previous = self.x.XSetErrorHandler(on_error)
+        try:
+            sent = protocols and delete and self.x.XSendEvent(
+                self.conn, C.c_ulong(window), 0, 0, C.byref(event))
+            self.x.XSync(self.conn, 0)
+        finally:
+            self.x.XSetErrorHandler(previous)
+        if not sent or errors:
+            raise RuntimeError("Clean window close failed")
+
 
 def snapshot(pid):
     # Include renderer/utility descendants even when they change process group.
     children = {}
     stats = {}
-    for entry in Path("/proc").glob("[0-9]*/stat"):
-        try:
-            fields = entry.read_text().rsplit(")", 1)[1].split()
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
+    # This runs in a private PID namespace. A denied read could hide a
+    # renderer and its whole subtree, even with identical endpoint PID sets.
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
             continue
-        if fields[0] != "Z":
-            child = int(entry.parent.name)
+        try:
+            fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError as exc:
+            raise RuntimeError("Incomplete process accounting") from exc
+        if fields[0] != b"Z":
+            child = int(entry.name)
             children.setdefault(int(fields[1]), []).append(child)
             stats[child] = (int(fields[19]), int(fields[11]) + int(fields[12]))
     pending = [pid]
@@ -174,12 +238,21 @@ def snapshot(pid):
     while pending:
         p = pending.pop()
         pending.extend(children.get(p, []))
+        if p not in stats:
+            raise RuntimeError("Client unavailable during process accounting")
         start, cpu = stats[p]
         ticks[p, start] = cpu
+        counters = {}
         for line in Path(f"/proc/{p}/smaps_rollup").read_text().splitlines():
             key, *rest = line.split()
             if key in totals:
-                totals[key] += int(rest[0])
+                if key in counters or len(rest) != 2 or rest[1] != "kB" or not rest[0].isdigit():
+                    raise RuntimeError("Invalid process memory counters")
+                counters[key] = int(rest[0])
+        if counters.keys() != totals.keys() or not 0 < counters["Pss:"] <= counters["Rss:"]:
+            raise RuntimeError("Missing or inconsistent process memory counters")
+        for key, value in counters.items():
+            totals[key] += value
     return ticks, totals["Rss:"], totals["Pss:"]
 
 
@@ -222,7 +295,7 @@ ATRIUM = {
     "login": [3, [600, 326, 1], .2, "Control_L+a", .2, "homeserver", .25,
               [600, 396, 1], .3, "username", .25, [600, 466, 1], .3, "password",
               .35, "Return", 2],
-    "select": [[700, 585, 1]],  # Later, on the new device verification prompt
+    "select": ["Escape"],  # Dismiss Security on a new device
     "ready": [[402, 14, 58, 22], [402, 730, 190, 18], [410, 785, 120, 17],
               [450, 345, 160, 20]],
     "scroll": [700, 400, 4], "scrolled": [[402, 346, 175, 19]],
@@ -230,6 +303,34 @@ ATRIUM = {
     "search": "Control_L+k", "query": "b", "results": [[451, 180, 90, 30]],
     "room": [145, 276, 1], "switched": [[402, 14, 50, 22], [402, 730, 190, 18]],
     "reset": [[145, 247, 1]],
+}
+
+
+# Cinny Desktop 5.0.1. The connecting banner moves the header and
+# sidebar down 28 pixels, leaving the bottom of the timeline in place.
+CINNY = {
+    "name": "cinny", "restore": "cinny-5.0.1",
+    "expected": "47c5c729b3f0f1866b01c5d45d9e2bd77fdf7459a0badd7769679602e04d1623",
+    "login": [3, [575, 160, 1], .2, "Control_L+a", .1, "homeserver", 2, "Tab",
+              .3, "Tab", .3, "username", .2, "Tab", .2, "password", .2, "Return"],
+    "chooser": [[[546, 147, 229, 54], [532, 276, 51, 21], [767, 277, 73, 18]],
+                "e8d034d670078614d6faeeb659de11afe1702225be1b88243696b6d8dad9a704"],
+    "account": [576, 289, 1],
+    "sidebars": [
+        [[[116, 310, 68, 95]], "d30d276d0a51b8a9e4a6f9783603fcd1da602187513a3bee3dbba70c5bf5aff6"],
+        [[[116, 258, 64, 100]], "497b6ac61cffd38aa471547442e898ed3357403d127d2534e3dec09692be25a2"],
+    ],
+    # Amber is centered at y=241 or 269. Click in the overlap of the two
+    # rows in case the banner changes between the pixel check and XTest.
+    "select_room": [145, 255, 1],
+    "ready": [[402, 14, 72, 26], [402, 708, 169, 22], [419, 775, 123, 24]],
+    "ready_rgb": "dd65eb581942e18f5222e693ce8847b535ff88d9c1f565074ff6d319211cdf5b",
+    "connecting": [[402, 42, 72, 26], "a34ea15a75a849d085fb48cd9c29fc28826de6406adbdb883f7799e93fc7da48"],
+    "scroll": [660, 430, 4], "scrolled": [[402, 706, 156, 22]],
+    "composer": [570, 795, 1], "typed": [[405, 778, 7, 16]],
+    "search": "Control_L+k", "query": "b", "results": [[448, 303, 43, 26]],
+    "room": [145, 279, 1], "switched": [[402, 14, 72, 26], [402, 708, 169, 22]],
+    "reset": [[145, 241, 1], [660, 430, 5]],
 }
 
 
@@ -302,6 +403,41 @@ def wait_for_pixels(read, expected, name, client, screen, start, timeout):
     return elapsed * 1000
 
 
+def matches_rgb(screen, regions, expected):
+    pixels = b"".join(screen.crop(r) for r in regions)
+    rgb = bytearray(len(pixels) // 4 * 3)
+    rgb[::3], rgb[1::3], rgb[2::3] = pixels[2::4], pixels[1::4], pixels[::4]
+    return hashlib.sha256(rgb).hexdigest() == expected
+
+
+def select_amber(plan, screen, client, timeout, started, already_open=None):
+    def ready():
+        return any(matches_rgb(screen, regions, digest) for regions, digest in plan["sidebars"])
+
+    wait_for_pixels(ready, True, "saved room list", client, screen, started, timeout)
+    if already_open and already_open():
+        raise RuntimeError("Amber already visible before room selection")
+    screen.event(plan["select_room"])
+
+
+def restore_cinny(plan, screen, client, timeout, started):
+    """Measure an assisted launch separately from a client's automatic restore."""
+    chooser = wait_for_pixels(lambda: matches_rgb(screen, *plan["chooser"]), True,
+                              "account chooser", client, screen, started, timeout)
+    screen.event(plan["account"])
+    normal = plan["ready"]
+    header, digest = plan["connecting"]
+    connecting = [header, *normal[1:]]
+
+    def visible():
+        return (matches_rgb(screen, normal, plan["ready_rgb"])
+                or matches_rgb(screen, connecting, digest))
+
+    select_amber(plan, screen, client, timeout, started, visible)
+    elapsed = wait_for_pixels(visible, True, "selected workspace", client, screen, started, timeout)
+    return dict(chooser_ms=chooser, assisted_workspace_ms=elapsed)
+
+
 def replay(screen, client, refs, plan, args, started, workspace, sync=None):
     recording = not refs
     samples = {}
@@ -343,11 +479,22 @@ def replay(screen, client, refs, plan, args, started, workspace, sync=None):
         screen.event(action)
         time.sleep(.35)
 
-    capture("startup", plan["ready"])
+    assisted = plan.get("restore") == "cinny-5.0.1"
+    if assisted:
+        samples.update(restore_cinny(plan, screen, client, args.timeout, started))
+    else:
+        capture("startup", plan["ready"])
     if sync:
         read, baseline = sync
         samples["sync_observed_ms"] = observe_sync(
             read, baseline, client, started, args.sync_timeout, calibrating=recording)
+    if assisted:
+        # Wait for the connecting banner to clear before replaying clicks.
+        # Only the standard, fully restored layout can become a reference.
+        wait_for_pixels(lambda: matches_rgb(screen, plan["ready"], plan["ready_rgb"]), True,
+                        "connected workspace", client, screen, clock(), args.timeout)
+        if recording:
+            capture("startup", plan["ready"])
     if not recording:
         time.sleep(args.settle)
         if children() - client.previous_children != {client.pid}:
@@ -416,6 +563,10 @@ def preflight(plan, screen, account, client, timeout):
                 raise RuntimeError("Sign-in failed: no new device on fixture account")
             raise RuntimeError("Sign-in failed: no successful initial sync")
         time.sleep(.25)
+    if plan.get("restore") == "cinny-5.0.1":
+        select_amber(plan, screen, client, timeout, clock())
+        wait_for_pixels(lambda: matches_rgb(screen, plan["ready"], plan["ready_rgb"]),
+                        True, "initial workspace", client, screen, clock(), timeout)
     for action in plan.get("select", []):
         screen.event(action)
         time.sleep(.5)
@@ -431,23 +582,48 @@ def run(plan, home, refs, args, bus, account=None, setup=False, workspace=None):
         if account:
             read = account["sync_stats"]
             sync = read, sync_baseline(read, args.sync_timeout)
+        assisted = plan.get("restore") == "cinny-5.0.1"
+        if assisted and not setup:
+            devices, _ = account["progress"]()
         started = clock()
         with process(command, env=env, cwd=home) as client:
+            if assisted:
+                window = screen.fit_window(client, args.timeout)
             if setup:
                 samples = {"workspace": preflight(plan, screen, account, client, args.timeout)}
             else:
                 samples = replay(screen, client, refs, plan, args, started, workspace, sync)
-            screen.event(plan.get("quit", "Control_L+q"))
+            if assisted:
+                if not setup and account["progress"]()[0] != devices:
+                    raise RuntimeError("Saved profile changed devices")
+                screen.close_window(window)
+            else:
+                screen.event(plan.get("quit", "Control_L+q"))
             try:
                 status = client.wait(timeout=.5 if not account else 10)
                 if status:
                     raise RuntimeError("Abnormal client exit")
+                if assisted:
+                    await_children(client.previous_children)
                 samples["forced_exit"] = 0
             except sp.TimeoutExpired:
                 if account:
                     raise RuntimeError("Live profile requires clean shutdown")
                 samples["forced_exit"] = 1
             return samples
+
+
+def await_children(previous):
+    """Require natural renderer shutdown before the emergency cleanup guard."""
+    deadline = clock() + 4
+    while pending := children() - previous:
+        for pid in pending:
+            reaped, status = os.waitpid(pid, os.WNOHANG)
+            if reaped and os.waitstatus_to_exitcode(status):
+                raise RuntimeError("Abnormal descendant exit")
+        if clock() >= deadline:
+            raise RuntimeError("Client left live descendants")
+        time.sleep(.02)
 
 
 @contextmanager
@@ -501,6 +677,8 @@ def validate(plans):
         raise ValueError("Expected unique client names")
     for p in plans:
         p["binary"] = str(Path(p["binary"]).resolve(strict=True))
+        if "restore" in p and (p["name"], p["restore"]) != ("cinny", "cinny-5.0.1"):
+            raise ValueError("Unsupported saved-account selection")
         if not isinstance(p["login"], list) or not all(
                 key in p["login"] for key in ("homeserver", "username", "password")):
             raise ValueError("Expected synthetic sign-in steps")
@@ -519,6 +697,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--demo", type=Path, help="release Atrium executable")
     source.add_argument("--atrium", type=Path, help="release executable for live Synapse")
+    source.add_argument("--cinny", type=Path, help="Cinny Desktop 5.0.1 with explicit account and room selection")
     source.add_argument("--live", type=Path, help="JSON array of approved launch plans")
     source.add_argument("--check-fixture", action="store_true", help="seed and verify four readers only")
     parser.add_argument("--runs", type=int, default=3)
@@ -532,7 +711,7 @@ def main():
     parser.add_argument("--review", type=Path, help="save synced live crops without timing")
     args = parser.parse_args()
     if args.review:
-        if not (args.live or args.atrium):
+        if not (args.live or args.atrium or args.cinny):
             parser.error("--review requires a live plan")
         if args.review.exists():
             parser.error("--review requires a new output directory")
@@ -557,7 +736,10 @@ def main():
         plans = []
         names = ["atrium", "cinny", "element", "nheko"]
     else:
-        plans = [dict(ATRIUM, binary=args.atrium)] if args.atrium else json.loads(args.live.read_text())
+        if args.live:
+            plans = json.loads(args.live.read_text())
+        else:
+            plans = [dict(CINNY, binary=args.cinny) if args.cinny else dict(ATRIUM, binary=args.atrium)]
         names = validate(plans)
     for p in plans:
         with open(p["binary"], "rb") as f:

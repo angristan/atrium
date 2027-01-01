@@ -1,6 +1,8 @@
 """Fast, offline checks for desktop-bench.py. Run directly; outside CI."""
 
 from contextlib import contextmanager
+import hashlib
+import os
 from pathlib import Path
 import runpy
 import signal
@@ -10,7 +12,7 @@ import time
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import call, Mock, patch
 
 from desktop_fixture import parse_sync_stats, SyncStats
 
@@ -30,6 +32,41 @@ class DesktopTests(unittest.TestCase):
             self.assertGreater(result["pss_KiB"], 0)
             self.assertGreaterEqual(result["rss_KiB"], result["pss_KiB"])
         self.assertIsNotNone(child.poll())
+
+    def test_snapshot_rejects_an_unreadable_child_stat(self):
+        original = Path.read_bytes
+        with bench["process"](["sleep", "3"]) as child:
+            path = Path(f"/proc/{child.pid}/stat")
+
+            def read(entry):
+                if entry == path:
+                    raise PermissionError
+                return original(entry)
+
+            with patch.object(Path, "read_bytes", read), \
+                    self.assertRaisesRegex(RuntimeError, "process accounting"):
+                bench["snapshot"](os.getpid())
+
+    def test_idle_requires_both_memory_counters_for_every_process(self):
+        original = Path.read_text
+        with bench["process"](["sleep", "3"]) as child:
+            path = Path(f"/proc/{child.pid}/smaps_rollup")
+            for counters in ("Rss: 32 kB\n", "Pss: 32 kB\n", "Rss: 32 kB\nPss: 0 kB\n",
+                             "Rss: 32 kB\nPss: 33 kB\n", "Rss: 32 kB\nPss: 32 B\n"):
+                with self.subTest(counters=counters), patch.object(
+                        Path, "read_text", lambda p: counters if p == path else original(p)), \
+                        self.assertRaisesRegex(RuntimeError, "memory counters"):
+                    bench["snapshot"](child.pid)
+
+    def test_atrium_setup_dismisses_security_after_initial_sync(self):
+        plan = bench["ATRIUM"]
+        client, screen = Mock(), Mock()
+        client.poll.return_value = None
+        progress = Mock(side_effect=[({"old"}, 1), ({"old", "new"}, 2)])
+        with patch.dict(bench["preflight"].__globals__, login=Mock()), patch.object(time, "sleep"):
+            result = bench["preflight"](plan, screen, {"progress": progress}, client, 2)
+        screen.event.assert_called_once_with("Escape")
+        self.assertEqual(len(result), len(plan["ready"]))
 
     def test_detached_grandchild_is_reaped_on_exit_and_interruption(self):
         for interrupt in (False, True):
@@ -246,6 +283,124 @@ if sys.argv[2] == 'True':
         for bad in (dict(ready=[]), dict(switched=[[]]), dict(login=["password"])):
             with self.assertRaises(ValueError):
                 bench["validate"]([{**plan, **bad}])
+
+    def test_assisted_launch_requires_explicit_cinny_plan(self):
+        plan = dict(bench["CINNY"], binary=__file__)
+        self.assertEqual(bench["validate"]([plan]), ["cinny"])
+        for bad in (dict(name="atrium"), dict(restore="other")):
+            with self.assertRaisesRegex(ValueError, "saved-account"):
+                bench["validate"]([{**plan, **bad}])
+
+    def test_assisted_launch_times_both_choices_and_handles_connecting_banner(self):
+        restore = bench["restore_cinny"]
+        plan = bench["CINNY"]
+        for shifted in (False, True):
+            with self.subTest(shifted=shifted):
+                client, screen = Mock(), Mock()
+                client.poll.return_value = screen.server.poll.return_value = None
+                chosen = plan["sidebars"][int(shifted)]
+                checks = {plan["chooser"][1], chosen[1]}
+                target = plan["connecting"][1] if shifted else plan["ready_rgb"]
+                matches = Mock(side_effect=lambda _, rects, digest: digest in checks or
+                               (screen.event.call_count == 2 and digest == target))
+                with patch.dict(restore.__globals__, clock=Mock(side_effect=[.5, 1, 1.25]),
+                                matches_rgb=matches):
+                    result = restore(plan, screen, client, 5, 0)
+                self.assertEqual(result, dict(chooser_ms=500, assisted_workspace_ms=1250))
+                self.assertEqual(screen.event.call_args_list,
+                                 [call(plan["account"]), call([145, 255, 1])])
+                if shifted:
+                    self.assertEqual(matches.call_args.args[1],
+                                     [plan["connecting"][0], *plan["ready"][1:]])
+
+    def test_assisted_launch_rejects_an_already_visible_room(self):
+        restore = bench["restore_cinny"]
+        plan = bench["CINNY"]
+        for shifted in (False, True):
+            with self.subTest(shifted=shifted):
+                client, screen = Mock(), Mock()
+                client.poll.return_value = screen.server.poll.return_value = None
+                screen.crop.return_value = b"\x03\x02\x01\xff"
+                digest = hashlib.sha256(b"\x01\x02\x03").hexdigest()
+                target = hashlib.sha256(b"\x01\x02\x03" * len(plan["ready"])).hexdigest()
+                case = dict(plan, chooser=([plan["ready"][0]], digest),
+                            sidebars=[([plan["ready"][0]], digest)],
+                            ready_rgb="absent" if shifted else target,
+                            connecting=(plan["connecting"][0], target if shifted else "absent"))
+                with patch.dict(restore.__globals__, clock=Mock(side_effect=[1, 1, 6])), \
+                        self.assertRaisesRegex(RuntimeError, "already visible"):
+                    restore(case, screen, client, 5, 0)
+                screen.event.assert_called_once_with(plan["account"])
+
+    def test_assisted_launch_rejects_missing_chooser_before_clicking(self):
+        client, screen = Mock(), Mock()
+        client.poll.return_value = screen.server.poll.return_value = None
+        screen.crop.return_value = b"\x00" * 4
+        with self.assertRaisesRegex(RuntimeError, "account chooser"):
+            bench["restore_cinny"](bench["CINNY"], screen, client, 1, 0)
+        screen.event.assert_not_called()
+
+    def test_rgb_probe_ignores_only_xwd_padding(self):
+        screen = Mock()
+        screen.crop.side_effect = [b"\x03\x02\x01\x00", b"\x06\x05\x04\xff"]
+        digest = hashlib.sha256(bytes(range(1, 7))).hexdigest()
+        self.assertTrue(bench["matches_rgb"](screen, [[0, 0, 1, 1], [1, 1, 1, 1]], digest))
+
+    def test_assisted_restore_requires_existing_devices_and_clean_close(self):
+        run = bench["run"]
+        client, screen = Mock(), Mock()
+        screen.fit_window.return_value = 81
+        client.wait.return_value = 0
+        client.previous_children = bench["children"]()
+        args = SimpleNamespace(timeout=2, sync_timeout=3)
+        plan = dict(bench["CINNY"], binary="cinny")
+
+        @contextmanager
+        def display(_):
+            yield screen
+
+        @contextmanager
+        def process(*args, **kwargs):
+            yield client
+
+        progress = Mock(side_effect=[({"old"}, 1), ({"old", "new"}, 2), ({"old"}, 1), ({"old"}, 1)])
+        account = {"sync_stats": Mock(return_value=SyncStats()), "progress": progress}
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+                run.__globals__, display=display, process=process, replay=Mock(return_value={})):
+            with self.assertRaisesRegex(RuntimeError, "changed devices"):
+                run(plan, Path(home), {}, args, {}, account)
+            row = run(plan, Path(home), {}, args, {}, account)
+            self.assertEqual(row["forced_exit"], 0)
+            screen.close_window.assert_called_once_with(81)
+
+    def test_lingering_renderer_invalidates_run(self):
+        wait = bench["await_children"]
+        with patch.dict(wait.__globals__, children=lambda: {11, 12}, clock=Mock(side_effect=[0, 5])), \
+                patch.object(os, "waitpid", return_value=(0, 0)) as reap, \
+                self.assertRaisesRegex(RuntimeError, "descendants"):
+            wait({11})
+        reap.assert_called_once_with(12, os.WNOHANG)
+
+    def test_failed_renderer_invalidates_run(self):
+        wait = bench["await_children"]
+        for status in (signal.SIGSEGV, 1 << 8):
+            with self.subTest(status=status), \
+                    patch.dict(wait.__globals__, children=Mock(side_effect=[{11, 12}, {11}])), \
+                    patch.object(os, "waitpid", return_value=(12, status)), \
+                    self.assertRaisesRegex(RuntimeError, "Abnormal descendant"):
+                wait({11})
+
+    def test_stale_window_is_a_recoverable_error(self):
+        screen = Mock()
+        screen.conn = 1
+        handlers = []
+        screen.x.XSetErrorHandler.side_effect = lambda f: handlers.append(f) or 42
+        screen.x.XInternAtom.side_effect = [1, 2]
+        screen.x.XSendEvent.return_value = 1
+        screen.x.XSync.side_effect = lambda *_: handlers[0](None, None)
+        with self.assertRaisesRegex(RuntimeError, "window close"):
+            bench["Screen"].close_window(screen, 17)
+        self.assertEqual(handlers[-1], 42)
 
     def test_profile_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:

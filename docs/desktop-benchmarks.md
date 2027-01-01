@@ -54,7 +54,7 @@ python3 -B scripts/desktop-bench.py --atrium /tmp/atrium-release \
 
 Each calibration or cold/warm pair gets a fresh profile and a private D-Bus and Secret Service from `scripts/test-keyring.py`. Sign-in runs once per profile outside the timing window. Random fixture credentials go to xdotool via stdin. The harness requires both a new device on the intended account and a successful classic initial `/sync` since setup began. The latter uses Synapse's `synapse_http_server_response_time_seconds_count` metric with `code="200"`, `servlet="SyncRestServlet"` and `tag="sync_v2:initial_sync"` (tested with Synapse 1.165.0). This counter is server-wide: only the current client may run during sign-in. Clients using only sliding sync or servers with different metrics fail this check.
 
-After sync, Atrium dismisses the new-device verification prompt with Later. The harness records the workspace, quits cleanly and checks that relaunch restores those same pixels. `--review` then saves **only the measured rectangles** as private PPM files. It never saves sign-in screenshots. Check the `startup` crops for Amber, message 079, the composer and an unobstructed middle line; `scroll` for the newly visible numbered line; `input` for x; `search` for Birch after typing b; and `room` for Birch and its message 079. Keep review output private and delete it when done.
+After sync, the harness presses Escape to close Atrium’s Security panel. It records the workspace, quits cleanly and checks that relaunch restores those same pixels. `--review` then saves **only the measured rectangles** as private PPM files. It never saves sign-in screenshots. Check the `startup` crops for Amber, message 079, the composer and an unobstructed middle line; `scroll` for the newly visible numbered line; `input` for x; `search` for Birch after typing b; and `room` for Birch and its message 079. Keep review output private and delete it when done.
 
 The built-in `ATRIUM` plan pins the reviewed `expected` fingerprint for 1320 × 840, dark theme, DejaVu Sans 2.37, Noto Color Emoji 2.051 and lavapipe. Timed live runs require a matching digest of all calibration crops before any pair. A different font, scale, theme or renderer may need fresh review. Check the visual content before updating the fingerprint; never approve the digest automatically. Each subsequent profile must reproduce the verified workspace before timing. A failed sign-in, missing initial sync, unexpected modal covering a probe, failed session restore or changed calibration invalidates the run.
 
@@ -66,15 +66,35 @@ Before each launch, the harness waits for the previous process’s long poll to 
 
 `sync_200` and `sync_errors` count completed classic sync responses by HTTP status (200 and all other statuses). `sync_body_bytes` counts their response bodies, including errors. `sync_window_ms` measures the interval from launch through the final counter read after the timeline reset, before quit. The interval varies by client and run. The counters exclude requests, headers, other endpoints and unfinished polls. Only one client may use the server at a time.
 
+### Cinny Desktop 5.0.1
+
+This version opens an account chooser on relaunch. The `CINNY` plan selects the saved account and then Amber, using the same signed-in profile and device. Install `xprop` in the benchmark environment alongside the shared dependencies. Use a foreground executable with its normal WebKit sandbox.
+
+```sh
+python3 -B scripts/desktop-bench.py --cinny /path/to/cinny --review /tmp/cinny-probes
+python3 -B scripts/desktop-bench.py --cinny /path/to/cinny \
+  --runs 3 --settle 2 --idle 5 > /tmp/cinny-live.jsonl
+```
+
+Report the following two times separately from automatic `startup_ms`. Both start immediately before launch and include window placement on Xvfb.
+
+| Metric | End |
+| --- | --- |
+| `chooser_ms` | The saved account appears, before the first click. |
+| `assisted_workspace_ms` | After both clicks, Amber’s header, last message and composer placeholder are visible together. |
+
+During connection, a banner shifts the header and room list by 28 pixels. The plan checks both layouts against reviewed RGB crops and clicks where Amber’s row overlaps in the two layouts. It rejects an already open room, waits for a successful sync and the normal layout before replaying interactions, and checks that the device set is unchanged. A successful response may arrive near the end of the server’s long poll even when the workspace appears quickly. The harness closes the window through `WM_DELETE_WINDOW` and checks for lingering or abnormally terminated descendants it adopts. It cannot see exit statuses already collected by the client.
+
 ### Compare multiple clients
 
-Use `--live plans.json` with one array of approved plans for Atrium, Element Desktop, Cinny Desktop and Nheko. Only Atrium has been exercised here. Start with this reusable Atrium plan and add entries named `element`, `cinny` and `nheko` after inspecting each approved version in the isolated environment:
+Use `--live plans.json` with an array of approved plans. Atrium and Cinny Desktop have been exercised separately. Start with their built-in plans. Add entries named `element` and `nheko` after inspecting those versions in the isolated environment.
 
 ```sh
 python3 -B - <<'PY' > /tmp/plans.json
 import json, runpy
-plan = runpy.run_path("scripts/desktop-bench.py")["ATRIUM"]
-print(json.dumps([dict(plan, binary="/tmp/atrium-release")], indent=2))
+plans = runpy.run_path("scripts/desktop-bench.py")
+print(json.dumps([dict(plans["ATRIUM"], binary="/tmp/atrium-release"),
+                  dict(plans["CINNY"], binary="/path/to/cinny")], indent=2))
 PY
 python3 -B scripts/desktop-bench.py --live /tmp/plans.json --review /tmp/client-probes
 ```
@@ -82,7 +102,7 @@ python3 -B scripts/desktop-bench.py --live /tmp/plans.json --review /tmp/client-
 1. Pin production binaries, runtimes and assets. Use a foreground executable or an `exec` launcher. Check the linked renderer and log its effective backend separately: Atrium can use Vulkan lavapipe while Electron, WebKit and Qt choose different software paths. Record versions, sandbox limits, CPU model, power mode, locale, font files, screen scale, flags and any background activity. Keep sandbox protections enabled. Report incompatible clients and the reason.
 2. Keep plans free of secrets. In `login`, numbers wait in seconds. `[x,y,button]` moves and clicks; 0 only moves, 1 clicks, 4/5 scroll up/down. Strings are X keysyms or chords. The placeholders `homeserver`, `username` and `password` type fixture values. Use `select` for clicks or keys after initial sync. Leave Amber open at the bottom, with no draft or dialog. `quit` defaults to `Control_L+q`; live exits must complete successfully within ten seconds. Repeated logins can create device prompts.
 3. Choose `[x,y,width,height]` probes in screen pixels. Avoid carets, timestamps, hover controls and avatars. `ready` covers the Amber header, latest text and placeholder. `scrolled` checks the message after one wheel tick, `typed` the `x` glyph, `results` the first Birch result and `switched` the Birch header and latest message. `search` opens the local room switcher. `reset` returns to Amber at the bottom. Inspect each client's review crops and set its `expected` to the corresponding JSON output only after confirming equivalent actions and targets.
-4. Run all four together, one client at a time. The driver rotates the first client each round. Live cold removes only `XDG_CACHE_HOME` after setup, retaining signed-in state and databases. Warm reuses the same profile. Some clients store caches elsewhere: report that distinction. Run at least 20 pairs (preferably 50+) on a quiet machine. Repeat with reversed client order and report variability, failures and raw samples alongside summaries.
+4. Run the approved clients together, one at a time. The driver rotates the first client each round. Live cold removes only `XDG_CACHE_HOME` after setup, retaining signed-in state and databases. Warm reuses the same profile. Some clients store caches elsewhere: report that distinction. Run at least 20 pairs (preferably 50+) on a quiet machine. Repeat with reversed client order and report variability, failures and raw samples alongside summaries.
 
 ```sh
 python3 -B scripts/desktop-bench.py --live /tmp/plans.json \
