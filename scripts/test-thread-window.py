@@ -119,12 +119,16 @@ def exercise(binary, host=None):
                 resources("docked after external replacement")
                 continue
             resources("detached")
-            key("ctrl+x")
+            with clipboard["selection"](wayland, mime, b"before cut") as owner:
+                key("ctrl+x")
+                wait_for(app, lambda: owner.poll() is not None, "Cut did not replace external selection")
             dock()
             wait_for(app, lambda: clipboard["read"](wayland, mime) == expected,
                      "Clipboard selection lost when docking")
             resources("docked after cut")
-            key("ctrl+v", "End", "x", "ctrl+a", "ctrl+c")
+            # Clear any selection before pasting. A copy without a deletion
+            # would now append a second copy, instead of replacing its source.
+            key("End", "ctrl+v", "End", "x", "ctrl+a", "ctrl+c")
             wait_for(app, lambda: clipboard["read"](wayland, mime) == expected + b"x",
                      "Cut text did not paste in the docked composer")
 
