@@ -210,3 +210,114 @@ test "sharing resolves only the authenticated backup secret from Matrix recovery
         for req in reads { assert req.method == .Get && req.url.ends_with(path) }
     }
 }
+
+// Observe capture interruption as well as the final panel and refresh flags.
+priv fn sharing_denial(
+    mut lane: SharingLane, mut st: WorkerState, move action: atrium.SharingAction, unknown: bool, refresh: bool,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+    let .Some(sess) = st.session.clone() else { assert false; return }
+    sess.refresh_token = if refresh { .Some("refresh") } else { .None }
+    st.session = .Some(move sess)
+    let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+    let wake = std.sync.Channel.unbounded<u8>()
+    let tx = events.sink()
+    let pulse = wake.sink()
+    let gate = new_login_gate()
+    defer release_login_gate(move gate)
+    let cache = matrix.store.ProtectedWriter.new()
+    defer cache.close()
+    let input: Option<std.Redacted<str>> = if action is .Approve { .Some(approval_input()) } else { .None }
+    st.sharing_action = .Some(SharingSubmission { control: lane.panel.control(lane.generation, move action), input })
+    pump_sharing(gate, mut lane, mut st, mut cache, tx, pulse)
+    tx.release()
+    pulse.release()
+    let delivered: Vec<atrium.WorkerEvent> = []
+    let pulses: Vec<u8> = []
+    assert events.drain(mut delivered) == wake.drain(mut pulses)
+    events.release()
+    wake.release()
+    let interrupts = delivered.filter { ev => ev is .CaptureInterrupted { session_gen } && session_gen == st.active_session_gen }
+    assert st.force_sync_now && st.refresh_required == (unknown && refresh)
+    assert (st.capture == .Blocked) == unknown && interrupts.len() == (if unknown { 1u64 } else { 0u64 })
+    assert lane.live.is_none() && lane.panel.incoming.is_none() && !lane.panel.notice.contains("private")
+}
+
+test "approval distinguishes unknown bearer from unrelated whoami denial before claiming keys" {
+    for unknown in [true, false] {
+        provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+            let tmp = std.r#test.TempDir.with_prefix("sharing-approval-auth-")?
+            defer tmp.close_quiet()
+            let st = compare_worker_fixture()
+            let lane = SharingLane {}
+            defer close_sharing(move lane)
+            let _ = request_fixture(mut st, mut lane, tmp.join("local")?)?
+            collect_requests(mut lane, st, [approval_request("approve")])
+            request_turn(mut lane, mut st)
+            assert lane.panel.incoming is .Some(p) && p.phase == .Consent
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            let code = if unknown { "M_UNKNOWN_TOKEN" } else { "M_FORBIDDEN" }
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401,
+                "{\"errcode\":\"$code\",\"error\":\"private M_UNKNOWN_TOKEN\"}")
+            sharing_denial(mut lane, mut st, .Approve, unknown, true)
+            assert http.ClientStubCtrl.request_count() == 1
+            approval_no_put()
+        }
+    }
+}
+
+test "retry survives transient trust checks and retires only on confirmed changed keys" {
+    for changed in [false, true] {
+        provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+            let tmp = std.r#test.TempDir.with_prefix("sharing-retry-status-")?
+            defer tmp.close_quiet()
+            let st = compare_worker_fixture()
+            let lane = SharingLane {}
+            defer close_sharing(move lane)
+            let _ = request_fixture(mut st, mut lane, tmp.join("local")?)?
+            collect_requests(mut lane, st, [approval_request("retry")])
+            request_turn(mut lane, mut st)
+            let remote = compare_account("B", 20)
+            remote.add_one_time_key("otk", [77u8; 32])
+            let uploaded = std.bytes.of_str(remote.build_keys_upload_json()?)
+            let keys = std.text.from_utf8_slice(std.json.Cursor.new(uploaded).field("one_time_keys")?.raw()?)?
+            http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/claim", 200, "{\"one_time_keys\":{\"@alice:srv\":{\"B\":$keys}},\"failures\":{}}")
+            let prefix = "/_matrix/client/v3/sendToDevice/m.room.encrypted/"
+            http.ClientStubCtrl.on_error(.Put, .Prefix { prefix: prefix.clone() }, .Timeout { phase: .Header })
+            let approve = request_click(lane, .Approve, .Some(approval_input()))
+            request_turn(mut lane, mut st, move approve)
+            let .Some(sent) = lane.panel.incoming.clone() else { assert false; return }
+            assert sent.phase == .Send && sent.attempted
+            let puts = http.ClientStubCtrl.requests().filter { r => r.method == .Put }
+            assert puts.len() == 1
+            let who = "/_matrix/client/v3/account/whoami"
+            for transport in [false, true] {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.clear_requests()
+                if transport { http.ClientStubCtrl.on_error(.Get, .Target { target: who.clone() }, .Connect { detail: "offline" }) }
+                else { http.ClientStubCtrl.on_get(who, 503, r#"{"error":"private"}"#) }
+                let retry = request_click(lane, .RetrySend)
+                request_turn(mut lane, mut st, move retry)
+                assert lane.live.is_some() && lane.panel.incoming == .Some(sent.clone())
+                assert http.ClientStubCtrl.request_count() == 1 && !lane.panel.notice.contains("private")
+            }
+            http.ClientStubCtrl.clear_requests()
+            let seed: u8 = if changed { 30 } else { 20 }
+            trust_signed_routes(trust_signed_device(compare_account("A", 10))?, trust_signed_device(compare_account("B", seed))?)?
+            http.ClientStubCtrl.on(.Put, .Prefix { prefix }, 200, "{}")
+            let retry = request_click(lane, .RetrySend)
+            request_turn(mut lane, mut st, move retry)
+            assert lane.panel.incoming.is_none()
+            for req in http.ClientStubCtrl.requests() { assert !req.url.ends_with("/keys/claim") }
+            if changed {
+                assert lane.live.is_none()
+                approval_no_put()
+            } else {
+                let retries = http.ClientStubCtrl.requests().filter { r => r.method == .Put }
+                assert retries.len() == 1 && retries[0].url == puts[0].url
+                let .Json { data } = puts[0].body else { assert false; return }
+                assert retries[0].body is .Json { data: repeated } && repeated == data
+            }
+        }
+    }
+}
