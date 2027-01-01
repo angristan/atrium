@@ -2652,6 +2652,18 @@ priv fn checked_interaction<T>(move result: Result<T, matrix.types.MatrixError>)
     move result
 }
 
+// Observe synchronous, authenticated responses before making another request.
+// The caller still owns the original result and its normal UI acknowledgement.
+priv fn observe_bearer<T>(
+    mut st: WorkerState, events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+    move result: Result<T, matrix.types.MatrixError>,
+) -> Result<T, matrix.types.MatrixError> {
+    if result is .Err(.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. }) {
+        reject_capture_bearer(mut st, events, wake)
+    }
+    move result
+}
+
 priv fn handle_cmd_http(
     login_gate: LoginGate,
     mut st: WorkerState,
@@ -2727,6 +2739,27 @@ priv fn handle_cmd_http(
             }
         } else if cmd is .SendTyping { session_gen, .. } {
             if session_gen != st.active_session_gen || unavailable || wait_for_identity { return }
+        }
+    }
+    // A read position or a paired tag change can be stale by the time
+    // identity is confirmed. Settle locally instead of entering after_refresh.
+    if cmd is .SendReadReceipt { .. } | .WriteFlag { .. } | .SetRoomTag { .. } {
+        if wait_for_identity || !(st.session is .Some(sess) && matrix.api.valid_access_token(sess.access_token)) {
+            match move cmd {
+                .SendReadReceipt { room_id, event_id, receipt_type, thread_id } => emit_event(ev_sink, wake_tx, .ReceiptFailed {
+                    room_id, event_id, receipt_type, thread_id, session_gen: st.active_session_gen
+                })
+                .WriteFlag { room_id, unread, session_gen, request } => {
+                    if session_gen == st.active_session_gen {
+                        emit_event(ev_sink, wake_tx, .FlagResult { room_id, unread, session_gen, request, saved: false })
+                    }
+                }
+                .SetRoomTag { .. } => emit_event(ev_sink, wake_tx, .SessionError {
+                    message: "Wait for sign-in and sync, then change room tags again.", session_gen: st.active_session_gen
+                })
+                _ => {}
+            }
+            return
         }
     }
     if cmd is .RecoverFromBackup { session_gen, .. } {
@@ -3448,9 +3481,11 @@ priv fn handle_cmd_http(
             if room_id.is_empty() || event_id.is_empty() { return }
             if st.session is .Some(sess) && !st.pending_upgrades.contains_str(room_id) {
                 let cfg = make_client_cfg(sess, 8_000u64)
-                let receipt = try matrix.api.send_read_receipt(cfg, room_id, event_id, receipt_type, thread_id)
+                let receipt = observe_bearer(mut st, ev_sink, wake_tx,
+                    try matrix.api.send_read_receipt(cfg, room_id, event_id, receipt_type, thread_id))
                 let marked = !(thread_id.is_empty() || thread_id == "main")
-                    || (try matrix.api.set_read_marker(cfg, room_id, event_id)).is_ok()
+                    || (!bearer_rejected(st) && observe_bearer(mut st, ev_sink, wake_tx,
+                        try matrix.api.set_read_marker(cfg, room_id, event_id)).is_ok())
                 if receipt.is_ok() && marked { return }
             }
             emit_event(ev_sink, wake_tx, .ReceiptFailed {
@@ -3632,7 +3667,8 @@ priv fn handle_cmd_http(
             if st.session is .Some(sess) && st.store.rooms.get_view_str(room_id) is .Some(room)
                 && room.membership == "join" {
                 let cfg = make_client_cfg(sess, 12_000u64)
-                saved = (try matrix.api.set_marked_unread(cfg, sess.user_id, room_id, unread)).is_ok()
+                let result = try matrix.api.set_marked_unread(cfg, sess.user_id, room_id, unread)
+                saved = observe_bearer(mut st, ev_sink, wake_tx, move result).is_ok()
             }
             if saved {
                 st.store.set_marked_unread(room_id, unread)
@@ -4095,10 +4131,10 @@ priv fn handle_cmd_http(
             } else {
                 try matrix.api.delete_room_tag(cfg, sess.user_id, room_id, tag)
             }
-            match res {
+            match observe_bearer(mut st, ev_sink, wake_tx, move res) {
                 .Ok(_) => { st.force_sync_now = true }
-                .Err(err) => emit_event(ev_sink, wake_tx, .SessionError {
-                    message: "Room tag update failed: ${err}", session_gen: st.active_session_gen,
+                .Err(_) => emit_event(ev_sink, wake_tx, .SessionError {
+                    message: "Room tag update failed. Try again after sync.", session_gen: st.active_session_gen,
                 })
             }
         }

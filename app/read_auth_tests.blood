@@ -1,0 +1,155 @@
+namespace atrium.worker
+
+priv fn read_action(mode: str) -> atrium.WorkerCmd {
+    match mode {
+        "flag" => .WriteFlag { room_id: "!r:hs", unread: true, session_gen: 7, request: 9 }
+        "add" => .SetRoomTag { room_id: "!r:hs", tag: "m.favourite", enabled: true }
+        "remove" => .SetRoomTag { room_id: "!r:hs", tag: "m.lowpriority", enabled: false }
+        _ => .SendReadReceipt {
+            room_id: "!r:hs", event_id: "event", receipt_type: "m.read.private",
+            thread_id: if mode == "thread" { "root" } else { "main" }
+        }
+    }
+}
+
+priv fn read_routes(mode: str, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    let room = "/_matrix/client/v3/rooms/%21r%3Ahs"
+    let user = "/_matrix/client/v3/user/%40alice%3Asrv/rooms/%21r%3Ahs"
+    let receipt = "$room/receipt/m.read.private/event"
+    let marker = "$room/read_markers"
+    if mode == "marker" {
+        http.ClientStubCtrl.on_post(receipt, 200, "{}")
+        http.ClientStubCtrl.on_post(marker, status, body)
+    } else {
+        http.ClientStubCtrl.on_post(receipt, status, body)
+        http.ClientStubCtrl.on_post(marker, 200, "{}")
+    }
+    http.ClientStubCtrl.on_put("$user/account_data/m.marked_unread", status, body)
+    http.ClientStubCtrl.on_put("$user/tags/m.favourite", status, body)
+    http.ClientStubCtrl.on_delete("$user/tags/m.lowpriority", status, body)
+}
+
+priv fn check_read_failure(mode: str, out: Vec<atrium.WorkerEvent>) {
+    if mode == "flag" {
+        assert out.filter { ev => ev is .FlagResult {
+            session_gen: 7, room_id: "!r:hs", unread: true, request: 9, saved: false
+        } }.len() == 1
+    } else if mode == "add" || mode == "remove" {
+        assert out.filter { ev => ev is .SessionError { session_gen: 7, message }
+            && !message.is_empty() && !message.contains("private-body") }.len() == 1
+    } else {
+        let expected = if mode == "thread" { "root" } else { "main" }
+        assert out.filter { ev => ev is .ReceiptFailed {
+            session_gen: 7, room_id: "!r:hs", receipt_type: "m.read.private", event_id: "event", thread_id
+        } && thread_id == expected }.len() == 1
+    }
+}
+
+test "receipt, marker, flag and tag rejection interrupts an active call and never queues a retry" {
+    for mode in ["receipt", "marker", "thread", "flag", "add", "remove"] {
+        for grant in [false, true] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = offering_without_refresh()?
+                st.force_sync_now = false
+                if grant { st.session = .Some(renewable()) }
+                if mode == "thread" {
+                    assert st.store.merge_thread_page("!r:hs", [matrix.types.TimelineEvent {
+                        event_id: "event", room_id: "!r:hs", sender: "@a:hs", event_type: "m.room.message",
+                        relation: matrix.types.EventRelation { kind: .Thread, event_id: "root" }
+                    }])
+                }
+                read_routes(mode, 401, PROBE_DENIED)
+                let events = dispatch_stubbed(mut st, read_action(mode))
+                let count = if mode == "marker" { 2u64 } else { 1u64 }
+                assert http.ClientStubCtrl.request_count() == count
+                assert st.capture == .Blocked && st.call.is_none() && st.refresh_required == grant && st.force_sync_now
+                assert events.filter { ev => ev is .CaptureInterrupted { session_gen: 7 } }.len() == 1
+                assert events.filter { ev => ev is .CallUpdate { session_gen: 7, update } && update.phase == .Invalid }.len() == 1
+                check_read_failure(mode, events)
+                assert !st.store.rooms.get("!r:hs")?.marked_unread && !st.repeat_in_flight_sync
+                let blocked = dispatch_stubbed(mut st, if mode == "add" { read_action("remove") } else { read_action(mode) })
+                check_read_failure(mode, blocked)
+                assert st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == count
+            }
+        }
+    }
+}
+
+test "ordinary receipt failures still attempt the marker and ordinary account data errors keep capture" {
+    for mode in ["receipt", "marker", "flag", "add", "remove"] {
+        for (status, body) in [(403u16, PROBE_DENIED), (401u16, r#"{"errcode":"M_FORBIDDEN","error":"M_UNKNOWN_TOKEN"}"#)] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = offering_without_refresh()?
+                st.force_sync_now = false
+                read_routes(mode, status, body)
+                let out = dispatch_stubbed(mut st, read_action(mode))
+                assert st.capture == .Allowed && st.call.is_some() && !st.refresh_required && !st.force_sync_now
+                assert out.len() == 1 && st.after_refresh.is_empty()
+                check_read_failure(mode, out)
+                assert http.ClientStubCtrl.request_count() == if mode == "receipt" || mode == "marker" { 2u64 } else { 1u64 }
+            }
+        }
+    }
+}
+
+test "read marker rejection blocks new capture and writes until a later live poll confirms identity" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = offering_without_refresh()?
+        read_routes("marker", 401, PROBE_DENIED)
+        let _ = dispatch_stubbed(mut st, read_action("marker"))
+        let ok = SyncOutcome.Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "n" } }
+        let _ = finish_poll(mut st, ok.clone())
+        assert st.capture == .Blocked
+        let polls = std.sync.Channel.unbounded<SyncReq>()
+        let sink = polls.sink()
+        defer { sink.release(); polls.release() }
+        maybe_launch_sync(mut st, sink)
+        assert polls.try_recv().is_ok() && st.capture == .Confirming
+        assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty()
+        let _ = dispatch_stubbed(mut st, queued_dial())
+        assert st.call.is_none() && st.capture == .Confirming
+        for mode in ["receipt", "flag", "add"] {
+            let blocked = dispatch_stubbed(mut st, read_action(mode))
+            check_read_failure(mode, blocked)
+        }
+        let out = finish_poll(mut st, move ok)
+        assert out.any { ev => ev is .CaptureConfirmed { session_gen: 7 } }
+        assert st.capture == .Allowed && st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == 2
+        read_routes("add", 200, "{}")
+        assert dispatch_stubbed(mut st, read_action("add")).is_empty()
+        assert st.force_sync_now && http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "saved rotation does not replay tag removal or release capture before a live sync" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = call_fixture_worker()
+        st.session = .Some(renewable())
+        read_routes("add", 401, PROBE_DENIED)
+        stub_call_room("")
+        let _ = dispatch_stubbed(mut st, read_action("add"))
+        assert st.refresh_required && st.capture == .Blocked
+        let remove = dispatch_stubbed(mut st, read_action("remove"))
+        check_read_failure("remove", remove)
+        st.pending_refresh = .Some(renewable())
+        let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+        assert st.capture == .Rotated && st.after_refresh.is_empty()
+        assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty()
+        assert st.call.is_none()
+        let flag = dispatch_stubbed(mut st, read_action("flag"))
+        check_read_failure("flag", flag)
+        let polls = std.sync.Channel.unbounded<SyncReq>()
+        let sink = polls.sink()
+        defer { sink.release(); polls.release() }
+        maybe_launch_sync(mut st, sink)
+        assert polls.try_recv().is_ok()
+        let _ = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "live" } })
+        assert st.capture == .Allowed && st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == 1
+        assert call_dispatch(mut st, watch())?.phase == .Idle
+        read_routes("remove", 200, "{}")
+        assert dispatch_stubbed(mut st, read_action("remove")).is_empty()
+        assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.requests()[0].method == .Delete
+    }
+}
