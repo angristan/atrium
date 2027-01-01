@@ -163,6 +163,11 @@ priv enum ProfileLookup {
 @derive(Copy, Eq)
 priv enum CaptureGate { Allowed, Blocked, Rotated, Confirming }
 
+// A delayed successful poll may still contain membership changes. Only
+// a discarded poll invalidates key sharing and needs a replacement.
+@derive(Copy, Eq)
+priv enum SyncBarrier { Ready, Held, Replay }
+
 /// Internal worker-thread state owned exclusively by the background OS thread.
 priv struct WorkerState {
     // Count consumed cancellation commands plus actor-side revocations.
@@ -188,8 +193,8 @@ priv struct WorkerState {
     priv rejected_put: Option<RoomPut> = .None
     priv after_refresh: Vec<HeldCommand> = []
     priv poll_sync_rooms: Set<str> = Set.new()
-    priv wait_for_note_sync: bool = false
-    priv deferred_notes: Vec<atrium.WorkerCmd> = []
+    priv sync_barrier: SyncBarrier = .Ready
+    priv deferred_downloads: Vec<atrium.WorkerCmd> = []
     priv refresh_serial: u64 = 0
     priv recheck_sends: bool = false
     priv refreshed_since_sync: bool = false
@@ -2655,9 +2660,9 @@ priv fn handle_cmd_http(
         if ticket <= st.last_transfer || !transfer_allowed(login_gate, ticket) { return }
         // Keep only the latest attempt across bearer and poll replay.
         st.after_refresh.retain { held => atrium.transfer_ticket(held.cmd).is_none() }
-        st.deferred_notes.retain { pending => atrium.transfer_ticket(pending).is_none() }
-        if st.wait_for_note_sync {
-            st.deferred_notes.push(move cmd)
+        st.deferred_downloads.retain { pending => atrium.transfer_ticket(pending).is_none() }
+        if st.sync_barrier != .Ready {
+            st.deferred_downloads.push(move cmd)
             return
         }
     }
@@ -2665,8 +2670,8 @@ priv fn handle_cmd_http(
     let now_ms = atrium.overlays.wall_time_ms()
     if cmd is .DownloadNote { session_gen, .. } {
         if session_gen != st.active_session_gen || st.session.is_none() { return }
-        if st.wait_for_note_sync {
-            st.deferred_notes.push(move cmd)
+        if st.sync_barrier != .Ready {
+            st.deferred_downloads.push(move cmd)
             return
         }
     }
@@ -2799,7 +2804,7 @@ priv fn handle_cmd_http(
             if call_setup(mut st, sess, ticket, action, ev_sink, wake_tx) { return }
             // The same discarded poll that blocks voice notes can contain
             // a hangup. Never queue consent or local media for replay.
-            if !terminal && st.wait_for_note_sync {
+            if !terminal && st.sync_barrier != .Ready {
                 interrupt_call(mut st, ev_sink, wake_tx)
                 return
             }
@@ -4123,8 +4128,8 @@ priv fn clear_worker_session_state(mut st: WorkerState) needs { http.Client } {
     st.rejected_put = .None
     st.after_refresh.clear()
     st.poll_sync_rooms = Set.new()
-    st.wait_for_note_sync = false
-    st.deferred_notes.clear()
+    st.sync_barrier = .Ready
+    st.deferred_downloads.clear()
     st.recheck_sends = false
     st.refreshed_since_sync = false
     st.profile = .AfterSync(0u64)
@@ -4572,7 +4577,7 @@ priv fn apply_sync_done_gated(
         .Ok { resp, filter_id } => {
             resp.room_tag_snapshot = std.mem.replace(mut st.notice_tags.snapshot, .None)
             st.poll_sync_rooms = Set.new()
-            st.wait_for_note_sync = false
+            st.sync_barrier = .Ready
             st.recheck_sends = false
             if resp.full_state {
                 st.refresh_visibility = false
@@ -4696,10 +4701,10 @@ priv fn apply_sync_and_resume_http(
     }
     // Only an applied success clears the replay barrier. Re-enter normal
     // dispatch so renewed credentials and the current source are checked.
-    if !st.wait_for_note_sync && !st.deferred_notes.is_empty() {
+    if st.sync_barrier == .Ready && !st.deferred_downloads.is_empty() {
         let local = st.allow_local_http
-        let notes = std.mem.replace(mut st.deferred_notes, [])
-        for cmd in move notes {
+        let downloads = std.mem.replace(mut st.deferred_downloads, [])
+        for cmd in move downloads {
             handle_cmd_http(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd, local)
         }
     }
@@ -4887,7 +4892,7 @@ priv fn drain_priority_inputs(
     }
     // A held result still owns the poll slot. Wait until it is applied
     // (or a successful replacement arrives) before trusting attachment history.
-    if sharing.held.is_some() { st.wait_for_note_sync = true }
+    if sharing.held.is_some() && st.sync_barrier == .Ready { st.sync_barrier = .Held }
     // Membership, edits and redactions already in this drain take priority.
     for cmd in move links {
         if (links_blocked || sharing.held.is_some()) && cmd is .LoadLink(request) {

@@ -46,7 +46,7 @@ priv fn requested_key_batch(
 }
 
 test "a reply waits for protected readback before consuming the one-time key and acknowledging sync" {
-    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, tls.Disabled, http.Client.Stub(.empty()) } {
         let tmp = std.r#test.TempDir.with_prefix("atrium-reply-retry-")?
         let g = new_login_gate()
         let lane = SharingLane {}
@@ -64,12 +64,23 @@ test "a reply waits for protected readback before consuming the one-time key and
         let path = tmp.join("local.sqlite")?
         let a = atrium.local.unlock(sess, path)?
         a.commit()?
+        st.db_path = path.clone()
+        let item = transfer_fixture(mut st, "item", "mxc://srv/item", "file.dat", false)
+        g.state.with_mutex { mut state => state.transfer = .Some(item.ticket) }
         let batch = requested_key_batch(mut st, g, mut lane, a)?
         let .Some(request) = lane.panel.outgoing.clone() else { assert false; return }
         assert request.attempted && request.phase == .AwaitingReply
         let redelivery = batch.clone()
         std.sys.Fs.make_dir_all(a.path("shared-backup-v1"))?
-        assert stage_sharing_sync(g, mut lane, mut st, move batch, tx, pulse).is_none()
+        // Use the actor's drain → pump → retry sequence: a held response
+        // must delay downloads without invalidating the request it contains.
+        let input = std.sync.Channel.unbounded<WorkerInput>()
+        defer input.release()
+        let drain: Vec<WorkerInput> = [.SyncDone(move batch),
+            .Cmd(.DownloadAndOpenFile { source: item.clone(), filename: "file.dat" })]
+        drain_priority_inputs(g, mut lane, mut st, mut cache, input, tx, pulse, mut drain)
+        pump_sharing(g, mut lane, mut st, mut cache, tx, pulse)
+        assert st.sync_barrier == .Held && st.deferred_downloads.len() == 1 && st.last_transfer == 0
         assert lane.held is .Some(h) && h.attempts == 1
         assert lane.panel.outgoing == .Some(request.clone()) && !lane.panel.retained
         assert st.sync_in_flight_gen == .Some(7) && st.store.next_batch == "before"
@@ -89,7 +100,11 @@ test "a reply waits for protected readback before consuming the one-time key and
         let .Some(key) = atrium.local.load_shared_backup(reopened, sess, compare_account("A", 10))? else { assert false; return }
         assert key.eq_bytes([6u8; 32])
         assert read_keys(reopened, sess)?.account.one_time_keys.contains("otk")
-        apply_sync_done_gated(g, mut st, mut cache, move ready, tx, pulse)
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/item", 200, "payload")
+        apply_sync_and_resume_http(g, mut st, mut cache, move ready, tx, pulse)
+        assert st.sync_barrier == .Ready && st.deferred_downloads.is_empty() && st.last_transfer == item.ticket
+        let path = hashed_attachment_path(st.db_path, item, "file.dat", "attachment.bin")
+        assert std.sys.Fs.read_text(path)? == "payload"
         assert !st.storage_blocked && !st.keys_dirty && st.sync_in_flight_gen.is_none()
         assert matrix.store.load_protected_sqlite(a.database(), sess.user_id, a.key)?.next_batch == "after"
         let restored = read_keys(reopened, sess)?
@@ -338,7 +353,7 @@ test "fresh sharing hints survive the successful catch-up poll after rotation or
             }
             let (a, sess, peer) = request_fixture(mut st, mut lane, tmp.join("local")?)?
             st.sync_in_flight_gen = .Some(7)
-            st.wait_for_note_sync = !refresh
+            st.sync_barrier = if refresh { .Ready } else { .Replay }
             st.refreshed_since_sync = refresh
             if refresh { st.refresh_serial += 1 }
             let received = std.sys.Clock.now() / 1_000_000
@@ -351,7 +366,7 @@ test "fresh sharing hints survive the successful catch-up poll after rotation or
             assert lane.panel.incoming.is_none()
             apply_sync_done_gated(g, mut st, mut cache, move ready, tx, pulse)
             pump_sharing(g, mut lane, mut st, mut cache, tx, pulse)
-            assert st.store.next_batch == "catchup" && !st.wait_for_note_sync && !st.refreshed_since_sync
+            assert st.store.next_batch == "catchup" && st.sync_barrier == .Ready && !st.refreshed_since_sync
             assert lane.panel.incoming is .Some(pending) && pending.id == "fresh"
                 && pending.deadline_ns == received * 1_000_000 + 120_000_000_000
             for id in ["fresh", "stopped"] {
