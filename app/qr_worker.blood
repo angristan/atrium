@@ -1,0 +1,201 @@
+namespace atrium.worker
+
+// There is only one foreground verification per account. Both SAS and QR
+// use the same event types, UI revision, safety checks and peer journal.
+priv struct QrExchange {
+    flow: matrix.crypto.QrVerification
+    context: matrix.crypto.QrContext
+    trust: matrix.crypto.QrTrust
+}
+
+priv enum ComparisonProof {
+    Sas(matrix.crypto.SasVerification)
+    Qr(matrix.crypto.QrVerification, matrix.crypto.QrContext)
+}
+
+priv fn compared_device(proof: ComparisonProof) -> Option<matrix.crypto.SasDevice> {
+    match proof {
+        .Sas(flow) => flow.verified_device()
+        .Qr(flow, ctx) => flow.verified_device(ctx)
+    }
+}
+
+priv fn save_comparison(
+    mut c: Comparisons, st: WorkerState, sess: matrix.types.Session, account: matrix.crypto.OlmAccount
+) needs { std.sys.Fs, http.Client, std.sys.Random, std.sys.Clock } {
+    let .Some(proof) = move c.completed.take() else { return }
+    // An interrupted write can also invalidate the old revision.
+    if c.panel.peer is .Some(peer) { c.invalidated.push(peer.device_id.clone()) }
+    c.saved_changed = true
+    if (try remember_comparison(st, sess, account, proof)).is_err() {
+        reset_comparison(mut c, "Could not save this comparison. Check device keys and storage.")
+    } else {
+        c.panel.notice = "Comparison saved on this device."
+    }
+}
+
+// For mixed SAS/QR requests use the established SAS path. A QR-only
+// request can be answered in either role; the initiator must be signed.
+priv fn qr_invitation(cur: std.json.Cursor) -> Option<matrix.crypto.QrRole> {
+    let .Ok(encoded) = try { cur.field("methods")?.raw()? } else { return .None }
+    let .Ok(raw) = try std.text.from_utf8_slice(encoded) else { return .None }
+    let .Ok(methods) = try std.json.decode<Vec<str>>(raw) else { return .None }
+    if methods.contains("m.sas.v1") || !methods.contains("m.reciprocate.v1") { return .None }
+    if methods.contains("m.qr_code.show.v1") { return .Some(.Scan) }
+    if methods.contains("m.qr_code.scan.v1") { return .Some(.Show) }
+    .None
+}
+
+priv fn qr_binding(
+    c: Comparisons, sess: matrix.types.Session, account: matrix.crypto.OlmAccount,
+    peer: matrix.crypto.SasDevice, trust: matrix.crypto.QrTrust,
+) -> matrix.crypto.QrContext needs { http.Client } fails { ComparisonQueryError } {
+    let .Some(pins) = c.authenticated else { fail .Unavailable }
+    matrix.api.query_qr_context(sess, account, peer, pins, trust) catch {
+        matrix.types.MatrixError.Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } => fail .Unauthorized
+        _ => fail .Unavailable
+    }
+}
+
+priv fn begin_qr(
+    mut c: Comparisons, move flow: matrix.crypto.QrVerification, move context: matrix.crypto.QrContext,
+    trust: matrix.crypto.QrTrust, peer: matrix.crypto.SasDevice, role: matrix.crypto.QrRole,
+) {
+    c.panel = atrium.ComparePanel {
+        revision: c.panel.revision, peer: .Some(peer.clone()), txn: flow.transaction_id()
+        qr_phase: .Some(flow.phase()), showing: role == .Show, deadline_ms: flow.deadline_ms()
+    }
+    c.qr = .Some(QrExchange { flow, context, trust })
+}
+
+priv fn show_qr(
+    mut c: Comparisons, sess: matrix.types.Session, account: matrix.crypto.OlmAccount, id: str
+) needs { http.Client, std.sys.Clock, std.sys.Random } fails { ComparisonQueryError } {
+    if c.live.is_some() || c.qr.is_some() { return }
+    let choice = for d in c.panel.choices {
+        if d.device_id == id { break Option.Some(d.clone()) }
+    } else { .None }
+    let .Some(peer) = move choice else { return }
+    if c.authenticated.is_none() {
+        reset_comparison(mut c, "Use your recovery key in Unlock History on both devices first.")
+        return
+    }
+    let ctx = qr_binding(c, sess, account, peer, .LocalTrusted)?
+    let .Ok((flow, request)) = try matrix.crypto.QrVerification.request(ctx, .Show, mut c.qr_history, compare_now()) else {
+        reset_comparison(mut c, "Cannot start QR verification. Try again later.")
+        return
+    }
+    begin_qr(mut c, move flow, move ctx, .LocalTrusted, peer, .Show)
+    let _ = send_comparison(mut c, make_client_cfg(sess, 8000), [move request])
+}
+
+priv fn accept_qr_invitation(
+    mut c: Comparisons, sess: matrix.types.Session, account: matrix.crypto.OlmAccount,
+    peer: matrix.crypto.SasDevice, role: matrix.crypto.QrRole, event: matrix.types.ToDeviceEvent,
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Random } fails { ComparisonQueryError } {
+    if c.authenticated.is_none() { return false }
+    let ctx = qr_binding(c, sess, account, peer, .PeerTrusted)?
+    let .Ok(.Some(flow)) = try matrix.crypto.QrVerification.incoming(ctx, role, mut c.qr_history, event, compare_now())
+        else { return false }
+    begin_qr(mut c, move flow, move ctx, .PeerTrusted, peer, role)
+    true
+}
+
+priv fn qr_cancel(mut c: Comparisons) -> Vec<matrix.crypto.SasMessage> needs { std.sys.Clock } {
+    let .Some(live) = move c.qr.take() else { return [] }
+    let cancel = live.flow.step(live.context, .Cancel, compare_now())
+    live.flow.wipe()
+    move cancel
+}
+
+priv fn clear_qr(mut c: Comparisons) {
+    if move c.qr.take() is .Some(live) { live.flow.wipe() }
+    c.panel.erase_symbol()
+    c.panel.qr_phase = .None
+}
+
+priv fn interrupt_qr(
+    mut st: WorkerState, sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
+) needs { std.sys.Clock } {
+    if st.comparisons.qr.is_none() { return }
+    reset_comparison(mut st.comparisons, "Sign-in changed. Start QR verification again.")
+    publish_comparison(mut st.comparisons, st.active_session_gen, sink, wake)
+}
+
+priv fn qr_error(mut c: Comparisons, error: ComparisonQueryError) needs { std.sys.Clock } {
+    if error is .Unauthorized { c.renew = true }
+    reset_comparison(mut c, "Could not verify the current signing identity and device. Check both devices and try again.")
+}
+
+// Recheck the signing hierarchy before exposing pixels, sending a secret,
+// giving in-person confirmation, and accepting any final acknowledgement.
+priv fn advance_qr(
+    mut c: Comparisons, sess: matrix.types.Session, account: matrix.crypto.OlmAccount,
+    move action: matrix.crypto.QrAction,
+) needs { http.Client, std.sys.Clock, std.sys.Random } fails { ComparisonQueryError } {
+    let .Some(peer) = c.panel.peer.clone() else { fail .Unavailable }
+    let .Some(active) = c.qr else { fail .Unavailable }
+    let ctx = if action is .Cancel || compare_now() >= active.flow.deadline_ms() { active.context.clone() }
+        else { qr_binding(c, sess, account, peer, active.trust)? }
+    let .Some(live) = move c.qr.take() else { fail .Unavailable }
+    let outgoing = live.flow.step(ctx, move action, compare_now())
+    let phase = live.flow.phase()
+    c.panel.erase_symbol()
+    if !send_comparison(mut c, make_client_cfg(sess, 8000), outgoing.view_of()) {
+        live.flow.wipe()
+        return
+    }
+    if phase is .Verified {
+        if live.flow.verified_device(ctx) != .Some(peer.clone()) || !live.flow.current_for(account, ctx, compare_now()) {
+            live.flow.wipe()
+            fail .Unavailable
+        }
+        c.completed = .Some(.Qr(move live.flow, move ctx))
+        retire_comparison(mut c)
+        c.panel.phase = .Some(.Verified)
+        return
+    }
+    if phase is .Cancelled { code } {
+        if code == "m.key_mismatch" || code == "m.user_mismatch" { c.invalidated.push(peer.device_id.clone()) }
+        live.flow.wipe()
+        retire_comparison(mut c)
+        c.panel.phase = .Some(.Cancelled { code: code.clone() })
+        return
+    }
+    if phase is .Showing {
+        let .Some(bytes) = move live.flow.display(ctx, compare_now()) else {
+            live.flow.wipe()
+            fail .Unavailable
+        }
+        defer bytes.zeroize()
+        let .Some(grid) = move atrium.qr.encode(bytes) else {
+            live.flow.wipe()
+            fail .Unavailable
+        }
+        c.panel.qr_grid = .Some(move grid)
+    }
+    c.panel.deadline_ms = live.flow.deadline_ms()
+    c.panel.qr_phase = .Some(move phase)
+    c.qr = .Some(move live)
+}
+
+priv fn qr_scan_command(
+    mut st: WorkerState, req: atrium.CompareRequest, move data: std.Redacted<Vec<u8>>,
+    sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>
+) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let bytes = data.into_inner()
+    defer bytes.zeroize()
+    if req.session_gen != st.active_session_gen || !st.comparisons.panel.current(req) || !(req.action is .ReadQr)
+        || !(st.comparisons.panel.qr_phase is .Some(.Scanning)) { return }
+    let c = std.mem.replace(mut st.comparisons, Comparisons {})
+    if !bearer_blocked(st, atrium.overlays.wall_time_ms()) && !st.storage_blocked && !st.keys_dirty
+        && st.session is .Some(sess) && st.crypto is .Some(cm) {
+        if (try advance_qr(mut c, sess, cm.account, .Scan(bytes.clone()))) is .Err(err) { qr_error(mut c, err) }
+        save_comparison(mut c, st, sess, cm.account)
+    } else {
+        reset_comparison(mut c, "Sign in and save device keys before trying again.")
+    }
+    if std.mem.replace(mut c.renew, false) { st.refresh_required = true }
+    publish_comparison(mut c, st.active_session_gen, sink, wake)
+    st.comparisons = move c
+}
