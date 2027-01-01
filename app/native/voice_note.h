@@ -1,6 +1,7 @@
 // Included by voice.c to share its plugin gate, device checks and lock.
 // No paths, URIs or pipeline descriptions come from Matrix.
 #ifndef ATRIUM_WEBRTC
+int32_t atrium_voice_note_test(uint64_t id, uint32_t op) { return 0; }
 void atrium_voice_note_pause(uint64_t id, uint32_t pause) {}
 int32_t atrium_voice_note_wait(uint64_t id, uint32_t minimum_ms) { return 0; }
 int32_t atrium_voice_note_supported(void) { return 0; }
@@ -21,6 +22,8 @@ typedef struct {
     gint cancel, stop, failed, samples;
     gint status, pause, phase;
     guint position, duration, paused_ticks;
+    gboolean hold_resume, waiting;
+    gint advance;
     GByteArray *data;
     guint8 peaks[NOTE_BUCKETS]; // one peak per 20 ms, reduced after EOS
 } VoiceNote;
@@ -109,14 +112,60 @@ static void note_ogg(GstElement *sink, GstBuffer *buf, GstPad *pad, gpointer use
     gst_buffer_unmap(buf, &m);
 }
 
-// Only the worker touches the pipeline. Acknowledge one transition at a
-// time, after preroll, without waiting on the UI thread.
-static gboolean note_update(VoiceNote *n, GstElement *pipe, GstState *target) {
-    GstState wanted = g_atomic_int_get(&n->pause) ? GST_STATE_PAUSED : GST_STATE_PLAYING;
-    if (*target != wanted) {
-        if (gst_element_set_state(pipe, wanted) == GST_STATE_CHANGE_FAILURE) return FALSE;
-        *target = wanted;
+// Test-only controls: advance paused time, stop at the resume authorization
+// boundary, wait for that boundary, or inspect the last synthetic claim.
+static uint64_t last_test_resume;
+
+int32_t atrium_voice_note_test(uint64_t id, uint32_t op) {
+    g_mutex_lock(&lock);
+    VoiceNote *n = current_note;
+    gboolean ok = FALSE;
+    if (op == 4) ok = id && id == last_test_resume;
+    else if (n && n->id == id && n->synthetic && n->playing && !n->status) {
+        if (op == 1 && n->phase == NOTE_PAUSED) {
+            g_atomic_int_set(&n->advance, 150);
+            ok = TRUE;
+        } else if (op == 2 && n->phase == NOTE_PAUSED) {
+            n->hold_resume = TRUE;
+            ok = TRUE;
+        } else if (op == 3 && n->hold_resume) {
+            gint64 until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+            while (current_note == n && !n->waiting && !n->status &&
+                   g_cond_wait_until(&drained, &lock, until)) {}
+            ok = current_note == n && n->waiting;
+        }
     }
+    g_mutex_unlock(&lock);
+    return ok;
+}
+
+// The same lock orders stop and the worker's claim of a transition. A
+// claimed transition is already in flight; never wait for GStreamer while
+// holding the UI lock. Cancellation still forces teardown after the call.
+static gboolean note_claim(VoiceNote *n, GstState *target, gboolean *change) {
+    g_mutex_lock(&lock);
+    if (n->synthetic && n->hold_resume && n->phase == NOTE_RESUMING) {
+        gint64 until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+        n->waiting = TRUE;
+        g_cond_broadcast(&drained);
+        while (current_note == n && g_cond_wait_until(&drained, &lock, until)) {}
+    }
+    gboolean valid = current_note == n && !g_atomic_int_get(&n->cancel) && !g_atomic_int_get(&n->failed);
+    if (valid) {
+        GstState wanted = n->pause ? GST_STATE_PAUSED : GST_STATE_PLAYING;
+        *change = *target != wanted;
+        *target = wanted;
+        if (n->synthetic && *change && wanted == GST_STATE_PLAYING) last_test_resume = n->id;
+    }
+    g_mutex_unlock(&lock);
+    return valid;
+}
+
+static gboolean note_update(VoiceNote *n, GstElement *pipe, GstState *target) {
+    gboolean change;
+    if (!note_claim(n, target, &change)) return FALSE;
+    GstState wanted = *target;
+    if (change && gst_element_set_state(pipe, wanted) == GST_STATE_CHANGE_FAILURE) return FALSE;
     GstState actual;
     GstStateChangeReturn result = gst_element_get_state(pipe, &actual, NULL, 0);
     if (result == GST_STATE_CHANGE_FAILURE) return FALSE;
@@ -128,7 +177,7 @@ static gboolean note_update(VoiceNote *n, GstElement *pipe, GstState *target) {
     if (!gst_element_query_position(pipe, GST_FORMAT_TIME, &pos)) pos = -1;
     if (!n->duration && !gst_element_query_duration(pipe, GST_FORMAT_TIME, &duration)) duration = -1;
     g_mutex_lock(&lock);
-    if ((wanted == GST_STATE_PAUSED) == !!g_atomic_int_get(&n->pause)) {
+    if (current_note == n && (wanted == GST_STATE_PAUSED) == !!n->pause) {
         if (n->phase != NOTE_PAUSED && pos >= 0 && pos <= NOTE_SECONDS * GST_SECOND)
             n->position = MAX(n->position, (guint)(pos / GST_MSECOND));
         if (duration > 0 && duration <= NOTE_SECONDS * GST_SECOND)
@@ -149,7 +198,7 @@ void atrium_voice_note_pause(uint64_t id, uint32_t pause) {
     if (n && n->id == id && n->playing && !n->status &&
         n->phase == (pause ? NOTE_RUNNING : NOTE_PAUSED)) {
         n->phase = pause ? NOTE_PAUSING : NOTE_RESUMING;
-        g_atomic_int_set(&n->pause, !!pause);
+        n->pause = !!pause;
     }
     g_mutex_unlock(&lock);
 }
@@ -212,6 +261,7 @@ static gpointer note_run(gpointer user) {
             if (target == GST_STATE_PAUSED) {
                 gint64 delta = now - last;
                 pause_budget -= delta;
+                if (n->synthetic) pause_budget -= g_atomic_int_exchange(&n->advance, 0) * G_TIME_SPAN_SECOND;
                 if (pause_budget <= 0) {
                     expired = TRUE;
                     break;
@@ -315,6 +365,7 @@ void atrium_voice_note_stop(uint64_t id, uint32_t cancel) {
         if (cancel) {
             current_note = NULL;
             g_atomic_int_set(&n->cancel, 1);
+            if (n->synthetic) g_cond_broadcast(&drained);
             g_atomic_rc_box_release_full(n, note_free);
         } else g_atomic_int_set(&n->stop, 1);
     }

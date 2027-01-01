@@ -3,10 +3,28 @@ namespace atrium
 @derive(Eq)
 pub struct NoteSource {
     priv joined: str
+    priv binding: str
     priv duration: u64
     pub event: str
     pub url: str
     pub file: Option<matrix.types.EncryptedFile>
+}
+
+// The scene only needs an opaque comparison token. Include the establishing
+// join, sender and full media descriptor, including encrypted file changes.
+pub fn note_binding(s: AppState, ev: matrix.types.TimelineEvent) -> str {
+    let .Some(joined) = s.store.join_stamp(ev.room_id) else { return "" }
+    note_descriptor(joined, ev)
+}
+
+priv fn note_descriptor(joined: str, ev: matrix.types.TimelineEvent) -> str {
+    let fields: Vec<str> = [joined.clone(), ev.room_id.clone(), ev.event_id.clone(), ev.sender.clone(),
+        ev.media_url.clone(), std.json.encode(ev.encrypted_file), std.json.encode(ev.media_info)]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
+}
+
+pub fn note_play_key(s: AppState, binding: str) -> str {
+    "play:${s.session_gen}:${s.note.ticket}:$binding"
 }
 
 pub fn note_source(store: matrix.store.MatrixStore, room: str, event: str) -> Option<NoteSource> {
@@ -15,13 +33,16 @@ pub fn note_source(store: matrix.store.MatrixStore, room: str, event: str) -> Op
     if ev.msgtype != .Audio || ev.media_info.size > atrium.voice.NOTE_LIMIT { return .None }
     let .Some(note) = ev.media_info.voice else { return .None }
     let duration = if note.duration <= 120000 { note.duration } else { 0u64 }
-    .Some(NoteSource { joined, duration, event: event.clone(), url: move ev.media_url, file: move ev.encrypted_file })
+    let binding = note_descriptor(joined, ev)
+    .Some(NoteSource { binding, joined, duration, event: event.clone(), url: move ev.media_url, file: move ev.encrypted_file })
 }
 
 @derive(Eq, Show)
 pub struct NoteAction {
     priv joined: str
     priv choice: NoteChoice
+    priv transition: u64
+    priv binding: str
 }
 
 @derive(Eq, Show)
@@ -33,6 +54,8 @@ pub enum NoteStep { Closed, Ready, Recording, Finishing, Review, Preview, Loadin
 pub struct NotePanel {
     pub step: NoteStep = .Closed
     pub ticket: u64 = 0
+    priv transition: u64 = 0
+    priv binding: str = ""
     pub phase: atrium.voice.Playback = .Starting
     pub total: u64 = 0
     pub elapsed: u64 = 0
@@ -71,21 +94,27 @@ pub fn can_record_note(s: AppState) -> bool {
     note_allowed(s) && s.note.step == .Closed && s.draft.is_empty() && s.composer_mode is .Normal
 }
 
-pub fn note_msg(s: AppState, move choice: NoteChoice) -> Msg {
+pub fn note_msg(s: AppState, move choice: NoteChoice, rendered: str = "") -> Msg {
     let stamp = if choice is .Open | .Play(_) { s.store.join_stamp(s.active_room_id) } else { s.note.joined.clone() }
     let .Some(joined) = stamp else { return .Noop }
+    let binding = if choice is .Play(event) && rendered.is_empty() {
+        let .Some(src) = note_source(s.store, s.active_room_id, event) else { return .Noop }
+        move src.binding
+    } else { rendered.clone() }
     .Note { session_gen: s.session_gen, room: s.active_room_id.clone(), ticket: s.note.ticket,
-        action: NoteAction { joined, choice } }
+        action: NoteAction { joined, choice, transition: s.note.transition, binding } }
 }
 
 priv fn note_action(mut s: AppState, ticket: u64, control: NoteAction) {
     if ticket != s.note.ticket || s.store.join_stamp(s.active_room_id) != .Some(control.joined.clone()) { return }
     let action = control.choice
+    if (action is .Pause | .Resume) && control.transition != s.note.transition { return }
     if s.note.intent.is_some() && !(action is .Cancel) &&
         !(action is .Stop && s.note.intent is .Some(.Resume) | .Some(.Pause)) { return }
     let allowed = match action {
         .Open => can_record_note(s)
-        .Play(_) => s.note.step == .Closed && note_allowed(s)
+        .Play(event) => s.note.step == .Closed && note_allowed(s) &&
+            note_source(s.store, s.active_room_id, event) is .Some(src) && src.binding == control.binding
         .Record => s.note.step == .Ready && note_allowed(s)
         .Stop => s.note.step == .Recording || s.note.step == .Preview || s.note.step == .Playing
         .Cancel => s.note.step != .Closed
@@ -96,11 +125,12 @@ priv fn note_action(mut s: AppState, ticket: u64, control: NoteAction) {
     }
     if !allowed { return }
     if action is .Open | .Play(_) { s.note.joined = .Some(control.joined.clone()) }
+    if action is .Play(_) { s.note.binding = control.binding.clone() }
     s.note.intent = .Some(action.clone())
 }
 
-// Invalidate queued controls even across repeated pauses or previews of
-// the same clip. A download keeps its original ticket through delivery.
+// Stop belongs to a playback instance. Pause and Resume additionally
+// require the transition shown when the control was rendered.
 priv fn advance_note(mut h: NoteRuntime, mut s: AppState) {
     h.serial += 1
     s.note.ticket = h.serial
@@ -193,7 +223,11 @@ priv fn note_tick(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
         match action {
             .Open => s.note.step = .Ready
             .Play(event) => {
-                let .Some(src) = note_source(s.store, s.active_room_id, event) else { fail .MediaFailed }
+                let .Some(src) = note_source(s.store, s.active_room_id, event) else {
+                    cancel_note(mut h, mut s)
+                    return true
+                }
+                if src.binding != s.note.binding { cancel_note(mut h, mut s); return true }
                 s.note.total = src.duration
                 h.source = .Some(src.clone())
                 h.source_revision = s.store_revision
@@ -224,7 +258,7 @@ priv fn note_tick(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
                 let .Some(audio) = h.audio.take() else { fail .MediaFailed }
                 audio.pause(action is .Pause)
                 h.audio = .Some(move audio)
-                advance_note(mut h, mut s)
+                s.note.transition += 1
             }
             .Preview => {
                 let .Some(clip) = h.clip else { fail .MediaFailed }

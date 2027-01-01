@@ -376,7 +376,7 @@ test "compact voice controls expose Pause and Resume to keyboard and reject stal
             let text = ui.OutlineText { advance: 7.5 }
             let root = ui.Id.root().child("atrium-root").child("note-overlay")
             for paused in [false, true] {
-                let key = if paused { "resume" } else { "pause" }
+                let key = if paused { "resume:0" } else { "pause:0" }
                 let choice: NoteChoice = if paused { .Resume } else { .Pause }
                 let label = if !paused { "Pause" } else if lang == .French { "Reprendre" } else { "Resume" }
                 s.note.phase = if paused { .Paused } else { .Running }
@@ -498,5 +498,212 @@ test "paused preview retains the reviewed clip on Stop and releases it on quit w
             if quit { assert h.clip.is_none() && s.note.step == .Closed }
             else { assert h.clip.is_some() && s.note.step == .Review && s.note.elapsed == 1000 }
         }
+    }
+}
+
+test "capture interruption retires rendered and pending Resume without retiring Stop" {
+    provide { atrium.voice.Native, std.sys.Clock.Test } {
+        let s = note_fixture()
+        let h = NoteRuntime {}
+        let v = VoiceRuntime {}
+        press_note(mut s, .Open)
+        assert note_pump(mut h, mut s, .AfterInput)
+        s.note.step = .Preview
+        s.note.phase = .Paused
+        let stale = note_msg(s, .Resume)
+        let stop = note_msg(s, .Stop)
+        press_note(mut s, .Resume)
+        assert !note_pump(mut h, mut s, .AfterInput) && s.note.intent == .Some(.Resume)
+        interrupt_capture(mut v, mut h, mut s, s.session_gen)
+        receive(mut s, .CaptureConfirmed { session_gen: s.session_gen })
+        assert !s.capture_blocked && s.note.intent.is_none()
+        inbox_msg(mut s, move stale)
+        assert s.note.intent.is_none()
+        press_note(mut s, .Resume)
+        assert s.note.intent == .Some(.Resume)
+        inbox_msg(mut s, move stop)
+        assert s.note.intent == .Some(.Stop)
+    }
+}
+
+test "Stop from the displayed frame survives Resume until this preview ends" {
+    provide { atrium.voice.Native, std.sys.Host } {
+        if std.sys.Env.var("ATRIUM_VOICE_LOOPBACK") != .Some("1") { return }
+        let bytes = atrium.voice.playback_bytes()?
+        let s = note_fixture()
+        let h = NoteRuntime {}
+        press_note(mut s, .Open)
+        assert note_pump(mut h, mut s, .AfterInput)
+        defer cancel_note(mut h, mut s)
+        h.clip = .Some(atrium.voice.Clip {
+            data: bytes.clone(), note: matrix.types.VoiceNote { duration: 1000 }
+        })
+        h.audio = .Some(atrium.voice.playing_fixture(bytes)?)
+        s.note.step = .Preview
+        assert note_pump(mut h, mut s, .AfterDrain)
+        let first = note_msg(s, .Stop)
+        press_note(mut s, .Pause)
+        assert note_pump(mut h, mut s, .AfterInput)
+        let .Some(player) = h.audio else { fail NotFound {} }
+        atrium.voice.wait_transport(player)
+        let _ = note_pump(mut h, mut s, .AfterDrain)
+        assert s.note.phase == .Paused
+        let stop = note_msg(s, .Stop)
+        press_note(mut s, .Resume)
+        assert !note_pump(mut h, mut s, .AfterInput)
+        assert note_pump(mut h, mut s, .AfterDrain)
+        inbox_msg(mut s, move stop)
+        assert s.note.intent == .Some(.Stop)
+        assert note_pump(mut h, mut s, .AfterInput)
+        atrium.voice.wait_cancelled()
+        assert s.note.step == .Review
+        advance_note(mut h, mut s)
+        s.note.step = .Preview
+        inbox_msg(mut s, move first)
+        assert s.note.intent.is_none()
+    }
+}
+
+test "held Space never activates Record or Send or types after focus returns to the composer" {
+    provide { ui.WindowHost } {
+        for step in [NoteStep.Ready, .Review] {
+            let s = note_fixture()
+            s.pending_focus = .None
+            s.note = NotePanel { step, joined: s.store.join_stamp(s.active_room_id), ticket: 5 }
+            let w = ui.Scene.open<Msg>(2048, 820.0, 620.0)
+            let sh = ui.Window.headless(.Dark)
+            w.prefer(.Instant)
+            keyboard_frame(mut s, mut w, mut sh)
+            let actions = ui.key("atrium-root").child("note-overlay").child("note-card:5").child("actions")
+            let id = actions.child(if step == .Ready { "record" } else { "send" })
+            w.input_with(mut s, .Focus { id }, draw, handle_msg)
+            keyboard_frame(mut s, mut w, mut sh)
+            assert_row_focus(w, id)
+            let held = batch_key(ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+            let text = surface_event(ui.engine.EV_TEXT, ui.engine.HOST_KEY_SPACE, 32)
+            menu_batch(mut s, mut w, mut sh, [held, text])
+            assert s.note.intent.is_none()
+            menu_batch(mut s, mut w, mut sh, [batch_key(ui.engine.HOST_KEY_SPACE)])
+            assert s.note.intent == (if step == .Ready { .Some(.Record) } else { .Some(.Send) })
+            s.note = NotePanel {}
+            s.pending_focus = .Composer
+            w.invalidate()
+            keyboard_frame(mut s, mut w, mut sh)
+            menu_batch(mut s, mut w, mut sh, [text, held, text])
+            assert s.composer_focused && s.draft.is_empty()
+            menu_batch(mut s, mut w, mut sh, [batch_key(ui.engine.HOST_KEY_SPACE)])
+            assert s.draft == " "
+        }
+    }
+}
+
+priv fn note_play_draw(s: AppState, mut v: ui.View<Msg>) {
+    if s.store.current_attachment(s.active_room_id, "note") is .Some(ev) {
+        atrium.timeline.draw_rich_body("message", ev, s, atrium.theme.palette(.Dark), mut v)
+    } else {
+        v.col("empty", ui.Box { w: .Fill, h: .Fill }) { _ => () }
+    }
+}
+
+priv fn playable_note() -> AppState {
+    let s = note_fixture()
+    let ev = gallery_event("note", .Audio, 1)
+    ev.media_info.voice = .Some(matrix.types.VoiceNote { duration: 1234 })
+    ev.encrypted_file = .Some(matrix.types.EncryptedFile {
+        url: ev.media_url.clone(), key_k: "original-key", iv: "iv", sha256: "hash"
+    })
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: "before", joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [move ev] }
+    ] })
+    s
+}
+
+priv fn replace_note(mut s: AppState, reason: str) {
+    if reason == "redaction" {
+        s.store.record_redaction("!a:srv", "note", "remove")
+    } else if reason == "rejoin" {
+        s.store.apply_sync(call_departure(true))
+    } else {
+        let index = s.store.find_event_index("!a:srv", "note") ?? std.u64.MAX
+        let rows = s.store.timelines.values_view_mut()
+        if reason == "url" { rows[0][index].media_url = "mxc://srv/replaced" }
+        else {
+            rows[0][index].encrypted_file = .Some(matrix.types.EncryptedFile {
+                url: "mxc://srv/note", key_k: "replacement-key", iv: "iv", sha256: "hash"
+            })
+        }
+    }
+    s.store_revision += 1
+}
+
+test "held Play and queued Play cannot follow the same event across replacement, redaction or rejoin" {
+    provide { atrium.voice.Native, std.sys.Clock.Test } {
+        for reason in ["url", "file", "redaction", "rejoin"] {
+            for stage in ["presented", "redrawn", "queued"] {
+                let s = playable_note()
+                let h = NoteRuntime {}
+                let w = ui.Scene.open<Msg>(512, 480.0, 360.0)
+                let sh = ui.Window.headless(.Dark)
+                w.prefer(.Instant)
+                let text = ui.OutlineText { advance: 7.5 }
+                let _ = w.step_with(s, mut sh, text, note_play_draw)
+                let .Some(ev) = s.store.current_attachment("!a:srv", "note") else { fail NotFound {} }
+                let binding = note_binding(s, ev)
+                let key = note_play_key(s, binding)
+                assert !key.contains("mxc://") && !key.contains("original-key")
+                let id = ui.key("message").child(key)
+                let .Some(box) = w.rect_of(id) else { fail NotFound {} }
+                let x = box.x + box.w / 2.0
+                let y = box.y + box.h / 2.0
+                w.input_with(mut s, .Down { x, y }, note_play_draw, handle_msg)
+                assert w.pressed() == id
+                if stage == "queued" {
+                    w.input_with(mut s, .Up { x, y }, note_play_draw, handle_msg)
+                    assert s.note.intent == .Some(.Play("note"))
+                }
+                replace_note(mut s, reason)
+                if stage == "redrawn" {
+                    w.invalidate()
+                    let _ = w.step_with(s, mut sh, text, note_play_draw)
+                    assert w.rect_of(id).is_none()
+                }
+                if stage != "queued" {
+                    w.input_with(mut s, .Up { x, y }, note_play_draw, handle_msg)
+                    assert s.note.intent.is_none()
+                }
+                let _ = note_pump(mut h, mut s, .AfterInput)
+                assert s.pending_worker_cmds.is_empty() && s.note.step == .Closed && h.audio.is_none()
+            }
+        }
+    }
+}
+
+test "gallery Play binds the rendered voice descriptor and keeps a fresh keyboard target" {
+    provide { ui.WindowHost } {
+        let s = playable_note()
+        s.drawer_tab = .Gallery
+        s.drawer_w = ui.motion.Track.rest(356.0)
+        s.pending_focus = .Gallery
+        let w = ui.Scene.open<Msg>(2048, 1180.0, 640.0)
+        let sh = ui.Window.headless(.Dark)
+        w.prefer(.Instant)
+        keyboard_frame(mut s, mut w, mut sh)
+        let old = gallery_focus_id(s)
+        assert w.focused() == old
+        let .Some(box) = w.rect_of(old) else { fail NotFound {} }
+        let x = box.x + box.w / 2.0
+        let y = box.y + box.h / 2.0
+        w.input_with(mut s, .Down { x, y }, draw, handle_msg)
+        assert w.pressed() == old
+        replace_note(mut s, "file")
+        w.invalidate()
+        keyboard_frame(mut s, mut w, mut sh)
+        assert gallery_focus_id(s) != old
+        w.input_with(mut s, .Up { x, y }, draw, handle_msg)
+        assert s.note.intent.is_none()
+        let fresh = gallery_focus_id(s)
+        w.input_with(mut s, .Focus { id: fresh }, draw, handle_msg)
+        press_key(mut s, mut w, mut sh, .Enter)
+        assert s.note.intent == .Some(.Play("note"))
     }
 }
