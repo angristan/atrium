@@ -1,0 +1,179 @@
+namespace atrium.worker
+
+priv fn reject_call_state() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r%3Ahs/state", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+}
+
+test "call inspection and watch block capture until a new sync even without a grant" {
+    for inspect in [true, false] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = call_fixture_worker()
+            st.sync_in_flight_gen = .Some(7)
+            reject_call_state()
+            let action: CallAction = if inspect { .Inspect { room_id: "!r:hs" } } else { watch() }
+            let events = dispatch_stubbed(mut st, .Call { session_gen: 7, ticket: 15, action })
+            assert events.len() == 2 && st.call.is_none() && st.capture == .Blocked
+            assert events[0] is .CallUpdate { session_gen: 7, update } && update.phase == .Invalid && update.ticket == 15
+            assert events[1] is .CaptureInterrupted { session_gen: 7 }
+            assert st.force_sync_now && !st.refresh_required && st.after_refresh.is_empty()
+            let _ = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "old" }, filter_id: "" })
+            assert st.capture == .Blocked && st.force_sync_now
+            assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty()
+            assert http.ClientStubCtrl.request_count() == 1
+            let polls = std.sync.Channel.unbounded<SyncReq>()
+            let sink = polls.sink()
+            defer { sink.release(); polls.release() }
+            maybe_launch_sync(mut st, sink)
+            assert polls.try_recv().is_ok() && st.capture == .Confirming
+            let confirmed = finish_poll(mut st, .Ok { resp: matrix.types.SyncResponse { next_batch: "fresh" }, filter_id: "" })
+            assert confirmed.filter { ev => ev is .CaptureConfirmed { session_gen: 7 } }.len() == 1
+            assert st.capture == .Allowed && st.call.is_none() && st.after_refresh.is_empty()
+        }
+    }
+}
+
+test "rejected TURN cannot arm a dial or deliver a remote offer" {
+    for dial in [true, false] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = call_fixture_worker()
+            stub_call_room("")
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/voip/turnServer", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+            let action: CallAction = .Watch { room_id: "!r:hs", peer_user_id: "@a:hs", encrypted: false, dial: true }
+            if !dial {
+                assert call_dispatch(mut st, watch())?.phase == .Idle
+                let invite = fixture("x", "caller", .Invite { invitee: .None, lifetime: 90000, sdp: "fixture" })?
+                let batch = call_batch(mut st, matrix.types.SyncResponse { next_batch: "next", joined_rooms: [
+                    matrix.types.JoinedRoomSync { room_id: "!r:hs", timeline_events: [invite] }
+                ] })
+                let .CallUpdate { update, .. } = batch[0] else { fail NotFound {} }
+                action = .Accept { target: update.target.clone() }
+            }
+            let out = dispatch_stubbed(mut st, .Call { session_gen: 7, action })
+            assert out.len() == 2 && st.call.is_none() && st.capture == .Blocked && st.force_sync_now
+            assert out[0] is .CallUpdate { update, .. } && update.phase == .Invalid
+                && update.remote_offer_sdp.is_none() && update.remote_candidates.is_empty()
+            assert out[1] is .CaptureInterrupted { session_gen: 7 }
+        }
+    }
+}
+
+test "rejected invite ends once and rotation cannot replay consent" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = call_fixture_worker()
+        st.session = .Some(renewable())
+        stub_call_room("")
+        assert call_dispatch(mut st, watch())?.phase == .Idle
+        reject_put("/_matrix/client/v3/rooms/%21r%3Ahs/send/m.call.invite/call_1")
+        let out = dispatch_stubbed(mut st, queued_dial())
+        assert out.len() == 2 && st.call.is_none() && st.capture == .Blocked && st.refresh_required
+        assert out[0] is .CallUpdate { update, .. } && update.phase == .Ended && update.outcome == .Failed
+        assert out[1] is .CaptureInterrupted { session_gen: 7 }
+        assert dispatch_stubbed(mut st, queued_dial()).is_empty() && st.after_refresh.is_empty()
+        let .Some(due) = begin_refresh(mut st, 1) else { fail NotFound {} }
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"replacement"}"#)
+        let rotated = finish_poll(mut st, due.outcome)
+        let .RefreshReady { serial, .. } = rotated[0] else { fail NotFound {} }
+        let count = http.ClientStubCtrl.request_count()
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial }).is_empty()
+        assert dispatch_stubbed(mut st, queued_dial()).is_empty()
+        assert st.after_refresh.is_empty() && st.call.is_none() && http.ClientStubCtrl.request_count() == count
+    }
+}
+
+test "rejected select preserves a remote decline and interrupts once during sync" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = offering_without_refresh()?
+        let .Some(c) = st.call else { fail NotFound {} }
+        let decline = fixture(c.id, "peer", .Reject)?
+        reject_put("/_matrix/client/v3/rooms/%21r%3Ahs/send/m.call.select_answer/call_2")
+        let out = call_batch(mut st, matrix.types.SyncResponse { next_batch: "next", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "!r:hs", timeline_events: [decline] }
+        ] })
+        assert out.len() == 3 && st.call.is_none() && st.capture == .Blocked && st.force_sync_now
+        assert out[0] is .CallUpdate { update, .. } && update.phase == .Ended && update.outcome == .Declined
+        assert out[1] is .CaptureInterrupted { session_gen: 7 } && out[2] is .SyncOk { .. }
+    }
+}
+
+test "normal release observes rejected reauthorization but shutdown stays silent" {
+    for shutdown in [true, false] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = offering_without_refresh()?
+            http.ClientStubCtrl.clear_routes()
+            reject_call_state()
+            let count = http.ClientStubCtrl.request_count()
+            let cmd: atrium.WorkerCmd = if shutdown { .Shutdown } else { .Call { session_gen: 7, action: .Release } }
+            let out = dispatch_stubbed(mut st, move cmd)
+            assert st.call.is_none() && st.should_stop == shutdown && http.ClientStubCtrl.request_count() == count + 1
+            if shutdown { assert out.is_empty() }
+            else { assert out.len() == 1 && out[0] is .CaptureInterrupted { session_gen: 7 } && st.capture == .Blocked }
+        }
+    }
+}
+
+test "unrelated state failures do not interrupt capture" {
+    for (status, code) in [(401u16, "M_FORBIDDEN"), (403u16, "M_UNKNOWN_TOKEN"), (503u16, "M_UNKNOWN_TOKEN")] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = call_fixture_worker()
+            http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/%21r%3Ahs/state", status, "{\"errcode\":\"$code\"}")
+            assert call_dispatch(mut st, watch())?.phase == .Invalid
+            assert st.capture == .Allowed && !st.refresh_required
+        }
+    }
+}
+
+test "live reauthorization rejection retires the watch before later consent" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = call_fixture_worker()
+        stub_call_room("")
+        assert call_dispatch(mut st, watch())?.phase == .Idle
+        http.ClientStubCtrl.clear_routes()
+        reject_call_state()
+        let invite = fixture("x", "caller", .Invite { invitee: .None, lifetime: 90000, sdp: "fixture" })?
+        let out = call_batch(mut st, matrix.types.SyncResponse { next_batch: "live", joined_rooms: [
+            matrix.types.JoinedRoomSync { room_id: "!r:hs", timeline_events: [invite] }
+        ] })
+        assert out.len() == 3 && st.call.is_none() && st.force_sync_now && st.capture == .Blocked
+        assert out[0] is .CallUpdate { update, .. } && update.phase == .Invalid && update.remote_offer_sdp.is_none()
+        assert out[1] is .CaptureInterrupted { session_gen: 7 } && out[2] is .SyncOk { .. }
+        assert dispatch_stubbed(mut st, queued_dial()).is_empty() && http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "encrypted call observes rejection during key lookup and signal delivery" {
+    encrypted_call_release(false, "query")?
+    encrypted_call_release(false, "signal")?
+}
+
+test "other signaling failures preserve TURN fallback and ordinary send failure" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = call_fixture_worker()
+        stub_call_room("")
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/voip/turnServer", 401, r#"{"errcode":"M_FORBIDDEN"}"#)
+        let armed = call_dispatch(mut st, .Watch { room_id: "!r:hs", peer_user_id: "@a:hs", encrypted: false, dial: true })?
+        assert armed.phase == .Idle && armed.relay.is_none()
+        http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/%21r%3Ahs/send/m.call.invite/call_1",
+            403, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        let out = dispatch_stubbed(mut st, queued_dial())
+        assert out.len() == 1 && out[0] is .CallUpdate { update, .. } && update.end_reason == "send_failed"
+        assert st.capture == .Allowed && !st.refresh_required && !st.force_sync_now
+    }
+}
+
+test "rejected timeout cleanup keeps the unanswered outcome and drops the controller" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
+        let st = offering_without_refresh()?
+        let .Some(sess) = st.session.clone() else { fail NotFound {} }
+        reject_put("/_matrix/client/v3/rooms/%21r%3Ahs/send/m.call.hangup/call_2")
+        std.sys.Clock.Test.advance(std.time.millis(91000))
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        defer { tx.release(); pulse.release(); events.release(); wake.release() }
+        drive_call(mut st, sess, .None, matrix.types.SyncResponse { next_batch: "" }, .None, tx, pulse) { _ => true }
+        assert events.try_recv() is .Ok(.CallUpdate { update, .. }) && update.phase == .Ended && update.outcome == .Unanswered
+        assert events.try_recv() is .Ok(.CaptureInterrupted { session_gen: 7 }) && events.try_recv().is_err()
+        assert st.call.is_none() && st.capture == .Blocked && st.force_sync_now
+    }
+}

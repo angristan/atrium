@@ -63,12 +63,13 @@ priv fn call_allowed(g: LoginGate, generation: u64, ticket: u64, deadline: u64, 
     }
 }
 
-priv fn discover_call(st: WorkerState, sess: matrix.types.Session, room: str, timeout_ms: u64 = 5000) -> Option<CallController> needs { http.Client } {
+priv fn discover_call(st: WorkerState, sess: matrix.types.Session, room: str, timeout_ms: u64 = 5000)
+    -> Option<CallController> needs { http.Client } fails { InteractionBearerRejected } {
     if !st.has_initial_sync || st.storage_blocked || st.keys_dirty { return .None }
     let .Some(summary) = st.store.rooms.get_view_str(room) else { return .None }
     if summary.membership != "join" || summary.kind == .Space || summary.upgraded() || st.pending_upgrades.contains_str(room) { return .None }
     // Lazy sync membership and DM hints do not establish the participant set.
-    let .Ok(state) = (try matrix.api.get_room_state(make_client_cfg(sess, timeout_ms), room)) else { return .None }
+    let .Ok(state) = checked_interaction(try matrix.api.get_room_state(make_client_cfg(sess, timeout_ms), room))? else { return .None }
     let peer = ""
     let joined = false
     let encrypted = false
@@ -104,9 +105,18 @@ priv fn discover_call(st: WorkerState, sess: matrix.types.Session, room: str, ti
     new_call(room, sess.user_id, peer, encrypted)
 }
 
-priv fn call_authorized(st: WorkerState, sess: matrix.types.Session, c: CallController, timeout_ms: u64 = 5000) -> bool needs { http.Client } {
-    let .Some(current) = discover_call(st, sess, c.room, timeout_ms) else { return false }
+priv fn call_authorized(st: WorkerState, sess: matrix.types.Session, c: CallController, timeout_ms: u64 = 5000)
+    -> bool needs { http.Client } fails { InteractionBearerRejected } {
+    let .Some(current) = discover_call(st, sess, c.room, timeout_ms)? else { return false }
     current.user == c.user && current.peer == c.peer && current.encrypted == c.encrypted
+}
+
+priv fn reject_call_bearer(mut st: WorkerState, sess: matrix.types.Session,
+    sink: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>) {
+    if !sess.access_token.is_empty() && st.session is .Some(current)
+        && current.access_token == sess.access_token && current.homeserver == sess.homeserver {
+        reject_capture_bearer(mut st, sink, wake)
+    }
 }
 
 priv fn call_setup(mut st: WorkerState, sess: matrix.types.Session, ticket: u64, action: CallAction,
@@ -117,11 +127,14 @@ priv fn call_setup(mut st: WorkerState, sess: matrix.types.Session, ticket: u64,
             target: CallTarget { room_id: room_id.clone(), peer_user_id: "", call_id: "" }
             phase: .Invalid, polite: false, end_reason: "unavailable", ticket: ticket
         }
-        if discover_call(st, sess, room_id) is .Some(c) {
+        let result = try discover_call(st, sess, room_id)
+        let rejected = result.is_err()
+        if move result is .Ok(.Some(c)) {
             update = call_update(mut c)
             update.ticket = ticket
         }
         emit_event(sink, wake, .CallUpdate { session_gen: st.active_session_gen, update: move update })
+        if rejected { reject_call_bearer(mut st, sess, sink, wake) }
         return true
     }
     if action is .Watch { room_id, peer_user_id, encrypted, dial } {
@@ -184,18 +197,18 @@ priv fn call_shared(st: WorkerState, c: CallController) -> bool {
 
 priv fn call_send(mut st: WorkerState, sess: matrix.types.Session, c: CallController, event: CallSend,
     teardown: bool, allowed: (u64) -> bool) -> bool
-    needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    needs { http.Client, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { InteractionBearerRejected } {
     // Only session teardown skips key distribution. A normal release can
     // require a new Megolm session even immediately after the invite.
     let timeout = if teardown { 1000u64 } else { 5000u64 }
-    if event.room_id != c.room || event.encrypted != c.encrypted || !call_authorized(st, sess, c, timeout) { return false }
+    if event.room_id != c.room || event.encrypted != c.encrypted || !call_authorized(st, sess, c, timeout)? { return false }
     if !allowed(call_now()) { return false }
     if event.valid_until_ms > 0 && call_now() >= event.valid_until_ms { return false }
     let cfg = make_client_cfg(sess, timeout)
     let txn = alloc_worker_txn(mut st, "call")
     let p = event.payload
     if !c.encrypted {
-        return (try matrix.api.send_event(cfg, c.room, p.event_type, txn, p.content_json)).is_ok()
+        return checked_interaction(try matrix.api.send_event(cfg, c.room, p.event_type, txn, p.content_json))?.is_ok()
     }
     // Start with a new session for the first local signal. An older group
     // session could already have been shared with former room members.
@@ -206,8 +219,8 @@ priv fn call_send(mut st: WorkerState, sess: matrix.types.Session, c: CallContro
     }
     if !teardown {
         let users: Vec<str> = [c.user.clone(), c.peer.clone()]
-        if (try share_room_keys_with(mut st, sess, c.room, users)).is_err() { return false }
-        if !call_authorized(st, sess, c) { return false }
+        if checked_interaction(try share_room_keys_with(mut st, sess, c.room, users))?.is_err() { return false }
+        if !call_authorized(st, sess, c)? { return false }
     }
     if !call_shared(st, c) || (st.crypto is .Some(keys) && keys.needs_outbound_rotation(c.room)) { return false }
     if event.valid_until_ms > 0 && call_now() >= event.valid_until_ms { return false }
@@ -216,7 +229,7 @@ priv fn call_send(mut st: WorkerState, sess: matrix.types.Session, c: CallContro
     st.crypto = .Some(move machine)
     let .Ok(ciphertext) = move result else { return false }
     if !allowed(call_now()) { return false }
-    (try matrix.api.send_event(cfg, c.room, "m.room.encrypted", txn, ciphertext)).is_ok()
+    checked_interaction(try matrix.api.send_event(cfg, c.room, "m.room.encrypted", txn, ciphertext))?.is_ok()
 }
 
 priv fn call_strip(mut resp: matrix.types.SyncResponse) {
