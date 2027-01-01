@@ -153,9 +153,9 @@ Preferences, ordinary image caches and files opened for viewing can be readable 
 
 If Atrium cannot open a saved account, unlock the system credential store and check directory permissions and free space. Atrium won’t generate replacement keys for an existing device. Restore the matching credentials and files together. A Matrix recovery key cannot replace the [local storage key](../app/local.blood#L65-L83) in the credential store.
 
-If a save fails, fix the storage problem and click **Retry save** in the sidebar. Retry any message still marked **Not sent** separately. If saving fails during quit, the window stays open. Quitting again within eight seconds can discard unsaved changes.
+If a save fails, fix the storage problem and click **Retry save** in the sidebar. Retry any message still marked **Not sent** separately. If saving fails during quit, the window stays open. Quitting again within eight seconds can discard unsaved changes. If a pending operation finishes and the warning changes, review the remaining risks. The next quit starts a fresh confirmation.
 
-When a session expires, Atrium tries to refresh it if the server issued a refresh token. A soft logout can let you reopen the same device with your password. If saving fails during recovery, keep Atrium open and retry after fixing storage. Discarding changes or forcing the process to quit can lose drafts and pending messages.
+When a session expires, Atrium tries to refresh it if the server issued a refresh token. A soft logout can let you reopen the same device with your password. You may need to enter your password again or restart a device comparison. If saving fails during recovery, keep Atrium open and retry after fixing storage. Discarding changes or forcing the process to quit can lose drafts and pending messages.
 
 ## Demo mode and sign-out
 
