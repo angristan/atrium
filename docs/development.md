@@ -54,6 +54,8 @@ These medians used four workers on the [Linux benchmark machine](benchmarks.md#r
 
 ## Test against Synapse
 
+The [media scenario](../app/synapse_media.blood) uploads exactly 64 KiB, checks rejection one byte over the limit, and verifies thumbnails, download limits and missing or expired credentials. Its local HTTP provider buffers responses. The [Reactor loopback test](../sdk/integration_tests.blood#L2352-L2390) checks incremental delivery and cancellation.
+
 The [Synapse scenario](../app/synapse.blood) runs separately from the regular suite. Two disposable accounts and three devices exercise direct invitations and `m.direct`, encrypted messages and threads, transaction replay, key rotation, offline recovery, key delivery after a member leaves and single-device sign-out. The scenario also [compares device keys](../app/compare_synapse.blood) and [exchanges poll events](../app/poll_synapse.blood) between Atrium instances.
 
 The [receipt scenario](../app/synapse_receipts.blood) runs on one server and across federation. The reader’s second device and another account see public room and thread reads. Only the second device sees private reads. A local-only thread read advances neither observer. The second device marks the room unread and the first clears the flag.

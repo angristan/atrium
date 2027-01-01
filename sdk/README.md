@@ -26,6 +26,12 @@ For continuous polling use [`matrix.SyncLoop`](sync_loop.blood). Process and sav
 
 To try [Simplified Sliding Sync](../docs/sliding-sync.md), use a separate device. `matrix.api.open_sliding_sync` checks the homeserver’s experimental API. Pages contain partial room state. Keep them separate from `MatrixStore.apply_sync` and save device messages before accepting a page.
 
+## Media downloads
+
+Use [`matrix.api.download_media_to`](media_stream.blood) to receive chunks and cumulative byte counts. `total` is optional. [Stage file writes](media_stream_tests.blood#L143-L174) and commit only after `.Some(progress)`. Discard partial data on cancellation (`.None`) or error.
+
+Blood’s `Client.Reactor` streams as data arrives. `ClientFetch` buffers the response first. Cancellation is cooperative and cannot interrupt blocked I/O. Encrypted attachments still require authentication and decryption before use.
+
 ## Protected SQLite storage
 
 Keep a separate [32-byte random key](vault.blood) in each device’s credential store. Reopen the cache with the same key and authenticated user ID. The loop saves each processed sync response in `updates`.
