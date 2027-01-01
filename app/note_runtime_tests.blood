@@ -120,6 +120,8 @@ test "voice download failures and cancellation belong to the current playback on
             note_loaded(mut h, mut s, generation + 1, ticket, .Network)
             note_loaded(mut h, mut s, generation, ticket + 1, .Network)
             assert s.note.step == .Loading && s.toasts.is_empty()
+            // A capture interruption must not weaken ticket or destination checks.
+            if reason < 2 { s.capture_blocked = true }
             if reason == 0 { note_action(mut s, h.serial, .Cancel) }
             if reason == 1 { s.active_room_id = "!b:srv" }
             let result: NoteDownload = if reason == 2 { .Network } else if reason == 3 { .Permission } else { .Integrity }
@@ -207,6 +209,63 @@ test "cancel and quit withdraw pending recording consent immediately" {
             assert note_pump(mut notes, mut s, if quit { .Quit } else { .AfterInput })
             assert s.note.step == .Closed && s.note.intent.is_none() && s.toasts.is_empty()
             assert !note_pump(mut notes, mut s, .AfterDrain)
+        }
+    }
+}
+
+test "desktop playback survives capture interruption until the renewed download or permission result" {
+    for grant in [true, false] {
+        provide { std.sys.Host, atrium.voice.Native, http.Client.Stub(.empty()), ui.desktop.CredentialHost.Memory } {
+            let s = note_fixture()
+            let notes = NoteRuntime {}
+            let voice = VoiceRuntime {}
+            let worker = atrium.worker.playback_worker(mut s, grant)?
+            let path = "/_matrix/client/v1/media/download/srv/audio"
+            http.ClientStubCtrl.on_get(path, 401, r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private"}"#)
+            note_action(mut s, 0, .Play("note"))
+            assert note_pump(mut notes, mut s, .AfterInput) && s.note.step == .Loading
+            let events = worker.dispatch(s.pending_worker_cmds.pop()?)
+            let .CaptureInterrupted { session_gen } = events[0] else { fail NotFound {} }
+            interrupt_capture(mut voice, mut notes, mut s, session_gen)
+            assert s.capture_blocked
+            if grant {
+                assert events.len() == 1
+                assert !note_pump(mut notes, mut s, .AfterDrain)
+                assert s.note.step == .Loading && s.pending_worker_cmds.is_empty()
+                http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"second"}"#)
+                let ready = worker.refresh()?
+                let .RefreshReady { serial, previous, replacement, .. } = ready[0] else { fail NotFound {} }
+                security_rotating(mut s, session_gen, previous)
+                assert atrium.overlays.save_session_keychain(previous) && save_refresh(previous, replacement)
+                s.session = .Some(replacement.clone())
+                http.ClientStubCtrl.clear_routes()
+                let bytes = atrium.voice.playback_bytes()?
+                http.ClientStubCtrl.on_bytes(.Get, .Exact { path }, 200, bytes.clone())
+                let retried = worker.dispatch(.RefreshSaved { session_gen, serial })
+                let .NoteLoaded { ticket, result, .. } = retried[0] else { fail NotFound {} }
+                assert result is .Audio(data) && data == bytes && http.ClientStubCtrl.request_count() == 3
+                assert http.ClientStubCtrl.requests()[2].headers.get("Authorization") == .Some("Bearer second")
+                deliver_note(mut notes, mut s, session_gen, ticket, result) { audio => atrium.voice.playback_fixture(audio) }
+                assert s.note.step == .Playing && notes.audio.is_some() && s.capture_blocked
+                assert note_current(mut notes, s)
+                if std.sys.Env.var("ATRIUM_VOICE_LOOPBACK") == .Some("1") {
+                    assert note_pump(mut notes, mut s, .AfterDrain)
+                } else {
+                    note_action(mut s, ticket, .Stop)
+                    assert note_pump(mut notes, mut s, .AfterInput)
+                }
+                assert notes.audio.is_none() && s.toasts.is_empty()
+            } else {
+                let .NoteLoaded { ticket, result, .. } = events[1] else { fail NotFound {} }
+                note_loaded(mut notes, mut s, session_gen, ticket, result)
+                assert s.toasts.len() == 1 && s.toasts[0].message.contains("permissions")
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+            assert s.note.step == .Closed && !can_record_note(s) && s.pending_worker_cmds.is_empty()
+            let confirmed = worker.confirm()?
+            assert confirmed[0] is .CaptureConfirmed { session_gen: 7 }
+            receive(mut s, confirmed[0].clone())
+            assert can_record_note(s)
         }
     }
 }
