@@ -142,7 +142,7 @@ def run(directory, interop):
             stage = "startup"
             for marker in result.stdout.splitlines():
                 if marker in (b"sliding-discovery", b"sliding-initial", b"sliding-update",
-                              b"login", b"register", b"password", b"signing", b"signing-login", b"signing-keys",
+                              b"login", b"register", b"password", b"deactivate", b"signing", b"signing-login", b"signing-keys",
                               b"signing-device", b"signing-readback", b"signing-uia", b"join",
                               b"upgrade-room", b"upgrade-tags", b"upgrade-state", b"upgrade-redaction",
                               b"upgrade-save", b"upgrade-worker", b"upgrade-ui", b"upgrade-reopen",
