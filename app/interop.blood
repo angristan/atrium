@@ -32,6 +32,86 @@ pub fn run_interop() -> u8 needs {
     0
 }
 
+@derive(std.Json)
+priv struct PeerDisplay {
+    txn: str
+    worker: str
+    device: str
+    ed: str
+    curve: str
+    numbers: Vec<u64>
+    emojis: Vec<u8>
+}
+
+priv fn matches_device(app: AppState, expected: PeerDisplay) -> bool {
+    let .Some(session) = app.session else { return false }
+    let .Some(peer) = app.compare.peer else { return false }
+    app.compare.txn == expected.txn && session.device_id == expected.worker &&
+        peer.user_id == session.user_id && peer.device_id == expected.device &&
+        peer.ed25519 == expected.ed && peer.curve25519 == expected.curve
+}
+
+// The launcher writes one small record to a private FIFO before signalling
+// readiness. No comparison values go to disk or to the progress stream.
+priv fn compare_display(app: AppState) -> PeerDisplay needs { std.sys.Fs }
+    fails { std.sys.IoError, InteropFailure } {
+    let fd = std.sys.Fs.open("display", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_some_max(fd, mut input, 1024)?
+    let .Ok(text) = try input.to_str() else { fail InteropFailure {} }
+    let .Ok(peer) = try std.json.decode<PeerDisplay>(text) else { fail InteropFailure {} }
+    let .Some(display) = app.compare.display else { fail InteropFailure {} }
+    let .Some(n) = display.decimal else { fail InteropFailure {} }
+    if !matches_device(app, peer) || peer.numbers != [n[0], n[1], n[2]] ||
+        peer.emojis.len() != 7 || peer.emojis != display.emojis { fail InteropFailure {} }
+    move peer
+}
+
+priv fn exchange_comparison(mut app: AppState, worker: atrium.worker.MatrixWorker)
+    needs { ui.desktop.CredentialHost, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, InteropFailure } {
+    let retries: Map<str, u8> = Map.new()
+    let before = app.device_verification
+    if before is .Verified { fail InteropFailure {} }
+    let approved = false
+    let matched: Option<PeerDisplay> = .None
+    std.sys.Stdio.write_out("invite-device\n")?
+    marker("compare")?
+    for _ in 0..3000 {
+        worker.drain_wake()
+        for event in move worker.drain_events() {
+            match event {
+                .SyncErr { .. } | .SessionExpired { .. } | .StorageStatus { blocked: true, .. } => fail InteropFailure {}
+                _ => { let _ = apply_worker_event(mut app, move event, 1, mut retries) }
+            }
+        }
+        if !app.compare_pending {
+            if app.compare.phase is .Some(.Invited) && !approved {
+                std.sys.Stdio.write_out("approve\n")?
+                let request = app.compare.request(app.session_gen, .Approve)
+                exchange_action(mut app, .Compare(move request))
+                approved = true
+            } else if app.compare.phase is .Some(.Comparing) && approved && matched.is_none()
+                && std.sys.Fs.exists("display-ready")? {
+                std.sys.Stdio.write_out("display\n")?
+                matched = .Some(compare_display(app)?)
+                std.sys.Stdio.write_out("confirm\n")?
+                let request = app.compare.request(app.session_gen, .Confirm)
+                exchange_action(mut app, .Compare(move request))
+            } else if app.compare.phase is .Some(.Verified) {
+                std.sys.Stdio.write_out("verified\n")?
+                let .Some(peer) = matched else { fail InteropFailure {} }
+                if !matches_device(app, peer) || app.compare.display.is_some() ||
+                    app.device_verification != before { fail InteropFailure {} }
+                return
+            } else if app.compare.phase is .Some(.Cancelled { .. }) { fail InteropFailure {} }
+        }
+        exchange_flush(mut app, worker)?
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    fail InteropFailure {}
+}
 priv fn scratch_root() -> str needs { std.sys.Fs } fails { std.sys.IoError, InteropFailure } {
     let path = std.sys.Fs.resolve(".")?
     let stat = std.sys.Fs.lstat(path)?
@@ -338,6 +418,7 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
                 peer_url: peer_url.clone(), worker_url: worker_url.clone()
                 prior: move prior, sent_ids: move sent_ids
             }
+            if encrypted { exchange_comparison(mut app, worker)? }
             std.sys.Stdio.write_out("live-history\n")?
             if !exchange_history(app.store, history) || !save_for_quit(mut app, worker)
                 || !worker.flush_storage() { fail InteropFailure {} }

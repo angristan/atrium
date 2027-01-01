@@ -22,21 +22,37 @@ def require(condition, stage):
         sys.exit(f"Interop failed: {stage}.")
 
 
-class Peer:
-    def __init__(self, port, password, device):
+class Client:
+    def __init__(self, port, user, password):
         self.port = port
         self.token = None
+        self.login = self.request("POST", "/login", {
+            "type": "m.login.password",
+            "identifier": {"type": "m.id.user", "user": user},
+            "password": password,
+        })
+        require(self.login["user_id"] == f"@{user}:atrium.test", "peer identity")
+        self.token = self.login["access_token"]
+
+    def request(self, method, path, body=None):
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)) as conn:
+            conn.request(method, "/_matrix/client/v3" + path,
+                         json.dumps(body) if body is not None else None, headers)
+            response = conn.getresponse()
+            require(response.status == 200, f"peer HTTP {response.status}")
+            return json.load(response)
+
+
+class Peer(Client):
+    def __init__(self, port, password, device):
+        super().__init__(port, "bob", password)
         self.since = None
         self.events = []
         self.reply = None
-        login = self.request("POST", "/login", {
-            "type": "m.login.password",
-            "identifier": {"type": "m.id.user", "user": "bob"},
-            "password": password,
-        })
-        require(login["user_id"] == BOB, "peer identity")
-        self.token = login["access_token"]
-        self.crypto = device(self.request, login, ALICE) if device else None
+        self.crypto = device(self.request, self.login, ALICE) if device else None
         self.room = self.request("POST", "/createRoom", {
             "preset": "private_chat", "name": "Interop", "invite": [ALICE],
             "initial_state": self.crypto.room_state() if self.crypto else [],
@@ -57,17 +73,6 @@ class Peer:
             url = json.load(response)["content_uri"]
             require(url.startswith("mxc://atrium.test/"), "sticker MXC")
             return url
-
-    def request(self, method, path, body=None):
-        headers = {"Content-Type": "application/json"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)) as conn:
-            conn.request(method, "/_matrix/client/v3" + path,
-                         json.dumps(body) if body is not None else None, headers)
-            response = conn.getresponse()
-            require(response.status == 200, f"peer HTTP {response.status}")
-            return json.load(response)
 
     def sync(self):
         params = {"timeout": 500}
@@ -193,6 +198,7 @@ def fail_client(output):
     for marker in output.splitlines():
         if marker in (b"login", b"unlock", b"commit", b"invite", b"join",
                       b"exchange", b"relations", b"thread", b"sync-echoes", b"live-history",
+                      b"invite-device", b"approve", b"display", b"confirm", b"verified",
                       b"media", b"restore", b"cache", b"restart", b"resume", b"replay", b"logout"):
             stage = marker.decode()
     sys.exit(f"Interop worker failed during {stage}.")
@@ -222,10 +228,14 @@ def exchange(directory, binary, port, homeserver, register, device):
                 client.stdin.write(f"{port}\n{alice}\n{peer.room}\n{mode}\n"
                                    f"{peer.peer_url}\n{peer.worker_url}".encode())
             deadline = time.monotonic() + 100
+            tablet = None
             hello = None
             while not (root / "closed").exists():
                 running(client, deadline)
                 peer.sync()
+                if device and tablet is None and (root / "compare").exists():
+                    tablet = Client(port, "alice", alice)
+                    peer.crypto.compare(tablet.request, tablet.login, root, lambda: running(client, deadline))
                 if not hello:
                     for event in peer.events:
                         if event["type"] == MESSAGE and event["content"]["body"] == "worker original":
@@ -240,6 +250,9 @@ def exchange(directory, binary, port, homeserver, register, device):
                     peer.respond_to_edit()
             peer.sync()
             peer.verify(hello)
+            if device:
+                require(tablet is not None, "comparison completed")
+                tablet.request("POST", "/logout", {})
 
         # The server process has exited. Do not start another until a new
         # MatrixWorker has returned the cached timeline and sync position.

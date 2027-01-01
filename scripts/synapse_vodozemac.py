@@ -1,10 +1,15 @@
-"""Ephemeral two-device fixture for --vodozemac. No key material leaves
-memory except via Matrix device-key upload and encrypted CS API messages.
+"""Ephemeral device fixture for --vodozemac. No key material leaves
+memory except via Matrix and the private comparison pipe.
 """
 
 from base64 import b64encode
+from hashlib import sha256
 import json
+import os
+import secrets
 import sys
+import time
+from urllib.parse import urlencode
 
 import vodozemac as v
 
@@ -21,8 +26,18 @@ def check(ok, stage):
 
 
 def canonical(obj):
-    # This fixture only signs strings, objects and lists.
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def device_keys(user, device, record):
+    check(record["user_id"] == user and record["device_id"] == device, "signed device identity")
+    ed = record["keys"][f"ed25519:{device}"]
+    curve = record["keys"][f"curve25519:{device}"]
+    signature = record.pop("signatures")[user][f"ed25519:{device}"]
+    record.pop("unsigned", None)
+    v.Ed25519PublicKey.from_base64(ed).verify_signature(
+        canonical(record), v.Ed25519Signature.from_base64(signature))
+    return ed, curve
 
 
 class Device:
@@ -65,13 +80,8 @@ class Device:
         devices = records["device_keys"][self.alice]
         check(len(devices) == 1, "worker device count")
         device, record = next(iter(devices.items()))
-        check(record["user_id"] == self.alice and record["device_id"] == device, "worker identity")
-        ed = record["keys"][f"ed25519:{device}"]
-        curve = record["keys"][f"curve25519:{device}"]
-        signature = record.pop("signatures")[self.alice][f"ed25519:{device}"]
-        record.pop("unsigned", None)
-        v.Ed25519PublicKey.from_base64(ed).verify_signature(
-            canonical(record), v.Ed25519Signature.from_base64(signature))
+        ed, curve = device_keys(self.alice, device, record)
+        self.worker = device, ed, curve
 
         envelope = event["content"]
         check(event["sender"] == self.alice and envelope["algorithm"] == OLM
@@ -135,3 +145,93 @@ class Device:
         if "m.relates_to" in outer:
             content["m.relates_to"] = outer["m.relates_to"]
         return {**event, "type": inner["type"], "content": content}
+
+
+    def compare(self, request, login, root, running):
+        """Matrix v1.20 to-device SAS, initiated by Alice's second device."""
+        tablet = Device(request, login, self.alice)
+        user = self.alice
+        worker, ed, curve = self.worker
+        check(tablet.user == user and tablet.device != worker, "comparison participants")
+
+        def check_devices():
+            records = request("POST", "/keys/query", {"device_keys": {user: []}})
+            devices = records["device_keys"][user]
+            check(not records.get("failures") and set(devices) == {worker, tablet.device},
+                  "comparison devices")
+            for device, signing, identity in (self.worker, (tablet.device, tablet.ed, tablet.curve)):
+                check(device_keys(user, device, devices[device]) == (signing, identity),
+                      "comparison device evidence")
+
+        txn = secrets.token_hex(16)
+        prefix = "m.key.verification."
+
+        def send(kind, **fields):
+            content = {"transaction_id": txn, **fields}
+            request("PUT", f"/sendToDevice/{prefix}{kind}/{secrets.token_hex(16)}",
+                    {"messages": {user: {worker: content}}})
+            return content
+
+        since = request("GET", "/sync")["next_batch"]
+
+        def receive(kind):
+            nonlocal since
+            while True:
+                running()
+                batch = request("GET", "/sync?" + urlencode({"since": since, "timeout": 500}))
+                since = batch["next_batch"]
+                events = [e for e in batch.get("to_device", {}).get("events", [])
+                          if e["type"].startswith(prefix)]
+                if events:
+                    check(len(events) == 1 and events[0]["type"] == prefix + kind
+                          and events[0]["sender"] == user
+                          and events[0]["content"]["transaction_id"] == txn, f"SAS {kind}")
+                    return events[0]["content"]
+
+        check_devices()
+        send("request", from_device=tablet.device, methods=["m.sas.v1"],
+             timestamp=time.time_ns() // 1_000_000)
+        ready = receive("ready")
+        check(ready["from_device"] == worker and "m.sas.v1" in ready["methods"], "SAS ready")
+        dh = "curve25519-hkdf-sha256"
+        mac = "hkdf-hmac-sha256.v2"
+        start = send("start", from_device=tablet.device, method="m.sas.v1",
+                     hashes=["sha256"], key_agreement_protocols=[dh],
+                     message_authentication_codes=[mac], short_authentication_string=["decimal", "emoji"])
+        accepted = receive("accept")
+        check(accepted["hash"] == "sha256" and accepted["key_agreement_protocol"] == dh
+              and accepted["message_authentication_code"] == mac
+              and set(accepted["short_authentication_string"]) == {"decimal", "emoji"}, "SAS methods")
+        sas = v.Sas()
+        public = sas.public_key.to_base64()
+        send("key", key=public)
+        remote = receive("key")["key"]
+        digest = sha256(remote.encode() + canonical(start)).digest()
+        check(accepted["commitment"] == b64encode(digest).decode().rstrip("="), "SAS commitment")
+        session = sas.diffie_hellman(v.Curve25519PublicKey.from_base64(remote))
+        display = session.bytes(f"MATRIX_KEY_VERIFICATION_SAS|{user}|{tablet.device}|{public}|"
+                                f"{user}|{worker}|{remote}|{txn}")
+        data = canonical({"txn": txn, "worker": worker, "device": tablet.device,
+                          "ed": tablet.ed, "curve": tablet.curve,
+                          "numbers": list(display.decimals), "emojis": list(display.emoji_indices)})
+        os.mkfifo(root / "display", 0o600)
+        with open(root / "display", "r+b", buffering=0) as pipe:
+            check(len(data) < 1024 and pipe.write(data) == len(data), "display pipe")
+            (root / "display-ready").touch(exist_ok=False)
+            # Atrium confirms only after comparing both displays. Wait for
+            # its authenticated confirmation before confirming here.
+            proof = receive("mac")
+
+        info = f"MATRIX_KEY_VERIFICATION_MAC{user}{worker}{user}{tablet.device}{txn}"
+        kid = f"ed25519:{worker}"
+        check(set(proof["mac"]) == {kid}, "SAS worker key")
+        session.verify_mac(kid, info + "KEY_IDS", proof["keys"])
+        session.verify_mac(ed, info + kid, proof["mac"][kid])
+        check_devices()
+        info = f"MATRIX_KEY_VERIFICATION_MAC{user}{tablet.device}{user}{worker}{txn}"
+        kid = f"ed25519:{tablet.device}"
+        send("mac", keys=session.calculate_mac(kid, info + "KEY_IDS"),
+             mac={kid: session.calculate_mac(tablet.ed, info + kid)})
+        receive("done")
+        check_devices()
+        send("done")
