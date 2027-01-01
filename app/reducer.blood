@@ -1616,6 +1616,7 @@ fn queue_picker_media_downloads(mut s: AppState) {
 
 /// Keep the stable identity even when a late response must discard its text.
 pub struct ReplyPreview {
+    pub locally_resolved: bool = false
     pub is_notice: bool = false
     pub room_id: str
     pub sender_id: str
@@ -1631,33 +1632,79 @@ pub struct ReplyLookup {
 }
 
 // A sync can move directly from join to invite or knock without rooms.leave.
-// A leave request can fail. Keep the lookup until membership changes or
-// the local timeline takes over, even when the resolved parent text is empty.
+// A leave request alone can fail; drop markers only on confirmed departure or redaction.
 priv fn keep_reply_preview(store: matrix.store.MatrixStore, room_id: str, id: str) -> bool {
     store.rooms.get_view_str(room_id) is .Some(room) && room.membership == "join"
-        && !store.known_redaction(room_id, id) && store.find_event_index(room_id, id).is_none()
+        && !store.known_redaction(room_id, id)
 }
 
-priv fn discard_reply_previews(mut s: AppState, departed: str = "") {
+// The SDK drops the old server window on a limited sync. Keep only the
+// identities needed by replies in the new window and surviving local echoes.
+// Never copy the parent's original body: its winning edit may also be evicted.
+priv fn preserve_reply_markers(mut s: AppState, jr: matrix.types.JoinedRoomSync) -> Set<str> {
+    let rid = jr.room_id
+    let targets: Set<str> = Set.new()
+    for ev in jr.timeline_events {
+        let id = atrium.timeline.explicit_reply_target(ev.relation)
+        if !id.is_empty() { let _ = targets.insert(move id) }
+    }
+    if s.store.timelines.get_view_str(rid) is .Some(rows) {
+        for ev in rows {
+            if !ev.is_local_echo { continue }
+            let id = atrium.timeline.explicit_reply_target(ev.relation)
+            if !id.is_empty() { let _ = targets.insert(move id) }
+        }
+        for id in targets.items_view() {
+            let .Some(i) = s.store.find_event_index(rid, id) else { continue }
+            let .Some(parent) = rows.get_view(i) else { continue }
+            let notice = matrix.store.notice_message(parent) || (s.fetched_reply_previews.get_view_str(id) is .Some(p)
+                && p.room_id == rid && p.is_notice)
+            s.fetched_reply_previews.insert(id.clone(), ReplyPreview {
+                room_id: rid.clone(), sender_id: parent.sender.clone(), is_notice: notice, locally_resolved: true
+            })
+        }
+    }
+    move targets
+}
+
+// Scan the preview cache once even when many rooms replace their timelines.
+priv fn prune_reply_markers(mut s: AppState, windows: Map<str, Set<str>>) {
+    if windows.is_empty() { return }
     let removed: Vec<str> = []
     for id in s.fetched_reply_previews.keys_view() {
-        if s.fetched_reply_previews.get_view_str(id) is .Some(p)
-            && (p.room_id == departed || !keep_reply_preview(s.store, p.room_id, id)) {
+        if s.fetched_reply_previews.get_view_str(id) is .Some(p) && p.locally_resolved
+            && windows.get_view_str(p.room_id) is .Some(targets) && !targets.contains_str(id) {
             removed.push(id.clone())
         }
     }
     for id in removed { let _ = s.fetched_reply_previews.remove(id) }
-    let previews = s.fetched_reply_previews.values_view_mut()
-    for p in mut previews {
-        if s.store.is_user_ignored(p.sender_id) || (p.is_notice && !matrix.store.server_notice_room(s.store, p.room_id)) {
-            p.display = ""
-            p.body = ""
+}
+
+priv fn discard_reply_previews(mut s: AppState, departed: str = "") {
+    let removed: Vec<str> = []
+    for i in 0u64..s.fetched_reply_previews.len() {
+        let id = s.fetched_reply_previews.keys_view()[i]
+        let p = s.fetched_reply_previews.values_view()[i]
+        if p.room_id == departed || !keep_reply_preview(s.store, p.room_id, id) {
+            removed.push(id.clone())
+            continue
+        }
+        if p.locally_resolved { continue }
+        let loaded = s.store.find_event_index(p.room_id, id).is_some()
+        if loaded || s.store.is_user_ignored(p.sender_id)
+            || (p.is_notice && !matrix.store.server_notice_room(s.store, p.room_id)) {
+            let previews = s.fetched_reply_previews.values_view_mut()
+            previews[i].locally_resolved = loaded
+            previews[i].display = ""
+            previews[i].body = ""
         }
     }
+    for id in removed { let _ = s.fetched_reply_previews.remove(id) }
     removed.clear()
     for id in s.requested_reply_events.keys_view() {
         if s.requested_reply_events.get_view_str(id) is .Some(req)
-            && (req.room_id == departed || !keep_reply_preview(s.store, req.room_id, id)) {
+            && (req.room_id == departed || !keep_reply_preview(s.store, req.room_id, id)
+                || s.store.find_event_index(req.room_id, id).is_some()) {
             removed.push(id.clone())
         }
     }
@@ -1671,7 +1718,8 @@ priv fn queue_reply_preview(mut s: AppState, m: matrix.types.AggregatedMessage) 
     let id = atrium.timeline.reply_target(m)
     if id.is_empty() || s.requested_reply_events.contains_str(id) || s.store.find_event_index(m.event.room_id, id).is_some()
         || atrium.timeline.hidden_reply(s, m, id) { return }
-    if s.fetched_reply_previews.get_view_str(id) is .Some(p) && !p.body.is_empty() { return }
+    if s.fetched_reply_previews.get_view_str(id) is .Some(p) && p.room_id == m.event.room_id
+        && (p.locally_resolved || !p.body.is_empty()) { return }
     s.reply_request_id += 1u64
     s.requested_reply_events.insert(id.clone(), ReplyLookup {
         room_id: m.event.room_id.clone(), request_id: s.reply_request_id,
@@ -4366,6 +4414,7 @@ fn apply_worker_event(
             // AND clear senders who just posted a message from stale `typing_users`.
             let notif_candidates: Vec<(str, Vec<str>)> = []
             let msg_senders_by_room: Vec<(str, Set<str>)> = []
+            let reply_windows: Map<str, Set<str>> = Map.new()
             for room_id in s.store.interrupted_joins(sync) { detach_room(mut s, room_id) }
             for room_id in sync.left_room_ids { detach_room(mut s, room_id) }
             for jr in sync.joined_rooms {
@@ -4382,6 +4431,7 @@ fn apply_worker_event(
                 if jr.replaces_timeline() {
                     // The store is about to drop the previous server window.
                     // Its thread cursors and in-flight replies no longer match.
+                    reply_windows.insert(jr.room_id.clone(), preserve_reply_markers(mut s, jr))
                     forget_thread_pages(mut s, jr.room_id)
                     if jr.room_id == s.active_room_id && (s.drawer_tab is .Thread) {
                         refresh_thread = true
@@ -4421,6 +4471,7 @@ fn apply_worker_event(
                 }
             }
 
+            prune_reply_markers(mut s, reply_windows)
             sync_invites(mut s, sync)
             s.store.apply_sync(sync, received_wall_ms)
             if is_initial || !sync.joined_rooms.is_empty() || !sync.invited_rooms.is_empty() || !sync.knocked_room_ids.is_empty() {
@@ -4996,6 +5047,7 @@ fn apply_worker_event(
                 let _ = s.fetched_reply_previews.remove(event_id)
                 return move eff
             }
+            if s.store.find_event_index(room_id, event_id).is_some() { return move eff }
             let preview = ReplyPreview { room_id: room_id.clone(), sender_id: sender.clone(), is_notice }
             if !s.store.is_user_ignored(sender) && (!is_notice || matrix.store.server_notice_room(s.store, room_id)) {
                 preview.display = sender.clone()
