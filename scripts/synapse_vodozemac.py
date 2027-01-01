@@ -12,6 +12,7 @@ OLM = "m.olm.v1.curve25519-aes-sha2"
 MEGOLM = "m.megolm.v1.aes-sha2"
 ENCRYPTED = "m.room.encrypted"
 MESSAGE = "m.room.message"
+STICKER = "m.sticker"
 
 
 def check(ok, stage):
@@ -105,11 +106,11 @@ class Device:
             }}},
         })
 
-    def encrypt(self, room, content):
+    def encrypt(self, room, kind, content):
         inner = content.copy()
         relation = inner.pop("m.relates_to", None)
         message = self.outbound.encrypt(canonical({
-            "room_id": room, "type": MESSAGE, "content": inner,
+            "room_id": room, "type": kind, "content": inner,
         }))
         outer = {"algorithm": MEGOLM, "session_id": self.outbound.session_id,
                  "sender_key": self.curve, "device_id": self.device,
@@ -119,18 +120,18 @@ class Device:
         return ENCRYPTED, outer
 
     def decode(self, room, event):
-        check(event["type"] != MESSAGE, "unexpected unencrypted worker message")
+        check(event["type"] not in (MESSAGE, STICKER), "unexpected unencrypted worker message")
         if event["type"] != ENCRYPTED:
             return event  # Membership and reactions remain visible to the server.
         outer = event["content"]
         check(self.inbound is not None and outer["algorithm"] == MEGOLM
               and outer["sender_key"] == self.sender_key
               and outer["session_id"] == self.inbound.session_id
-              and "body" not in outer and "m.new_content" not in outer, "Megolm envelope")
+              and not {"body", "m.new_content", "url", "info"}.intersection(outer), "Megolm envelope")
         message = v.MegolmMessage.from_base64(outer["ciphertext"])
         inner = json.loads(self.inbound.decrypt(message).plaintext)
-        check(inner["room_id"] == room and inner["type"] == MESSAGE, "decrypted room event")
+        check(inner["room_id"] == room and inner["type"] in (MESSAGE, STICKER), "decrypted room event")
         content = inner["content"]
         if "m.relates_to" in outer:
             content["m.relates_to"] = outer["m.relates_to"]
-        return {**event, "type": MESSAGE, "content": content}
+        return {**event, "type": inner["type"], "content": content}

@@ -1,5 +1,6 @@
 """Independent Matrix client for test-synapse.py --interop (stdlib only)."""
 
+from base64 import b64decode
 from contextlib import closing
 import http.client
 import json
@@ -12,6 +13,8 @@ from urllib.parse import quote, urlencode
 ALICE = "@alice:atrium.test"
 BOB = "@bob:atrium.test"
 MESSAGE = "m.room.message"
+STICKER = "m.sticker"
+STICKER_INFO = {"mimetype": "image/png", "w": 1, "h": 1, "size": 68}
 
 
 def require(condition, stage):
@@ -38,6 +41,22 @@ class Peer:
             "preset": "private_chat", "name": "Interop", "invite": [ALICE],
             "initial_state": self.crypto.room_state() if self.crypto else [],
         })["room_id"]
+
+        self.peer_url = self.upload_sticker()
+        self.worker_url = self.upload_sticker()
+        require(self.peer_url != self.worker_url, "distinct sticker uploads")
+
+    def upload_sticker(self):
+        # A one-pixel PNG. Upload twice so reusing the other sender's URL fails.
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)) as conn:
+            conn.request("POST", "/_matrix/media/v3/upload", png,
+                         {"Content-Type": "image/png", "Authorization": f"Bearer {self.token}"})
+            response = conn.getresponse()
+            require(response.status == 200, "sticker upload")
+            url = json.load(response)["content_uri"]
+            require(url.startswith("mxc://atrium.test/"), "sticker MXC")
+            return url
 
     def request(self, method, path, body=None):
         headers = {"Content-Type": "application/json"}
@@ -70,8 +89,8 @@ class Peer:
                 self.events.append(self.crypto.decode(self.room, event) if self.crypto else event)
 
     def send(self, txn, content, kind=MESSAGE):
-        if self.crypto and kind == MESSAGE:
-            kind, content = self.crypto.encrypt(self.room, content)
+        if self.crypto and kind in (MESSAGE, STICKER):
+            kind, content = self.crypto.encrypt(self.room, kind, content)
         path = f"/rooms/{quote(self.room, safe='')}/send/{kind}/{txn}"
         return self.request("PUT", path, content)["event_id"]
 
@@ -112,6 +131,9 @@ class Peer:
 
     def respond_to_edit(self):
         self.send_fallbacks()
+        self.send("sticker", {
+            "body": "雪 <b>flocon</b> ❄️", "url": self.peer_url, "info": STICKER_INFO,
+        }, STICKER)
         self.reply = self.send("thread", {**text("peer reply"), "m.relates_to": {
             "rel_type": "m.thread", "event_id": self.root, "is_falling_back": True,
             "m.in_reply_to": {"event_id": self.root},
@@ -120,10 +142,14 @@ class Peer:
     def verify(self, hello):
         require(any(e["type"] == "m.room.member" and e["state_key"] == ALICE
                     and e["content"]["membership"] == "join" for e in self.events), "join")
-        events = [e for e in self.events if e["type"] in (MESSAGE, "m.reaction")]
-        require(len(events) == 4 and len({e["event_id"] for e in events}) == 4,
+        events = [e for e in self.events if e["type"] in (MESSAGE, "m.reaction", STICKER)]
+        require(len(events) == 5 and len({e["event_id"] for e in events}) == 5,
                 "worker event count")
-        original, edit, reaction, reply = events
+        original, edit, reaction, reply, sticker = events
+        require(sticker["type"] == STICKER and sticker["content"] == {
+            "body": "Café **bonjour** 🦊", "url": self.worker_url,
+            "info": STICKER_INFO, "m.mentions": {},
+        }, "worker sticker")
         require(original["event_id"] == hello and original["content"]["msgtype"] == "m.text"
                 and original["content"]["m.mentions"] == {},
                 "original message")
@@ -167,7 +193,7 @@ def fail_client(output):
     for marker in output.splitlines():
         if marker in (b"login", b"unlock", b"commit", b"invite", b"join",
                       b"exchange", b"relations", b"thread", b"sync-echoes", b"live-history",
-                      b"restore", b"cache", b"restart", b"resume", b"replay", b"logout"):
+                      b"media", b"restore", b"cache", b"restart", b"resume", b"replay", b"logout"):
             stage = marker.decode()
     sys.exit(f"Interop worker failed during {stage}.")
 
@@ -193,7 +219,8 @@ def exchange(directory, binary, port, homeserver, register, device):
             )
             with client.stdin:
                 mode = "encrypted" if device else "plain"
-                client.stdin.write(f"{port}\n{alice}\n{peer.room}\n{mode}".encode())
+                client.stdin.write(f"{port}\n{alice}\n{peer.room}\n{mode}\n"
+                                   f"{peer.peer_url}\n{peer.worker_url}".encode())
             deadline = time.monotonic() + 100
             hello = None
             while not (root / "closed").exists():

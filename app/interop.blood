@@ -8,7 +8,7 @@ pub fn run_interop() -> u8 needs {
     let .Ok(input) = try std.sys.Stdio.read_all_bytes(512u64) else { return 1 }
     let .Ok(text) = try input.to_str() else { return 1 }
     let fields = text.split("\n")
-    if fields.len() != 4u64 || (fields[3] != "plain" && fields[3] != "encrypted") { return 1 }
+    if fields.len() != 6u64 || (fields[3] != "plain" && fields[3] != "encrypted") { return 1 }
     let parsed: Option<u64> = try std.num.parse_u64(fields[0])
     let .Some(port) = parsed else { return 1 }
     if port < 1024u64 || port > 65535u64 { return 1 }
@@ -19,7 +19,7 @@ pub fn run_interop() -> u8 needs {
         homeserver: "http://127.0.0.1:${port}", tab: .Password, user: "alice", password: fields[1].clone(), token: ""
         db_path: std.path.join(dir, "alias.sqlite"), allow_local_http: true, session_gen: 1u64
     }
-    let result: Option<ExchangeHistory> = try exchange_live(first, move login, fields[2], fields[3] == "encrypted")
+    let result: Option<ExchangeHistory> = try exchange_live(first, move login, fields[2], fields[3] == "encrypted", fields[4], fields[5])
     if first.shutdown() != 0u8 { return 1 }
     let .Some(history) = result else { return 1 }
     if (try marker(std.path.join(dir, "closed"))).is_err() || !peer_signal(std.path.join(dir, "offline")) { return 1 }
@@ -60,6 +60,8 @@ priv struct InteropFailure {}
 priv struct ExchangeHistory {
     room: str
     encrypted: bool
+    peer_url: str
+    worker_url: str
     database: str
     root: str
     reply: str
@@ -99,8 +101,26 @@ priv fn exchange_fallbacks(store: matrix.store.MatrixStore, h: ExchangeHistory, 
         && popout_body(child.event, false, false) == "Hidden spoiler"
 }
 
+priv fn exchange_stickers(store: matrix.store.MatrixStore, h: ExchangeHistory) -> bool {
+    let rows = store.aggregated_timeline(h.room)
+    rows.retain { row => row.event.event_type == "m.sticker" || row.event.msgtype == .Sticker }
+    if rows.len() != 2 { return false }
+    for row in rows {
+        let ev = row.event
+        if ev.event_type != "m.sticker" || ev.msgtype != .Sticker || ev.plain_fallback()
+            || ev.is_local_echo || !h.prior.contains(ev.event_id) || ev.position != .Ordered
+            || ev.is_encrypted != h.encrypted || !ev.decrypted_ok || ev.encrypted_file.is_some()
+            || (ev.media_info != matrix.types.MediaInfo { mimetype: "image/png", w: 1, h: 1, size: 68 }) { return false }
+    }
+    let peer = rows[0].event
+    let worker = rows[1].event
+    peer.sender == "@bob:atrium.test" && peer.media_url == h.peer_url && peer.body == "雪 <b>flocon</b> ❄️"
+        && worker.sender == "@alice:atrium.test" && worker.media_url == h.worker_url
+        && worker.body == "Café **bonjour** 🦊" && h.sent_ids.contains(worker.event_id)
+}
+
 priv fn exchange_history(store: matrix.store.MatrixStore, h: ExchangeHistory) -> bool {
-    if store.next_batch.is_empty() { return false }
+    if store.next_batch.is_empty() || !exchange_stickers(store, h) { return false }
     let previous = 0u64
     let peer_messages = 0u64
     let edit_target = ""
@@ -150,10 +170,22 @@ priv fn exchange_action(mut app: AppState, move msg: Msg) {
     let _ = handle_msg(mut app, move msg, ui.Cmds.new<Msg>())
 }
 
-priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd, room: str, encrypted: bool) -> ExchangeHistory
+// This headless exchange has no preferences file or manual media actions.
+priv fn exchange_flush(mut app: AppState, worker: atrium.worker.MatrixWorker)
+    needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, InteropFailure } {
+    if app.auto_load_media || (app.pending_worker_cmds.any { cmd => cmd is .DownloadMedia { cache_only: false, .. } }) {
+        std.sys.Stdio.write_out("media\n")?
+        fail InteropFailure {}
+    }
+    flush_worker_cmds(mut app, worker)
+}
+
+priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd, room: str, encrypted: bool,
+    peer_url: str, worker_url: str) -> ExchangeHistory
     needs { ui.desktop.CredentialHost, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, InteropFailure } {
-    let app = AppState { demo_mode: false, session_gen: 1u64 }
+    let app = AppState { demo_mode: false, auto_load_media: false, session_gen: 1u64 }
     let keys = KeyLane {}
     let retries: Map<str, u8> = Map.new()
     std.sys.Stdio.write_out("login\n")?
@@ -246,6 +278,10 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
                     })
                     exchange_action(mut app, .SetThreadDraft("worker reply"))
                     exchange_action(mut app, .SendThreadDraft)
+                    exchange_action(mut app, .SendSticker(matrix.types.CustomEmote {
+                        shortcode: "fox", body: "Café **bonjour** 🦊", usage: .Sticker, url: worker_url.clone()
+                        info: matrix.types.EmoteInfo { mimetype: "image/png", w: 1, h: 1, size: 68 }
+                    }))
                     continue
                 }
                 .LoginErr { .. } | .SyncErr { .. } | .SessionExpired { .. } | .SendFailed { .. }
@@ -286,8 +322,8 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
             exchange_action(mut app, .SendDraft)
             edited = true
         }
-        flush_worker_cmds(mut app, worker)
-        if (encrypted || paged) && loaded && confirmed.len() == 4u64 && app.outgoing.is_empty() {
+        exchange_flush(mut app, worker)?
+        if (encrypted || paged) && loaded && confirmed.len() == 5u64 && app.outgoing.is_empty() {
             // A successful PUT settles the outbox and gives the local echo a
             // server ID. Only /sync writes that event to the worker's cache.
             if !awaiting_sync {
@@ -299,6 +335,7 @@ priv fn exchange_live(worker: atrium.worker.MatrixWorker, move login: WorkerCmd,
             let history = ExchangeHistory {
                 room: room.clone(), encrypted, database: app.db_path.clone()
                 root: root.clone(), reply: reply.clone(), hello: hello.clone()
+                peer_url: peer_url.clone(), worker_url: worker_url.clone()
                 prior: move prior, sent_ids: move sent_ids
             }
             std.sys.Stdio.write_out("live-history\n")?
@@ -316,7 +353,7 @@ priv fn exchange_resume(worker: atrium.worker.MatrixWorker, dir: str, h: Exchang
     fails { std.sys.IoError, InteropFailure, ui.desktop.CredentialError } {
     std.sys.Stdio.write_out("restore\n")?
     let .Some(session) = atrium.overlays.load_session_keychain()? else { fail InteropFailure {} }
-    let app = AppState { demo_mode: false, session_gen: 2u64 }
+    let app = AppState { demo_mode: false, auto_load_media: false, session_gen: 2u64 }
     let keys = KeyLane {}
     let retries: Map<str, u8> = Map.new()
     if !worker.send(.StartSession {
@@ -369,7 +406,7 @@ priv fn exchange_resume(worker: atrium.worker.MatrixWorker, dir: str, h: Exchang
             }
             let _ = apply_worker_event(mut app, move event, 1u64, mut retries)
         }
-        flush_worker_cmds(mut app, worker)
+        exchange_flush(mut app, worker)?
         if resumed && app.session.is_some() {
             std.sys.Stdio.write_out("logout\n")?
             let _ = handle_msg(mut app, .SignOut, ui.Cmds.new<Msg>())
