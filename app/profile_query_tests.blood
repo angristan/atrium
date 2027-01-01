@@ -1,0 +1,137 @@
+namespace atrium
+
+priv fn profile_test_query(body: str = "from:@a:srv café", at: u64 = 10) -> ProfileQuery {
+    ProfileQuery { source: "work", target: "default", body: body.clone(), sent_ns: at }
+}
+
+priv fn profile_test_action(mut s: AppState, move op: ProfileQueryAction) {
+    let m = s.profile_query(move op)
+    let _ = handle_msg(mut s, move m, ui.Cmds.new<Msg>())
+}
+
+test "profile search transport accepts only a complete versioned local filter" {
+    let frame = query_frame(profile_test_query())
+    let .Some(q) = parse_profile_query(frame) else { fail NotFound {} }
+    assert q.source == "work" && q.target == "default" && q.body == "from:@a:srv café"
+    for bad in [
+        "", "matrix:u/alias:srv", frame.replace("v1", "v2"), frame.replace("work", "default"),
+        frame.replace("work", "../work"), frame.replace("default", "A"), frame.replace("/local ", ""),
+        frame.replace("\n10\n", "\n010\n"), frame.replace("\n10\n", "\n-1\n"), frame.replace("café", "a\nb"),
+        query_frame(profile_test_query(" x")), query_frame(profile_test_query("x ")), query_frame(profile_test_query("")),
+        query_frame(profile_test_query("a\tb")), query_frame(profile_test_query("left\u{202e}right")),
+    ] { assert parse_profile_query(bad).is_none() }
+    let text = ""
+    for _ in 0..1920 { text.push("é") }
+    assert parse_profile_query(query_frame(profile_test_query(text))).is_some()
+    text.push("a")
+    assert parse_profile_query(query_frame(profile_test_query(text))).is_none()
+}
+
+test "choosing a running profile does not submit or launch and Send rechecks the exact reviewed query" {
+    for mode in ["send", "scope", "filter", "leave", "session", "device", "close", "hidden"] {
+        provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+            let s = open_test_journal()?
+            s.drawer_tab = .Search
+            for bad in ["hybrid", "/local", "/locality", "/local since:?", "/local in:!no:srv"] {
+                s.room_search_query = bad.clone()
+                profile_test_action(mut s, .Prepare)
+                assert s.modal is .None && !s.can_forward_search()
+            }
+            s.room_search_query = "/local café"
+            profile_test_action(mut s, .Prepare)
+            assert s.profiles.review is .Some(r) && r.step == .Pick && r.body == "café in:!a:srv"
+            let obsolete = s.profile_query(.Send)
+            s.profiles.names = ["default", "work"]
+            s.profiles.refresh = false
+            profile_test_action(mut s, .Choose("default"))
+            profile_test_action(mut s, .Choose("missing"))
+            assert s.profiles.review is .Some(r) && r.step == .Pick
+            profile_test_action(mut s, .Choose("work"))
+            assert s.profiles.review is .Some(r) && r.step == .Confirm("work")
+            profile_action(mut s, .Open("work"), 0)
+            profile_action(mut s, .Submit, 0)
+            let _ = handle_msg(mut s, move obsolete, ui.Cmds.new<Msg>())
+            assert s.profiles.pending.is_none() && s.handoff.outgoing.is_none()
+            let send = s.profile_query(.Send)
+            match mode {
+                "scope" => s.search_scope = .AllRooms
+                "filter" => s.room_search_query = "/local x"
+                "leave" => { let _ = s.store.rooms.remove("!a:srv") }
+                "session" => s.session_gen += 1
+                "device" => { let other = journal_session(); other.device_id = "B"; s.session = .Some(move other) }
+                "close" => { let _ = handle_msg(mut s, .CloseModal, ui.Cmds.new<Msg>()) }
+                "hidden" => s.window_hidden = true
+                _ => {}
+            }
+            let _ = handle_msg(mut s, send.clone(), ui.Cmds.new<Msg>())
+            if mode == "send" {
+                let .Some(p) = move s.handoff.outgoing.take() else { fail NotFound {} }
+                assert p.query.body == "café in:!a:srv" && p.query.source == "default" && p.query.target == "work"
+                assert s.modal is .None && s.pending_focus == .RoomSearch
+                let _ = handle_msg(mut s, move send, ui.Cmds.new<Msg>())
+            }
+            assert s.handoff.outgoing.is_none() && s.pending_worker_cmds.is_empty()
+            assert s.saved_queries().is_empty()
+        }
+    }
+}
+
+test "an offered query is inert until review, acceptance uses an unsaved device-only editor" {
+    for mode in ["accept", "reject", "session", "device", "expire", "missing", "hidden", "replace"] {
+        provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+            let s = open_test_journal()?
+            s.drawer_tab = .Search
+            s.room_search_query = "local state"
+            let frame = query_frame(profile_test_query("café in:!a:srv"))
+            let wrong = frame.replace("default", "other")
+            assert !stage_profile_query(mut s, wrong, 1, 21)
+            assert !stage_profile_query(mut s, frame, 11, 21)
+            assert !stage_profile_query(mut s, frame, 1, 9)
+            assert !stage_profile_query(mut s, frame, 1, 1_000_000_010)
+            assert stage_profile_query(mut s, frame, 1, 21)
+            assert !stage_profile_query(mut s, query_frame(profile_test_query("other", 11)), 1, 22)
+            assert s.waiting_search() && s.modal is .None && s.room_search_query == "local state"
+            profile_test_action(mut s, .Accept)
+            assert s.waiting_search()
+            profile_action(mut s, .Show, s.clock.now_ns())
+            let early = s.profile_query(.Accept)
+            profile_test_action(mut s, .Inspect)
+            let _ = handle_msg(mut s, move early, ui.Cmds.new<Msg>())
+            assert s.profiles.review is .Some(r) && r.step == .Receive("work") && r.body == "café in:!a:srv"
+            assert s.room_search_query == "local state"
+            let accept = s.profile_query(.Accept)
+            match mode {
+                "session" => s.session_gen += 1
+                "device" => s.session = .None
+                "expire" => { let _ = s.clock.step(REVIEW_NS); assert expire_profile_query(mut s) }
+                "missing" => { let _ = s.store.rooms.remove("!a:srv") }
+                "hidden" => s.window_hidden = true
+                "reject" | "replace" => {
+                    profile_test_action(mut s, .Decline)
+                    assert !s.waiting_search() && !stage_profile_query(mut s, frame, 1, 23)
+                    if mode == "replace" {
+                        assert stage_profile_query(mut s, query_frame(profile_test_query("next", 11)), 1, 24)
+                        profile_action(mut s, .Show, s.clock.now_ns())
+                        profile_test_action(mut s, .Inspect)
+                    }
+                }
+                _ => {}
+            }
+            let _ = handle_msg(mut s, move accept, ui.Cmds.new<Msg>())
+            if mode == "accept" {
+                assert !s.waiting_search() && s.modal is .None && s.pending_focus == .RoomSearch
+                assert s.search_scope == .AllRooms && s.room_search_query == "/local café in:!a:srv"
+                assert !s.editing_saved() && s.device_search() && !s.can_submit_search()
+                submit_test_search(mut s)
+                let _ = handle_msg(mut s, .EditDeviceSearch("edited"), ui.Cmds.new<Msg>())
+                assert s.room_search_query == "/local edited" && !s.can_submit_search()
+                saved_action(mut s, .Save)
+                assert s.saved_queries() == ["edited"]
+            } else {
+                assert s.room_search_query == "local state" && s.saved_queries().is_empty()
+                if mode == "missing" { assert !s.profiles.error.is_empty() }
+            }
+            assert s.pending_worker_cmds.is_empty() && s.pending_host_actions.is_empty()
+        }
+    }
+}
