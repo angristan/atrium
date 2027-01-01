@@ -266,7 +266,8 @@ test "thread follow checks live membership, keeps outages retryable and waits fo
         deliver_follow(mut st, mut app)?
         assert st.refreshed_since_sync
         st.sync_in_flight_gen = .Some(7)
-        let _ = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "live" } })
+        let confirmed = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "live" } })
+        for e in move confirmed { synapse_apply(mut app, move e) }
         assert !st.refreshed_since_sync
         press_follow(mut app, .Follow)
         follow_stub(false, true, 200, "leave")
@@ -608,5 +609,80 @@ test "a click held during confirming sync cannot start a subscription preflight 
             assert http.ClientStubCtrl.request_count() == 5
             assert http.ClientStubCtrl.requests()[4].method == if subscribed { http.Method.Delete } else { http.Method.Put }
         }
+    }
+}
+
+priv fn held_follow_during_renewal(subscribed: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { NotFound } {
+    provide { http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let app = follow_fixture(mut st)
+        follow_stub(subscribed)
+        deliver_follow(mut st, mut app)?
+        app.pending_worker_cmds.clear()
+        let revision = app.store.thread_subscription_revision()
+        let due = renewable()
+        due.expires_at_ms = .Some(0)
+        st.session = .Some(due.clone())
+        app.session = .Some(move due)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"replacement"}"#)
+        let .Some(refresh) = begin_refresh(mut st, atrium.overlays.wall_time_ms()) else { assert false; return }
+        let rotated = finish_sync_reply(mut st, move refresh)
+        assert rotated.len() == 1
+        let .RefreshReady { serial, replacement, .. } = rotated[0] else { assert false; return }
+        app.session = .Some(replacement.clone())
+        assert dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial }).is_empty()
+        assert st.capture == .Allowed && st.refreshed_since_sync && st.follow.confirmation == 0
+        let polls = std.sync.Channel.unbounded<SyncReq>()
+        let sink = polls.sink()
+        defer { sink.release(); polls.release() }
+        maybe_launch_sync(mut st, sink)
+        assert polls.try_recv().is_ok()
+        // The desktop can still be flushing this click when the poll completes.
+        let action = if subscribed { atrium.ThreadFollowAction.Unfollow } else { atrium.ThreadFollowAction.Follow }
+        press_follow(mut app, action)
+        let held = app.pending_worker_cmds.pop()?
+        let confirmed = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "live" } })
+        assert st.capture == .Allowed && !st.refreshed_since_sync
+        http.ClientStubCtrl.clear_requests()
+        let stale = dispatch_stubbed(mut st, held.clone())
+        assert http.ClientStubCtrl.request_count() == 0
+        assert stale.len() == 1 && stale[0] is .ThreadFollowResult { result: .Stale, .. }
+        assert dispatch_stubbed(mut st, move held).is_empty() && st.follow.prepared.is_none()
+        assert !confirmed.any { e => e is .CaptureInterrupted { .. } }
+        for e in move confirmed { synapse_apply(mut app, move e) }
+        synapse_apply(mut app, stale.pop()?)
+        assert app.follow_confirmation == 1 && st.follow.confirmation == 1 && !app.capture_blocked
+        assert app.store.thread_subscription_revision() == revision && app.follow_panel is .Some(p) && p.result is .Some(.Known(_))
+        st.sync_in_flight_gen = .Some(7)
+        assert finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "later" } }).is_empty()
+        assert st.follow.confirmation == 1
+        press_follow(mut app, action)
+        deliver_follow(mut st, mut app)?
+        assert http.ClientStubCtrl.request_count() == 5
+        assert http.ClientStubCtrl.requests()[4].method == if subscribed { http.Method.Delete } else { http.Method.Put }
+    }
+}
+
+test "proactive renewal retires a held Follow before preflight" {
+    provide { std.sys.Host } { held_follow_during_renewal(false)? }
+}
+
+test "proactive renewal retires a held Unfollow before preflight" {
+    provide { std.sys.Host } { held_follow_during_renewal(true)? }
+}
+
+test "a fresh rejection during replacement sync prevents follow confirmation" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = compare_worker_fixture()
+        st.refreshed_since_sync = true
+        st.sync_in_flight_gen = .Some(7)
+        let resp = matrix.types.SyncResponse { next_batch: "saved" }
+        resp.one_time_keys_count.insert("signed_curve25519", 1)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/upload", 401, SYNC_DENIED)
+        let events = finish_poll(mut st, .Ok { resp: move resp, filter_id: "" })
+        assert st.capture == .Blocked && st.follow.confirmation == 0
+        assert events.any { e => e is .CaptureInterrupted { .. } }
+        assert !events.any { e => e is .CaptureConfirmed { .. } }
     }
 }
