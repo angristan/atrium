@@ -2652,8 +2652,13 @@ priv fn handle_cmd_http(
     }
     if atrium.transfer_ticket(cmd) is .Some(ticket) {
         if ticket <= st.last_transfer || !transfer_allowed(login_gate, ticket) { return }
-        // Only the latest user request may wait for a bearer.
+        // Keep only the latest attempt across bearer and poll replay.
         st.after_refresh.retain { held => atrium.transfer_ticket(held.cmd).is_none() }
+        st.deferred_notes.retain { pending => atrium.transfer_ticket(pending).is_none() }
+        if st.wait_for_note_sync {
+            st.deferred_notes.push(move cmd)
+            return
+        }
     }
     let retried_check = check is .Retried
     let now_ms = atrium.overlays.wall_time_ms()
@@ -4179,7 +4184,7 @@ priv fn hashed_attachment_path(
     filename: str,
     fallback_name: str,
 ) -> str needs { std.sys.Fs } {
-    let safe_name = sanitize_attachment_filename(filename, fallback_name)
+    let safe_name = bounded_attachment_name(filename, fallback_name)
     let kb = std.bytes.of_str("${source.binding}:${source.url}")
     let digest = std.crypto.sha256(kb.view_of())
     let hex_full = std.enc.hex_32(digest)
@@ -4836,18 +4841,20 @@ priv fn drain_priority_inputs(
         watches.clear()
         calls.clear()
     }
-    // RefreshSaved can replay held commands inside dispatch. Move playback
-    // out first so it sees any departures and redactions in this drain.
+    // RefreshSaved can replay held commands inside dispatch. Move downloads
+    // out first so they see any departures and redactions in this drain.
     let downloads: Vec<atrium.WorkerCmd> = []
     if !syncs.is_empty() && st.pending_refresh.is_some() {
         let held = std.mem.replace(mut st.after_refresh, [])
         for queued in move held {
-            if queued.cmd is .DownloadNote { .. } { downloads.push(move queued.cmd) }
+            if queued.cmd is .DownloadNote { .. } || atrium.transfer_ticket(queued.cmd).is_some() {
+                downloads.push(move queued.cmd)
+            }
             else { st.after_refresh.push(move queued) }
         }
     }
     for cmd in move urgent {
-        if cmd is .DownloadNote { .. } && !syncs.is_empty() {
+        if !syncs.is_empty() && (cmd is .DownloadNote { .. } || atrium.transfer_ticket(cmd).is_some()) {
             downloads.push(move cmd)
             continue
         }
@@ -4877,6 +4884,9 @@ priv fn drain_priority_inputs(
         }
         if st.should_stop { return }
     }
+    // A held result still owns the poll slot. Wait until it is applied
+    // (or a successful replacement arrives) before trusting attachment history.
+    if sharing.held.is_some() { st.wait_for_note_sync = true }
     // Membership, edits and redactions already in this drain take priority.
     for cmd in move links {
         if (links_blocked || sharing.held.is_some()) && cmd is .LoadLink(request) {
