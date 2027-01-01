@@ -154,6 +154,7 @@ def run(directory, interop):
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke",
                               b"guest-register", b"guest-preview", b"guest-history", b"guest-poll",
                               b"guest-hidden", b"guest-join", b"guest-revoke",
+                              b"search-seed", b"search-pages", b"search-context",
                               b"logout", b"refresh-login", b"refresh-rotation", b"refresh-expiry"):
                     stage = marker.decode()
             sys.exit(f"Synapse scenario failed during {stage}.")
