@@ -1,0 +1,125 @@
+namespace atrium.worker
+
+// Withdraw the active ticket during the second read, after the first chunk
+// has reached the temporary file. No worker queue drain is necessary.
+priv layer WithdrawTransfer(state: Shared<std.sync.Mutex<LoginShutdown>>): http.Client needs { http.Client } {
+    fn read_body(mut handle: http.BodyHandle, limit: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let chunk = http.Client.read_body(mut handle, limit)?
+        if chunk.data == std.bytes.of_str("cd") { state.with_mutex { mut s => s.transfer = .None } }
+        move chunk
+    }
+    ..
+}
+
+priv layer RejectTransferWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "fixture")
+    }
+    ..
+}
+
+test "transfer cancellation before a refresh replay and mid-read leaves the old file intact" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(2)),
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.MemFs } {
+        let st = signed_in_worker()
+        st.db_path = "/device.sqlite"
+        let source = transfer_fixture(mut st, "file", "mxc://srv/item", "file.txt", false)
+        let path = hashed_attachment_path(st.db_path, source, "file.txt", "attachment.bin")
+        std.sys.write_text(path, "old")?
+        let cmd = atrium.WorkerCmd.DownloadAndOpenFile { source: source.clone(), filename: "file.txt" }
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/item", 200, "abcdef")
+        let gate = new_login_gate()
+        defer release_login_gate(move gate)
+        let cache = matrix.store.ProtectedWriter.new()
+        defer cache.close()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        gate.state.with_mutex { mut g => g.transfer = .Some(source.ticket) }
+        st.refresh_required = true
+        handle_cmd_http(gate, mut st, mut cache, tx, pulse, cmd.clone(), false)
+        assert st.after_refresh.len() == 1
+        gate.state.with_mutex { mut g => g.transfer = .None }
+        st.refresh_required = false
+        resume_after_refresh(gate, mut st, mut cache, tx, pulse, false)
+        handle_cmd_http(gate, mut st, mut cache, tx, pulse, move cmd, false)
+        assert http.ClientStubCtrl.request_count() == 0 && st.after_refresh.is_empty()
+        source.ticket += 1
+        gate.state.with_mutex { mut g => g.transfer = .Some(source.ticket) }
+        provide { WithdrawTransfer(gate.state) } {
+            handle_cmd_http(gate, mut st, mut cache, tx, pulse,
+                .DownloadAndOpenFile { source, filename: "file.txt" }, false)
+        }
+        tx.release()
+        pulse.release()
+        let out: Vec<atrium.WorkerEvent> = []
+        let _ = events.drain(mut out)
+        events.release()
+        wake.release()
+        assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+        assert out.len() == 2 && out[1] is .TransferProgress { stage: .Receiving(p), .. } && p.received == 2
+        assert std.sys.Fs.read_text(path)? == "old" && std.sys.Fs.list(std.path.parent(path)?)?.len() == 1
+    }
+}
+
+test "transfer reports first and final bytes, never replays a failed write and rejects stale sources" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(1)),
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.MemFs } {
+        let st = signed_in_worker()
+        st.db_path = "/device.sqlite"
+        let source = transfer_fixture(mut st, "file", "mxc://srv/item", "file.txt", false)
+        let headers = http.ClientHeaders.new()
+        headers.append("Content-Length", "6")?
+        http.ClientStubCtrl.add_route(.ok(.Get, .Exact { path: "/_matrix/client/v1/media/download/srv/item" },
+            200, move headers, std.bytes.of_str("abcdef")))
+        let cmd = atrium.WorkerCmd.DownloadAndOpenFile { source: source.clone(), filename: "file.txt" }
+        provide { RejectTransferWrite } {
+            let failed = dispatch_with_storage(mut st, cmd.clone())
+            assert failed.len() == 2 && failed[1] is .TransferFailed { reason: .Storage, .. }
+        }
+        assert dispatch_with_storage(mut st, move cmd).is_empty() && st.after_refresh.is_empty()
+        assert http.ClientStubCtrl.request_count() == 1
+        source.ticket += 1
+        let done = dispatch_with_storage(mut st, .DownloadAndOpenFile { source: source.clone(), filename: "file.txt" })
+        assert done.len() == 5 && done[1] is .TransferProgress { stage: .Receiving(p), .. } && p.received == 1
+        assert done[2] is .TransferProgress { stage: .Receiving(p), .. } && p.received == 6 && p.total == .Some(6)
+        assert done[3] is .TransferProgress { stage: .Saving, .. }
+        let .FileReadyToOpen { path, .. } = done[4] else { fail NotFound {} }
+        assert std.sys.Fs.read_text(path)? == "abcdef" && std.sys.Fs.list(std.path.parent(path)?)?.len() == 1
+        st.store.record_redaction("room", "file", "gone")
+        source.ticket += 1
+        let stale = dispatch_with_storage(mut st, .DownloadAndOpenFile { source, filename: "file.txt" })
+        assert stale.len() == 1 && stale[0] is .TransferFailed { reason: .Unavailable, .. }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "transfer separates plain and encrypted video at the same MXC and recognizes rejected credentials" {
+    provide { http.Client.Stub(.empty()), std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+        std.sim.NetEnv, std.sys.Random.Fixed, std.sys.MemFs } {
+        let st = signed_in_worker()
+        st.db_path = "/device.sqlite"
+        let url = "mxc://srv/clip"
+        let path = "/_matrix/client/v1/media/download/srv/clip"
+        let source = transfer_fixture(mut st, "movie", url, "movie.mp4", true)
+        http.ClientStubCtrl.on_get(path, 200, "plain")
+        let done = dispatch_with_storage(mut st, .DownloadVideoFile { source, filename: "movie.mp4" })
+        assert done.pop()? is .VideoReadyToPlay { .. }
+        let (_, file) = matrix.crypto.encrypt_attachment(std.bytes.of_str("video"), [2u8; 32], [4u8; 8])
+        file.url = url.clone()
+        let protected = transfer_fixture(mut st, "other", url, "movie.mp4", true, .Some(file.clone()))
+        let bad = dispatch_with_storage(mut st, .DownloadVideoFile {
+            source: protected.clone(), filename: "movie.mp4", encrypted_file: .Some(file.clone())
+        })
+        assert bad.pop()? is .TransferFailed { reason: .Integrity, .. }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(path, 401, r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired"}"#)
+        protected.ticket += 1
+        let rejected = dispatch_with_storage(mut st, .DownloadVideoFile {
+            source: protected, filename: "movie.mp4", encrypted_file: .Some(file)
+        })
+        assert rejected.pop()? is .TransferFailed { reason: .Network, .. }
+        assert bearer_rejected(st) && st.force_sync_now && st.after_refresh.is_empty()
+    }
+}

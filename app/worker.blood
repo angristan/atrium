@@ -177,6 +177,7 @@ priv struct WorkerState {
     priv enrollment: Option<(u64, u64, atrium.EnrollmentRequest)> = .None
     pub sync_presence: matrix.types.Presence = .Offline
     priv reauthenticating: bool = false
+    priv last_transfer: u64 = 0
     priv link_serial: u64 = 0
     priv link_enabled: bool = true
     priv pending_refresh: Option<matrix.types.Session> = .None
@@ -2649,6 +2650,11 @@ priv fn handle_cmd_http(
         st.link_serial = std.num.max(st.link_serial, serial)
         return
     }
+    if atrium.transfer_ticket(cmd) is .Some(ticket) {
+        if ticket <= st.last_transfer || !transfer_allowed(login_gate, ticket) { return }
+        // Only the latest user request may wait for a bearer.
+        st.after_refresh.retain { held => atrium.transfer_ticket(held.cmd).is_none() }
+    }
     let retried_check = check is .Retried
     let now_ms = atrium.overlays.wall_time_ms()
     if cmd is .DownloadNote { session_gen, .. } {
@@ -3877,90 +3883,10 @@ priv fn handle_cmd_http(
         }
 
         .DownloadAndOpenFile { source, filename, encrypted_file } => {
-            let sgen = source.gen
-            let mxc_url = source.url
-            if sgen != st.active_session_gen { return }
-            let .Some(sess) = st.session.clone() else { return }
-            let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
-                emit_event(ev_sink, wake_tx, .SessionError { message: "Invalid media URL", session_gen: sgen })
-                return
-            }
-            let cfg = make_client_cfg(sess, 30_000u64, st.authenticated_media)
-            let raw = match try matrix.api.download_media(cfg, mxc.server, mxc.media_id) {
-                .Ok(b) => move b
-                .Err(err) => {
-                    emit_event(ev_sink, wake_tx, .SessionError { message: "Download failed: ${err}", session_gen: sgen })
-                    return
-                }
-            }
-            let plain = match encrypted_file {
-                .Some(ef) => match try matrix.crypto.decrypt_attachment(raw.view_of(), ef) {
-                    .Ok(p) => move p
-                    .Err(err) => {
-                        emit_event(ev_sink, wake_tx, .SessionError { message: "Could not decrypt file: ${err}", session_gen: sgen })
-                        return
-                    }
-                }
-                .None => move raw
-            }
-            let out_path = hashed_attachment_path(st.db_path, mxc_url, filename, "attachment.bin")
-            if out_path.is_empty() {
-                emit_event(ev_sink, wake_tx, .SessionError { message: "Could not prepare download directory", session_gen: sgen })
-                return
-            }
-            match try std.sys.Fs.write_atomic(out_path, plain.view_of()) {
-                .Ok(_) => emit_event(ev_sink, wake_tx, .FileReadyToOpen {
-                    path: move out_path, source: move source,
-                })
-                .Err(err) => emit_event(ev_sink, wake_tx, .SessionError { message: "Could not save file: ${err}", session_gen: sgen })
-            }
+            run_transfer(login_gate, mut st, ev_sink, wake_tx, move source, filename, encrypted_file, false, !use_local && check is .Live)
         }
-
         .DownloadVideoFile { source, filename, encrypted_file } => {
-            let session_gen = source.gen
-            let mxc_url = source.url
-            if session_gen != st.active_session_gen { return }
-            let .Some(sess) = st.session.clone() else { return }
-            let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
-                emit_event(ev_sink, wake_tx, .SessionError { message: "Invalid video URL", session_gen })
-                return
-            }
-            let out_path = hashed_attachment_path(st.db_path, mxc_url, filename, "attachment.mp4")
-            if out_path.is_empty() {
-                emit_event(ev_sink, wake_tx, .SessionError { message: "Could not prepare video cache", session_gen })
-                return
-            }
-            // Fast path: reuse already decrypted video file if cached on disk.
-            if (try std.sys.Fs.exists(out_path)).ok() ?? false {
-                emit_event(ev_sink, wake_tx, .VideoReadyToPlay {
-                    path: move out_path, source: move source,
-                })
-                return
-            }
-            let cfg = make_client_cfg(sess, 60_000u64, st.authenticated_media)
-            let raw = match try matrix.api.download_media(cfg, mxc.server, mxc.media_id) {
-                .Ok(b) => move b
-                .Err(err) => {
-                    emit_event(ev_sink, wake_tx, .SessionError { message: "Video download failed: ${err}", session_gen })
-                    return
-                }
-            }
-            let plain = match encrypted_file {
-                .Some(ef) => match try matrix.crypto.decrypt_attachment(raw.view_of(), ef) {
-                    .Ok(p) => move p
-                    .Err(err) => {
-                        emit_event(ev_sink, wake_tx, .SessionError { message: "Could not decrypt video: ${err}", session_gen })
-                        return
-                    }
-                }
-                .None => move raw
-            }
-            match try std.sys.Fs.write_atomic(out_path, plain.view_of()) {
-                .Ok(_) => emit_event(ev_sink, wake_tx, .VideoReadyToPlay {
-                    path: move out_path, source: move source,
-                })
-                .Err(err) => emit_event(ev_sink, wake_tx, .SessionError { message: "Could not save video: ${err}", session_gen })
-            }
+            run_transfer(login_gate, mut st, ev_sink, wake_tx, move source, filename, encrypted_file, true, !use_local && check is .Live)
         }
 
         .JumpToTimestamp { room_id, ts_ms, session_gen, request_id } => {
@@ -4249,15 +4175,14 @@ priv fn media_directory(dir: str) -> bool needs { std.sys.Fs } {
 
 priv fn hashed_attachment_path(
     db_path: str,
-    mxc_url: str,
+    source: atrium.AttachmentSource,
     filename: str,
     fallback_name: str,
 ) -> str needs { std.sys.Fs } {
     let safe_name = sanitize_attachment_filename(filename, fallback_name)
-    let kb = std.bytes.of_str(mxc_url)
+    let kb = std.bytes.of_str("${source.binding}:${source.url}")
     let digest = std.crypto.sha256(kb.view_of())
     let hex_full = std.enc.hex_32(digest)
-    let short_hex = if hex_full.len() >= 12u64 { hex_full[0u64..12u64].clone() } else { move hex_full }
     let base_dir = if !db_path.is_empty() {
         let pdir = atrium.platform.media_cache_dir(db_path)
         if !pdir.is_empty() { "${pdir}-files" } else { "" }
@@ -4265,7 +4190,7 @@ priv fn hashed_attachment_path(
         ""
     }
     if !media_directory(base_dir) { return "" }
-    std.path.join_in(std.path.host_flavor(), base_dir, "${short_hex}_${safe_name}")
+    std.path.join_in(std.path.host_flavor(), base_dir, "${hex_full}_${safe_name}")
 }
 
 /// Selects local loopback (`LiteralLookup`) vs the outer persistent keep-alive `http.Client.Reactor`.

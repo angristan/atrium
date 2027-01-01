@@ -33,6 +33,21 @@ test "gallery encrypted image goes through authenticated media and rejects corru
     }
 }
 
+priv fn transfer_fixture(mut st: WorkerState, id: str, url: str, name: str, video: bool,
+    file: Option<matrix.types.EncryptedFile> = .None) -> atrium.AttachmentSource {
+    let ev = matrix.types.TimelineEvent {
+        room_id: "room", event_id: id.clone(), sender: "@user:srv", event_type: "m.room.message",
+        msgtype: if video { .Video } else { .File }, media_url: url.clone(), body: name.clone(),
+        encrypted_file: file.clone(), is_encrypted: file.is_some(),
+    }
+    let source = atrium.attachment_source(atrium.AppState { session_gen: st.active_session_gen }, ev)
+    source.ticket = st.last_transfer + 1
+    st.store.apply_sync(matrix.types.SyncResponse { next_batch: id.clone(), joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: "room", timeline_events: [ev] },
+    ] })
+    source
+}
+
 test "gallery file downloads require the initiating account and successful attachment verification" {
     provide { http.Client.Stub(.empty()) } {
         let st = signed_in_worker()
@@ -42,7 +57,8 @@ test "gallery file downloads require the initiating account and successful attac
         file.url = "mxc://srv/document"
         let path = "/_matrix/client/v1/media/download/srv/document"
         http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, 200, [0u8])
-        let source = atrium.AttachmentSource { gen: 6, room: "room", event: "file", url: file.url.clone() }
+        let source = transfer_fixture(mut st, "file", file.url, "doc.txt", false, .Some(file.clone()))
+        source.gen = 6
         let stale = atrium.WorkerCmd.DownloadAndOpenFile {
             source: source.clone(), encrypted_file: .Some(file.clone()), filename: "doc.txt",
         }
@@ -50,14 +66,20 @@ test "gallery file downloads require the initiating account and successful attac
         assert http.ClientStubCtrl.request_count() == 0
         source.gen = 7
         let cmd = atrium.WorkerCmd.DownloadAndOpenFile {
-            source: source.clone(), encrypted_file: .Some(file), filename: "doc.txt",
+            source: source.clone(), encrypted_file: .Some(file.clone()), filename: "doc.txt",
         }
         let failed = dispatch_stubbed(mut st, cmd.clone())
-        assert failed.len() == 1 && failed[0] is .SessionError { message, .. } && message.contains("decrypt")
+        assert failed.len() == 4 && failed[2] is .TransferProgress { stage: .Verifying, .. }
+        assert failed[3] is .TransferFailed { reason: .Integrity, .. }
+        assert dispatch_stubbed(mut st, move cmd).is_empty()
+        source.ticket += 1
+        let cmd = atrium.WorkerCmd.DownloadAndOpenFile {
+            source: source.clone(), encrypted_file: .Some(file.clone()), filename: "doc.txt",
+        }
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, 200, move cipher)
         let done = dispatch_stubbed(mut st, move cmd)
-        assert done.len() == 1 && done[0] is .FileReadyToOpen { source: src, .. } && src == source
+        assert done.len() == 5 && done[4] is .FileReadyToOpen { source: src, .. } && src == source
     }
 }
 
@@ -67,11 +89,14 @@ test "video downloads return the initiating source on both cold and warm cache p
         let st = signed_in_worker()
         st.authenticated_media = true
         st.db_path = "/device.sqlite"
-        let source = atrium.AttachmentSource { gen: 7, room: "room", event: "movie", url: "mxc://srv/clip" }
+        let source = transfer_fixture(mut st, "movie", "mxc://srv/clip", "movie.mp4", true)
         http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/_matrix/client/v1/media/download/srv/clip" }, 200, [1u8, 2u8])
-        for _ in 0u64..2u64 {
+        for i in 0u64..2u64 {
             let done = dispatch_with_storage(mut st, .DownloadVideoFile { source: source.clone(), filename: "movie.mp4" })
-            assert done.len() == 1 && done[0] is .VideoReadyToPlay { source: src, .. } && src == source
+            assert done.len() == (if i == 0 { 4u64 } else { 1u64 })
+            let .VideoReadyToPlay { source: src, path } = done.pop()? else { fail NotFound {} }
+            assert src == source && std.sys.Fs.read(path)? == std.bytes.of_str("\x01\x02")
+            source.ticket += 1
         }
         assert http.ClientStubCtrl.request_count() == 1
     }

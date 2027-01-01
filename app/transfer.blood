@@ -1,0 +1,159 @@
+namespace atrium
+
+@derive(Copy, Eq, Show)
+pub enum TransferStage {
+    Queued
+    Requesting
+    Receiving(matrix.api.MediaProgress)
+    Verifying
+    Saving
+    Opening
+}
+
+@derive(Copy, Eq, Show)
+pub enum TransferError { Unavailable, Network, Integrity, Storage }
+
+@derive(Eq, Show)
+pub struct Transfer {
+    pub source: AttachmentSource
+    pub filename: str
+    pub video: bool
+    pub stage: TransferStage = .Queued
+}
+
+// Bind consent to the exact file descriptor and name without carrying keys
+// into the desktop queue. Use the same name for gallery and timeline actions.
+priv fn attachment_binding(ev: matrix.types.TimelineEvent) -> str {
+    if !(ev.msgtype is .Video | .Audio | .File) { return "" }
+    let fields: Vec<str> = [std.json.encode(ev.msgtype), gallery_name(ev), std.json.encode(ev.encrypted_file)]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
+}
+
+priv fn transfer_event(store: matrix.store.MatrixStore, src: AttachmentSource, video: bool)
+    -> Option<view matrix.types.TimelineEvent> {
+    if !store.matches_attachment_source(src.room, src.event, src.url, video) { return .None }
+    let .Some(i) = store.find_event_index(src.room, src.event) else { return .None }
+    let .Some(rows) = store.timelines.get_view_str(src.room) else { return .None }
+    let .Some(ev) = rows.get_view(i) else { return .None }
+    if attachment_binding(ev) != src.binding { return .None }
+    .Some(ev)
+}
+
+pub fn transfer_matches(store: matrix.store.MatrixStore, src: AttachmentSource, video: bool,
+    filename: str, file: Option<matrix.types.EncryptedFile>) -> bool {
+    transfer_event(store, src, video) is .Some(ev) && ev.encrypted_file == file && gallery_name(ev) == filename
+}
+
+pub fn transfer_ticket(cmd: WorkerCmd) -> Option<u64> {
+    match cmd {
+        .DownloadAndOpenFile { source, .. } | .DownloadVideoFile { source, .. } => .Some(source.ticket)
+        _ => .None
+    }
+}
+
+priv fn transfer_command_current(s: AppState, cmd: WorkerCmd) -> bool {
+    let .Some(t) = s.transfer else { return false }
+    if !(t.stage is .Queued) || t.video != (cmd is .DownloadVideoFile { .. }) { return false }
+    match cmd {
+        .DownloadAndOpenFile { source, filename, encrypted_file } | .DownloadVideoFile { source, filename, encrypted_file } =>
+            t.source == source && t.filename == filename && attachment_current(s, source, t.video)
+                && transfer_matches(s.store, source, t.video, filename, encrypted_file)
+        _ => false
+    }
+}
+
+priv fn start_transfer(mut s: AppState, move source: AttachmentSource, move filename: str,
+    move encrypted_file: Option<matrix.types.EncryptedFile>, video: bool) {
+    if !attachment_current(s, source, video) || !transfer_matches(s.store, source, video, filename, encrypted_file) { return }
+    s.transfer_serial += 1
+    source.ticket = s.transfer_serial
+    s.transfer = .Some(Transfer { source: source.clone(), filename: filename.clone(), video })
+    s.publish_transfer = true
+    if video {
+        s.pending_worker_cmds.push(.DownloadVideoFile { source, filename, encrypted_file })
+    } else {
+        s.pending_worker_cmds.push(.DownloadAndOpenFile { source, filename, encrypted_file })
+    }
+}
+
+priv fn clear_transfer(mut s: AppState) {
+    s.transfer = .None
+    s.publish_transfer = true
+}
+
+priv fn reconcile_transfer(mut s: AppState) {
+    if s.transfer is .Some(t) && !attachment_current(s, t.source, t.video) {
+        clear_transfer(mut s)
+    }
+}
+
+priv fn transfer_current(s: AppState, source: AttachmentSource, video: bool, opening: bool) -> bool {
+    s.transfer is .Some(t) && t.source == source && t.video == video && (t.stage is .Opening) == opening
+        && attachment_current(s, source, video)
+}
+
+priv fn transfer_failed(mut s: AppState, ticket: u64, reason: TransferError, now: u64) {
+    if !(s.transfer is .Some(t) && t.source.ticket == ticket && !(t.stage is .Opening)
+        && attachment_current(s, t.source, t.video)) { return }
+    clear_transfer(mut s)
+    let fr = s.language == .French
+    let message = match reason {
+        .Unavailable => if fr { "Pièce jointe indisponible." } else { "Attachment unavailable." }
+        .Network => if fr { "Échec du téléchargement. Réessayez." } else { "Download failed. Try again." }
+        .Integrity => if fr { "Impossible de vérifier le fichier chiffré." } else { "Could not verify the encrypted file." }
+        .Storage => if fr { "Impossible d’enregistrer le fichier." } else { "Could not save the file." }
+    }
+    s.push_toast(message, true, now)
+}
+
+priv fn transfer_label(stage: TransferStage, fr: bool) -> str {
+    match stage {
+        .Queued => if fr { "En attente…" } else { "Queued…" }
+        .Requesting => if fr { "Demande en cours…" } else { "Requesting…" }
+        .Receiving(p) => {
+            let count = atrium.timeline.format_bytes(p.received)
+            if p.total is .Some(n) { "$count / ${atrium.timeline.format_bytes(n)}" }
+            else if fr { "$count reçus" } else { "$count received" }
+        }
+        .Verifying => if fr { "Vérification et déchiffrement…" } else { "Verifying and decrypting…" }
+        .Saving => if fr { "Enregistrement…" } else { "Saving…" }
+        .Opening => if fr { "Ouverture…" } else { "Opening…" }
+    }
+}
+
+priv fn transfer_panel(s: AppState, pal: atrium.theme.Palette, mut v: ui.View<Msg>) {
+    let .Some(t) = s.transfer else { return }
+    let label = transfer_label(t.stage, s.language == .French)
+    let cancel = s.language.text(.Cancel)
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: false })
+    let card = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated), border: .Some(pal.border_strong), border_w: 1.0, radius: 9.0, blocks_input: true
+    })
+    let title = atrium.theme.text_style(mut v, pal.ink_primary, 13.0, ui.FACE_SEMIBOLD)
+    let detail = atrium.theme.text_style(mut v, pal.ink_secondary, 12.0, ui.FACE_REGULAR)
+    let button = v.style(ui.Style { bg: .Some(pal.bg_active), hover_bg: .Some(pal.bg_hover), radius: 6.0 })
+    v.col("transfer-overlay", ui.Box {
+        style: overlay, w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: 54.0 }
+    }) { v =>
+        v.row("transfer", ui.Box {
+            style: card, w: .Hug, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0)
+        }) { v =>
+            v.col("status", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { v =>
+                v.text("file", atrium.theme.truncate_ellipsis(t.filename, 22).replace("\n", " ").replace("\r", " "), title)
+                v.text("stage", label, detail)
+            }
+            v.row("cancel", ui.Box { style: button, w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { v =>
+                v.on_click(.CancelTransfer(t.source.ticket))
+                v.text("label", "$cancel · F8", title)
+            }
+            v.describe_click_label("$cancel · F8 · $label")
+        }
+    }
+}
+priv fn ready_transfer(mut s: AppState, move source: AttachmentSource, move path: str, video: bool) {
+    if !transfer_current(s, source, video, false) { return }
+    let .Some(t) = s.transfer else { return }
+    s.transfer = .Some(Transfer { source: source.clone(), filename: t.filename.clone(), video, stage: .Opening })
+    if video { s.push_host_action(.OpenVideoPlayer { path, source }) }
+    else { s.push_host_action(.OpenLocalFile { path, source }) }
+}

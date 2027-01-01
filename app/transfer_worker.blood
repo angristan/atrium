@@ -1,0 +1,123 @@
+namespace atrium.worker
+
+// The desktop publishes one monotonically numbered attempt before sending
+// its command. Withdrawal does not wait behind network or refresh work.
+pub fn MatrixWorker.set_transfer(w: MatrixWorker, ticket: Option<u64>) {
+    w.login_gate.state.with_mutex { mut s => s.transfer = ticket }
+}
+
+priv fn transfer_allowed(gate: LoginGate, ticket: u64) -> bool {
+    gate.state.with_mutex { mut s => !s.closing && s.transfer == .Some(ticket) }
+}
+
+priv struct TransferSink {
+    priv ciphertext: Vec<u8> = []
+    priv last_ns: Option<u64> = .None
+    priv reported: u64 = 0
+}
+
+priv fn report_bytes(mut sink: TransferSink, ticket: u64, progress: matrix.api.MediaProgress,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>, final: bool) needs { std.sys.Clock } {
+    if progress.received == sink.reported { return }
+    let now = std.sys.Clock.now()
+    if !final && sink.last_ns is .Some(last) && now < last + 125_000_000 { return }
+    sink.reported = progress.received
+    sink.last_ns = .Some(now)
+    emit_event(events, wake, .TransferProgress { ticket, stage: .Receiving(progress) })
+}
+
+priv fn stage_transfer(gate: LoginGate, cfg: matrix.api.ClientConfig, source: atrium.AttachmentSource,
+    file: Option<matrix.types.EncryptedFile>, staged: std.sys.AtomicFile,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>)
+    -> bool needs { http.Client, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    let ticket = source.ticket
+    let sink = TransferSink {}
+    emit_event(events, wake, .TransferProgress { ticket, stage: .Requesting })
+    let result = matrix.api.download_media_to<TransferSink>(cfg, source.url, mut sink,
+        { _ => transfer_allowed(gate, ticket) },
+        |mut state: TransferSink, move chunk: Vec<u8>, move progress: matrix.api.MediaProgress| -> Result<(), matrix.types.MatrixError> {
+            if file.is_some() {
+                state.ciphertext.push_bytes(chunk.view_of())
+            } else {
+                staged.write_all(chunk.view_of()) catch { _ => return .Err(.Store { message: "write failed" }) }
+            }
+            report_bytes(mut state, ticket, progress, events, wake, false)
+            .Ok(())
+        })?
+    let .Some(progress) = result else { return false }
+    if !transfer_allowed(gate, ticket) { return false }
+    report_bytes(mut sink, ticket, progress, events, wake, true)
+    if file is .Some(ef) {
+        emit_event(events, wake, .TransferProgress { ticket, stage: .Verifying })
+        let plain = matrix.crypto.decrypt_attachment(sink.ciphertext.view_of(), ef) catch {
+            _ => fail .Crypto { message: "attachment verification failed" }
+        }
+        if !transfer_allowed(gate, ticket) { return false }
+        emit_event(events, wake, .TransferProgress { ticket, stage: .Saving })
+        staged.write_all(plain.view_of()) catch { _ => fail .Store { message: "write failed" } }
+    } else {
+        emit_event(events, wake, .TransferProgress { ticket, stage: .Saving })
+    }
+    transfer_allowed(gate, ticket)
+}
+
+priv fn run_transfer(gate: LoginGate, mut st: WorkerState,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>, move source: atrium.AttachmentSource,
+    filename: str, file: Option<matrix.types.EncryptedFile>, video: bool, streaming: bool)
+    needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let ticket = source.ticket
+    if source.gen != st.active_session_gen || !transfer_allowed(gate, ticket) { return }
+    // Consume this attempt even on failure. Refresh can defer a command
+    // before dispatch, but must never repeat a partially written transfer.
+    st.last_transfer = ticket
+    let .Some(sess) = st.session else {
+        emit_event(events, wake, .TransferFailed { ticket, reason: .Unavailable })
+        return
+    }
+    if !joined_thread_room(st, source.room) || !atrium.transfer_matches(st.store, source, video, filename, file) {
+        emit_event(events, wake, .TransferFailed { ticket, reason: .Unavailable })
+        return
+    }
+    let fallback = if video { "attachment.mp4" } else { "attachment.bin" }
+    let path = hashed_attachment_path(st.db_path, source, filename, fallback)
+    if path.is_empty() {
+        emit_event(events, wake, .TransferFailed { ticket, reason: .Storage })
+        return
+    }
+    let cached = video && (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind is .File
+    if !cached {
+        let cfg = make_client_cfg(sess, 60_000, st.authenticated_media)
+        // Keep the SDK's 32 MiB cap for buffered ciphertext and possible
+        // ClientFetch replay. Reactor can stream larger plain files directly to disk.
+        if file.is_none() && streaming { cfg.max_media_bytes = 268_435_456 }
+        let .Ok(staged) = try std.sys.AtomicFile.create(path, 0o600) else {
+            emit_event(events, wake, .TransferFailed { ticket, reason: .Storage })
+            return
+        }
+        match try stage_transfer(gate, cfg, source, file, staged, events, wake) {
+            .Ok(true) => {
+                if (try staged.commit()).is_err() {
+                    emit_event(events, wake, .TransferFailed { ticket, reason: .Storage })
+                    return
+                }
+            }
+            .Ok(false) => { staged.abort(); return }
+            .Err(err) => {
+                staged.abort()
+                if err is .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. } {
+                    reject_capture_bearer(mut st, events, wake)
+                }
+                let reason: atrium.TransferError = match err {
+                    .Crypto { .. } => .Integrity
+                    .Store { .. } => .Storage
+                    _ => .Network
+                }
+                emit_event(events, wake, .TransferFailed { ticket, reason })
+                return
+            }
+        }
+    }
+    if !transfer_allowed(gate, ticket) { return }
+    if video { emit_event(events, wake, .VideoReadyToPlay { path, source }) }
+    else { emit_event(events, wake, .FileReadyToOpen { path, source }) }
+}
