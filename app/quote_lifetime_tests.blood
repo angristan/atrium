@@ -289,3 +289,117 @@ test "limited sync retains text-free reply suppression only while the child surv
         }
     }
 }
+
+test "ordinary evicted parents allow inline quotes and one fresh lookup for retained and new replies" {
+    for cached in [false, true] {
+        let s = live_room()
+        let child = join_with_reply(mut s)
+        if cached {
+            let old = start_parent_lookup(mut s, child, "@a:srv", "stale remote")?
+            receive(mut s, move old)
+        }
+        let parent = inbox_event("parent")
+        parent.sender = "@a:srv"
+        parent.body = "ordinary"
+        receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+            next_batch: "loaded", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv", timeline_events: [move parent]
+            }]
+        } })
+        let loaded = s.store.aggregated_timeline("!a:srv")[0].clone()
+        assert atrium.timeline.resolve_reply_quote(s, loaded) == ("parent", "@a:srv", "ordinary")
+        queue_reply_preview(mut s, loaded)
+        assert !s.requested_reply_events.contains("parent")
+        let retained = child.event.clone()
+        let new_reply = inbox_event("new")
+        new_reply.relation = retained.relation.clone()
+        new_reply.body = "> <@a:srv> ordinary\n\nnew reply"
+        for batch in ["gap", "again"] {
+            receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+                next_batch: batch.clone(), joined_rooms: [matrix.types.JoinedRoomSync {
+                    room_id: "!a:srv", timeline_limited: true, timeline_events: [retained.clone(), new_reply.clone()]
+                }]
+            } })
+            assert s.store.find_event_index("!a:srv", "parent").is_none()
+            let replies = s.store.aggregated_timeline("!a:srv")
+            assert replies.len() == 2
+            if batch == "gap" {
+                assert atrium.timeline.resolve_reply_quote(s, replies[1]) == ("parent", "@a:srv", "ordinary")
+                assert atrium.timeline.resolve_reply_quote(s, replies[0]) == ("parent", "", "Replied to an earlier message")
+                let fetched = start_parent_lookup(mut s, replies[0], "@a:srv", "fresh remote")?
+                queue_reply_preview(mut s, replies[1])
+                assert s.requested_reply_events.len() == 1
+                receive(mut s, move fetched)
+            }
+            for reply in replies {
+                assert atrium.timeline.resolve_reply_quote(s, reply) == ("parent", "@a:srv", "fresh remote")
+                queue_reply_preview(mut s, reply)
+            }
+            assert s.requested_reply_events.is_empty()
+            for cmd in s.pending_worker_cmds { assert !(cmd is .FetchEventPreview { .. }) }
+        }
+        let edit = inbox_event("later-edit")
+        edit.sender = "@a:srv"
+        edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "parent" }
+        edit.raw_content = r#"{"m.new_content":{"msgtype":"m.text","body":""}}"#
+        receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+            next_batch: "edited", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv", timeline_limited: true, timeline_events: [move new_reply, move edit]
+            }]
+        } })
+        let edited = s.store.aggregated_timeline("!a:srv")[0].clone()
+        assert atrium.timeline.resolve_reply_quote(s, edited) == ("parent", "", "[Message]")
+        queue_reply_preview(mut s, edited)
+        assert s.requested_reply_events.is_empty()
+    }
+}
+
+test "limited eviction never restores inline text for edited ignored or redacted parents" {
+    for mode in ["edit", "ignored", "redacted", "bundle", "incoming edit", "incoming ignore"] {
+        let s = live_room()
+        let parent = inbox_event("parent")
+        parent.sender = "@a:srv"
+        let child = inbox_event("child")
+        child.relation = matrix.types.EventRelation { kind: .Reply, event_id: "parent" }
+        child.body = "> <@alias:srv> original\n\nvisible"
+        if mode == "bundle" {
+            parent.bundled_edit_id = "edit"
+            parent.bundled_edit_body = "revised"
+        }
+        if mode == "ignored" { s.store.apply_ignore_list(r#"{"ignored_users":{"@a:srv":{}}}"#) }
+        let events: Vec<matrix.types.TimelineEvent> = [parent.clone(), child.clone()]
+        let page: Vec<matrix.types.TimelineEvent> = [move child]
+        if mode == "edit" || mode == "incoming edit" {
+            let edit = inbox_event("edit")
+            edit.sender = parent.sender.clone()
+            edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "parent" }
+            edit.raw_content = r#"{"m.new_content":{"msgtype":"m.text","body":"revised"}}"#
+            if mode == "edit" { events.push(move edit) } else { page.push(move edit) }
+        }
+        if mode == "redacted" {
+            events.push(matrix.types.TimelineEvent {
+                event_id: "redact", room_id: "!a:srv", sender: "@a:srv", event_type: "m.room.redaction", redacts: "parent"
+            })
+        }
+        receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+            next_batch: "before", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv", timeline_events: move events
+            }]
+        } })
+        let gap = matrix.types.SyncResponse { next_batch: "gap", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!a:srv", timeline_limited: true, timeline_events: move page
+        }] }
+        if mode == "incoming ignore" {
+            gap.account_data.push(matrix.types.AccountDataEvent {
+                event_type: "m.ignored_user_list", content_json: r#"{"ignored_users":{"@a:srv":{}}}"#
+            })
+        }
+        receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: move gap })
+        let reply = s.store.aggregated_timeline("!a:srv")[0].clone()
+        let quote = atrium.timeline.resolve_reply_quote(s, reply)
+        if mode == "ignored" || mode == "incoming ignore" || mode == "redacted" { assert quote == ("", "", "") }
+        else { assert quote == ("parent", "", "[Message]") }
+        queue_reply_preview(mut s, reply)
+        assert !s.requested_reply_events.contains("parent")
+    }
+}
