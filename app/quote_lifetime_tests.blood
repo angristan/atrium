@@ -14,11 +14,14 @@ priv fn join_with_reply(mut s: AppState) -> matrix.types.AggregatedMessage {
 
 priv fn start_parent_lookup(
     mut s: AppState, msg: matrix.types.AggregatedMessage, sender: str = "@a:srv", body: str = "before leave",
-    is_notice: bool = false,
+    is_notice: bool = false, edit_id: str = "",
 ) -> WorkerEvent fails { NotFound } {
     queue_reply_preview(mut s, msg)
     let .FetchEventPreview { room_id, event_id, request_id, session_gen } = s.pending_worker_cmds.pop()? else { fail NotFound {} }
-    .EventPreviewFetched { room_id, event_id, session_gen, request_id, is_notice, sender: sender.clone(), body: body.clone() }
+    .EventPreviewFetched {
+        room_id, event_id, session_gen, request_id, is_notice,
+        edit_id: edit_id.clone(), sender: sender.clone(), body: body.clone()
+    }
 }
 
 test "a fetched quote cannot survive a leave and rejoin without its parent" {
@@ -486,4 +489,73 @@ test "limited eviction never restores inline text for edited ignored or redacted
         queue_reply_preview(mut s, reply)
         assert !s.requested_reply_events.contains("parent")
     }
+}
+
+test "replacement during a first parent lookup suppresses stale remote text" {
+    let s = live_room()
+    let child = join_with_reply(mut s)
+    let reply = start_parent_lookup(mut s, child)?
+    let edit = inbox_event("later")
+    edit.sender = "@a:srv"
+    edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "parent" }
+    let _ = late_sync(mut s, [move edit])
+    receive(mut s, move reply)
+    assert atrium.timeline.resolve_reply_quote(s, child) == ("parent", "", "[Message]")
+}
+
+test "a remote quote cannot outlive its bundled edit even when the parent never loads" {
+    for timing in ["during", "after", "unrelated"] {
+        let s = live_room()
+        let child = join_with_reply(mut s)
+        child.event.body = "> <@a:srv> private inline\n\nvisible"
+        let reply = start_parent_lookup(mut s, child, "@a:srv", "private edit", false, "edit")?
+        if timing != "during" {
+            receive(mut s, reply.clone())
+            assert atrium.timeline.resolve_reply_quote(s, child) == ("parent", "@a:srv", "private edit")
+        }
+        let target = if timing == "unrelated" { "elsewhere" } else { "edit" }
+        s.store.record_redaction("!a:srv", target, "del")
+        if timing == "after" { assert atrium.timeline.resolve_reply_quote(s, child) == ("parent", "", "[Message]") }
+        bump_store_rev(mut s)
+        if timing == "during" { receive(mut s, move reply) }
+        let (_, _, body) = atrium.timeline.resolve_reply_quote(s, child)
+        if timing == "unrelated" { assert body == "private edit" }
+        else {
+            assert body == "[Message]" && s.fetched_reply_previews.get("parent")?.body.is_empty()
+            queue_reply_preview(mut s, child)
+            assert !s.requested_reply_events.contains("parent")
+        }
+    }
+}
+
+test "a first lookup remembers a matching edit across a limited window while in flight" {
+    for sender in ["@a:srv", "@other:srv"] {
+        let s = live_room()
+        let child = join_with_reply(mut s)
+        let reply = start_parent_lookup(mut s, child)?
+        let edit = inbox_event("later")
+        edit.sender = sender.clone()
+        edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "parent" }
+        let _ = late_sync(mut s, [move edit])
+        receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+            next_batch: "gap", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv", timeline_limited: true, prev_batch: "cursor", timeline_events: [child.event.clone()]
+            }]
+        } })
+        receive(mut s, move reply)
+        let (_, _, body) = atrium.timeline.resolve_reply_quote(s, child)
+        assert body == (if sender == "@a:srv" { "[Message]" } else { "before leave" })
+    }
+}
+
+test "a replacement already in the window suppresses a missing parent's stale quote" {
+    let s = live_room()
+    let child = join_with_reply(mut s)
+    let edit = inbox_event("earlier")
+    edit.sender = "@a:srv"
+    edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "parent" }
+    let _ = late_sync(mut s, [move edit])
+    let reply = start_parent_lookup(mut s, child)?
+    receive(mut s, move reply)
+    assert atrium.timeline.resolve_reply_quote(s, child) == ("parent", "", "[Message]")
 }
