@@ -28,9 +28,9 @@ ROOT = Path(__file__).resolve().parents[1]
 QUIET = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def listening(server, port):
+def listening(server, port, host="127.0.0.1"):
     # Fail closed if another process won the ephemeral-port race.
-    target = f"0100007F:{port:04X}"
+    target = f"{socket.inet_aton(host)[::-1].hex().upper()}:{port:04X}"
     with open("/proc/net/tcp") as table:
         for line in table:
             fields = line.split()

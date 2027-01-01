@@ -25,6 +25,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
+# Room ACLs match hosts without ports. Keep both identities on loopback.
+PEER_HOST = "127.0.0.2"
 QUIET = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 # Reuse the single-server suite's Linux listener ownership check.
 listening = runpy.run_path(str(ROOT / "scripts/test-synapse.py"))["listening"]
@@ -49,17 +51,17 @@ def register(port, server_name, name):
     return password
 
 
-def reserve(stack):
+def reserve(stack, host=HOST):
     sock = stack.enter_context(socket.socket())
-    sock.bind((HOST, 0))
+    sock.bind((host, 0))
     return sock
 
 
-def certificate(directory):
+def certificate(directory, host):
     directory.mkdir()
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc",
-        "-subj", f"/CN={HOST}", "-addext", f"subjectAltName=IP:{HOST}",
+        "-subj", f"/CN={host}", "-addext", f"subjectAltName=IP:{host}",
         "-days", "1", "-keyout", "tls.key", "-out", "tls.crt",
     ], cwd=directory, check=True, timeout=30, stdin=subprocess.DEVNULL, **QUIET)
 
@@ -67,9 +69,9 @@ def certificate(directory):
 @contextmanager
 def synapse(directory, client, federation, peer, peer_directory):
     port = client.getsockname()[1]
-    tls_port = federation.getsockname()[1]
+    host, tls_port = federation.getsockname()
     config = {
-        "server_name": f"{HOST}:{tls_port}",
+        "server_name": f"{host}:{tls_port}",
         "report_stats": False,
         "presence": {"enabled": True},
         # Permit the opt-in and withdrawal back to back (default burst: one).
@@ -81,7 +83,7 @@ def synapse(directory, client, federation, peer, peer_directory):
         # Exclude precisely the peer's loopback address from the IPv4 block.
         "federation_ip_range_blacklist": [
             "::/0", *map(str, ipaddress.ip_network("0.0.0.0/0").address_exclude(
-                ipaddress.ip_network(f"{HOST}/32"))),
+                ipaddress.ip_network(f"{peer.split(':')[0]}/32"))),
         ],
         "tls_certificate_path": "tls.crt",
         "tls_private_key_path": "tls.key",
@@ -97,7 +99,7 @@ def synapse(directory, client, federation, peer, peer_directory):
         "listeners": [
             {"port": port, "bind_addresses": [HOST], "tls": False,
              "type": "http", "resources": [{"names": ["client"]}]},
-            {"port": tls_port, "bind_addresses": [HOST], "tls": True,
+            {"port": tls_port, "bind_addresses": [host], "tls": True,
              "type": "http", "resources": [{"names": ["federation"]}]},
         ],
     }
@@ -110,7 +112,7 @@ def synapse(directory, client, federation, peer, peer_directory):
     server = subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL, **QUIET)
     try:
         deadline = time.monotonic() + 60
-        while not (listening(server, port) and listening(server, tls_port)):
+        while not (listening(server, port) and listening(server, tls_port, host)):
             if server.poll() is not None or time.monotonic() >= deadline:
                 sys.exit("Federation listener startup failed.")
             time.sleep(0.1)
@@ -130,12 +132,13 @@ def run(directory):
                     "--dev", "-o", client], cwd=ROOT, check=True,
                    env={**os.environ, "BLOOD_OFFLINE": "1"})
     first, second = directory / "a", directory / "b"
-    certificate(first)
-    certificate(second)
+    certificate(first, HOST)
+    certificate(second, PEER_HOST)
     with ExitStack() as stack:
-        a, b, fa, fb = (reserve(stack) for _ in range(4))
+        a, b, fa = (reserve(stack) for _ in range(3))
+        fb = reserve(stack, PEER_HOST)
         alice_name = f"{HOST}:{fa.getsockname()[1]}"
-        bob_name = f"{HOST}:{fb.getsockname()[1]}"
+        bob_name = f"{PEER_HOST}:{fb.getsockname()[1]}"
         left = stack.enter_context(synapse(first, a, fa, bob_name, second))
         right = stack.enter_context(synapse(second, b, fb, alice_name, first))
         alice = register(*left, "alice")
@@ -156,11 +159,15 @@ def run(directory):
                               b"visibility-review", b"visibility-stale", b"visibility-permission", b"visibility-fresh",
                               b"receipts-final", b"upgrade-review", b"upgrade-original", b"upgrade-transfer",
                               b"upgrade-route", b"upgrade-reciprocal", b"upgrade-v11-v12-alias-verified",
+                              b"acl-entry", b"acl-exclude", b"acl-read", b"acl-refusal", b"acl-join",
+                              b"acl-permit", b"acl-rejoin", b"acl-verified",
                               b"upload", b"put", b"reconcile", b"threads", b"leave", b"revoke", b"logout"):
                     stage = marker.decode()
             sys.exit(f"Federation scenario failed during {stage}.")
         if result.stdout.splitlines().count(b"upgrade-v11-v12-alias-verified") != 1:
             sys.exit("Missing or repeated federated upgrade and alias verification.")
+        if result.stdout.splitlines().count(b"acl-verified") != 1:
+            sys.exit("Missing or repeated federated server ACL verification.")
 
 
 def interrupted(signum, frame):
