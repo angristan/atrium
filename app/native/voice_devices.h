@@ -1,6 +1,7 @@
 // Included by voice.c. Only an explicit request starts discovery. Inspect
 // kernel metadata, never open an audio stream to identify a device. Pulse
 // server streams can move to another source; only expose direct ALSA PCMs.
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <stdio.h>
@@ -19,15 +20,17 @@ typedef struct {
 
 typedef struct {
     uint64_t id;
-    gboolean synthetic;
+    gboolean synthetic, delayed;
     guint count[2];
     Endpoint rows[2][VOICE_ROWS];
 } DeviceList;
 
 static GMutex list_lock;
 static uint64_t list_serial, requested;
-static gboolean scanning;
+static unsigned scanners;
 static DeviceList *listed;
+static GCond scan_progress;
+static uint64_t test_released;
 
 static void release_endpoint(Endpoint *e) {
     if (e->pin >= 0) close(e->pin);
@@ -153,61 +156,87 @@ static void list_pcm(DeviceList *list, const char *file) {
     list->count[side]++;
 }
 
+static void fixture_devices(DeviceList *list) {
+    for (unsigned side = 0; side < 2; side++) {
+        for (unsigned i = 0; i < 2; i++) {
+            Endpoint *e = &list->rows[side][list->count[side]];
+            e->fixture = g_dir_make_tmp("atrium-voice-XXXXXX", NULL);
+            if (!e->fixture) continue;
+            e->registration = g_build_filename(e->fixture, "pcm", NULL);
+            e->pin = open(e->fixture, O_PATH | O_DIRECTORY | O_CLOEXEC);
+            e->generation = mkdir(e->registration, 0700) ? -1 :
+                open(e->registration, O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if (!present(e)) { release_endpoint(e); continue; }
+            label_device(e, i ? "Studio\n! \xe2\x80\xae\"USB\"" : "Studio");
+            list->count[side]++;
+        }
+    }
+}
+
+static void discover_pcm(DeviceList *list) {
+    // Voice entry already checked the plugin registry. Do not initialize
+    // providers here. Inspect a bounded number of kernel entries only.
+    gint64 until = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+    if (!gst_is_initialized()) return;
+    int fd = open("/sys/class/sound", O_DIRECTORY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return;
+    DIR *dir = kernel_fs(fd, SYSFS_MAGIC) ? fdopendir(fd) : NULL;
+    if (!dir) { close(fd); return; }
+    GstElementFactory *src = gst_element_factory_find("alsasrc");
+    GstElementFactory *sink = gst_element_factory_find("alsasink");
+    for (unsigned i = 0; i < 256 && g_get_monotonic_time() < until; i++) {
+        g_mutex_lock(&list_lock);
+        gboolean cancelled = requested != list->id;
+        g_mutex_unlock(&list_lock);
+        if (cancelled || (list->count[0] == VOICE_ROWS && list->count[1] == VOICE_ROWS)) break;
+        struct dirent *entry = readdir(dir);
+        if (!entry) break;
+        const char *file = entry->d_name;
+        if ((src && g_str_has_suffix(file, "c")) || (sink && g_str_has_suffix(file, "p")))
+            list_pcm(list, file);
+    }
+    closedir(dir);
+    gst_clear_object(&src);
+    gst_clear_object(&sink);
+}
+
 static gpointer discover(gpointer data) {
     DeviceList *list = data;
-    if (list->synthetic) {
-        for (unsigned side = 0; side < 2; side++) {
-            for (unsigned i = 0; i < 2; i++) {
-                Endpoint *e = &list->rows[side][i];
-                e->fixture = g_dir_make_tmp("atrium-voice-XXXXXX", NULL);
-                if (!e->fixture) continue;
-                e->registration = g_build_filename(e->fixture, "pcm", NULL);
-                e->pin = open(e->fixture, O_PATH | O_DIRECTORY | O_CLOEXEC);
-                e->generation = mkdir(e->registration, 0700) ? -1 :
-                    open(e->registration, O_PATH | O_DIRECTORY | O_CLOEXEC);
-                if (!present(e)) { release_endpoint(e); continue; }
-                label_device(e, i ? "Studio\n! \xe2\x80\xae\"USB\"" : "Studio");
-                list->count[side]++;
-            }
-        }
-    } else if (gst_init_check(NULL, NULL, NULL)) {
-        GstElementFactory *src = gst_element_factory_find("alsasrc");
-        GstElementFactory *sink = gst_element_factory_find("alsasink");
-        GDir *dir = g_dir_open("/dev/snd", 0, NULL);
-        if (dir) {
-            const char *file;
-            while ((file = g_dir_read_name(dir))) {
-                if ((src && g_str_has_suffix(file, "c")) || (sink && g_str_has_suffix(file, "p")))
-                    list_pcm(list, file);
-            }
-            g_dir_close(dir);
-        }
-        gst_clear_object(&src);
-        gst_clear_object(&sink);
-    }
+    if (list->synthetic) fixture_devices(list);
+    else discover_pcm(list);
     g_mutex_lock(&list_lock);
-    scanning = FALSE;
+    if (list->delayed) {
+        gint64 until = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        while (test_released < list->id && g_cond_wait_until(&scan_progress, &list_lock, until)) {}
+    }
     if (requested == list->id) {
         listed = list;
-        list = NULL;
+    } else {
+        g_mutex_unlock(&list_lock);
+        drop_list(list);
+        g_mutex_lock(&list_lock);
     }
+    scanners--;
+    g_cond_broadcast(&scan_progress);
     g_mutex_unlock(&list_lock);
-    drop_list(list);
     return NULL;
 }
 
+// Never join from the UI. One retiring scan cannot monopolize discovery.
+// If both slots are retiring, the UI retries within its original deadline.
 uint64_t atrium_voice_list(uint32_t synthetic) {
     g_mutex_lock(&list_lock);
-    if (scanning || requested) { g_mutex_unlock(&list_lock); return 0; }
+    if (scanners >= 2 || requested) { g_mutex_unlock(&list_lock); return 0; }
     DeviceList *list = g_atomic_rc_box_new0(DeviceList);
     list->synthetic = synthetic != 0;
+    list->delayed = synthetic == 2;
     requested = list->id = ++list_serial;
-    scanning = TRUE;
+    scanners++;
     GThread *thread = g_thread_try_new("voice-devices", discover, list, NULL);
     if (thread) g_thread_unref(thread);
     else {
         requested = 0;
-        scanning = FALSE;
+        scanners--;
         drop_list(list);
     }
     uint64_t id = requested;
@@ -216,13 +245,28 @@ uint64_t atrium_voice_list(uint32_t synthetic) {
 }
 
 void atrium_voice_forget(uint64_t id) {
+    DeviceList *old = NULL;
     g_mutex_lock(&list_lock);
     if (id && id == requested) {
         requested = 0;
-        drop_list(listed);
+        old = listed;
         listed = NULL;
     }
     g_mutex_unlock(&list_lock);
+    drop_list(old);
+}
+
+// Release only the synthetic delay above. Tests can assert that stale
+// publishers have retired without relying on the scheduler or a sleep.
+int32_t atrium_voice_test_resume(void) {
+    gint64 until = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&list_lock);
+    test_released = list_serial;
+    g_cond_broadcast(&scan_progress);
+    while (scanners && g_cond_wait_until(&scan_progress, &list_lock, until)) {}
+    int remaining = scanners;
+    g_mutex_unlock(&list_lock);
+    return remaining;
 }
 
 // -2: pending, -1: stale, 0: end, otherwise UTF-8 byte count.

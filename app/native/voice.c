@@ -14,6 +14,7 @@
 
 #ifndef ATRIUM_WEBRTC
 uint64_t atrium_voice_list(uint32_t synthetic) { return 0; }
+int32_t atrium_voice_test_resume(void) { return -1; }
 int32_t atrium_voice_row(uint64_t id, uint32_t side, uint32_t index, char *out, size_t cap) { return -1; }
 void atrium_voice_forget(uint64_t id) {}
 void atrium_voice_test_remove(uint64_t id, uint32_t side, uint32_t index, uint32_t on_open) {}
