@@ -40,6 +40,12 @@ Press **F6** to cycle through the room list, timeline, open thread or split pane
 
 Choose **Select Message** or press **Space** on a focused message. Click more rows or use **Space** to toggle up to 100 messages in one timeline or thread. With a message focused, `⌘C` copies the current text in display order, skipping removed messages. **Esc** clears the selection after dismissing active editor modes.
 
+### Customize shortcuts
+
+Press `⌘/` and choose **Customize**, or open **Settings → Sync & Shortcuts**. Use **↑** and **↓** to find an action and **Enter** to edit it. Choose a letter or **Off**, then **Apply**. If another action uses that letter, **Swap** exchanges their shortcuts. **Restore default shortcuts** resets this profile.
+
+The eleven [workspace actions](../app/bindings.blood) use `⌘⇧` on macOS and `Ctrl+Shift` on Linux. The shortcuts in this guide are the defaults.
+
 ### Split view
 
 From a joined room, press `⌘⇧B` or choose **Open in Split View** in the Command Palette. Type another joined room’s name and press **Enter**. Spaces, invitations and rooms you’re leaving are excluded.
@@ -120,6 +126,16 @@ The strip above the composer shows the file size and stage for uploads in this r
 Wait for **Saving cancellation…** to clear. If you see **Cancel not saved**, choose **Retry** before quitting. Restarting with an older outbox can send the attachment. Once Atrium dispatches the room message, it can no longer cancel it. **Delivery unconfirmed** means the message may have arrived. Check the room before sending a new copy.
 
 If a room is upgraded, Atrium stops sending to the old room. Check the proposed replacement before joining. Drafts, interrupted edits and failed sends stay with the original room. Atrium never forwards them to the replacement.
+
+## Organize conversations
+
+Open a joined room and press `⌘⇧A` for the Command Palette.
+
+- **Pin conversation** puts the room at the top of the quick switcher (`⌘K`) when the search field is empty. You can pin up to 12 conversations.
+- **Create collection…** lets you name a group. Choose **Add current conversation** to put the open room in it.
+- **My collections** opens your groups. Choose one to open a room, add or remove the current conversation, or rename or delete the collection. Deleting a collection keeps every conversation. You can create up to 16 collections with 64 rooms each.
+
+Atrium keeps [pins and collections](../app/room_library.blood) in the encrypted journal for this Matrix device. Favourites, spaces and pinned messages stay unchanged. Leaving a room or confirming an upgrade removes the old room from your pins and collections.
 
 ## Catching up
 
