@@ -34,11 +34,14 @@ TOAST = "275x40+655+64"
 TERM = "matrix:u/a:b"
 
 
-def fixture(port, name, pattern):
+def fixture(port, name, pattern, invite=None):
     # Disjoint rooms. The same term must produce different excerpts locally.
     password = secrets.token_hex(16)
     token = desktop["account"](port, name, password)["access_token"]
-    room = request(port, "POST", "createRoom", {"name": name.title()}, token)["room_id"]
+    options = {"name": name.title()}
+    if invite:
+        options["invite"] = [invite]
+    room = request(port, "POST", "createRoom", options, token)["room_id"]
     path = "rooms/" + quote(room, safe="") + "/send/m.room.message/fixture"
     request(port, "PUT", path, {
         "msgtype": "m.text", "body": TERM + "  " + desktop["blocks"](pattern),
@@ -61,7 +64,8 @@ def monitored_server(port):
 
         def do_GET(self):
             path = unquote(self.path.partition("?")[0]).rstrip("/")
-            if path.endswith(("/search", "/preview_url")) or "/send/m.room.message/" in path:
+            if (path.endswith(("/search", "/preview_url", "/join", "/leave")) or "/join/" in path
+                    or "/send/m.room.message/" in path or "/send/m.room.encrypted/" in path):
                 unexpected.set()
                 self.send_error(403)
                 return
@@ -106,9 +110,9 @@ def check_windows(active, *others):
     env = active.env
     windows = run("xdotool", "search", "--onlyvisible", "--name", "^Atrium", env=env).splitlines()
     if set(windows) != {app.window for app in (active, *others)}:
-        raise RuntimeError("Search changed the running windows")
+        raise RuntimeError("Unexpected running windows")
     if run("xdotool", "getwindowfocus", "-f", env=env).strip() != active.window:
-        raise RuntimeError("Search stole focus")
+        raise RuntimeError("Unexpected change of focus")
 
 
 def stable(app, geometry, ready, message):
@@ -349,7 +353,7 @@ def exercise(binary, env, port, alice, bob, carol):
     return failures
 
 
-def main():
+def run_profiles(scenario, *, invite=False):
     if len(sys.argv) != 2 or [name for _, name in socket.if_nameindex()] != ["lo"]:
         sys.exit("Requires an isolated loopback-only network and an Atrium binary.")
     os.umask(0o077)
@@ -357,7 +361,7 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, desktop["synapse"]["interrupted"])
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="atrium-search-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="atrium-profiles-") as tmp:
         root = Path(tmp).resolve()
         os.chdir(root)
         with desktop["profile"](root / "profile") as env:
@@ -372,9 +376,13 @@ def main():
             with desktop["server"](directory, port, env):
                 alice = fixture(port, "alice", SOURCE)
                 bob = fixture(port, "bob", TARGET)
-                carol = fixture(port, "carol", REPLACEMENT)
+                carol = fixture(port, "carol", REPLACEMENT, "@bob:atrium.test" if invite else None)
                 with monitored_server(port) as local:
-                    failures = exercise(binary, env, local, alice, bob, carol)
+                    return scenario(binary, env, local, alice, bob, carol)
+
+
+def main():
+    failures = run_profiles(exercise)
     if failures:
         raise RuntimeError("; ".join(failures))
     print("Desktop local search: cancel, workspace replacement, decline, accept and closed profile passed; "
