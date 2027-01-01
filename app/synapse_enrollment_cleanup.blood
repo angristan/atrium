@@ -1,0 +1,51 @@
+namespace atrium.worker
+
+// Crash after saving pins, on either side of removing the storage journal.
+priv fn synapse_enrollment_cleanup(base: str, remove_sidecar: bool)
+    needs { std.sys.Fs, http.Client, std.sys.Random, std.sys.Clock } fails { matrix.types.MatrixError } {
+    let failure = matrix.types.MatrixError.Crypto { message: "Recovery cleanup failed" }
+    let name = if remove_sidecar { "cleanupafter" } else { "cleanupbefore" }
+    let reg = matrix.api.Registration {
+        username: name.clone(), password: std.Redacted.new(std.enc.hex_32(random_32()?))
+    }
+    synapse_check(run_registration(base, reg, std.Redacted.new("")) is .Ok(user) && user == "@${name}:atrium.test")?
+    let sess = matrix.api.login_password(base, matrix.api.LoginRequest { user: name.clone(), password: reg.password.expose().to_owned() })?
+    let olm = matrix.crypto.OlmAccount.create(sess.user_id, sess.device_id)?
+    let _ = matrix.api.upload_keys(make_client_cfg(sess), olm.build_keys_upload_json()?)?
+    let account = atrium.local.Account {
+        id: atrium.local.account_id(sess), dir: "./${name}", key: matrix.vault.Key.from_bytes(random_32()?)?, ready: true, allow_legacy: false
+    }
+    defer account.key.clear()
+    std.sys.Fs.create_dir_mode(account.dir, 0o700) catch { _ => fail failure }
+    let st = WorkerState {
+        session: .Some(sess.clone()), active_session_gen: 1, account: .Some(account.clone())
+        crypto: .Some(matrix.crypto.CryptoMachine.new(olm.clone()))
+    }
+    let display = synapse_enrollment_draft(st)?
+    let saved = matrix.recovery.decode_recovery_key(display.expose()) catch { _ => fail failure }
+    defer std.mem.volatile_zero(mut saved)
+    let live = matrix.api.RecoveryEnrollment.resume(sess, olm, account.key, account.path(ENROLLMENT), saved) catch { _ => fail failure }
+    defer live.wipe()
+    for _ in 0..16 {
+        let result = live.advance(sess, olm, account.key) catch { _ => fail failure }
+        if result is .PasswordRequired {
+            result = live.advance(sess, olm, account.key, .Some(reg.password.clone())) catch { _ => fail failure }
+        }
+        if result is .Continue { .. } { continue }
+        atrium.local.save_recovery_identity(account, sess, olm, result)?
+        break
+    }
+    let pins = atrium.local.load_recovery_identity(account, sess, olm)?
+    synapse_check(pins.is_some() && account.exists("${ENROLLMENT}.storage")?)?
+    if remove_sidecar { std.sys.Fs.remove(account.path("${ENROLLMENT}.storage")) catch { _ => fail failure } }
+    let lane = EnrollmentLane {}
+    defer close_enrollment(move lane)
+    synapse_check(enrollment_run(mut lane, st, 1, .Inspect) is .Resume)?
+    synapse_check(enrollment_run(mut lane, st, 2, .Prepare(true)) is .Resume)?
+    synapse_check(enrollment_run(mut lane, st, 3, .Resume(display.clone())) is .Progress(.Complete))?
+    synapse_check(enrollment_run(mut lane, st, 4, .Next) is .Complete)?
+    synapse_check(!account.exists(ENROLLMENT)? && !account.exists("${ENROLLMENT}.storage")?)?
+    synapse_check(atrium.local.load_recovery_identity(account, sess, olm)? == pins)?
+    account.files().erase()?
+    matrix.api.logout(make_client_cfg(sess))?
+}
