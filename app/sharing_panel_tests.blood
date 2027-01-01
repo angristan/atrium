@@ -1,0 +1,185 @@
+namespace atrium
+
+priv fn sharing_fixture() -> AppState {
+    let s = live_room()
+    s.session = .Some(journal_session())
+    s.modal = .Settings
+    s.settings_tab = .Security
+    let d = matrix.crypto.SasDevice {
+        user_id: "@alice:srv", device_id: "B", ed25519: "ed", curve25519: "curve"
+    }
+    s.sharing = SharingPanel {
+        revision: 3, peer: .Some(d.clone()), allowed: [d]
+        incoming: .Some(matrix.api.SharingPending { id: "one", phase: .Consent, deadline_ns: 20, attempted: false })
+    }
+    s
+}
+
+priv fn sharing_test_draw(s: AppState, mut v: ui.View<Msg>) {
+    v.col("form", ui.Box { w: .Fill, h: .Fill }) { v =>
+        atrium.overlays.draw_sharing(s, atrium.theme.palette(.Dark), mut v)
+    }
+}
+
+test "sharing masked paste requires a separate keyboard send and dispatches a redacted key once" {
+    let s = sharing_fixture()
+    let w = ui.Scene.open<Msg>(2048, 320.0, 900.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let root = ui.key("form").child("sharing-${s.session_gen}-3").child("incoming")
+    let id = root.child("key")
+    let send = root.child("send")
+    let _ = w.step_with(s, mut sh, text, sharing_test_draw)
+    assert w.rect_of(id).is_some() && w.rect_of(send).is_none()
+    w.input_with(mut s, .Focus { id }, sharing_test_draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, sharing_test_draw)
+    let key = matrix.recovery.format_recovery_key([4u8; 32])
+    assert w.edit_field_with(mut s, id, secret_operation(.Paste, 0, 0, key.expose().to_owned()), sharing_test_draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, sharing_test_draw)
+    let edit = Msg.SecretEdited(.Sharing(s.session_gen, 3), s.sharing_ui.input.clone())
+    assert !std.text.show(edit).contains(key.expose().to_owned())
+    assert s.sharing_ui.input.value.eq_str(key.expose())
+    w.input_with(mut s, .Key { key: .Enter }, sharing_test_draw, handle_msg)
+    assert s.pending_worker_cmds.is_empty()
+    let .Some(rect) = w.rect_of(send) else { assert false; return }
+    assert rect.w > 0.0 && rect.x + rect.w <= 320.0
+    w.input_with(mut s, .Focus { id: send }, sharing_test_draw, handle_msg)
+    let _ = w.step_with(s, mut sh, text, sharing_test_draw)
+    w.input_with(mut s, .Key { key: .Enter }, sharing_test_draw, handle_msg)
+    assert s.sharing_ui.busy && s.sharing_ui.input.value.expose().is_empty()
+    assert s.pending_worker_cmds.len() == 1
+    let .Sharing { control, input: .Some(input) } = move s.pending_worker_cmds.pop()? else { assert false; return }
+    assert control.action == .Approve && sharing_dispatchable(s, control) && input.eq_str(key.expose())
+}
+
+test "sharing expiry, supersession, blur, refresh and dismissal withdraw even a queued approval" {
+    for queued in [false, true] {
+        for reason in ["expiry", "superseded", "blur", "refresh", "tab", "signout"] {
+            let s = sharing_fixture()
+            let gen = s.session_gen
+            let edit = SecretEdit { value: matrix.recovery.format_recovery_key([7u8; 32]) }
+            let approve = s.sharing_control(.Approve)
+            apply_secret_edit(mut s, .Sharing(gen, 3), edit.clone())
+            if queued {
+                sharing_click(mut s, approve.clone(), false)
+                assert s.pending_worker_cmds.len() == 1
+            }
+            match reason {
+                "expiry" => tick_sharing(mut s, 20)
+                "superseded" => {
+                    let p = s.sharing.clone()
+                    p.revision += 1
+                    p.incoming = .Some(matrix.api.SharingPending { id: "two", phase: .Consent, deadline_ns: 30, attempted: false })
+                    receive(mut s, .Sharing { session_gen: gen, panel: move p })
+                    assert s.toasts.len() == 1 && s.toasts[0].message.contains("Security")
+                }
+                "blur" => { s.window_focused = false; sharing_visibility(mut s); s.window_focused = true }
+                "refresh" => sharing_rotating(mut s, gen, journal_session())
+                "tab" => {
+                    let _ = handle_msg(mut s, .SetSettingsTab(.Account), ui.Cmds.new<Msg>())
+                    let _ = handle_msg(mut s, .SetSettingsTab(.Security), ui.Cmds.new<Msg>())
+                }
+                _ => { s.signout = .Waiting(4); dismiss_devices_if_hidden(mut s); s.signout = .Idle }
+            }
+            apply_secret_edit(mut s, .Sharing(gen, 3), edit.clone())
+            sharing_click(mut s, move approve, false)
+            assert s.sharing_ui.input.value.expose().is_empty() && !s.sharing_ui.busy && s.pending_worker_cmds.is_empty()
+        }
+    }
+}
+
+test "sharing rejects stale publications and edits, oversized paste and passphrases" {
+    let s = sharing_fixture()
+    let gen = s.session_gen
+    receive(mut s, .Sharing { session_gen: gen, panel: SharingPanel { revision: 3 } })
+    receive(mut s, .Sharing { session_gen: gen + 1, panel: SharingPanel { revision: 9 } })
+    assert s.sharing_consent()
+    let edit = SecretEdit { value: std.Redacted.new("passphrase") }
+    apply_secret_edit(mut s, .Sharing(gen + 1, 3), edit.clone())
+    apply_secret_edit(mut s, .Sharing(gen, 2), edit.clone())
+    assert s.sharing_ui.input.value.expose().is_empty()
+    apply_secret_edit(mut s, .Sharing(gen, 3), move edit)
+    let approve = s.sharing_control(.Approve)
+    sharing_click(mut s, move approve, false)
+    assert s.sharing_ui.input.value.expose().is_empty() && s.pending_worker_cmds.is_empty()
+    let target = SecretTarget.Sharing(gen, s.sharing_revision())
+    apply_secret_edit(mut s, target, SecretEdit { value: std.Redacted.new(std.enc.hex_str(Vec.filled<u8>(129, 1))) })
+    assert s.sharing_ui.input.value.expose().is_empty()
+    let decline = s.sharing_control(.Decline)
+    sharing_click(mut s, move decline, false)
+    let latest = s.sharing_revision()
+    apply_secret_edit(mut s, .Sharing(gen, latest), SecretEdit { value: std.Redacted.new("busy") })
+    assert s.sharing_ui.input.value.expose().is_empty() && s.pending_worker_cmds.len() == 1
+}
+
+test "sharing request retention and deletion require confirmation bound to a single snapshot" {
+    for action in [SharingAction.Request("B"), SharingAction.ForgetKey] {
+        let s = sharing_fixture()
+        s.sharing.incoming = .None
+        s.sharing.unreadable = action is .ForgetKey
+        let first = s.sharing_control(action.clone())
+        sharing_click(mut s, first.clone(), false)
+        assert s.pending_worker_cmds.is_empty()
+        sharing_click(mut s, first.clone(), true)
+        sharing_click(mut s, move first, false)
+        assert s.pending_worker_cmds.is_empty()
+        let current = s.sharing_control(action.clone())
+        sharing_click(mut s, move current, false)
+        assert s.pending_worker_cmds.len() == 1
+        let .Sharing { control, input: .None } = move s.pending_worker_cmds.pop()? else { assert false; return }
+        assert control.action == action && control.revision == 3 && sharing_dispatchable(s, control)
+    }
+}
+test "sharing retry, decline and dismissal controls are specific to the current phase" {
+    for phase in [matrix.api.SharingPhase.Send, .Request, .AwaitingReply, .Cancel] {
+        let s = sharing_fixture()
+        let r = matrix.api.SharingPending { id: "request", phase, deadline_ns: 20, attempted: true }
+        s.sharing.incoming = if phase == .Send { .Some(r.clone()) } else { .None }
+        s.sharing.outgoing = if phase == .Send { .None } else { .Some(r.clone()) }
+        assert sharing_permitted(s, .RetrySend) == (phase == .Send)
+        assert sharing_permitted(s, .Decline) == (phase == .Send)
+        assert sharing_permitted(s, .RetryRequest) == (phase == .Request || phase == .Cancel)
+        assert sharing_permitted(s, .Cancel) == (phase == .Request || phase == .AwaitingReply)
+        assert sharing_permitted(s, .Dismiss) == (phase == .Cancel)
+        assert !sharing_permitted(s, .List) && sharing_permitted(s, .Revoke("B"))
+        let w = ui.Scene.open<Msg>(2048, 320.0, 900.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, sharing_test_draw)
+        let root = ui.key("form").child("sharing-${s.session_gen}-3").child(if phase == .Send { "incoming" } else { "outgoing" })
+        let id = root.child(if phase == .AwaitingReply { "cancel" } else { "retry" })
+        assert w.rect_of(id).is_some()
+        w.input_with(mut s, .Focus { id }, sharing_test_draw, handle_msg)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, sharing_test_draw)
+        w.input_with(mut s, .Key { key: .Enter }, sharing_test_draw, handle_msg)
+        assert s.pending_worker_cmds.len() == 1
+        let .Sharing { control, input: .None } = move s.pending_worker_cmds.pop()? else { assert false; return }
+        assert sharing_dispatchable(s, control)
+    }
+}
+
+test "sharing pages keep full escaped device IDs and target the selected device" {
+    let s = sharing_fixture()
+    s.sharing.incoming = .None
+    let prefix = std.enc.hex_str(Vec.filled<u8>(120, 1))
+    for i in 0..6 {
+        s.sharing.choices.push(matrix.crypto.SasDevice {
+            user_id: "@alice:srv", device_id: "${prefix}\n$i", ed25519: "ed", curve25519: "curve"
+        })
+    }
+    let w = ui.Scene.open<Msg>(2048, 320.0, 2800.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sharing_test_draw)
+    let next = ui.key("form").child("sharing-${s.session_gen}-3").child("pages").child("next")
+    w.input_with(mut s, .Focus { id: next }, sharing_test_draw, handle_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sharing_test_draw)
+    w.input_with(mut s, .Key { key: .Enter }, sharing_test_draw, handle_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sharing_test_draw)
+    assert s.sharing_ui.start == 5 && s.pending_worker_cmds.is_empty()
+    let last = ui.key("form").child("sharing-${s.session_gen}-4").child("choice-5")
+    assert w.rect_of(last.child("part-0-480")).is_some()
+    w.input_with(mut s, .Focus { id: last.child("allow") }, sharing_test_draw, handle_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sharing_test_draw)
+    w.input_with(mut s, .Key { key: .Enter }, sharing_test_draw, handle_msg)
+    let .Sharing { control, input: .None } = move s.pending_worker_cmds.pop()? else { assert false; return }
+    assert control.action == .Allow("${prefix}\n5")
+}

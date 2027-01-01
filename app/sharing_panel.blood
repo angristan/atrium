@@ -1,0 +1,160 @@
+namespace atrium
+
+pub struct SharingView {
+    // UI visits and confirmation steps can end without a worker publication.
+    pub offset: u64 = 0
+    pub hidden: bool = false
+    pub start: u64 = 0
+    pub busy: bool = false
+    pub confirm: Option<SharingAction> = .None
+    pub input: SecretEdit = SecretEdit { value: std.Redacted.new("") }
+    pub now_ns: u64 = 0
+}
+
+pub fn SharingPanel.active(p: SharingPanel) -> bool {
+    p.incoming.is_some() || p.outgoing.is_some()
+}
+
+pub fn AppState.sharing_count(s: AppState) -> u64 {
+    s.sharing.allowed.len() + if s.sharing.active() { 0u64 } else { s.sharing.choices.len() }
+}
+
+pub fn AppState.sharing_revision(s: AppState) -> u64 {
+    s.sharing.revision + s.sharing_ui.offset
+}
+
+pub fn AppState.sharing_control(s: AppState, move action: SharingAction) -> SharingControl {
+    SharingControl { session_gen: s.session_gen, revision: s.sharing_revision(), action }
+}
+
+priv fn sharing_visible(s: AppState) -> bool {
+    in_devices(s) && s.window_focused && s.signout is .Idle && s.pending_final_save.is_none()
+}
+
+priv fn sharing_current(s: AppState, gen: u64, revision: u64) -> bool {
+    gen == s.session_gen && revision == s.sharing_revision() && !s.sharing_ui.busy && sharing_visible(s)
+}
+
+pub fn AppState.sharing_consent(s: AppState) -> bool {
+    s.sharing.peer.is_some() && s.sharing.incoming is .Some(r) && r.phase == .Consent && r.deadline_ns > s.sharing_ui.now_ns
+}
+
+priv fn reset_sharing_input(mut s: AppState) {
+    s.sharing_ui.input = SecretEdit { value: std.Redacted.new("") }
+    s.sharing_ui.confirm = .None
+    s.sharing_ui.offset += 1
+}
+
+priv fn withdraw_sharing(mut s: AppState) {
+    reset_sharing_input(mut s)
+    // An already dispatched operation remains busy until the actor replies.
+    if s.sharing_ui.busy {
+        let n = s.pending_worker_cmds.len()
+        s.pending_worker_cmds.retain { c => !(c is .Sharing { .. }) }
+        if n != s.pending_worker_cmds.len() { s.sharing_ui.busy = false }
+    }
+}
+
+priv fn sharing_visibility(mut s: AppState) {
+    let hidden = !sharing_visible(s)
+    if hidden && !s.sharing_ui.hidden { withdraw_sharing(mut s) }
+    if hidden { s.sharing_ui.start = 0 }
+    s.sharing_ui.hidden = hidden
+}
+
+priv fn sharing_rotating(mut s: AppState, gen: u64, previous: matrix.types.Session) {
+    if gen != s.session_gen || s.session != .Some(previous.clone()) { return }
+    withdraw_sharing(mut s)
+    s.sharing_ui.start = 0
+    s.sharing = SharingPanel { revision: s.sharing.revision, notice: "Session refreshed. Check local sharing again." }
+    s.sharing_ui.busy = false
+}
+
+// Use the same monotonic clock as BackupSharing, independent of animation time.
+priv fn refresh_sharing_time(mut s: AppState, mut w: ui.Scene<Msg>) needs { std.sys.Clock } {
+    if !s.sharing.active() { return }
+    let before = s.sharing_revision()
+    tick_sharing(mut s, std.sys.Clock.now())
+    if before != s.sharing_revision() { w.invalidate() }
+}
+
+priv fn tick_sharing(mut s: AppState, now: u64) {
+    let before = s.sharing_ui.now_ns
+    s.sharing_ui.now_ns = now
+    if (s.sharing.incoming is .Some(i) && before < i.deadline_ns && now >= i.deadline_ns)
+        || (s.sharing.outgoing is .Some(o) && before < o.deadline_ns && now >= o.deadline_ns) {
+        withdraw_sharing(mut s)
+    }
+}
+
+priv fn sharing_update(mut s: AppState, gen: u64, move panel: SharingPanel, now: u64) {
+    if gen != s.session_gen || s.session.is_none() || s.demo_mode || panel.revision <= s.sharing.revision { return }
+    let prompt = panel.incoming is .Some(i) && i.phase == .Consent && i.deadline_ns > s.sharing_ui.now_ns
+        && (panel.incoming != s.sharing.incoming || panel.peer != s.sharing.peer)
+    withdraw_sharing(mut s)
+    s.sharing_ui.busy = false
+    // Keep the worker's snapshot intact apart from duplicate list entries.
+    // Changed keys for an allowed ID require a revoke before a new grant.
+    let allowed = panel.allowed
+    panel.choices.retain { d => !sharing_has(allowed, d.device_id) }
+    s.sharing_ui.start = 0
+    s.sharing = move panel
+    if prompt && s.signout is .Idle {
+        s.push_toast("Backup key requested. Open Settings → Security.", false, now)
+    }
+}
+
+priv fn sharing_has(devices: [matrix.crypto.SasDevice], id: str) -> bool {
+    for d in devices { if d.device_id == id { return true } }
+    false
+}
+
+priv fn sharing_permitted(s: AppState, action: SharingAction) -> bool {
+    let p = s.sharing
+    let now = s.sharing_ui.now_ns
+    match action {
+        .Inspect | .List => !p.active()
+        .Allow(id) => !p.active() && sharing_has(p.choices, id) && !sharing_has(p.allowed, id)
+        .Revoke(id) => sharing_has(p.allowed, id)
+        .Request(id) => !p.active() && !p.retained && !p.unreadable && sharing_has(p.allowed, id)
+        .Approve => s.sharing_consent()
+        .Decline => p.incoming is .Some(i) && i.deadline_ns > now && (i.phase is .Consent | .Send)
+        .RetrySend => p.peer.is_some() && p.incoming is .Some(i) && i.deadline_ns > now && i.phase == .Send
+        .Cancel => p.outgoing is .Some(o) && o.deadline_ns > now && (o.phase is .Request | .AwaitingReply)
+        .RetryRequest => p.outgoing is .Some(o) && o.deadline_ns > now && (o.phase is .Request | .Cancel)
+        .Dismiss => p.outgoing is .Some(o) && o.deadline_ns > now && o.phase == .Cancel
+        .Restore => !p.active() && p.retained
+        .ForgetKey => !p.active() && (p.retained || p.unreadable)
+    }
+}
+
+priv fn sharing_dispatchable(s: AppState, c: SharingControl) -> bool {
+    s.sharing_ui.busy && c.session_gen == s.session_gen && c.revision == s.sharing.revision
+        && sharing_visible(s) && sharing_permitted(s, c.action)
+}
+
+priv fn sharing_click(mut s: AppState, move c: SharingControl, confirm: bool) {
+    if !sharing_current(s, c.session_gen, c.revision) || !sharing_permitted(s, c.action) { return }
+    let deliberate = c.action is .Request(_) | .ForgetKey
+    if confirm {
+        if !deliberate { return }
+        let cancel = s.sharing_ui.confirm == .Some(c.action.clone())
+        reset_sharing_input(mut s)
+        if !cancel { s.sharing_ui.confirm = .Some(move c.action) }
+        return
+    }
+    if deliberate && s.sharing_ui.confirm != .Some(c.action.clone()) { return }
+    let input: Option<std.Redacted<str>> = if c.action is .Approve {
+        let key = s.sharing_ui.input.value.expose()
+        if key.is_empty() || key.len() > 256 || (try matrix.recovery.decode_recovery_key(key.to_owned())).is_err() {
+            reset_sharing_input(mut s)
+            s.sharing.notice = "Enter a valid Matrix recovery key."
+            return
+        }
+        .Some(std.mem.replace(mut s.sharing_ui.input.value, std.Redacted.new("")))
+    } else { .None }
+    reset_sharing_input(mut s)
+    s.sharing_ui.busy = true
+    let control = s.sharing.control(s.session_gen, move c.action)
+    s.pending_worker_cmds.push(.Sharing { control, input })
+}
