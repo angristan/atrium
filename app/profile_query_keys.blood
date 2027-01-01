@@ -12,22 +12,67 @@ priv struct ProfileInputBatch {
     voice: ui.Id = ui.NO_KEY
 }
 
+@derive(Copy, Eq)
+priv struct ReviewTargets {
+    serial: u64 = 0
+    voice: ui.Id = ui.NO_KEY
+}
+
+priv struct ReviewFrames {
+    submitted: ReviewTargets = ReviewTargets {}
+    retry_ns: u64 = 0
+}
+
+priv fn review_frame_wait(f: ReviewFrames, now: u64, wait: u64) -> u64 {
+    if f.retry_ns == 0 { return wait }
+    if now >= f.retry_ns { return 0 }
+    std.num.min(wait, 1 + (f.retry_ns - now - 1) / 1_000_000)
+}
+
+priv fn review_retry_due(mut f: ReviewFrames, now: u64) -> bool {
+    if f.retry_ns == 0 || now < f.retry_ns { return false }
+    f.retry_ns = 0
+    true
+}
+
+// Two empty polls cannot prove that Wayland has reached the end of the
+// buffered input. Even a full compositor read can produce no HostEvents.
+// Blood 0.0.28 waits for the preceding wl_surface.frame callback before
+// accepting another submission on this surface. Require that round trip
+// for the same controls, then route the input it pumped before arming.
+priv fn review_frame_ready(mut f: ReviewFrames, targets: ReviewTargets, wayland: bool, success: bool, now: u64) -> bool {
+    if targets == (ReviewTargets {}) {
+        f = ReviewFrames {}
+        return false
+    }
+    if !success {
+        // An obscured surface can skip every submit until it receives a
+        // repaint. A deadline also covers a Metal submission rounded to 0.
+        // A slow compositor can take longer than Blood's 100 ms wait on
+        // every frame. Keep the last successful submit for the same review.
+        if f.submitted != targets { f.submitted = ReviewTargets {} }
+        f.retry_ns = std.u64.saturating_add(now, 250_000_000)
+        return false
+    }
+    let ready = !wayland || f.submitted == targets
+    f = ReviewFrames { submitted: targets }
+    ready
+}
+
 // Blood 0.0.28 samples the clock when it pumps native input. Events still
 // in the OS queue during present() can therefore look newer than the frame.
 // Take the next workspace batch now, but route it in its usual place before
 // arming consent. Keep both windows' events and the native IME FIFO together.
 priv fn poll_profile_frame(
     mut sh: ui.Window, mut ev: [ui.engine.HostEvent], mut w: ui.Scene<Msg>,
-    s: AppState, text: ui.OutlineText, mut secondary: Option<ThreadSurface>, wayland: bool, submitted_us: u64,
+    s: AppState, text: ui.OutlineText, mut secondary: Option<ThreadSurface>,
+    mut frames: ReviewFrames, wayland: bool, submitted_us: u64,
 ) -> Option<ProfileInputBatch> needs { ui.WindowHost } {
     let profile = first_query_frame(s, w) || first_inbox_frame(s, w)
-    let voice = first_voice_frame(s, w)
-    if !profile && voice.is_none() { return .None }
-    // Blood clears the pending flag even when the host skipped a frame
-    // (e.g. Wayland resized during present). Metal can also round a very
-    // short submission down to zero. In either case retry before consent.
-    if submitted_us == 0 || sh.has_pending_submit() {
-        w.invalidate()
+    let targets = ReviewTargets { serial: if profile { s.handoff.serial } else { 0 }, voice: first_voice_frame(s, w) }
+    let success = submitted_us != 0 && !sh.has_pending_submit()
+    if !review_frame_ready(mut frames, targets, wayland, success, s.clock.now_ns()) {
+        if success && targets != (ReviewTargets {}) { w.invalidate() }
         return .None
     }
     let n = poll_workspace(mut sh, 0, mut ev, mut w, text, mut secondary)
@@ -54,7 +99,7 @@ priv fn poll_profile_frame(
         }
     }
     .Some(ProfileInputBatch {
-        count: n, serial: if profile { s.handoff.serial } else { 0 }, voice, through_ns: ui.WindowHost.now_ns()
+        count: n, serial: targets.serial, voice: targets.voice, through_ns: ui.WindowHost.now_ns()
     })
 }
 
