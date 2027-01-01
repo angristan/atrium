@@ -10,6 +10,7 @@ priv struct ThreadSurface {
     events: buf<ui.engine.HostEvent>
     count: u64 = 0
     saturated: bool = false
+    quit_pending: bool = false
     ime: ui.ImeCursor = ui.ImeCursor.inactive()
     zoom: WindowZoom = WindowZoom {}
     zoom_ok: bool = true
@@ -65,7 +66,7 @@ priv fn thread_surface(move owner: ThreadWindowTarget, move sh: ui.Window) -> Th
     ThreadSurface {
         owner: move owner, sh: move sh, scene: ui.Scene.open_in<Msg>(2, 256, 500.0, 660.0),
         events: std.buf.filled<ui.engine.HostEvent>(
-            32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 },
+            THREAD_QUIT_CAP, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 },
         ),
     }
 }
@@ -124,6 +125,17 @@ priv fn poll_surface(handle: u64, wait: u64, mut ev: [ui.engine.HostEvent], pool
         Option<std.ffi.CFn<ui.LiveEventCAbi>>.Some { value: ui.WindowHost.live_relayout_sym() }, pool)
 }
 
+// Blood 0.0.28's AppKit inbox holds at most 255 events plus a latched
+// quit. Only lift the ordinary fairness limit to drain a terminating poll.
+priv const THREAD_QUIT_CAP: u64 = 256
+
+priv fn app_quit_index(events: [ui.engine.HostEvent]) -> u64 {
+    for i in 0u64..events.len() {
+        if events[i].kind == ui.engine.EV_QUIT && (events[i].mods & ui.QUIT_APP) != 0 { return i }
+    }
+    events.len()
+}
+
 priv fn poll_workspace(
     mut sh: ui.Window, wait: u64, mut ev: [ui.engine.HostEvent], mut w: ui.Scene<Msg>,
     text: ui.OutlineText, mut slot: Option<ThreadSurface>,
@@ -136,13 +148,14 @@ priv fn poll_workspace(
     let b = t.pool.park(mut t.sh, mut t.scene, true)
     let pool = if a || b { t.pool.box_id() } else { 0u64 }
     let n = poll_surface(primary, delay, mut ev, pool)
+    let limit = if app_quit_index(ev[0..n]) < n { THREAD_QUIT_CAP } else { 32u64 }
     {
-        let into = std.buf.slice_mut<ui.engine.HostEvent>(mut t.events, 0, 32)
+        let into = std.buf.slice_mut<ui.engine.HostEvent>(mut t.events, 0, limit)
         t.count = poll_surface(secondary, 0, mut into, pool)
     }
     if b { t.pool.unpark_last(mut t.sh, mut t.scene) }
     if a { t.pool.unpark_last(mut sh, mut w) }
-    t.saturated = n == ev.len || t.count == 32
+    t.saturated = n == ev.len || t.count == limit
     slot = .Some(move t)
     n
 }
@@ -169,8 +182,10 @@ priv fn route_thread_event(mut t: ThreadSurface, mut s: AppState, e: ui.engine.H
     if !same_thread_surface(s, t) { return true }
     defer finish_field_event(mut t.scene)
     if e.kind == ui.engine.EV_QUIT {
-        // AppKit sends Quit to every shell. Its primary event owns shutdown.
-        if !(std.os.target() is .MacOs) || (e.mods & 1u32) == 0 { dock_thread(mut s) }
+        // The secondary poll can pump AppKit after the primary poll has
+        // completed. Ignore later events until the primary delivers Quit.
+        if (e.mods & ui.QUIT_APP) != 0 { t.quit_pending = true }
+        else { dock_thread(mut s) }
         return true
     }
     if e.kind == ui.engine.EV_BLUR || e.kind == ui.EV_HIDDEN {
@@ -200,7 +215,7 @@ priv fn route_thread_input(mut slot: Option<ThreadSurface>, mut s: AppState, mut
     let revision = s.store_revision
     let toasts = s.toasts.len()
     for i in 0u64..t.count {
-        if !same_thread_surface(s, t) { break }
+        if t.quit_pending || !same_thread_surface(s, t) { break }
         let e = t.events[i]
         if !route_thread_event(mut t, mut s, e, primary) { open = false; break }
     }
