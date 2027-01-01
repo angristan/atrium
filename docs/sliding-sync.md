@@ -30,7 +30,10 @@ The connection keeps its credentials and cursors in memory. Open a new
 connection for a new session or rotated credentials.
 
 - `.Accepted`: the next request uses the returned `pos`. The first poll
-  uses timeout zero. Later polls can return the same position; avoid busy loops.
+  uses timeout zero. On a [worker catch-up timeout](https://github.com/element-hq/synapse/blob/v1.165.0/synapse/handlers/sliding_sync/__init__.py#L171-L179),
+  Synapse can return the same position with empty rooms and extensions and
+  no lists. The callback receives `empty_update: true`. Keep your current
+  selection and room data. Both cursors stay unchanged. Avoid busy loops.
 - `.Rejected` or a callback failure: neither cursor advances. Make storage
   idempotent because retries can repeat events.
 - `.Expired`: HTTP 400 `M_UNKNOWN_POS`. Discard the old list and partial room
@@ -61,6 +64,16 @@ to the caller.
 Persist device messages before accepting: the next enabled request sends
 `device_next` as `to_device.since`. [Synapse deletes acknowledged messages](https://github.com/element-hq/synapse/blob/v1.165.0/synapse/handlers/sliding_sync/extensions.py#L353-L382)
 from the server. Treat raw pages and positions as private.
+
+Enable `account_data` and `e2ee` on the first poll and keep them enabled if
+you depend on them. [Synapse uses the previous sync position](https://github.com/element-hq/synapse/blob/v1.165.0/synapse/handlers/sliding_sync/extensions.py#L419-L491)
+for global account data and device-list changes. Enabling either extension
+late can miss updates while it was off. Reconcile those records separately.
+
+Synapse 1.165.0 [expects one list operation](https://github.com/element-hq/synapse/blob/v1.165.0/synapse/handlers/sliding_sync/extensions.py#L296-L320)
+when `account_data`, `receipts` or `typing` selects a list. With any of these
+enabled, request one range or use subscriptions alone. `e2ee` and `to_device`
+can accompany multiple ranges.
 
 ## Wire compatibility and limits
 

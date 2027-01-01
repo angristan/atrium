@@ -22,6 +22,8 @@ pub struct SlidingRoom {
 
 pub struct SlidingPage {
     pub pos: str
+    /// Empty incremental response: retain existing lists, room state and both cursors.
+    pub empty_update: bool = false
     pub count: Option<u64> = .None
     pub windows: Vec<SlidingWindow> = []
     pub rooms: Vec<SlidingRoom> = []
@@ -110,7 +112,25 @@ priv fn sliding_room(id: str, c: std.json.Cursor)
     move room
 }
 
-priv fn sliding_decode(json: str, request: SlidingRequest)
+// Synapse 1.165.0 returns exactly these three fields if a worker cannot
+// catch up to the supplied stream token. This is not a replacement list.
+priv fn sliding_empty_update(root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let fields = root
+    loop {
+        let .Some(f) = fields.next_field()? else { break }
+        match f.key_str()? {
+            "pos" => {}
+            "rooms" | "extensions" => {
+                let obj = f.value
+                if obj.next_field()?.is_some() { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn sliding_decode(json: str, request: SlidingRequest, previous: str)
     -> SlidingPage fails { std.json.Bad, matrix.types.MatrixError } {
     let doc = std.json.Doc.parse(json)?
     let root = std.json.Cursor.new(doc.raw())
@@ -118,6 +138,11 @@ priv fn sliding_decode(json: str, request: SlidingRequest)
     let pos = root.field("pos")?.as_str()?
     if pos.trim().is_empty() || pos.len() > 4096 || root.opt_field("errcode")?.is_some() {
         fail .Parse { message: "Invalid sliding response" }
+    }
+    let rooms = root.field("rooms")?
+    let ext = root.field("extensions")?
+    if pos == previous && sliding_empty_update(root)? {
+        return SlidingPage { pos, empty_update: true }
     }
     let page = SlidingPage { pos }
     if !request.ranges.is_empty() {
@@ -130,7 +155,6 @@ priv fn sliding_decode(json: str, request: SlidingRequest)
         for id in window.room_ids { let _ = requested.insert(id.clone()) }
     }
     for sub in request.subscriptions { let _ = requested.insert(sub.room_id.clone()) }
-    let rooms = root.field("rooms")?
     let seen = Set.new<str>()
     loop {
         let .Some(f) = rooms.next_field()? else { break }
@@ -141,23 +165,27 @@ priv fn sliding_decode(json: str, request: SlidingRequest)
         }
         page.rooms.push(sliding_room(id, f.value)?)
     }
-    if root.opt_field("extensions")? is .Some(ext) {
-        sliding_object(ext)?
-        page.extensions_json = extract_raw_object_field(root, "extensions")?
-        for name in ["e2ee", "account_data", "typing", "receipts"] {
-            if ext.opt_field(name)? is .Some(value) { sliding_object(value)? }
+    sliding_object(ext)?
+    page.extensions_json = extract_raw_object_field(root, "extensions")?
+    let enabled = request.extensions
+    for (name, required) in [("e2ee", enabled.e2ee), ("account_data", enabled.account_data),
+        ("typing", enabled.typing), ("receipts", enabled.receipts)] {
+        if ext.opt_field(name)? is .Some(value) {
+            sliding_object(value)?
+        } else if required {
+            fail .Parse { message: "Missing requested sliding extension" }
         }
-        if ext.opt_field("to_device")? is .Some(device) {
-            sliding_object(device)?
-            page.device_next = device.field("next_batch")?.as_str()?
-            let events = device.field("events")?
-            loop {
-                let .Some(event) = events.next_elem()? else { break }
-                sliding_object(event)?
-                matrix.types.validate_user_id(event.field("sender")?.as_str()?)?
-                if event.field("type")?.as_str()?.is_empty() || event.field("content")?.kind()? != .Object {
-                    fail .Parse { message: "Invalid sliding device message" }
-                }
+    }
+    if ext.opt_field("to_device")? is .Some(device) {
+        sliding_object(device)?
+        page.device_next = device.field("next_batch")?.as_str()?
+        let events = device.field("events")?
+        loop {
+            let .Some(event) = events.next_elem()? else { break }
+            sliding_object(event)?
+            matrix.types.validate_user_id(event.field("sender")?.as_str()?)?
+            if event.field("type")?.as_str()?.is_empty() || event.field("content")?.kind()? != .Object {
+                fail .Parse { message: "Invalid sliding device message" }
             }
         }
     }
@@ -167,8 +195,8 @@ priv fn sliding_decode(json: str, request: SlidingRequest)
     move page
 }
 
-priv fn parse_sliding(json: str, request: SlidingRequest) -> SlidingPage fails { matrix.types.MatrixError } {
-    sliding_decode(json, request) catch {
+priv fn parse_sliding(json: str, request: SlidingRequest, previous: str = "") -> SlidingPage fails { matrix.types.MatrixError } {
+    sliding_decode(json, request, previous) catch {
         std.json.Bad { .. } => fail .Parse { message: "Malformed sliding sync response" }
         e => fail e
     }
