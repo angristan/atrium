@@ -253,7 +253,7 @@ Choose **Stop backup** to stop future uploads from this device. Wait for **Off o
 
 When changing history visibility, check the audience for new events. Public history can expose events to non-members; encrypted messages still require keys. If the audience or your permissions change before you save, wait for sync and review again.
 
-Messages stay unread while the window is in the background. Returning to the latest messages marks them read. Opening an uncached search result fetches the surrounding messages. The thread drawer can fetch earlier replies and retry a failed page.
+Messages stay unread while the window is in the background. Scrolling back to the latest messages marks them read; changing focus alone does not catch up a jump or a thread landing. Opening an uncached search result fetches the surrounding messages. If a thread result leaves the main timeline at its latest row without reading it, choose **Jump to latest** or press **End** in the main timeline to send the main read receipt. This leaves the pending thread lookup intact and sends no thread read receipt. The thread drawer can fetch earlier replies and retry a failed page.
 
 To recover encrypted history, go to **Settings → Security & E2EE** and click **Unlock History**. Use your Matrix recovery key or passphrase to restore room keys from a server backup, or import an exported key file. Atrium can also sign this device if the account has a self-signing key in Matrix secret storage.
 
