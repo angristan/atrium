@@ -5,7 +5,6 @@ namespace atrium.worker
 priv const SHARING_PEERS: str = "sharing-peers-v1"
 priv const SHARING_REVISION: str = "sharing-peer-revision-v1"
 priv const TRUST_IO: str = "Cannot verify protected backup sharing permissions."
-priv const TRUST_DENIED: str = "Check that both devices are signed by your verified recovery identity."
 
 priv fn trust_file(a: atrium.local.Account, name: str) -> bool needs { std.sys.Fs } fails { matrix.types.MatrixError } {
     match try std.sys.Fs.lstat(a.path(name)) {
@@ -36,32 +35,59 @@ priv fn commit_sharing_store(
     let _ = saved.saved_peers(a.key, sess, olm) catch { _ => fail .Store { message: TRUST_IO } }
 }
 
+priv fn trust_http(status: u16, retry_after_ms: u64, soft_logout: bool, unknown_token: bool) -> matrix.api.SharingError {
+    if status == 429 { return .RateLimited { retry_after_ms } }
+    .Http { status, retry_after_ms, soft_logout, unknown_token }
+}
+
+priv fn trust_error(err: matrix.api.PeerTrustError) -> matrix.api.SharingError {
+    match err {
+        .Http { status, retry_after_ms, soft_logout, unknown_token } => trust_http(status, retry_after_ms, soft_logout, unknown_token)
+        .QueryFailed => .Transport
+        _ => .Untrusted
+    }
+}
+
+priv fn sharing_records(sess: matrix.types.Session, olm: matrix.crypto.OlmAccount)
+    -> Map<str, matrix.crypto.SasTarget> needs { http.Client } fails { matrix.api.SharingError } {
+    compare_records(make_client_cfg(sess, 12_000), olm) catch {
+        std.json.Bad { .. } | std.Malformed { .. } => fail .Malformed
+        matrix.types.MatrixError.Crypto { .. } => fail .Untrusted
+        e => fail reply_error(e)
+    }
+}
+
 priv fn sharing_signer(
     a: atrium.local.Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, id: str,
-) -> matrix.api.CrossSigningIdentity needs { std.sys.Fs, http.Client } fails { matrix.types.MatrixError } {
+) -> matrix.api.CrossSigningIdentity needs { std.sys.Fs, http.Client } fails { matrix.api.SharingError } {
     if !a.ready || id.trim().is_empty() || id == "*" || id == sess.device_id || id.len() > 255 {
-        fail .Crypto { message: TRUST_DENIED }
+        fail .Untrusted
     }
-    let .Some(pins) = atrium.local.load_recovery_identity(a, sess, olm)? else { fail .Crypto { message: TRUST_DENIED } }
+    let .Some(pins) = atrium.local.load_recovery_identity(a, sess, olm) catch { _ => fail .Encryption } else { fail .Untrusted }
     let local = matrix.crypto.SasDevice {
         user_id: sess.user_id.clone(), device_id: sess.device_id.clone()
         ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
     }
     // PeerTrust checks the peer's cross-signature, but only the local device's
     // self-signature. Require our own cross-signature too.
-    matrix.api.check_own_device(sess, pins.identity, local) catch { _ => fail .Crypto { message: TRUST_DENIED } }
+    matrix.api.check_own_device(sess, pins.identity, local) catch {
+        matrix.api.CrossSigningError.Http { status, retry_after_ms, soft_logout, unknown_token } =>
+            fail trust_http(status, retry_after_ms, soft_logout, unknown_token)
+        matrix.api.CrossSigningError.QueryFailed => fail .Transport
+        _ => fail .Untrusted
+    }
     pins.identity.clone()
 }
 
 priv fn checked_sharing_peer(
     store: matrix.api.PeerTrust, a: atrium.local.Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount,
     id: str, identity: matrix.api.CrossSigningIdentity,
-) -> Option<matrix.crypto.SasDevice> needs { std.sys.Fs, http.Client } fails { matrix.types.MatrixError } {
-    let saved = store.saved_peers(a.key, sess, olm) catch { _ => fail .Store { message: TRUST_IO } }
+) -> Option<matrix.crypto.SasDevice> needs { std.sys.Fs, http.Client } fails { matrix.api.SharingError } {
+    let saved = store.saved_peers(a.key, sess, olm) catch { _ => fail .Encryption }
     for peer in saved {
         if peer.device_id != id { continue }
-        let evidence = store.check(a.key, sess, olm, peer) catch { _ => fail .Crypto { message: TRUST_DENIED } }
-        if !(evidence is .CrossSigned(pins) && pins == identity) { fail .Crypto { message: TRUST_DENIED } }
+        let evidence = store.check(a.key, sess, olm, peer) catch { e => fail trust_error(e) }
+        if !(evidence is .CrossSigned(pins) && pins == identity) { fail .Untrusted }
         return .Some(peer.clone())
     }
     .None
@@ -70,48 +96,49 @@ priv fn checked_sharing_peer(
 /// Only a deliberate user selection may create a grant. Re-selecting a
 /// changed device requires explicit revocation first. No message is sent.
 priv fn authorize_sharing_peer(st: WorkerState, id: str, selected: Option<matrix.crypto.SasDevice> = .None)
-    needs { std.sys.Fs, std.sys.Random, http.Client } fails { matrix.types.MatrixError } {
-    let .Some(a) = st.account else { fail .Store { message: TRUST_IO } }
-    let .Some(sess) = st.session else { fail .Store { message: TRUST_IO } }
-    let .Some(cm) = st.crypto else { fail .Store { message: TRUST_IO } }
-    if st.storage_blocked || st.keys_dirty { fail .Store { message: TRUST_IO } }
+    needs { std.sys.Fs, std.sys.Random, http.Client } fails { matrix.api.SharingError } {
+    let .Some(a) = st.account else { fail .Encryption }
+    let .Some(sess) = st.session else { fail .Encryption }
+    let .Some(cm) = st.crypto else { fail .Encryption }
+    if st.storage_blocked || st.keys_dirty { fail .Encryption }
     let identity = sharing_signer(a, sess, cm.account, id)?
-    let store = match move sharing_store(a, sess)? {
+    let saved_store = sharing_store(a, sess) catch { _ => fail .Encryption }
+    let store = match move saved_store {
         .Some(existing) => {
             if checked_sharing_peer(existing, a, sess, cm.account, id, identity)? is .Some(saved) {
-                if selected is .Some(choice) && choice != saved { fail .Crypto { message: TRUST_DENIED } }
+                if selected is .Some(choice) && choice != saved { fail .Untrusted }
                 return
             }
             move existing
         }
         .None => {
             let fresh = matrix.api.PeerTrust.create(a.path(SHARING_PEERS), a.key, sess, cm.account) catch {
-                _ => fail .Store { message: TRUST_IO }
+                _ => fail .Encryption
             }
-            commit_sharing_store(a, sess, cm.account, fresh)?
+            commit_sharing_store(a, sess, cm.account, fresh) catch { _ => fail .Encryption }
             move fresh
         }
     }
-    let records = checked_records(make_client_cfg(sess, 12_000), cm.account) catch { _ => fail .Crypto { message: TRUST_DENIED } }
-    let .Some(target) = records.get_view(id) else { fail .Crypto { message: TRUST_DENIED } }
-    let peer = target.checked_device() catch { _ => fail .Crypto { message: TRUST_DENIED } }
-    if selected is .Some(choice) && choice != peer { fail .Crypto { message: TRUST_DENIED } }
-    store.remember_cross_signed(a.key, sess, cm.account, peer, identity) catch { _ => fail .Crypto { message: TRUST_DENIED } }
-    commit_sharing_store(a, sess, cm.account, store)?
+    let records = sharing_records(sess, cm.account)?
+    let .Some(target) = records.get_view(id) else { fail .Untrusted }
+    let peer = target.checked_device() catch { _ => fail .Untrusted }
+    if selected is .Some(choice) && choice != peer { fail .Untrusted }
+    store.remember_cross_signed(a.key, sess, cm.account, peer, identity) catch { e => fail trust_error(e) }
+    commit_sharing_store(a, sess, cm.account, store) catch { _ => fail .Encryption }
 }
 
 /// Use immediately with BackupSharing.open and the current protected backup
 /// pins. The SDK rechecks both cross-signatures in one snapshot before use.
 priv fn load_sharing_peer(st: WorkerState, id: str) -> (matrix.api.PeerTrust, matrix.crypto.SasDevice)
-    needs { std.sys.Fs, http.Client } fails { matrix.types.MatrixError } {
-    let .Some(a) = st.account else { fail .Store { message: TRUST_IO } }
-    let .Some(sess) = st.session else { fail .Store { message: TRUST_IO } }
-    let .Some(cm) = st.crypto else { fail .Store { message: TRUST_IO } }
-    if st.storage_blocked || st.keys_dirty { fail .Store { message: TRUST_IO } }
-    let .Some(store) = sharing_store(a, sess)? else { fail .Crypto { message: TRUST_DENIED } }
+    needs { std.sys.Fs, http.Client } fails { matrix.api.SharingError } {
+    let .Some(a) = st.account else { fail .Encryption }
+    let .Some(sess) = st.session else { fail .Encryption }
+    let .Some(cm) = st.crypto else { fail .Encryption }
+    if st.storage_blocked || st.keys_dirty { fail .Encryption }
+    let .Some(store) = sharing_store(a, sess) catch { _ => fail .Encryption } else { fail .Untrusted }
     let identity = sharing_signer(a, sess, cm.account, id)?
     let .Some(peer) = checked_sharing_peer(store, a, sess, cm.account, id, identity)? else {
-        fail .Crypto { message: TRUST_DENIED }
+        fail .Untrusted
     }
     (store.clone(), peer.clone())
 }
