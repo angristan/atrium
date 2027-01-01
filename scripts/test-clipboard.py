@@ -83,11 +83,14 @@ def exercise(binary, wayland):
         baseline = wait_for(app, empty, "Missing empty room composer")
 
         def multiline():
-            # Count bright glyphs on BOTH lines. Requiring all channels
-            # excludes the pink border, and the caret alone is too small.
-            pixels = region("210x52+403+556")
+            # Check both paragraphs in one frame: the Latin line starts
+            # on the left and the Hebrew line is aligned to the right.
+            # Require all channels to exclude the pink focus border.
+            pixels = region("390x52+403+556")
             ink = [min(r, g, b) > 190 for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3])]
-            return sum(ink[:210 * 26]) > 50 and sum(ink[210 * 26:]) > 25
+            latin = sum(sum(ink[i:i + 120]) for i in range(0, 390 * 26, 390))
+            hebrew = sum(sum(ink[i + 270:i + 390]) for i in range(390 * 26, len(ink), 390))
+            return latin > 50 and hebrew > 25
 
         with selection(wayland, mime, text) as owner:
             key("ctrl+v")
