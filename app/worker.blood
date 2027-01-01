@@ -4829,10 +4829,17 @@ priv fn apply_sync_done_gated(
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    // Match exec_sync_req_http: an anonymous request cannot reject a bearer.
+    if done.outcome is .UnknownToken { .. } && st.session is .Some(sess) && sess.access_token.is_empty() {
+        done.outcome = .Err { message: "Missing sync credentials", retry_after_ms: 0 }
+    }
     // A membership refresh supersedes a stale timeline, never a revoked token.
     if done.outcome is .UnknownToken { .. } && st.sync_in_flight_gen == .Some(done.session_gen)
         && st.active_session_gen == done.session_gen {
         retire_prepared_follow(mut st, ev_sink, wake_tx)
+        if st.session is .Some(sess) && sess.refresh_token.is_none() && st.capture != .Blocked {
+            reject_capture_bearer(mut st, ev_sink, wake_tx)
+        }
         retire_backup_verification(mut st, ev_sink, wake_tx)
         interrupt_qr(mut st, ev_sink, wake_tx)
         interrupt_call(mut st, ev_sink, wake_tx)
@@ -5073,20 +5080,52 @@ priv fn retry_profile(mut st: WorkerState, session_gen: u64, retry_at_ns: u64) {
     }
 }
 
-// A previous command may have blocked on HTTP. Inspect each new input once
-// and keep it in order for the next turn. Only shutdown preempts this drain.
+// Observe rejection before dispatching more work. Only the normal sync
+// handler consumes the poll slot and decides between renewal and expiry.
+priv fn gate_sync_rejection(
+    login_gate: LoginGate, mut st: WorkerState, done: SyncDone,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) {
+    if !(done.outcome is .UnknownToken { .. }) || done.session_gen != st.active_session_gen
+        || !is_sync_in_flight_for_current(st) { return }
+    let .Some(sess) = st.session else { return }
+    if sess.access_token.is_empty() { return }
+    let renewable = sess.refresh_token.is_some()
+    if st.capture != .Blocked { reject_capture_bearer(mut st, events, wake) }
+    if renewable { st.refresh_required = true }
+    publish_backup_cancel(login_gate, mut st)
+}
+
+// After blocking work, handle media rejection once and keep other inputs
+// in order for the next turn. Shutdown still preempts this drain.
 priv fn buffer_late_inputs(
-    mut st: WorkerState, cmd_ch: std.sync.Channel<WorkerInput>, mut batch: Vec<WorkerInput>,
-) -> bool {
-    let start = batch.len()
-    let _ = cmd_ch.drain(mut batch)
-    for i in start..batch.len() {
-        if batch[i] is .Cmd(.Shutdown) { return true }
-        if batch[i] is .SyncDone(done) && done.session_gen == st.active_session_gen && is_sync_in_flight_for_current(st) {
+    login_gate: LoginGate, mut st: WorkerState, mut cache: matrix.store.ProtectedWriter,
+    cmd_ch: std.sync.Channel<WorkerInput>, mut batch: Vec<WorkerInput>,
+    ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
+) -> bool needs {
+    tls.Tls, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
+} {
+    let late: Vec<WorkerInput> = []
+    let _ = cmd_ch.drain(mut late)
+    for item in move late {
+        if item is .Cmd(.Shutdown) {
+            dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, .Shutdown)
+            return true
+        }
+        if item is .SyncDone(done) && done.session_gen == st.active_session_gen && is_sync_in_flight_for_current(st) {
+            gate_sync_rejection(login_gate, mut st, done, ev_sink, wake_tx)
             st.recheck_sends = true
             // The buffered result owns the poll slot until next turn. A
             // replay already in progress must still wait for its replacement.
             if st.sync_barrier == .Ready && done.outcome is .Ok { .. } { st.sync_barrier = .Held }
+        }
+        match move item {
+            .MediaRejected { session_gen, refresh_serial, lightbox } => {
+                media_rejected(mut st, session_gen, refresh_serial, move lightbox, ev_sink, wake_tx)
+                publish_backup_cancel(login_gate, mut st)
+            }
+            other => batch.push(move other)
         }
     }
     false
@@ -5164,22 +5203,7 @@ priv fn drain_priority_inputs(
                         st.sync_barrier = .Queued
                     }
                 }
-                // A failed poll may be in the same drain as an outbox send.
-                // Gate that send without delaying logout behind a refresh.
-                if done.outcome is .UnknownToken { .. } && done.session_gen == st.active_session_gen
-                    && is_sync_in_flight_for_current(st) && st.session is .Some(sess) {
-                    // Retire consent before urgent commands can queue it for
-                    // rotation. The sync handler still owns renewal and expiry.
-                    if sess.refresh_token.is_some() {
-                        reject_capture_bearer(mut st, ev_sink, wake_tx)
-                        st.refresh_required = true
-                    } else {
-                        st.capture = .Blocked
-                        retire_backup_verification(mut st, ev_sink, wake_tx)
-                        interrupt_call(mut st, ev_sink, wake_tx)
-                    }
-                    publish_backup_cancel(login_gate, mut st)
-                }
+                gate_sync_rejection(login_gate, mut st, done, ev_sink, wake_tx)
                 // A busy actor can drain an entire watch and its first live
                 // poll together. Only watches already queued at receipt may
                 // observe this batch. Offers, consent and ICE still wait.
@@ -5219,19 +5243,14 @@ priv fn drain_priority_inputs(
             downloads.push(move cmd)
             continue
         }
-        if buffer_late_inputs(mut st, cmd_ch, mut batch) {
-            dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, .Shutdown)
-            return
-        }
+        if buffer_late_inputs(login_gate, mut st, mut cache, cmd_ch, mut batch, ev_sink, wake_tx) { return }
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
         if st.should_stop { return }
     }
-    if buffer_late_inputs(mut st, cmd_ch, mut batch) {
-        dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, .Shutdown)
-        return
-    }
+    if buffer_late_inputs(login_gate, mut st, mut cache, cmd_ch, mut batch, ev_sink, wake_tx) { return }
     for cmd in move watches {
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
+        if buffer_late_inputs(login_gate, mut st, mut cache, cmd_ch, mut batch, ev_sink, wake_tx) { return }
     }
     // A user can cancel an outgoing request and decline an incoming one
     // during the same long poll. Apply each withdrawal before handling a
@@ -5244,6 +5263,7 @@ priv fn drain_priority_inputs(
             dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
             pump_sharing(login_gate, mut sharing, mut st, mut cache, ev_sink, wake_tx)
             publish_backup_cancel(login_gate, mut st)
+            if buffer_late_inputs(login_gate, mut st, mut cache, cmd_ch, mut batch, ev_sink, wake_tx) { return }
         }
         st.sharing_action = move after_sync
     }
@@ -5252,6 +5272,7 @@ priv fn drain_priority_inputs(
             apply_sync_done(login_gate, mut st, mut cache, move ready, ev_sink, wake_tx)
         }
         if st.should_stop { return }
+        if buffer_late_inputs(login_gate, mut st, mut cache, cmd_ch, mut batch, ev_sink, wake_tx) { return }
     }
     // A held result still owns the poll slot. Wait until it is applied
     // (or a successful replacement arrives) before trusting attachment history.
@@ -5264,15 +5285,18 @@ priv fn drain_priority_inputs(
             continue
         }
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
+        if buffer_late_inputs(login_gate, mut st, mut cache, cmd_ch, mut batch, ev_sink, wake_tx) { return }
     }
     for cmd in move downloads {
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
+        if buffer_late_inputs(login_gate, mut st, mut cache, cmd_ch, mut batch, ev_sink, wake_tx) { return }
     }
     // Apply already queued membership and encryption changes before any
     // pending consent, offer, answer or candidate command.
     for cmd in move calls {
         dispatch_cmd(login_gate, mut st, mut cache, ev_sink, wake_tx, move cmd)
         if st.should_stop { return }
+        if buffer_late_inputs(login_gate, mut st, mut cache, cmd_ch, mut batch, ev_sink, wake_tx) { return }
     }
 }
 

@@ -1,0 +1,159 @@
+namespace atrium.worker
+
+priv layer RejectDuringRequest(input: std.sync.Sink<WorkerInput>, target: str, reply: WorkerInput): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url.ends_with(target) { assert input.send(reply.clone()).is_ok() }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn late_consent(phase: str, poll: bool, stale: bool = false, grant: bool = false)
+    needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Poll, std.sys.Net } fails { NotFound } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, tls.Unaudited, http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        let st = call_fixture_worker()
+        st.sync_in_flight_gen = .Some(7)
+        st.refresh_serial = 4
+        stub_call_room("")
+        http.ClientStubCtrl.on(.Put, .Any, 200, r#"{"event_id":"$sent"}"#)
+        http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200, r#"{"access_token":"replacement"}"#)
+        let batch: Vec<WorkerInput> = []
+        let target = match phase {
+            "watch" => {
+                batch.push(.Cmd(.Call { session_gen: 7, action: watch() }))
+                "/rooms/%21r%3Ahs/state"
+            }
+            "link" => {
+                batch.push(.Cmd(link_job(mut st)?))
+                LINK_TARGET.clone()
+            }
+            "download" => {
+                batch.push(.Cmd(playback_command(mut st)?))
+                "/download/srv/audio"
+            }
+            _ => {
+                batch.push(.Cmd(held_send("first")))
+                "/send/m.room.message/first"
+            }
+        }
+        if grant { st.session = .Some(renewable()) }
+        if phase != "watch" && phase != "download" { assert call_dispatch(mut st, watch())?.phase == .Idle }
+        http.ClientStubCtrl.clear_requests()
+        if phase != "urgent" {
+            batch.push(.SyncDone(live_call_sync([])))
+        }
+        if phase == "download" { batch.push(.Cmd(.Call { session_gen: 7, action: watch() })) }
+        batch.push(.Cmd(queued_dial()))
+        let reply: WorkerInput = if poll {
+            .SyncDone(SyncDone { session_gen: if stale { 6u64 } else { 7u64 }, is_initial: false,
+                was_manual: false, outcome: .UnknownToken { soft_logout: true } })
+        } else { .MediaRejected { session_gen: 7, refresh_serial: if stale { 3u64 } else { 4u64 } } }
+        let gate = new_login_gate()
+        let sharing = SharingLane {}
+        let cache = matrix.store.ProtectedWriter.new()
+        let input = std.sync.Channel.unbounded<WorkerInput>()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let sink = input.sink()
+        defer {
+            sink.release(); input.release(); tx.release(); pulse.release()
+            events.release(); wake.release(); cache.close()
+            close_sharing(move sharing); release_login_gate(move gate)
+        }
+        provide { RejectDuringRequest(sink, target, reply) } {
+            drain_priority_inputs(gate, mut sharing, mut st, mut cache, input, tx, pulse, mut batch)
+        }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.any { req => req.url.ends_with(target) }
+        assert requests.any { req => req.url.contains("/send/m.call.invite/") } == stale
+        assert st.session.is_some() && st.pending_refresh.is_none()
+        assert st.after_refresh.is_empty() && (st.capture == .Blocked) == !stale
+        let out: Vec<atrium.WorkerEvent> = []
+        let _ = events.drain(mut out)
+        assert out.filter { ev => ev is .CaptureInterrupted { session_gen: 7 } }.len() == (if stale { 0u64 } else { 1u64 })
+        if poll { assert is_sync_in_flight_for_current(st) && batch.len() == 1 }
+        else { assert batch.is_empty() }
+        drain_priority_inputs(gate, mut sharing, mut st, mut cache, input, tx, pulse, mut batch)
+        assert batch.is_empty() && input.len() == 0
+        if poll && !stale {
+            if grant { assert events.try_recv() is .Ok(.RefreshReady { serial: 5, .. }) }
+            else { assert events.try_recv() is .Ok(.SessionExpired { session_gen: 7, soft_logout: true }) }
+        }
+        assert events.try_recv().is_err()
+    }
+}
+
+test "late media rejection during urgent work stops queued dialing" {
+    provide { std.sys.Host } {
+        late_consent("urgent", false)?
+    }
+}
+
+test "late sync rejection stops dialing before expiry or renewal" {
+    provide { std.sys.Host } {
+        late_consent("urgent", true)?
+        late_consent("urgent", true, false, true)?
+    }
+}
+
+test "late rejection during a watch stops pending consent" {
+    provide { std.sys.Host } {
+        late_consent("watch", false)?
+    }
+}
+
+test "late rejection during a link stops pending consent" {
+    provide { std.sys.Host } {
+        late_consent("link", false)?
+    }
+}
+
+test "late rejection during a download stops pending consent" {
+    provide { std.sys.Host } {
+        late_consent("download", false)?
+        late_consent("download", false, true)?
+    }
+}
+
+test "late stale poll and media replies leave current consent alone" {
+    provide { std.sys.Host } {
+        late_consent("urgent", true, true)?
+        late_consent("urgent", false, true)?
+    }
+}
+
+test "anonymous rejection inputs cannot expire a session or request a refresh" {
+    provide { std.sys.Host, tls.Unaudited, http.Client.Stub(.empty()) } {
+        let st = signed_in_worker()
+        let sess = renewable()
+        sess.access_token = ""
+        st.session = .Some(move sess)
+        st.sync_in_flight_gen = .Some(7)
+        let gate = new_login_gate()
+        let sharing = SharingLane {}
+        let cache = matrix.store.ProtectedWriter.new()
+        let input = std.sync.Channel.unbounded<WorkerInput>()
+        let events = std.sync.Channel.unbounded<atrium.WorkerEvent>()
+        let wake = std.sync.Channel.unbounded<u8>()
+        let tx = events.sink()
+        let pulse = wake.sink()
+        let sink = input.sink()
+        defer {
+            sink.release(); input.release(); tx.release(); pulse.release()
+            events.release(); wake.release(); cache.close()
+            close_sharing(move sharing); release_login_gate(move gate)
+        }
+        let batch: Vec<WorkerInput> = []
+        assert sink.send(.MediaRejected { session_gen: 7, refresh_serial: st.refresh_serial }).is_ok()
+        assert sink.send(.SyncDone(SyncDone { session_gen: 7, is_initial: false, was_manual: false,
+            outcome: .UnknownToken { soft_logout: true } })).is_ok()
+        assert !buffer_late_inputs(gate, mut st, mut cache, input, mut batch, tx, pulse)
+        assert events.try_recv().is_err() && st.capture == .Allowed && !st.refresh_required
+        drain_priority_inputs(gate, mut sharing, mut st, mut cache, input, tx, pulse, mut batch)
+        assert events.try_recv() is .Ok(.SyncErr { .. }) && events.try_recv().is_err()
+        assert st.session.is_some() && st.sync_in_flight_gen.is_none() && st.capture == .Allowed
+        assert !st.refresh_required && http.ClientStubCtrl.request_count() == 0
+    }
+}
