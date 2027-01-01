@@ -108,12 +108,9 @@ priv fn timeout_outcome(h: VoiceRuntime, s: AppState) -> atrium.worker.CallOutco
     .Failed
 }
 
-priv fn earlier_calls(mut h: VoiceRuntime, mut s: AppState, u: atrium.worker.CallUpdate)
-    needs { atrium.voice.Native } fails { atrium.voice.Error } {
-    if !h.armed || h.dialing || !u.polite || s.voice.peer != u.target.peer_user_id || s.voice.encrypted != u.encrypted ||
-        !(u.phase is .Ringing | .Ended) || !matrix.calls.valid_id(u.target.call_id) { fail .InvalidCall }
-    // Retire media and any queued action for the previous target. Keep the
-    // explicit Listen watch only; the new invite requires its own consent.
+// A replacement keeps only the watch. Old media, commands and rendered
+// controls must not grant consent for another invitation on the same ticket.
+priv fn retire_voice_target(mut h: VoiceRuntime, mut s: AppState) needs { atrium.voice.Native } {
     if h.media.take() is .Some(media) { media.close() }
     let ticket = h.serial
     h.outgoing.retain { cmd => !(cmd is .Call { ticket: old, .. } && old == ticket) }
@@ -122,6 +119,14 @@ priv fn earlier_calls(mut h: VoiceRuntime, mut s: AppState, u: atrium.worker.Cal
     if s.voice.intent != .Some(.Close) { s.voice.intent = .None }
     s.voice.invitation += 1
     s.voice.muted = false
+    h.dialing = false
+}
+
+priv fn earlier_calls(mut h: VoiceRuntime, mut s: AppState, u: atrium.worker.CallUpdate)
+    needs { atrium.voice.Native } fails { atrium.voice.Error } {
+    if !h.armed || h.dialing || !u.polite || s.voice.peer != u.target.peer_user_id || s.voice.encrypted != u.encrypted ||
+        !(u.phase is .Ringing | .Ended) || !matrix.calls.valid_id(u.target.call_id) { fail .InvalidCall }
+    retire_voice_target(mut h, mut s)
     for outcome in u.earlier {
         if s.voice.step == .Listening { begin_record(mut s, false) }
         finish_record(mut s, outcome)
@@ -135,31 +140,12 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
     if !voice_current(h, s) || u.target.room_id != s.voice.room { fail .InvalidCall }
     if !u.earlier.is_empty() { earlier_calls(mut h, mut s, u)? }
     let now = std.sys.Clock.now() / 1000000u64
-    // The desktop drains all worker events before voice_tick or any UI
-    // input. A late ring can already have an answer on another device or
-    // a replacement in that queue. Stage it without touching media; only
-    // voice_tick may expire the final ring, before processing user intent.
-    let ringing = u.phase == .Ringing && u.deadline_ms != 0 && !h.dialing &&
-        s.voice.step is .Listening | .Ringing | .Answering
+    // Only voice_tick expires the watch, after the desktop drains the
+    // worker queue. Deadlines here gate media, never terminal evidence or
+    // an independently validated replacement invitation.
     let expired = h.deadline_ms != 0 && now >= h.deadline_ms
-    let intermediate = (u.phase == .Offering && h.dialing && s.voice.step == .Dialing) ||
-        (u.phase is .PreparingAnswer | .AwaitingSelection && !h.dialing && s.voice.step == .Answering)
-    if intermediate && (expired || (u.deadline_ms != 0 && u.deadline_ms <= now)) {
-        // ICE and acknowledgements may precede a queued reject or sibling
-        // answer. Never initialize or update media, or extend expired consent.
-        if !h.armed || s.voice.peer != u.target.peer_user_id || s.voice.encrypted != u.encrypted ||
-            u.polite == h.dialing || !matrix.calls.valid_id(u.target.call_id) ||
-            (h.target is .Some(target) && target.call_id != u.target.call_id) { fail .InvalidCall }
-        h.target = .Some(u.target.clone())
-        if !expired { h.deadline_ms = u.deadline_ms }
-        return
-    }
-    if expired && u.phase != .Ended && !ringing {
-        let outcome = timeout_outcome(h, s)
-        voice_stop(mut h, mut s, "Call timed out.", outcome)
-        return
-    }
     if s.voice.step == .Checking {
+        if expired { return }
         if u.phase != .Idle || u.target.peer_user_id.is_empty() {
             voice_stop(mut h, mut s, "Calls need an invite-only room with exactly two joined members.")
             return
@@ -190,19 +176,18 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
         return
     }
     if u.phase == .Idle && s.voice.step == .Arming {
+        // Stage the acknowledged watch for any invite queued behind it.
+        // An expired acknowledgement cannot start media or renew the watch.
+        s.voice.step = if h.dialing { .Dialing } else { .Listening }
+        if expired { return }
         if h.dialing {
             h.media = .Some(atrium.voice.dial(generation, s.voice.room, s.voice.peer, u.relay)?)
-            s.voice.step = .Dialing
             h.deadline_ms = now + 30000
-        } else {
-            s.voice.step = .Listening
-            h.deadline_ms = 0
-        }
+        } else { h.deadline_ms = 0 }
         return
     }
-    if !ringing && u.phase != .Selected && u.deadline_ms <= now { fail .InvalidCall }
     if u.phase == .Ringing {
-        if !u.polite || !matrix.calls.valid_id(u.target.call_id) { fail .InvalidCall }
+        if u.deadline_ms == 0 || !u.polite || !matrix.calls.valid_id(u.target.call_id) { fail .InvalidCall }
         if h.target is .Some(previous) {
             // Stale ICE for the losing offer can repeat the current ringing
             // update, even after the user has clicked Accept.
@@ -215,9 +200,7 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
             // Before the local offer is sent there is no ID to compare.
             // Retire outgoing media without releasing the new invitation.
             if s.voice.step != .Dialing { fail .InvalidCall }
-            if std.mem.replace(mut h.media, .None) is .Some(media) { media.close() }
-            h.outgoing.retain { cmd => !(cmd is .Call { action: .Dial { .. }, .. }) }
-            h.dialing = false
+            retire_voice_target(mut h, mut s)
         } else if s.voice.step != .Listening { fail .InvalidCall }
         finish_record(mut s, .Cancelled)
         begin_record(mut s, false)
@@ -226,8 +209,17 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
         s.voice.step = .Ringing
         return
     }
-    if h.target is .Some(target) && target.call_id != u.target.call_id { fail .InvalidCall }
+    if u.polite == h.dialing || !matrix.calls.valid_id(u.target.call_id) ||
+        (h.target is .Some(target) && target.call_id != u.target.call_id) { fail .InvalidCall }
     h.target = .Some(u.target.clone())
+    if expired { return }
+    // A selected session keeps the old negotiation deadline on later ICE
+    // updates. It matters only until we have applied the first selection.
+    if s.voice.step is .Dialing | .Answering && u.deadline_ms != 0 && u.deadline_ms <= now {
+        h.deadline_ms = u.deadline_ms
+        return
+    }
+    if u.phase != .Selected && u.deadline_ms == 0 { fail .InvalidCall }
     if u.phase == .PreparingAnswer && s.voice.step == .Answering && h.media.is_none() {
         h.media = .Some(atrium.voice.answer(generation, u, u.relay)?)
         return
