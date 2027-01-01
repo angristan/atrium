@@ -246,6 +246,57 @@ if sys.argv[2] == 'True':
             with self.assertRaisesRegex(RuntimeError, "counters"):
                 totals(before, after)
 
+    def replay_pixels(self, enabled, scroll, screen, timeout=1, unstable=False):
+        replay = bench["replay"]
+        client = SimpleNamespace(previous_children=set(), pid=1, poll=lambda: None)
+        screen.server.poll.return_value = None
+        args = SimpleNamespace(first_change=enabled, timeout=timeout, idle=1, settle=1)
+        old, target = b"abcdefgh", b"Abcdefgh"
+        baseline = [old] * (3 if enabled else 1)
+        scroll_start = baseline.copy()
+        if unstable:
+            scroll_start[-1] = b"changed!"
+        refs = dict(startup=[target], scroll=[target], input=[target], search=[target],
+                    room=[target, target])
+        plan = dict(bench["DEMO"], ready=["startup"])
+        screen.crop.side_effect = [
+            old, target, *scroll_start,
+            *scroll, target, *baseline, target, *baseline, target,
+            *(baseline * 2), old, target, target, target,
+        ]
+        with patch.dict(replay.__globals__, clock=lambda: screen.crop.call_count / 128,
+                        children=lambda: {1}, idle=lambda *_: {}), patch.object(time, "sleep"):
+            return replay(screen, client, refs, plan, args, 0, None)
+
+    def test_first_change_reuses_reads_and_requires_final_match(self):
+        # Unchanged, XWD padding, unrelated pixel, intermediate motion, more motion.
+        motion = [b"abcdefgh", b"abcDefgh", b"abcdEfgh", b"zbcdefgh", b"ybcdefgh"]
+        tick = 1000 / 128
+        row = self.replay_pixels(True, motion, Mock())
+        self.assertEqual(row["scroll_first_change_ms"], 4 * tick)
+        self.assertEqual(row["scroll_ms"], 6 * tick)
+        self.assertEqual(row["room_first_change_ms"], 2 * tick)
+        self.assertEqual(row["room_ms"], 4 * tick)
+        for action in ("input", "search"):
+            self.assertEqual(row[action + "_first_change_ms"], row[action + "_ms"])
+        self.assertNotIn("startup_first_change_ms", row)
+        self.assertTrue(all(isinstance(value, float) for value in row.values()))
+        default = self.replay_pixels(False, motion, Mock())
+        self.assertEqual(default, {k: v for k, v in row.items() if "first_change" not in k})
+        with self.assertRaisesRegex(RuntimeError, "Late scroll"):
+            self.replay_pixels(True, motion, Mock(), timeout=5 / 128)
+
+    def test_first_change_rejects_unstable_start_before_wheel(self):
+        screen = Mock()
+        # Change only the last pre-input observation.
+        with self.assertRaisesRegex(RuntimeError, "^Unstable scroll probe before input$"):
+            self.replay_pixels(True, [], screen, unstable=True)
+        screen.event.assert_called_once_with([700, 400, 0])
+
+    def test_first_change_rejects_padding_only_target(self):
+        with self.assertRaisesRegex(RuntimeError, "Already at input RGB target"):
+            bench["response_channels"]([b"abc0"], [b"abc1"], "input")
+
     def test_reset_waits_for_exact_pixels_and_rejects_late_frames(self):
         wait = bench["wait_for_pixels"]
         client, screen = Mock(), Mock()

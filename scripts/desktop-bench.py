@@ -390,12 +390,26 @@ def sync_totals(baseline, final):
                 sync_body_bytes=final.body_bytes - baseline.body_bytes)
 
 
-def wait_for_pixels(read, expected, name, client, screen, start, timeout):
-    while read() != expected:
+def response_channels(before, expected, name):
+    # XWD stores BGR plus a padding byte. Exclude unrelated parts of the probe.
+    channels = []
+    for original, target in zip(before, expected):
+        offsets = [i for i, (a, b) in enumerate(zip(original, target)) if a != b and i % 4 != 3]
+        if not offsets:
+            raise RuntimeError(f"Already at {name} RGB target")
+        channels.append(offsets)
+    return channels
+
+
+def wait_for_pixels(read, expected, name, client, screen, start, timeout, on_miss=None):
+    while (current := read()) != expected:
         if client.poll() is not None or screen.server.poll() is not None:
             raise RuntimeError(f"Process exited during {name}")
-        if clock() - start > timeout:
+        elapsed = clock() - start
+        if elapsed > timeout:
             raise RuntimeError(f"Timeout waiting for {name} pixels")
+        if on_miss is not None:
+            on_miss(current, elapsed * 1000)
         time.sleep(.001)
     elapsed = clock() - start
     if elapsed > timeout:
@@ -447,6 +461,25 @@ def replay(screen, client, refs, plan, args, started, workspace, sync=None):
             return [screen.crop(r) for r in regions]
 
         before = read()
+        observe = action is not None and not recording and args.first_change
+        note_change = None
+        if observe:
+            channels = response_channels(before, refs[name], name)
+            for _ in range(2):
+                time.sleep(.025)
+                if read() != before:
+                    raise RuntimeError(f"Unstable {name} probe before input")
+
+            first = name + "_first_change_ms"
+
+            def note_change(current, elapsed):
+                if first in samples or current == before:
+                    return
+                for old, new, offsets in zip(before, current, channels):
+                    if old != new and any(old[i] != new[i] for i in offsets):
+                        samples[first] = elapsed
+                        return
+
         if action is not None:
             start = clock()
             screen.event(action)
@@ -472,8 +505,13 @@ def replay(screen, client, refs, plan, args, started, workspace, sync=None):
 
         if action is not None and any(a == b for a, b in zip(before, refs[name])):
             raise RuntimeError(f"Already at {name} target")
-        samples[name + "_ms"] = wait_for_pixels(
-            read, refs[name], name, client, screen, start, args.timeout)
+
+        final = wait_for_pixels(read, refs[name], name, client, screen, start, args.timeout,
+                                on_miss=note_change)
+        samples[name + "_ms"] = final
+        if observe:
+            # The first changed sample may already match every reference.
+            samples.setdefault(first, final)
 
     def prepare(action):
         screen.event(action)
@@ -705,11 +743,15 @@ def main():
     parser.add_argument("--settle", type=float, default=2)
     parser.add_argument("--calibrate", type=float, default=3)
     parser.add_argument("--timeout", type=float, default=15)
+    parser.add_argument("--first-change", action="store_true",
+                        help="also time the first observed change in target RGB channels")
     parser.add_argument("--sync-timeout", type=float, default=45,
                         help="seconds to observe a successful classic sync after relaunch")
     parser.add_argument("--frames", type=Path, help="new directory for demo calibration PNGs")
     parser.add_argument("--review", type=Path, help="save synced live crops without timing")
     args = parser.parse_args()
+    if args.first_change and (args.review or args.frames or args.check_fixture):
+        parser.error("--first-change requires timing without image exports")
     if args.review:
         if not (args.live or args.atrium or args.cinny):
             parser.error("--review requires a live plan")

@@ -37,6 +37,14 @@ After startup the client stays visible and untouched for `--settle` seconds, the
 
 JSON Lines includes executable and plan SHA-256, environment, calibration region hashes, raw paired observations and separate medians and nearest-rank p95 (`ceil(0.95 n)`) for each client and mode. Retain the exact plan with the output. Demo cold uses a new home; warm immediately relaunches in that home after exit. The OS page cache, shared font caches and driver state outside HOME can stay warm. No global cache flushing. The demo tries Ctrl+Q for 500 ms before forced teardown (`forced_exit: 1`); this can affect cache persistence. The harness runs as a Linux child subreaper. It terminates the launcher, gives it two seconds, then kills and reaps remaining descendants, including processes that changed session or group. Cleanup runs on normal exit, exceptions, Ctrl+C, HUP and TERM. A sandbox remains essential for hard kills or an unresponsive kernel.
 
+### First observed change
+
+Add `--first-change` to a timed demo or live run without image exports. Rows and summaries gain `scroll_first_change_ms`, `input_first_change_ms`, `search_first_change_ms` and `room_first_change_ms`. Compare each with its existing final match in the same row. For example, `scroll_ms` can include about 200 ms of wheel animation even when the first change appears much earlier.
+
+Before each action the harness takes three identical crop samples or aborts (two extra 25 ms waits outside the timer). It reuses the timed polls to detect the first departure from baseline in **any RGB channel that differs between baseline and target**, across all action probes. Padding and changes elsewhere do not count. The first and final times coincide if the first qualifying sample already matches every crop. The usual exact match and deadline remain mandatory.
+
+Only timings are added. Polling can miss motion, and a partial redraw or unrelated animation overlapping those channels can count. The gap cannot isolate animation duration. Use the same flag across clients: the checks add preparation time and some polling overhead.
+
 ## Shared homeserver comparison
 
 Add Synapse, xdotool, D-Bus, `gdbus` and GNOME Keyring to the isolated environment. The following commands verify the shared fixture, inspect a synthetic Atrium session without timing it, then measure the same release against a fresh server:
