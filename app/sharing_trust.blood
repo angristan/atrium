@@ -1,0 +1,126 @@
+namespace atrium.worker
+
+// The account worker serializes changes. Never interpret a SAS or QR
+// comparison as consent to share, or write grants to the comparison store.
+priv const SHARING_PEERS: str = "sharing-peers-v1"
+priv const SHARING_REVISION: str = "sharing-peer-revision-v1"
+priv const TRUST_IO: str = "Cannot verify protected backup sharing permissions."
+priv const TRUST_DENIED: str = "Check that both devices are signed by your verified recovery identity."
+
+priv fn trust_file(a: atrium.local.Account, name: str) -> bool needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    match try std.sys.Fs.lstat(a.path(name)) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Ok(_) => true
+        _ => fail .Store { message: TRUST_IO }
+    }
+}
+
+priv fn sharing_store(a: atrium.local.Account, sess: matrix.types.Session)
+    -> Option<matrix.api.PeerTrust> needs { std.sys.Fs } fails { matrix.types.MatrixError } {
+    if !a.ready || a.id != atrium.local.account_id(sess) { fail .Store { message: TRUST_IO } }
+    let file = trust_file(a, SHARING_PEERS)?
+    let anchor = trust_file(a, SHARING_REVISION)?
+    if !file && !anchor { return .None }
+    if !file || !anchor { fail .Store { message: TRUST_IO } }
+    let revision = a.read_text(SHARING_REVISION, 64)?
+    if revision.len() != 64 { fail .Store { message: TRUST_IO } }
+    .Some(matrix.api.PeerTrust { path: a.path(SHARING_PEERS), revision })
+}
+
+priv fn commit_sharing_store(
+    a: atrium.local.Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, store: matrix.api.PeerTrust,
+) needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    a.write(SHARING_REVISION, store.revision, 64)?
+    let .Some(saved) = sharing_store(a, sess)? else { fail .Store { message: TRUST_IO } }
+    if saved.revision != store.revision { fail .Store { message: TRUST_IO } }
+    let _ = saved.saved_peers(a.key, sess, olm) catch { _ => fail .Store { message: TRUST_IO } }
+}
+
+priv fn sharing_signer(
+    a: atrium.local.Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount, id: str,
+) -> matrix.api.CrossSigningIdentity needs { std.sys.Fs, http.Client } fails { matrix.types.MatrixError } {
+    if !a.ready || id.trim().is_empty() || id == "*" || id == sess.device_id || id.len() > 255 {
+        fail .Crypto { message: TRUST_DENIED }
+    }
+    let .Some(pins) = atrium.local.load_recovery_identity(a, sess, olm)? else { fail .Crypto { message: TRUST_DENIED } }
+    let local = matrix.crypto.SasDevice {
+        user_id: sess.user_id.clone(), device_id: sess.device_id.clone()
+        ed25519: olm.ed25519_key_b64(), curve25519: olm.curve25519_key_b64()
+    }
+    // PeerTrust checks the peer's cross-signature, but only the local device's
+    // self-signature. Require our own cross-signature too.
+    matrix.api.check_own_device(sess, pins.identity, local) catch { _ => fail .Crypto { message: TRUST_DENIED } }
+    pins.identity.clone()
+}
+
+priv fn checked_sharing_peer(
+    store: matrix.api.PeerTrust, a: atrium.local.Account, sess: matrix.types.Session, olm: matrix.crypto.OlmAccount,
+    id: str, identity: matrix.api.CrossSigningIdentity,
+) -> Option<matrix.crypto.SasDevice> needs { std.sys.Fs, http.Client } fails { matrix.types.MatrixError } {
+    let saved = store.saved_peers(a.key, sess, olm) catch { _ => fail .Store { message: TRUST_IO } }
+    for peer in saved {
+        if peer.device_id != id { continue }
+        let evidence = store.check(a.key, sess, olm, peer) catch { _ => fail .Crypto { message: TRUST_DENIED } }
+        if !(evidence is .CrossSigned(pins) && pins == identity) { fail .Crypto { message: TRUST_DENIED } }
+        return .Some(peer.clone())
+    }
+    .None
+}
+
+/// Only a deliberate user selection may create a grant. Re-selecting a
+/// changed device requires explicit revocation first. No message is sent.
+priv fn authorize_sharing_peer(st: WorkerState, id: str)
+    needs { std.sys.Fs, std.sys.Random, http.Client } fails { matrix.types.MatrixError } {
+    let .Some(a) = st.account else { fail .Store { message: TRUST_IO } }
+    let .Some(sess) = st.session else { fail .Store { message: TRUST_IO } }
+    let .Some(cm) = st.crypto else { fail .Store { message: TRUST_IO } }
+    if st.storage_blocked || st.keys_dirty { fail .Store { message: TRUST_IO } }
+    let identity = sharing_signer(a, sess, cm.account, id)?
+    let store = match move sharing_store(a, sess)? {
+        .Some(existing) => {
+            if checked_sharing_peer(existing, a, sess, cm.account, id, identity)?.is_some() { return }
+            move existing
+        }
+        .None => {
+            let fresh = matrix.api.PeerTrust.create(a.path(SHARING_PEERS), a.key, sess, cm.account) catch {
+                _ => fail .Store { message: TRUST_IO }
+            }
+            commit_sharing_store(a, sess, cm.account, fresh)?
+            move fresh
+        }
+    }
+    let records = checked_records(make_client_cfg(sess, 12_000), cm.account) catch { _ => fail .Crypto { message: TRUST_DENIED } }
+    let .Some(target) = records.get_view(id) else { fail .Crypto { message: TRUST_DENIED } }
+    let peer = target.checked_device() catch { _ => fail .Crypto { message: TRUST_DENIED } }
+    store.remember_cross_signed(a.key, sess, cm.account, peer, identity) catch { _ => fail .Crypto { message: TRUST_DENIED } }
+    commit_sharing_store(a, sess, cm.account, store)?
+}
+
+/// Use immediately with BackupSharing.open and the current protected backup
+/// pins. The SDK rechecks both cross-signatures in one snapshot before use.
+priv fn load_sharing_peer(st: WorkerState, id: str) -> (matrix.api.PeerTrust, matrix.crypto.SasDevice)
+    needs { std.sys.Fs, http.Client } fails { matrix.types.MatrixError } {
+    let .Some(a) = st.account else { fail .Store { message: TRUST_IO } }
+    let .Some(sess) = st.session else { fail .Store { message: TRUST_IO } }
+    let .Some(cm) = st.crypto else { fail .Store { message: TRUST_IO } }
+    if st.storage_blocked || st.keys_dirty { fail .Store { message: TRUST_IO } }
+    let .Some(store) = sharing_store(a, sess)? else { fail .Crypto { message: TRUST_DENIED } }
+    let identity = sharing_signer(a, sess, cm.account, id)?
+    let .Some(peer) = checked_sharing_peer(store, a, sess, cm.account, id, identity)? else {
+        fail .Crypto { message: TRUST_DENIED }
+    }
+    (store.clone(), peer.clone())
+}
+
+/// Offline, idempotent and independent of recovery pins or the peer's
+/// current keys. A changed store revision invalidates open sharing flows.
+priv fn revoke_sharing_peer(st: WorkerState, id: str)
+    needs { std.sys.Fs, std.sys.Random } fails { matrix.types.MatrixError } {
+    let .Some(a) = st.account else { fail .Store { message: TRUST_IO } }
+    let .Some(sess) = st.session else { fail .Store { message: TRUST_IO } }
+    if id.trim().is_empty() || id == "*" || id == sess.device_id { fail .Store { message: TRUST_IO } }
+    let .Some(store) = move sharing_store(a, sess)? else { return }
+    let .Some(cm) = st.crypto else { fail .Store { message: TRUST_IO } }
+    let removed = store.forget(a.key, sess, cm.account, id) catch { _ => fail .Store { message: TRUST_IO } }
+    if removed { commit_sharing_store(a, sess, cm.account, store)? }
+}

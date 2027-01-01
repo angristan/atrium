@@ -1,0 +1,180 @@
+namespace atrium.worker
+
+priv fn trust_key(seed: u8) -> str {
+    std.enc.base64_str(std.crypto.ed25519_public([seed; 32]), .StandardNoPad)
+}
+
+priv fn trust_identity() -> matrix.api.CrossSigningIdentity {
+    matrix.api.CrossSigningIdentity {
+        user_id: "@alice:srv", master: trust_key(40), self_signing: trust_key(41), user_signing: trust_key(42)
+    }
+}
+
+priv fn trust_signed_device(olm: matrix.crypto.OlmAccount) -> str fails { matrix.types.MatrixError, std.json.Bad, std.Malformed } {
+    let record = compare_record(olm)?
+    let signature = matrix.crypto.sign_json_object(record, [41u8; 32])?
+    let prefix = "\"signatures\":{\"@alice:srv\":{"
+    record.replace(prefix, "$prefix\"ed25519:${trust_key(41)}\":\"$signature\",")
+}
+
+priv fn trust_signed_routes(local: str, peer: str) needs { http.ClientStubCtrl } fails { matrix.types.MatrixError } {
+    let query = "{\"device_keys\":{\"@alice:srv\":{\"A\":$local,\"B\":$peer}}"
+    let seed: u8 = 40
+    for role in ["master", "self_signing", "user_signing"] {
+        let key = trust_key(seed)
+        let fields = "\"user_id\":\"@alice:srv\",\"usage\":[\"$role\"],\"keys\":{\"ed25519:$key\":\"$key\"}"
+        let signature = matrix.crypto.sign_json_object("{$fields}", [40u8; 32])?
+        query.push(",\"${role}_keys\":{\"@alice:srv\":{$fields,\"signatures\":{\"@alice:srv\":{\"ed25519:${trust_key(40)}\":\"$signature\"}}}}")
+        seed += 1
+    }
+    query.push("}")
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/_matrix/client/v3/keys/query", 200, query)
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 200, r#"{"user_id":"@alice:srv","device_id":"A"}"#)
+    let key = std.enc.base64_str(std.crypto.x25519_public([6u8; 32]), .StandardNoPad)
+    let fixture = r#"{"version":"23","algorithm":"m.megolm_backup.v1.curve25519-aes-sha2","auth_data":{"public_key":"KEY"},"count":0,"etag":"tag"}"#
+    http.ClientStubCtrl.on_get("/_matrix/client/v3/room_keys/version", 200, fixture.replace("KEY", key))
+}
+
+priv fn trust_enroll(a: atrium.local.Account, sess: matrix.types.Session)
+    needs { std.sys.Fs, std.sys.Random, http.Client } fails { matrix.types.MatrixError, matrix.api.BackupError } {
+    let backup = matrix.api.lookup_backup(sess, [6u8; 32])?
+    atrium.local.save_recovery_identity(a, sess, compare_account("A", 10), .Verified { identity: trust_identity(), backup })?
+}
+
+test "sharing grants require both signed devices and protected pins across restart and offline revocation" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-sharing-grants-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let path = tmp.join("local.sqlite")?
+        let a = atrium.local.unlock(sess, path)?
+        a.commit()?
+        st.account = .Some(a.clone())
+        let local = compare_account("A", 10)
+        let peer = compare_account("B", 20)
+        let here = trust_signed_device(local)?
+        let there = trust_signed_device(peer)?
+        trust_signed_routes(here, there)?
+        assert (try authorize_sharing_peer(st, "B")).is_err()
+        trust_enroll(a, sess)?
+        trust_signed_routes(compare_record(local)?, there)?
+        assert (try authorize_sharing_peer(st, "B")).is_err()
+        trust_signed_routes(here, compare_record(peer)?)?
+        assert (try authorize_sharing_peer(st, "B")).is_err()
+        trust_signed_routes(here, there)?
+        assert (try load_sharing_peer(st, "B")).is_err()
+        assert (try authorize_sharing_peer(st, "A")).is_err()
+        assert (try authorize_sharing_peer(st, "*")).is_err()
+        authorize_sharing_peer(st, "B")?
+        let sealed = std.sys.Fs.read(a.path(SHARING_PEERS))?
+        assert !std.enc.hex_str(sealed.view_of()).contains(std.enc.hex_str(peer.ed25519_key_b64()))
+        authorize_sharing_peer(st, "B")?
+        assert std.sys.Fs.read(a.path(SHARING_PEERS))? == sealed
+        let next = compare_worker_fixture()
+        next.account = .Some(atrium.local.unlock(sess, path, true)?)
+        let (store, selected) = load_sharing_peer(next, "B")?
+        assert selected.device_id == "B" && selected.ed25519 == peer.ed25519_key_b64()
+        let .Some(pins) = atrium.local.load_recovery_identity(a, sess, local)? else { assert false; return }
+        let sharing = matrix.api.BackupSharing.open(store, a.key, sess, local, selected, pins.recipient, pins.version)?
+        defer sharing.close()
+        assert sharing.status().incoming.is_none() && sharing.status().outgoing.is_none()
+        trust_signed_routes(compare_record(local)?, there)?
+        assert (try load_sharing_peer(next, "B")).is_err()
+        trust_signed_routes(here, trust_signed_device(compare_account("B", 30))?)?
+        assert (try load_sharing_peer(next, "B")).is_err()
+        assert (try authorize_sharing_peer(next, "B")).is_err()
+        assert std.sys.Fs.read(a.path(SHARING_PEERS))? == sealed
+        http.ClientStubCtrl.clear_routes()
+        let count = http.ClientStubCtrl.request_count()
+        revoke_sharing_peer(next, "B")?
+        revoke_sharing_peer(next, "B")?
+        assert http.ClientStubCtrl.request_count() == count
+        trust_signed_routes(here, there)?
+        assert (try load_sharing_peer(next, "B")).is_err()
+        assert (try store.saved_peers(a.key, sess, local)).is_err()
+        authorize_sharing_peer(next, "B")?
+        atrium.local.forget_key(a.id)?
+        a.files().erase()?
+        assert !a.exists(SHARING_PEERS)? && !a.exists(SHARING_REVISION)?
+    }
+}
+
+test "comparison and cross signing coexist independently and Forget or deletion retires sharing" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-sharing-sas-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let a = atrium.local.unlock(sess, tmp.join("local.sqlite")?)?
+        a.commit()?
+        st.account = .Some(a.clone())
+        finish_peer_comparison(mut st)?
+        let original = std.sys.Fs.read(a.path(PEERS))?
+        let revision = a.read_text(PEER_REVISION, 64)?
+        trust_signed_routes(trust_signed_device(compare_account("A", 10))?, trust_signed_device(compare_account("B", 20))?)?
+        trust_enroll(a, sess)?
+        assert comparison_status(st, sess, "B") is .Compared(_)
+        assert (try load_sharing_peer(st, "B")).is_err()
+        assert !a.exists(SHARING_PEERS)?
+        // Even a valid comparison snapshot and matching revision cannot
+        // supply the CrossSigned evidence required by the sharing reader.
+        std.sys.Fs.write(a.path(SHARING_PEERS), original)?
+        a.write(SHARING_REVISION, revision, 64)?
+        assert (try load_sharing_peer(st, "B")).is_err()
+        assert (try authorize_sharing_peer(st, "B")).is_err()
+        assert std.sys.Fs.read(a.path(SHARING_PEERS))? == original
+        revoke_sharing_peer(st, "B")?
+        authorize_sharing_peer(st, "B")?
+        assert std.sys.Fs.read(a.path(PEERS))? == original
+        assert comparison_status(st, sess, "B") == .Compared(revision.clone())
+        revoke_sharing_peer(st, "B")?
+        assert comparison_status(st, sess, "B") == .Compared(revision.clone())
+        authorize_sharing_peer(st, "B")?
+        assert trust_command(mut st, .Forget { id: "B", revision: "wrong" })[0] is .Devices { reply: .Failed(_), .. }
+        let _ = load_sharing_peer(st, "B")?
+        assert trust_command(mut st, .Forget { id: "B", revision })[0] is .Devices { reply: .Forgotten("B"), .. }
+        assert (try load_sharing_peer(st, "B")).is_err()
+        assert comparison_status(st, sess, "B") is .Absent
+        authorize_sharing_peer(st, "B")?
+        http.ClientStubCtrl.on_delete("/_matrix/client/v3/devices/B", 200, "{}")
+        assert trust_command(mut st, .Delete { id: "B", auth: .None })[0] is .Devices { reply: .Deleted, .. }
+        assert (try load_sharing_peer(st, "B")).is_err()
+    }
+}
+
+test "sharing permissions fail closed on missing, stale or damaged files and mismatched accounts" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("atrium-sharing-storage-")?
+        defer tmp.close_quiet()
+        let st = compare_worker_fixture()
+        let .Some(sess) = st.session.clone() else { assert false; return }
+        let a = atrium.local.unlock(sess, tmp.join("local.sqlite")?)?
+        a.commit()?
+        st.account = .Some(a.clone())
+        trust_signed_routes(trust_signed_device(compare_account("A", 10))?, trust_signed_device(compare_account("B", 20))?)?
+        trust_enroll(a, sess)?
+        std.sys.Fs.make_dir_all(a.path(SHARING_REVISION))?
+        assert (try authorize_sharing_peer(st, "B")).is_err()
+        assert !a.exists(SHARING_PEERS)?
+        std.sys.Fs.remove_tree(a.path(SHARING_REVISION))?
+        authorize_sharing_peer(st, "B")?
+        st.crypto = .Some(matrix.crypto.CryptoMachine.new(compare_account("A", 60)))
+        assert (try load_sharing_peer(st, "B")).is_err()
+        st.crypto = .Some(matrix.crypto.CryptoMachine.new(compare_account("A", 10)))
+        let rev = std.sys.Fs.read(a.path(SHARING_REVISION))?
+        revoke_sharing_peer(st, "B")?
+        std.sys.Fs.write(a.path(SHARING_REVISION), rev)?
+        assert (try load_sharing_peer(st, "B")).is_err()
+        assert (try authorize_sharing_peer(st, "B")).is_err()
+        std.sys.Fs.write(a.path(SHARING_REVISION), [1u8])?
+        assert (try revoke_sharing_peer(st, "B")).is_err()
+        let count = http.ClientStubCtrl.request_count()
+        assert trust_command(mut st, .Delete { id: "B", auth: .None })[0] is .Devices { reply: .Failed(_), .. }
+        assert http.ClientStubCtrl.request_count() == count
+        std.sys.Fs.remove(a.path(SHARING_REVISION))?
+        assert (try load_sharing_peer(st, "B")).is_err()
+        assert (try authorize_sharing_peer(st, "B")).is_err()
+    }
+}
