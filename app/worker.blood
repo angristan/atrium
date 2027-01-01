@@ -2783,6 +2783,51 @@ priv fn handle_cmd_http(
             return
         }
     }
+    // Settle membership and account edits here, before the refresh queue.
+    if (cmd is .CreateRoom { .. } | .CreateDm { .. } | .JoinRoom { .. } | .LeaveRoom { .. } | .EditEmoji { .. } | .ChangeIgnore { .. })
+        && (wait_for_identity || !(st.session is .Some(sess) && matrix.api.valid_access_token(sess.access_token))) {
+        let message = "Wait for sign-in and sync, then try again."
+        let gen = st.active_session_gen
+        match cmd {
+            .CreateRoom { session_gen, .. } => {
+                if session_gen == gen { emit_event(ev_sink, wake_tx, .SessionError { message, session_gen }) }
+                return
+            }
+            .CreateDm { user_id, session_gen } => {
+                if session_gen == gen {
+                    emit_event(ev_sink, wake_tx, .DmCreateFailed { peer: user_id.clone(), message, session_gen })
+                    emit_event(ev_sink, wake_tx, .DirectResult { session_gen, room: .None })
+                }
+                return
+            }
+            .JoinRoom { session_gen, accept_invite, .. } => {
+                if session_gen == gen {
+                    emit_event(ev_sink, wake_tx, .SessionError { message, session_gen })
+                    if accept_invite { emit_event(ev_sink, wake_tx, .DirectResult { session_gen, room: .None }) }
+                }
+                return
+            }
+            .LeaveRoom { room_id } => {
+                emit_event(ev_sink, wake_tx, .LeaveFailed { room_id: room_id.clone(), message, session_gen: gen })
+                return
+            }
+            .EditEmoji { session_gen, serial, edit } => {
+                if session_gen == gen {
+                    emit_event(ev_sink, wake_tx, .EmojiResult { kind: edit.kind(), content: "", session_gen, serial, saved: false })
+                }
+                return
+            }
+            .ChangeIgnore { change, session_gen } => {
+                if session_gen == gen {
+                    emit_event(ev_sink, wake_tx, .IgnoreResult {
+                        uid: change.target(), ignore: change is .Add(_), session_gen, saved: false, content: ""
+                    })
+                }
+                return
+            }
+            _ => {}
+        }
+    }
     if cmd is .RecoverFromBackup { session_gen, .. } {
         if session_gen != st.active_session_gen { return }
         if wait_for_identity {
@@ -3240,14 +3285,14 @@ priv fn handle_cmd_http(
             let req = matrix.api.CreateRoomRequest {
                 name: name.clone(), topic: topic.clone(), preset: "private_chat", initial_state_json: move init_state,
             }
-            match try matrix.api.create_room(cfg, req) {
+            match observe_bearer(mut st, ev_sink, wake_tx, try matrix.api.create_room(cfg, req)) {
                 .Ok(rid) => {
                     emit_event(ev_sink, wake_tx, .RoomCreated {
                         room_id: move rid, name, encrypted: encrypted, is_direct: false, session_gen: sgen,
                     })
                     membership_changed(mut st)
                 }
-                .Err(err) => emit_event(ev_sink, wake_tx, .SessionError { message: "Create room failed: ${err}", session_gen: sgen })
+                .Err(_) => emit_event(ev_sink, wake_tx, .SessionError { message: "Could not create the room.", session_gen: sgen })
             }
         }
 
@@ -3299,7 +3344,8 @@ priv fn handle_cmd_http(
             let peer = ""
             if accept_invite {
                 if st.store.me_user_id != sess.user_id { return }
-                let .Some(invite) = st.store.invitation(cfg, room_id_or_alias, st.sync_presence) else {
+                let result = try st.store.checked_invitation(cfg, room_id_or_alias, st.sync_presence)
+                let .Ok(.Some(invite)) = observe_bearer(mut st, ev_sink, wake_tx, move result) else {
                     emit_event(ev_sink, wake_tx, .SessionError {
                         message: "Could not verify the invitation. Please sync and try again.", session_gen: sgen
                     })
@@ -3308,14 +3354,16 @@ priv fn handle_cmd_http(
                 if !invite.via.is_empty() { via.push(move invite.via) }
                 peer = move invite.direct_peer
             }
-            match try st.store.join_room(cfg, room_id_or_alias, via) {
+            let joined = try st.store.join_room(cfg, room_id_or_alias, via)
+            match observe_bearer(mut st, ev_sink, wake_tx, move joined) {
                 .Ok(rid) => {
                     let direct_json = ""
                     let is_direct = !peer.is_empty() && rid == room_id_or_alias
                     if is_direct {
                         emit_event(ev_sink, wake_tx, .DirectResult { session_gen: sgen, room: .Some(rid.clone()) })
                         reported = true
-                        direct_json = matrix.api.register_direct_room(cfg, sess.user_id, peer, rid) ?? ""
+                        direct_json = observe_bearer(mut st, ev_sink, wake_tx,
+                            try matrix.api.register_direct_room(cfg, sess.user_id, peer, rid)).unwrap_or("")
                         if !direct_json.is_empty() {
                             st.store.apply_direct_rooms(direct_json)
                         } else {
@@ -3327,7 +3375,7 @@ priv fn handle_cmd_http(
                     emit_event(ev_sink, wake_tx, .RoomJoined { room_id: move rid, is_direct, direct_json, session_gen: sgen })
                     membership_changed(mut st)
                 }
-                .Err(err) => emit_event(ev_sink, wake_tx, .SessionError { message: "Join room failed: ${err}", session_gen: sgen })
+                .Err(_) => emit_event(ev_sink, wake_tx, .SessionError { message: "Could not join the room.", session_gen: sgen })
             }
         }
 
@@ -3346,7 +3394,7 @@ priv fn handle_cmd_http(
                 return
             }
             let cfg = make_client_cfg(sess, 15_000u64)
-            match try matrix.api.leave_room(cfg, room_id) {
+            match observe_bearer(mut st, ev_sink, wake_tx, try matrix.api.leave_room(cfg, room_id)) {
                 .Ok(_) => {
                     retire_join(mut st, room_id)
                     st.store.remove_room(room_id)
@@ -3355,8 +3403,8 @@ priv fn handle_cmd_http(
                     emit_event(ev_sink, wake_tx, .RoomLeft { room_id, session_gen: st.active_session_gen })
                     membership_changed(mut st)
                 }
-                .Err(err) => emit_event(ev_sink, wake_tx, .LeaveFailed {
-                    room_id, message: "${err}", session_gen: st.active_session_gen
+                .Err(_) => emit_event(ev_sink, wake_tx, .LeaveFailed {
+                    room_id, message: "Could not leave the room.", session_gen: st.active_session_gen
                 })
             }
         }
@@ -3376,11 +3424,12 @@ priv fn handle_cmd_http(
                 invite: [user_id.clone()]
                 initial_state_json: r#"[{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]"#
             }
-            match try matrix.api.create_room(cfg, req) {
+            match observe_bearer(mut st, ev_sink, wake_tx, try matrix.api.create_room(cfg, req)) {
                 .Ok(rid) => {
                     emit_event(ev_sink, wake_tx, .DirectResult { session_gen: sgen, room: .Some(rid.clone()) })
                     reported = true
-                    let direct_json = matrix.api.register_direct_room(cfg, sess.user_id, user_id, rid) ?? ""
+                    let direct_json = observe_bearer(mut st, ev_sink, wake_tx,
+                        try matrix.api.register_direct_room(cfg, sess.user_id, user_id, rid)).unwrap_or("")
                     if !direct_json.is_empty() {
                         st.store.apply_direct_rooms(direct_json)
                         save_store_wal(mut st, mut cache, ev_sink, wake_tx)
@@ -3394,8 +3443,8 @@ priv fn handle_cmd_http(
                     })
                     membership_changed(mut st)
                 }
-                .Err(err) => emit_event(ev_sink, wake_tx, .DmCreateFailed {
-                    peer: user_id, message: "Direct message failed: ${err}", session_gen: sgen
+                .Err(_) => emit_event(ev_sink, wake_tx, .DmCreateFailed {
+                    peer: user_id, message: "Could not create the direct chat.", session_gen: sgen
                 })
             }
         }
@@ -3411,7 +3460,9 @@ priv fn handle_cmd_http(
                 let fallback = if edit is .Recent(_) && !st.store.account_data.contains_str(matrix.types.RECENT_EMOJI) {
                     st.store.recent_content()
                 } else { "{}" }
-                if (try matrix.api.update_emoji(cfg, sess.user_id, edit, fallback)) is .Ok(update) {
+                let result = try matrix.api.update_emoji(cfg, sess.user_id, edit, fallback)
+                if observe_bearer(mut st, ev_sink, wake_tx, move result) is .Ok(update) {
+                    if update.put_failure is .Some(.BearerRejected) { reject_capture_bearer(mut st, ev_sink, wake_tx) }
                     saved = update.saved
                     content = move update.content
                     if !content.is_empty() {
@@ -3719,7 +3770,9 @@ priv fn handle_cmd_http(
             if allowed && st.has_initial_sync && !st.storage_blocked && st.session is .Some(sess)
                 && sess.user_id == st.store.me_user_id {
                 let cfg = make_client_cfg(sess, 12_000u64)
-                if (try matrix.api.update_ignored_user(cfg, sess.user_id, uid, ignore)) is .Ok(update) {
+                let result = try matrix.api.update_ignored_user(cfg, sess.user_id, uid, ignore)
+                if observe_bearer(mut st, ev_sink, wake_tx, move result) is .Ok(update) {
+                    if update.put_failure is .Some(.BearerRejected) { reject_capture_bearer(mut st, ev_sink, wake_tx) }
                     saved = update.saved
                     content = move update.content
                     st.store.apply_ignore_list(content)

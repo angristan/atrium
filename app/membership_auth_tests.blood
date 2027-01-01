@@ -1,0 +1,206 @@
+namespace atrium.worker
+
+priv fn membership_action(mode: str) -> atrium.WorkerCmd {
+    match mode {
+        "create" => .CreateRoom { session_gen: 7, name: "Test", topic: "", encrypted: true }
+        "dm" => .CreateDm { user_id: "@bob:s", session_gen: 7 }
+        "alias" | "hints" => .JoinRoom { room_id_or_alias: "#chat:s", via: ["via"], session_gen: 7 }
+        "invite" | "legacy" => .JoinRoom { room_id_or_alias: "!r:s", accept_invite: true, session_gen: 7 }
+        "leave" | "decline" => .LeaveRoom { room_id: "!r:s" }
+        "emoji" => .EditEmoji { session_gen: 7, serial: 9, edit: .Rename("Example") }
+        _ => .ChangeIgnore { change: .Remove("@bob:s"), session_gen: 7 }
+    }
+}
+
+priv fn membership_routes(mut st: WorkerState, mode: str, status: u16) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    st.force_sync_now = false
+    st.store.rooms.insert("!r:s", matrix.types.RoomSummary {
+        room_id: "!r:s", membership: if mode == "leave" { "join" } else { "invite" }, kind: .Direct,
+        direct_inviter: if mode == "legacy" { "" } else { "@bob:s" }
+    })
+    let err = if status == 401 { PROBE_DENIED } else { r#"{"errcode":"M_FORBIDDEN","error":"private-body"}"# }
+    let base = "/_matrix/client/v3"
+    match mode {
+        "create" | "dm" => http.ClientStubCtrl.on_post("$base/createRoom", status, err)
+        "alias" | "hints" => {
+            let path = "$base/directory/room/%23chat%3As"
+            if mode == "alias" { http.ClientStubCtrl.on_get(path, status, err) }
+            else {
+                http.ClientStubCtrl.on_get(path, 200, r#"{"room_id":"!r:s","servers":["s"]}"#)
+                http.ClientStubCtrl.on(.Post, .Target { target: "$base/join/%21r%3As?via=s&via=via" }, status, err)
+            }
+        }
+        "invite" => http.ClientStubCtrl.on(.Post, .Target { target: "$base/join/%21r%3As?via=s" }, status, err)
+        "legacy" => http.ClientStubCtrl.on_get("$base/sync", status, err)
+        "leave" | "decline" => http.ClientStubCtrl.on_post("$base/rooms/%21r%3As/leave", status, err)
+        _ => {}
+    }
+}
+
+priv fn membership_failure(mode: str, events: Vec<atrium.WorkerEvent>) {
+    assert !events.any { e => e is .RoomLeft { .. } | .RoomCreated { .. } | .RoomJoined { .. } }
+    if mode == "dm" || mode == "invite" || mode == "legacy" {
+        assert events.filter { e => e is .DirectResult { room: .None, session_gen: 7 } }.len() == 1
+    }
+    let errors = 0u64
+    for event in events {
+        let text = match event {
+            .SessionError { message, session_gen: 7 } => message.clone()
+            .DmCreateFailed { message, session_gen: 7, peer: "@bob:s" } => message.clone()
+            .LeaveFailed { message, session_gen: 7, room_id: "!r:s" } => message.clone()
+            _ => continue
+        }
+        assert !text.is_empty() && !text.contains("private-body")
+        errors += 1
+    }
+    assert errors == 1
+}
+
+priv fn membership_capture(st: WorkerState, events: Vec<atrium.WorkerEvent>, rejected: bool, grant: bool) {
+    assert (st.capture == .Blocked) == rejected && st.call.is_none() == rejected
+    assert st.refresh_required == (rejected && grant) && st.after_refresh.is_empty()
+    assert events.filter { e => e is .CaptureInterrupted { session_gen: 7 } }.len() == if rejected { 1u64 } else { 0u64 }
+}
+
+test "room creation, hinted joins, invite verification and departures settle once without replay" {
+    for mode in ["create", "dm", "alias", "hints", "invite", "legacy", "leave", "decline"] {
+        for (status, grant) in [(401u16, false), (401u16, true), (403u16, true)] {
+            provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(3)) } {
+                let st = offering_without_refresh()?
+                if grant { st.session = .Some(renewable()) }
+                membership_routes(mut st, mode, status)
+                let events = dispatch_stubbed(mut st, membership_action(mode))
+                let count = if mode == "hints" { 2u64 } else { 1u64 }
+                assert http.ClientStubCtrl.request_count() == count
+                for request in http.ClientStubCtrl.requests() {
+                    assert request.headers.get("Authorization").is_some()
+                }
+                membership_capture(st, events, status == 401, grant)
+                membership_failure(mode, events)
+                assert st.store.rooms.contains("!r:s") && !st.repeat_in_flight_sync
+                if status == 401 {
+                    membership_failure(mode, dispatch_stubbed(mut st, membership_action(mode)))
+                    assert st.after_refresh.is_empty() && http.ClientStubCtrl.request_count() == count
+                }
+            }
+        }
+    }
+}
+
+test "a rejected direct mapping keeps the local privacy handoff and confirmed membership" {
+    for mode in ["dm", "invite"] {
+        for put in [false, true] {
+            for (status, grant) in [(401u16, false), (401u16, true), (403u16, true)] {
+                provide { http.Client.Stub(.empty()) } {
+                    let st = offering_without_refresh()?
+                    if grant { st.session = .Some(renewable()) }
+                    membership_routes(mut st, mode, status)
+                    http.ClientStubCtrl.clear_routes()
+                    let path = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/m.direct"
+                    let old = r#"{"@c:s":["!c:s"]}"#
+                    st.store.apply_direct_rooms(old)
+                    let target = if mode == "dm" { "/_matrix/client/v3/createRoom" } else { "/_matrix/client/v3/join/%21r%3As?via=s" }
+                    http.ClientStubCtrl.on(.Post, .Target { target }, 200, r#"{"room_id":"!r:s"}"#)
+                    if put {
+                        http.ClientStubCtrl.on_get(path, 200, old)
+                        http.ClientStubCtrl.on_put(path, status, PROBE_DENIED)
+                    } else { http.ClientStubCtrl.on_get(path, status, PROBE_DENIED) }
+                    let events = dispatch_stubbed(mut st, membership_action(mode))
+                    assert events[0] is .DirectResult { session_gen: 7, room: .Some("!r:s") }
+                    assert events.filter { e => e is .DirectResult { .. } }.len() == 1
+                    membership_capture(st, events, status == 401, grant)
+                    assert events.any { e => e is .SessionError { message, .. } && !message.contains("private-body") }
+                    assert !events.any { e => e is .DmCreateFailed { .. } }
+                    if mode == "dm" {
+                        assert events.any { e => e is .RoomCreated { room_id: "!r:s", encrypted: true, is_direct: true, direct_json: "", .. } }
+                    } else {
+                        assert events.any { e => e is .RoomJoined { room_id: "!r:s", is_direct: true, direct_json: "", .. } }
+                    }
+                    assert st.store.account_data.get("m.direct")? == old && st.repeat_in_flight_sync
+                    assert http.ClientStubCtrl.request_count() == if put { 3u64 } else { 2u64 }
+                }
+            }
+        }
+    }
+}
+
+test "emoji and ignore updates observe both responses and reconcile a failed PUT from the GET" {
+    for mode in ["emoji", "ignore"] {
+        for put in [false, true] {
+            for (status, grant, forbidden) in [(401u16, false, false), (401u16, true, false), (403u16, true, false), (401u16, true, true)] {
+                let error = if forbidden { r#"{"errcode":"M_FORBIDDEN","error":"private-body"}"# } else { PROBE_DENIED }
+                let rejected = status == 401 && !forbidden
+                provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(3)) } {
+                    let st = offering_without_refresh()?
+                    if grant { st.session = .Some(renewable()) }
+                    http.ClientStubCtrl.clear_routes()
+                    http.ClientStubCtrl.clear_requests()
+                    let kind = if mode == "emoji" { "im.ponies.user_emotes" } else { "m.ignored_user_list" }
+                    let current = if mode == "emoji" { r#"{"pack":{"display_name":"Old"}}"# }
+                        else { r#"{"ignored_users":{"@bob:s":{},"@other:s":{}}}"# }
+                    let path = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/$kind"
+                    if put {
+                        http.ClientStubCtrl.on_get(path, 200, current)
+                        http.ClientStubCtrl.on_put(path, status, error)
+                    } else { http.ClientStubCtrl.on_get(path, status, error) }
+                    let events = dispatch_stubbed(mut st, membership_action(mode))
+                    membership_capture(st, events, rejected, grant)
+                    let expected = if put { current.clone() } else { "" }
+                    if mode == "emoji" {
+                        assert events.any { e => e is .EmojiResult { serial: 9, saved: false, content, .. } && content == expected }
+                    } else {
+                        assert events.any { e => e is .IgnoreResult { uid: "@bob:s", saved: false, content, .. } && content == expected }
+                    }
+                    if put { assert st.store.account_data.get(kind)? == current && st.repeat_in_flight_sync }
+                    if rejected {
+                        let blocked = dispatch_stubbed(mut st, membership_action(mode))
+                        assert blocked.len() == 1 && st.after_refresh.is_empty()
+                    }
+                    assert http.ClientStubCtrl.request_count() == if put { 2u64 } else { 1u64 }
+                }
+            }
+        }
+    }
+}
+
+test "an unrelated invite verification error does not reject a bearer" {
+    provide { http.Client.Stub(.empty()) } {
+        let st = offering_without_refresh()?
+        st.session = .Some(renewable())
+        membership_routes(mut st, "legacy", 401)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 401, r#"{"errcode":"M_FORBIDDEN","error":"private-body"}"#)
+        let events = dispatch_stubbed(mut st, membership_action("legacy"))
+        membership_failure("legacy", events)
+        membership_capture(st, events, false, true)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "credential save and live sync never repeat an attempted membership POST" {
+    for mode in ["create", "dm", "hints", "invite", "leave", "decline"] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = call_fixture_worker()
+            st.session = .Some(renewable())
+            membership_routes(mut st, mode, 401)
+            let events = dispatch_stubbed(mut st, membership_action(mode))
+            membership_failure(mode, events)
+            assert st.refresh_required && st.capture == .Blocked
+            st.pending_refresh = .Some(renewable())
+            let _ = dispatch_stubbed(mut st, .RefreshSaved { session_gen: 7, serial: 0 })
+            assert st.capture == .Rotated && st.after_refresh.is_empty()
+            assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty()
+            assert st.call.is_none()
+            let polls = std.sync.Channel.unbounded<SyncReq>()
+            let sink = polls.sink()
+            defer { sink.release(); polls.release() }
+            maybe_launch_sync(mut st, sink)
+            assert polls.try_recv().is_ok()
+            let _ = finish_poll(mut st, .Ok { filter_id: "", resp: matrix.types.SyncResponse { next_batch: "live" } })
+            assert st.capture == .Allowed && st.after_refresh.is_empty()
+            assert http.ClientStubCtrl.requests().filter { r => r.method == .Post }.len() == 1
+        }
+    }
+}
