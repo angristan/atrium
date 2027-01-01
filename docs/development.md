@@ -27,11 +27,17 @@ For quick feedback, keep the same checkout and Blood cache. Use `-k` with part o
 
 ### Focused desktop checks
 
-Pass a linked file to `./scripts/test.sh`, for example `./scripts/test.sh app/sharing_panel_tests.blood`.
+Pass a linked Blood test file to `./scripts/test.sh`, for example `./scripts/test.sh app/sharing_panel_tests.blood`.
 
 - [Enrollment controls](../app/enrollment_tests.blood) cover readback, uncertain writes and sign-out. [Worker tests](../app/enrollment_worker_tests.blood) check password authorization, resume and refusal to overwrite existing recovery data.
 - [QR controls](../app/qr_controls_tests.blood) cover expiry and clearing input. [Raster tests](../app/qr_raster_tests.blood) exercise screenshot limits and malformed images. [Comparison tests](../app/compare_tests.blood) cover QR requests before recovery setup.
 - [Sharing permissions](../app/sharing_trust_tests.blood), [approval controls](../app/sharing_panel_tests.blood) and [delivery](../app/sharing_approval_tests.blood) cover revocation, expired consent and retries. Separate tests check [protected receipt](../app/sharing_receive_tests.blood) and [explicit history import](../app/sharing_import_tests.blood).
+- [Typing](../app/typing_tests.blood) uses a simulated clock: an edit after five seconds renews a ten-second indicator. Switching rooms stops the old one. [Worker fixtures](../app/typing_worker_tests.blood) reject stale sessions. These tests have no remote observer.
+- [Pin checks](../app/message_pin_worker_tests.blood) cover redacted targets, changed authority, rejoins and a single retry after credential renewal and sync. [Cache fixtures](../sdk/pin_preview_tests.blood) keep optimistic pins out of both stores. [History visibility fixtures](../app/room_policy_worker_tests.blood) check an uncertain write without repeating it.
+- [Fallback tests](../sdk/body_fallback_tests.blood) cover unknown message types, empty and bundled edits, redaction and summary repair in plain and protected SQLite caches. Check [literal rendering, notifications and spoilers](../app/body_fallback_tests.blood), [search cards](../app/body_fallback_search_tests.blood), [quote suppression across gaps and restart](../app/quote_lifetime_tests.blood) and [public snapshot filtering](../app/body_fallback_worker_tests.blood) separately.
+- [Media edit tests](../sdk/edit_media_tests.blood) check the winning URL, encryption metadata, poster and voice marker. [Gallery](../app/edited_gallery_tests.blood), [queued download](../app/edited_gallery_worker_tests.blood) and [desktop handoff](../app/edited_transfer_tests.blood) fixtures cover stale sources, including a changed key at the same URL.
+- [Profile review tests](../app/profile_query_view_tests.blood) cover English and French controls. [Expiry and local editing](../app/profile_query_tests.blood), [workspace continuity](../app/profile_consent_tests.blood), [socket deadlines](../app/profile_wire_tests.blood) and [delivery acknowledgements](../app/profile_forward_tests.blood) exercise the [running-profile search](messaging.md#send-a-search-to-another-running-profile) without Synapse.
+- [Session fixtures](../app/interaction_auth_tests.blood) distinguish an explicit HTTP 401 `M_UNKNOWN_TOKEN` on the current access token from ordinary errors. A rejection [interrupts capture before queued actions](../app/late_consent_tests.blood). Check [sends and key sharing](../app/send_auth_tests.blood), [delayed sync](../app/send_barrier_tests.blood) and [one-use preview consent](../app/link_preview_worker_tests.blood) across recovery.
 - [Gallery navigation](../app/gallery_tests.blood), [encrypted downloads](../app/gallery_worker_tests.blood), [visible media](../app/media_viewport_tests.blood) and [texture limits](../app/media_tests.blood) use fixtures. Check desktop file handlers separately.
 - [Download controls](../app/transfer_tests.blood), [worker tests](../app/transfer_worker_tests.blood) and [cache recovery](../app/transfer_cache_tests.blood) check cancellation, late results, source changes and cleanup. See [desktop integration tests](#desktop-integration-tests) for process interruption.
 - [Thread windows](../app/thread_window_tests.blood) and [reading positions](../app/thread_position_tests.blood) cover draft ownership, explicit reads and missing replies after limited sync.
@@ -61,6 +67,12 @@ The [media scenario](../app/synapse_media.blood) uploads exactly 64 KiB, checks 
 
 The [Synapse scenario](../app/synapse.blood) runs separately from the regular suite. Two disposable accounts and three devices exercise direct invitations and `m.direct`, encrypted messages and threads, transaction replay, key rotation, offline recovery, key delivery after a member leaves and single-device sign-out. The scenario also [compares device keys](../app/compare_synapse.blood) and [exchanges poll events](../app/poll_synapse.blood) between Atrium instances.
 
+The default and federated runs exercise three more paths through the worker and simulated desktop state:
+
+- [Presence](../app/synapse_presence.blood): another account reads the initial offline state, then checks Online with a status message and withdrawal through both sync and direct reads. The default launcher also restarts Synapse with presence disabled. An acknowledged but ignored update must leave sync offline.
+- [History visibility](../app/synapse_visibility.blood): two devices review the same state. The [worker](../app/room_policy_worker.blood) rechecks permission and the reviewed event ID before writing. One device saves `invited`. The other’s queued `world_readable` change fails, as does a member’s attempt without permission. All three devices then observe a fresh `joined` change.
+- [Message pins](../app/synapse_pins.blood): a second device adds a pin before the first syncs. A stale unpin rolls back; after sync the first device can remove each pin separately. Pinning [checks the target](../app/dispatch.blood) first. Pin and unpin both [recheck authority and the full list](../sdk/server_state.blood#L235-L259). Matrix offers no atomic conditional write for pins or visibility.
+
 The [receipt scenario](../app/synapse_receipts.blood) runs on one server and across federation. The reader’s second device and another account see public room and thread reads. Only the second device sees private reads. A local-only thread read advances neither observer. The second device marks the room unread and the first clears the flag.
 
 The single-server [search scenario](../app/synapse_search.blood) checks that typing queues no server request, then submits the query, requests a second page and opens an uncached hit through `/context`.
@@ -85,11 +97,13 @@ The [launcher](../scripts/test-synapse.py) refuses other interfaces, runs Synaps
 | Command inside the namespace | What it checks |
 | --- | --- |
 | `exec python3 -PB scripts/test-synapse.py --sliding` | A fresh device [opens a Sliding Sync window](../app/synapse_sliding.blood), subscribes to a room and expands the timeline. See [protocol limits](sliding-sync.md). The desktop uses classic sync. |
-| `exec python3 -IB scripts/test-synapse.py --interop` | A [separate Python peer](../scripts/synapse_peer.py) exchanges messages, edits, mentions, reactions and thread replies with [Atrium’s worker and reducer](../app/interop.blood). Checks ordering after offline restore and resumed sync. |
+| `exec python3 -IB scripts/test-synapse.py --interop` | A [separate Python peer](../scripts/synapse_peer.py) exchanges messages, edits, mentions, reactions and thread replies with [Atrium’s worker and reducer](../app/interop.blood). Also checks unknown message types and offline reopen as described below. |
 | `exec python3 -PB scripts/test-synapse.py --vodozemac` | The same exchange with encrypted rooms and [python-vodozemac 0.10.0](../scripts/synapse_vodozemac.py) in the peer. Use a private environment containing that module. |
-| `exec python3 -IB scripts/test-federation.py` | Two [local Synapse servers](../scripts/test-federation.py) federate over TLS with temporary certificates. Checks joins by remote alias and invitation in v12 rooms, then encrypted messaging and key delivery. Requires OpenSSL 3. |
+| `exec python3 -IB scripts/test-federation.py` | Two [Synapse servers](../scripts/test-federation.py) federate over TLS. The test covers v12 joins by remote alias and invitation, encrypted messaging, key delivery and a [v11 → v12 upgrade](../app/synapse_upgrade_alias.blood). Both servers resolve the transferred alias. The remote client observes the tombstone, fails to join by bare ID, then joins by alias and verifies the predecessor and canonical alias. Requires OpenSSL 3. |
 
-Tested with Synapse 1.165.0 and Blood 0.0.28. All client connections use local HTTP. The peer exercises a specific set of Matrix operations; testing other desktop clients is a separate step.
+In both peer modes, the Python client edits text into an unknown subtype and sends replies with misleading media fields and spoilers. [Atrium checks](../app/interop.blood) literal bodies, edited quotes, hidden spoilers and empty media fields live and again when a new worker opens the cache with Synapse stopped. After restart, incremental sync must deliver the new event without replaying prior events. The Atrium process stays running.
+
+Tested with Synapse 1.165.0 and Blood 0.0.28. These command-line scenarios use local HTTP for client connections. The peer exercises a specific set of Matrix operations; testing other desktop clients is a separate step.
 
 ## Optional Linux voice calls
 
@@ -175,12 +189,14 @@ binary="$(nix build --no-link --print-out-paths -f .)/bin/atrium"
 | `python3 -IB scripts/test-thread-window.py "$binary"` | [Demo thread](../scripts/test-thread-window.py) on X11 and Wayland: detach, edit, dock, reopen and check clipboard ownership. |
 | `python3 -IB scripts/test-desktop.py "$binary" --thread-window` | Separate [X11 Synapse scenario](../scripts/test-desktop.py): a second account receives the detached reply with the correct `m.thread` root, then the original room draft as an ordinary message. |
 | `python3 -IB scripts/test-desktop-transfer.py "$binary"` | [X11 Synapse download](../scripts/test-desktop-transfer.py): cancel with Shift+F8, retry, kill the client mid-request, restart and retry. A stand-in for `xdg-open` checks the complete file at handoff. |
+| `python3 -IB scripts/test-desktop-link.py "$binary"` | [X11 link consent](../scripts/test-desktop-link.py): cancel, select the second URL, authorize one authenticated request, then verify that redaction closes the preview. The HTTPS proxy forwards ordinary traffic to Synapse and supplies preview capability and content. No site lookup, image request or browser launch. Requires Clang, `dbus-monitor` and Python `cryptography`. |
+| `python3 -IB scripts/test-desktop-search.py "$binary"` | [Two X11 profiles](../scripts/test-desktop-search.py) on Synapse: cancel, decline, accept and compare separate local results. A restart or account switch invalidates earlier consent. The offer leaves focus unchanged and saves nothing automatically. A closed target stays closed. The test fails on `/search`, URL previews or room message sends. |
 
 The display tests use Xvfb, `xvfb-run`, `xdotool`, `xprop`, Weston, Mesa’s Vulkan driver, ImageMagick, `wl-clipboard` and `xclip`. The service tests build probes with Blood. Install D-Bus, GNOME Keyring and Python with Jeepney for the private services. The signed-in desktop tests also require Synapse. Check native macOS window and clipboard behavior separately. Use synthetic profiles only.
 
 To sample idle cost, run `ATRIUM_THREAD_IDLE=1 python3 -IB scripts/test-desktop.py "$binary" --thread-window`. With the thread docked and again with it detached, the script waits four seconds, then samples Linux `/proc` for ten seconds. It reports process CPU use and voluntary context switches per second on the main thread. These X11 timings are specific to this workload.
 
-The Synapse download test pauses the response halfway through. The loopback client buffers responses, so the temporary file can still be empty. To check that partial bytes reach disk and a second writer cannot interfere, run the [native Linux test](../app/transfer_integration_tests.blood) with stubbed HTTP:
+The Synapse download test pauses after the client acknowledges half the response. It checks private staging, cleanup on restart and the exact bytes passed to the stand-in viewer. The loopback client buffers responses, so the temporary file can still be empty. To check that partial bytes reach disk and a second writer cannot interfere, run the [native Linux test](../app/transfer_integration_tests.blood) with stubbed HTTP:
 
 ```sh
 ATRIUM_TRANSFER_INTEGRATION=1 BLOOD_NO_VERDICT_CACHE=1 \

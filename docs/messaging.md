@@ -14,6 +14,12 @@ From a terminal, use `atrium --profile work`. Choose a local name of up to 32 ch
 
 Each profile has its own files, credentials, preferences and window lock. Only one process can open a given profile. On Linux, put `--profile work` before `--open-uri` to send a Matrix link to that window.
 
+### Presence and typing
+
+Each session starts with presence **Offline**. Under **Settings → Account**, choose **Online** or **Away** and **Save**. Atrium waits for the server to confirm that state before publishing it during sync. To withdraw, choose **Offline**, clear the status message and save. Room members can see your status. A previous status message may persist.
+
+**Send Typing Indicators** and **Show Typing Indicators** are separate settings. Hiding other people’s indicators still lets them see yours if sending is on.
+
 ## Upgrading
 
 Quit older versions of Atrium. Back up `~/Library/Application Support/Atrium` on macOS or `${XDG_STATE_HOME:-$HOME/.local/state}/Atrium` on Linux. Keep the matching Keychain or Secret Service entries. Save your Matrix recovery key separately. Reopen Atrium with your saved session to migrate the same Matrix device. The first run may need a connection to verify its identity.
@@ -30,6 +36,8 @@ Use **Quote** (`F9`), **Bullets** (`F8`) or **Numbers** (`F7`) on the current li
 
 When you edit a text reply, Atrium opens the latest cached version and removes the automatic quotation of the earlier message. Quotes you wrote yourself stay in the editor.
 
+If Atrium doesn’t recognize a message type, it shows the plain text without rich formatting or attachments. Hidden spoilers stay out of previews. An edited or removed parent can leave a reply without a quote.
+
 To attach a local file, copy one file in your file manager, focus the room or thread and press `⌘⇧O` (**Paste file**). Check the destination and file name before confirming. Pasting a path as text leaves it in the editor. Linux file drag and drop is unavailable.
 
 Choose **English** or **Français** at sign-in or under **Settings → Appearance** for this profile. Localization is partial in both languages. In messages and drafts, the first strong character sets paragraph direction. In mixed right-to-left and left-to-right text, arrow keys move visually and Shift extends the selection in text order. The surrounding interface stays left-to-right.
@@ -41,6 +49,8 @@ Press **F6** to cycle through the room list, timeline, open thread or split pane
 With a sidebar room or timeline message focused, press **Shift+F10** for its menu. Opening the menu preserves the room’s unread status. Use **↑** and **↓** or **Shift+Tab** and **Tab** to cycle through actions, **Home** or **End** to jump, **Enter** to choose and **Esc** to return to the row.
 
 Choose **Select Message** or press **Space** on a focused message. Click more rows or use **Space** to toggle up to 100 messages in one timeline or thread. With a message focused, `⌘C` copies the current text in display order, skipping removed messages. **Esc** clears the selection after dismissing active editor modes.
+
+**Pin Message** and **Unpin Message** change the shared room pins. If someone changes the list first, the preview can roll back. Wait for sync and review the list again. [Pin conversation](#organize-conversations) is private to this device.
 
 ### Customize shortcuts
 
@@ -71,13 +81,15 @@ Each room keeps its draft. Only the main pane has a composer. Press **Esc** in t
 
 Choose **Preview link…** from a message’s menu. Review the full URL and homeserver. Use **Next link →** if there’s more than one. This step stays on your device.
 
-**Load** sends the selected URL, including any private details in its query, to your homeserver. The server may visit the site. Atrium displays text only and asks again for each link. Previews require an eligible HTTPS link in an unedited plain-text message in an unencrypted room.
+**Load** sends the selected URL, including any private details in its query, to your homeserver. The server may visit the site. Atrium displays text only and asks again for each link. To retry after an interruption, reopen **Preview link…** and review the URL again. Previews require an eligible HTTPS link in an unedited plain-text message in an unencrypted room.
 
 ### Media and files
 
 In a joined room, choose **Room media and files** or press `⌘⇧G`. The gallery lists attachments in locally loaded history, including thread replies. Use **←** and **→** to filter by type, **↑** and **↓** to select, **Enter** to open and **Shift+Enter** to jump to the source message.
 
 Atrium can fetch image previews as you browse. Open audio and files explicitly. Voice messages require the [Linux voice build](development.md#voice-messages-on-linux). Opening an attachment can leave a [decrypted copy on disk](#what-stays-on-disk).
+
+An edit can replace an attachment even if its name stays the same. Reopen the current message to download the replacement. If Atrium lacks the new file details, the attachment is unavailable until it can load them.
 
 When you open a file, audio attachment or video, the download panel shows the file name, stage and bytes received, with a total when available. Choose **Cancel** or press **Shift+F8** before Atrium hands the file to the viewer. Open the attachment again to retry. **F8** still toggles bullets.
 
@@ -119,7 +131,7 @@ The [outbox](../app/journal.blood) saves text, replies, edits, polls, stickers a
 
 Queued messages appear immediately. Atrium waits for a successful save and sync before sending. In a newly joined room, you can draft a message while Atrium fetches the encryption settings.
 
-Atrium [checks room membership and encryption](../app/send_state.blood) with the homeserver before sharing room keys for the first time, replaying a delayed send or uploading a file. If someone has left, Atrium retires the shared key. Review the room before retrying a message marked **Not sent**. Subsequent live text sends use the latest synced state. Matrix can still accept a room change between a check and a send.
+Atrium [checks room membership and encryption](../app/send_state.blood) with the homeserver before sharing room keys for the first time, replaying a delayed send or uploading a file. If someone has left, Atrium retires the shared key. Review the room before retrying a message marked **Not sent**. Atrium also rechecks the room when sync is catching up. Other live text sends use the latest synced state. Matrix can still accept a room change between a check and a send.
 
 In an encrypted room with other members, Atrium needs to share the room key with at least one of their devices before sending. If no device is available, check that the other person has finished signing in and retry. A successful send does not guarantee every member can decrypt it.
 
@@ -179,6 +191,19 @@ Typing in the search drawer searches cached messages, including decrypted histor
 
 Use `in:!room:example.org` in **All Rooms** to limit results to a joined room. `has:` accepts `media`, `file` and `attachment`. `thread:` accepts `yes`, `no` and a thread root event ID. **Save** keeps up to nine searches in this device’s encrypted journal.
 
+### Send a search to another running profile
+
+Open and sign in to [both profiles](#use-two-accounts-at-once) under the same computer login before you start. Each window searches its own cached history, including decrypted messages. The shortcuts below use **Ctrl** on Linux and **Cmd** on macOS.
+
+1. In the first window, open **Search All Rooms / Recherche globale** (`Ctrl/Cmd+Shift+F`). In an empty drawer choose **New local search / Recherche locale** (`Ctrl/Cmd+S`) and enter a term or filter. You can also use an existing `/local` search.
+2. Choose **Send to profile… / Vers un profil…** (`Ctrl/Cmd+Shift+H`). Use **↑** or **↓** and **Enter** to select a saved profile (`Ctrl/Cmd+1` to `Ctrl/Cmd+9` for the first nine). Selecting a name sends nothing.
+3. Check the destination and the entire filter, including names and IDs. With **This Room**, the filter includes the room ID as `in:`. Choose **Send search / Envoyer la recherche** (`Ctrl/Cmd+Enter`) to disclose that filter to the other profile. **Esc** cancels before sending.
+4. Switch to the other window. The notification hides the filter. Open **Profiles / Profils** (`Ctrl/Cmd+Shift+N`), then **Review search / Examiner la recherche** (`Ctrl/Cmd+Shift+H`). Check the source profile and filter. Choose **Open search here / Ouvrir la recherche ici** (`Ctrl/Cmd+Enter`) or **Decline / Refuser** (`Ctrl/Cmd+D`). **Esc** closes the review but leaves the offer pending until it expires.
+
+You have one minute to choose a profile and confirm. The other window has one minute from receipt to accept or decline. Delivery has a one-second timeout. If delivery is unconfirmed, check the other window before trying again. A closed profile stays closed. If it restarted or changed accounts during review, start a new review.
+
+The [filter](../app/profile_query.blood) must fit on one line (up to 3,840 UTF-8 bytes after `/local `, including any added room ID). Each profile can have one incoming offer at a time. The sender sees a delivery confirmation but no acceptance or results. The recipient must be able to search any specified room. Accepting opens an unsaved local search. Sending, opening or editing the filter never submits it to a homeserver. Results and saved searches stay with each profile.
+
 ### Include homeserver results
 
 For a regular search, check the query and room scope before choosing **Search on homeserver**. Atrium sends the query and any room filter, then combines server matches with local results. Choose **More server results** for each additional page, up to four pages of 30 server results each. **Retry** keeps the results you already have. Refine the query if you reach the limit.
@@ -207,6 +232,8 @@ Choose **Stop backup** to stop future uploads from this device. Wait for **Off o
 
 ## History
 
+When changing history visibility, check the audience for new events. Public history can expose events to non-members; encrypted messages still require keys. If the audience or your permissions change before you save, wait for sync and review again.
+
 Messages stay unread while the window is in the background. Returning to the latest messages marks them read. Opening an uncached search result fetches the surrounding messages. The thread drawer can fetch earlier replies and retry a failed page.
 
 To recover encrypted history, go to **Settings → Security & E2EE** and click **Unlock History**. Use your Matrix recovery key or passphrase to restore room keys from a server backup, or import an exported key file. Atrium can also sign this device if the account has a self-signing key in Matrix secret storage.
@@ -226,6 +253,8 @@ To share desktop details, open **Settings → Sync & Shortcuts → Local diagnos
 If Atrium cannot open a saved account, unlock the system credential store and check directory permissions and free space. Atrium won’t generate replacement keys for an existing device. Restore the matching credentials and files together. A Matrix recovery key cannot replace the [local storage key](../app/local.blood#L65-L83) in the credential store.
 
 If a save fails, fix the storage problem and click **Retry save** in the sidebar. Retry any message still marked **Not sent** separately. If saving fails during quit, the window stays open. Quitting again within eight seconds can discard unsaved changes. If a pending operation finishes and the warning changes, review the remaining risks. The next quit starts a fresh confirmation.
+
+If the homeserver rejects your current access token, Atrium stops active calls and voice recording. Wait for a fresh sync before starting again.
 
 When a session expires, Atrium tries to refresh it if the server issued a refresh token. A soft logout can let you reopen the same device with your password. You may need to enter your password again or restart a device comparison. If saving fails during recovery, keep Atrium open and retry after fixing storage. Discarding changes or forcing the process to quit can lose drafts and pending messages.
 
