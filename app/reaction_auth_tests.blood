@@ -1,0 +1,121 @@
+namespace atrium.worker
+
+priv fn reaction_request(mode: str) -> atrium.WorkerCmd {
+    if mode == "delete" { return .RedactEvent { room_id: "room", event_id: "$$m", txn_id: "t" } }
+    let remove = match mode { "remove" => "$$r", "lookup" | "later" => "$$react_local", _ => "" }
+    .ToggleReaction { room_id: "room", event_id: "$$m", txn_id: "t", key: "x", remove_event_id: remove }
+}
+
+priv fn reaction_route(mode: str, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    let room = "/_matrix/client/v3/rooms/room"
+    let annotations = "/_matrix/client/v1/rooms/room/relations/%24m/m.annotation/m.reaction"
+    if mode == "duplicate" || mode == "undo" {
+        http.ClientStubCtrl.on_put("$room/send/m.reaction/t", 400, r#"{"errcode":"M_DUPLICATE_ANNOTATION"}"#)
+    } else { http.ClientStubCtrl.on_put("$room/send/m.reaction/t", status, body) }
+    if mode == "undo" {
+        http.ClientStubCtrl.on(.Get, .Target { target: "$annotations?limit=100" }, 200,
+            r#"{"chunk":[{"type":"m.reaction","event_id":"$r","sender":"@alice:srv","content":{"m.relates_to":{"rel_type":"m.annotation","event_id":"$m","key":"x"}}}]}"#)
+    } else if mode == "later" {
+        http.ClientStubCtrl.on(.Get, .Target { target: "$annotations?limit=100" }, 200,
+            r#"{"chunk":[],"next_batch":"next"}"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: "$annotations?from=next&limit=100" }, status, body)
+    } else { http.ClientStubCtrl.on(.Get, .Target { target: "$annotations?limit=100" }, status, body) }
+    for path in ["%24m/t", "%24r/t", "%24r/t-unreact"] {
+        http.ClientStubCtrl.on_put("$room/redact/$path", status, body)
+    }
+}
+
+test "current bearer rejection during reactions, relation paging and deletion stops capture before more work" {
+    for mode in ["add", "remove", "delete", "lookup", "later", "duplicate", "undo"] {
+        for grant in [false, true] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = offering_without_refresh()?
+                st.store.rooms.insert("room", matrix.types.RoomSummary { room_id: "room", membership: "join" })
+                if grant { st.session = .Some(renewable()) }
+                reaction_route(mode, 401, r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private text"}"#)
+                let out = dispatch_stubbed(mut st, reaction_request(mode))
+                let count = match mode { "undo" => 3u64, "later" | "duplicate" => 2u64, _ => 1u64 }
+                assert http.ClientStubCtrl.request_count() == count
+                assert st.capture == .Blocked && st.call.is_none() && st.force_sync_now
+                assert st.refresh_required == grant && st.after_refresh.is_empty()
+                assert out.len() == 3 && out[0] is .CallUpdate { update, .. } && update.phase == .Invalid
+                assert out[1] is .CaptureInterrupted { session_gen: 7 }
+                assert out[2] is .SendFailed { txn_id: "t", remove_echo: true, session_gen: 7, error, .. }
+                    && !error.contains("private text") && !error.is_empty()
+            }
+        }
+    }
+}
+
+test "a rejected reaction or deletion shows one safe error without interrupting capture for a different cause" {
+    for mode in ["add", "remove", "delete", "lookup", "later", "duplicate", "undo"] {
+        for (status, body) in [(403u16, r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private text"}"#),
+            (401u16, r#"{"errcode":"M_FORBIDDEN","error":"M_UNKNOWN_TOKEN private text"}"#)] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = signed_in_worker()
+                reaction_route(mode, status, body)
+                let out = dispatch_stubbed(mut st, reaction_request(mode))
+                assert st.capture == .Allowed && !st.refresh_required && !st.force_sync_now
+                assert out.len() == 1
+                assert out[0] is .SendFailed { remove_echo: true, error, .. } && !error.contains("private text")
+            }
+        }
+    }
+}
+
+test "an unrelated annotation on a relations page cannot authorize reaction removal" {
+    for field in ["sender", "event_type", "target", "relation", "key", "invalid_id", "parent_id", "valid"] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            let original = r#"{"chunk":[{"type":"m.reaction","event_id":"$r","sender":"@alice:srv","content":{"m.relates_to":{"rel_type":"m.annotation","event_id":"$m","key":"x"}}}]}"#
+            let body = match field {
+                "sender" => original.replace("@alice", "@bob")
+                "event_type" => original.replace("m.reaction", "m.room.message")
+                "target" => original.replace("$$m", "$$else")
+                "relation" => original.replace("m.annotation", "m.replace")
+                "key" => original.replace("\"x\"", "\"different\"")
+                "invalid_id" => original.replace("$$r", "not-an-event")
+                "parent_id" => original.replace("$$r", "$$m")
+                _ => original.clone()
+            }
+            reaction_route("lookup", 200, body)
+            let out = dispatch_stubbed(mut st, reaction_request("lookup"))
+            if field == "valid" {
+                assert http.ClientStubCtrl.request_count() == 2
+                assert http.ClientStubCtrl.requests()[1].url.ends_with("/redact/%24r/t")
+            } else {
+                assert http.ClientStubCtrl.request_count() == 1 && out.len() == 1 && out[0] is .SendFailed { .. }
+            }
+        }
+    }
+}
+
+test "rapid undo and a duplicate add both redact the confirmed annotation exactly once" {
+    for rapid in [true, false] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            reaction_route("add", 200, r#"{"event_id":"$r"}"#)
+            let added = dispatch_stubbed(mut st, reaction_request("add"))
+            assert added.len() == 1 && added[0] is .SendConfirmed { event_id: "$$r", .. }
+            assert st.sent_reaction_ids.len() == 1
+            reaction_route("duplicate", 200, r#"{"event_id":"$removed"}"#)
+            if !rapid { http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/send/m.reaction/r", 400, r#"{"errcode":"M_DUPLICATE_ANNOTATION"}"#) }
+            let redaction = if rapid { "r" } else { "r-unreact" }
+            http.ClientStubCtrl.on_put("/_matrix/client/v3/rooms/room/redact/%24r/$redaction", 200, r#"{"event_id":"$removed"}"#)
+            let remove_event_id = if rapid { "$$react_local" } else { "" }
+            let removed = dispatch_stubbed(mut st, .ToggleReaction {
+                room_id: "room", event_id: "$$m", txn_id: "r", key: "x", remove_event_id
+            })
+            assert removed.len() == 1 && st.sent_reaction_ids.is_empty()
+            if rapid {
+                assert http.ClientStubCtrl.request_count() == 1
+                assert removed[0] is .SendConfirmed { redacts: "$$r", event_id: "$$removed", .. }
+            } else {
+                assert http.ClientStubCtrl.request_count() == 2
+                assert removed[0] is .ReactionFallbackRedacted { reacted_event_id: "$$r", redaction_event_id: "$$removed", .. }
+            }
+        }
+    }
+}

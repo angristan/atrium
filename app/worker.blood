@@ -241,7 +241,7 @@ priv struct WorkerState {
     pub requested_room_keys: Set<str> = Set.new()
     pub deferred_media: Vec<atrium.WorkerCmd> = []
     pub deferred_media_head: u64 = 0u64
-    /// Maps `"${room_id}|${target_event_id}|${norm_key}"` -> confirmed server reaction event ID
+    /// Maps (room, target event, normalized key) to the confirmed reaction event ID
     /// so rapid add-then-remove toggles always redact the canonical server event ID.
     pub sent_reaction_ids: Map<str, str> = Map.new()
     priv reply_tokens: Map<str, Map<str, Set<str>>> = Map.new()
@@ -3158,92 +3158,66 @@ priv fn handle_cmd_http(
                 return
             }
             let cfg = make_client_cfg(sess, 12_000u64)
-            let cache_key = "${room_id}|${event_id}|${atrium.normalize_reaction_key(key)}"
-
-            // Branch strictly on `!remove_event_id.is_empty()` so a failed removal never
-            // falls through to adding a duplicate reaction!
-            if !remove_event_id.is_empty() {
-                let target_remove = if remove_event_id.starts_with("$$react_") {
-                    match st.sent_reaction_ids.get_view_str(cache_key) {
-                        .Some(real_id) => real_id.to_owned()
-                        .None => find_my_reaction_on_server(cfg, sess.user_id, room_id, event_id, key)
-                    }
-                } else {
-                    remove_event_id.clone()
-                }
-                if target_remove.is_empty() {
-                    emit_event(ev_sink, wake_tx, .SendFailed {
-                        room_id, txn_id, error: "Could not locate reaction on server", remove_echo: true, session_gen: sgen,
-                    })
-                    return
-                }
-                match try matrix.api.redact_event(cfg, room_id, target_remove, txn_id, "") {
+            // Keep each opaque identifier distinct even if it contains a separator.
+            let cache_key = "${room_id.len()}:$room_id${event_id.len()}:$event_id${atrium.normalize_reaction_key(key)}"
+            let fallback = remove_event_id.is_empty()
+            if fallback {
+                let sent = try atrium.overlays.live_send_reaction(sess, room_id, txn_id, event_id, key)
+                let observed = observe_bearer(mut st, ev_sink, wake_tx, move sent)
+                match move observed {
                     .Ok(ev_id) => {
-                        let _ = st.sent_reaction_ids.remove(cache_key)
-                        st.store.record_redaction(room_id, target_remove, ev_id)
-                        save_store_wal(mut st, mut cache, ev_sink, wake_tx)
-                        emit_event(ev_sink, wake_tx, .SendConfirmed {
-                            room_id, txn_id, event_id: move ev_id, redacts: move target_remove, session_gen: sgen
-                        })
+                        st.sent_reaction_ids.insert(cache_key, ev_id.clone())
+                        emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id, session_gen: sgen })
                         st.force_sync_now = true
+                        return
                     }
                     .Err(err) => {
-                        emit_event(ev_sink, wake_tx, .SendFailed {
-                            room_id, txn_id, error: "Reaction removal failed: ${err}", remove_echo: true, session_gen: sgen,
-                        })
-                        emit_event(ev_sink, wake_tx, .SessionError { message: "Reaction removal failed: ${err}", session_gen: sgen })
+                        if !(err is .Http { errcode: "M_DUPLICATE_ANNOTATION", .. }) {
+                            emit_event(ev_sink, wake_tx, .SendFailed {
+                                room_id, txn_id, error: "Could not add reaction", remove_echo: true, session_gen: sgen,
+                            })
+                            return
+                        }
                     }
                 }
-                return
             }
 
-            match try atrium.overlays.live_send_reaction(sess, room_id, txn_id, event_id, key) {
-                .Ok(ev_id) => {
-                    st.sent_reaction_ids.insert(cache_key, ev_id.clone())
-                    emit_event(ev_sink, wake_tx, .SendConfirmed { room_id, txn_id, event_id: move ev_id, session_gen: sgen })
+            // A duplicate add and a rapid undo may both precede the sync
+            // echo. Only redact a confirmed annotation for this event.
+            let target = if !fallback && !remove_event_id.starts_with("$$react_") { move remove_event_id }
+                else if st.sent_reaction_ids.get_view_str(cache_key) is .Some(id) { id.to_owned() }
+                else {
+                    let lookup = try find_my_reaction_on_server(cfg, sess.user_id, room_id, event_id, key)
+                    observe_bearer(mut st, ev_sink, wake_tx, move lookup).unwrap_or("")
+                }
+            if target == event_id || (try matrix.types.validate_event_id(target)).is_err() {
+                emit_event(ev_sink, wake_tx, .SendFailed {
+                    room_id, txn_id, error: "Could not locate reaction on server", remove_echo: true, session_gen: sgen,
+                })
+                return
+            }
+            let redact_txn = if fallback { "$txn_id-unreact" } else { txn_id.clone() }
+            let redaction = try matrix.api.redact_event(cfg, room_id, target, redact_txn, "")
+            let observed = observe_bearer(mut st, ev_sink, wake_tx, move redaction)
+            match move observed {
+                .Ok(id) => {
+                    let _ = st.sent_reaction_ids.remove(cache_key)
+                    st.store.record_redaction(room_id, target, id)
+                    save_store_wal(mut st, mut cache, ev_sink, wake_tx)
+                    if fallback {
+                        emit_event(ev_sink, wake_tx, .ReactionFallbackRedacted {
+                            room_id, txn_id, reacted_event_id: move target, redaction_event_id: move id, session_gen: sgen
+                        })
+                    } else {
+                        emit_event(ev_sink, wake_tx, .SendConfirmed {
+                            room_id, txn_id, event_id: move id, redacts: move target, session_gen: sgen
+                        })
+                    }
                     st.force_sync_now = true
                 }
-                .Err(err) => {
-                    let is_dup = match err {
-                        .Http { errcode, .. } => errcode == "M_DUPLICATE_ANNOTATION"
-                        _ => false
-                    }
-                    if is_dup {
-                        let srv_id = match st.sent_reaction_ids.get_view_str(cache_key) {
-                            .Some(cached) => cached.to_owned()
-                            .None => find_my_reaction_on_server(cfg, sess.user_id, room_id, event_id, key)
-                        }
-                        if !srv_id.is_empty() {
-                            match try matrix.api.redact_event(cfg, room_id, srv_id, "${txn_id}-unreact", "") {
-                                .Ok(red_id) => {
-                                    let _ = st.sent_reaction_ids.remove(cache_key)
-                                    st.store.record_redaction(room_id, srv_id, red_id)
-                                    save_store_wal(mut st, mut cache, ev_sink, wake_tx)
-                                    emit_event(ev_sink, wake_tx, .ReactionFallbackRedacted {
-                                        room_id: move room_id
-                                        txn_id: move txn_id
-                                        reacted_event_id: move srv_id
-                                        redaction_event_id: move red_id
-                                        session_gen: sgen
-                                    })
-                                    st.force_sync_now = true
-                                    return
-                                }
-                                .Err(rerr) => {
-                                    emit_event(ev_sink, wake_tx, .SendFailed {
-                                        room_id, txn_id, error: "Reaction removal failed: ${rerr}", remove_echo: true, session_gen: sgen,
-                                    })
-                                    emit_event(ev_sink, wake_tx, .SessionError { message: "Reaction removal failed: ${rerr}", session_gen: sgen })
-                                    return
-                                }
-                            }
-                        }
-                    }
-                    emit_event(ev_sink, wake_tx, .SendFailed {
-                        room_id, txn_id, error: "Reaction failed: ${err}", remove_echo: true, session_gen: sgen,
-                    })
-                    emit_event(ev_sink, wake_tx, .SessionError { message: "Reaction failed: ${err}", session_gen: sgen })
-                }
+                .Err(_) => emit_event(ev_sink, wake_tx, .SendFailed {
+                    room_id, txn_id, error: "Could not remove reaction", remove_echo: true, session_gen: sgen,
+                })
             }
         }
 
@@ -3256,7 +3230,9 @@ priv fn handle_cmd_http(
                 return
             }
             let cfg = make_client_cfg(sess, 12_000u64)
-            match try matrix.api.redact_event(cfg, room_id, event_id, txn_id, "") {
+            let redaction = try matrix.api.redact_event(cfg, room_id, event_id, txn_id, "")
+            let observed = observe_bearer(mut st, ev_sink, wake_tx, move redaction)
+            match move observed {
                 .Ok(ev_id) => {
                     st.store.record_redaction(room_id, event_id, ev_id)
                     save_store_wal(mut st, mut cache, ev_sink, wake_tx)
@@ -3265,12 +3241,9 @@ priv fn handle_cmd_http(
                     })
                     st.force_sync_now = true
                 }
-                .Err(err) => {
-                    emit_event(ev_sink, wake_tx, .SendFailed {
-                        room_id, txn_id, error: "Delete failed: ${err}", remove_echo: true, session_gen: sgen,
-                    })
-                    emit_event(ev_sink, wake_tx, .SessionError { message: "Delete failed: ${err}", session_gen: sgen })
-                }
+                .Err(_) => emit_event(ev_sink, wake_tx, .SendFailed {
+                    room_id, txn_id, error: "Could not delete message", remove_echo: true, session_gen: sgen,
+                })
             }
         }
 
@@ -5205,19 +5178,18 @@ priv fn find_my_reaction_on_server(
     room_id: str,
     target_event_id: str,
     key: str,
-) -> str needs { http.Client } {
+) -> str needs { http.Client } fails { matrix.types.MatrixError } {
     if me_user_id.is_empty() || room_id.is_empty() || target_event_id.is_empty() {
         return ""
     }
     let from = ""
     // Paginate up to 5 pages of /relations (500 annotations) to locate our own matching reaction.
     for _ in 0u64..5u64 {
-        let .Ok(page) = (try matrix.api.get_relations(cfg, room_id, target_event_id, "m.annotation", "m.reaction", from, 100u64)) else {
-            return ""
-        }
+        let page = matrix.api.get_relations(cfg, room_id, target_event_id, "m.annotation", "m.reaction", from, 100u64)?
         for ev in page.chunk {
-            if ev.sender == me_user_id
-                && !ev.event_id.is_empty()
+            if ev.sender == me_user_id && ev.event_type == "m.reaction" && ev.msgtype != .Redacted
+                && ev.relation.kind == .Annotation && ev.relation.event_id == target_event_id
+                && ev.event_id != target_event_id && (try matrix.types.validate_event_id(ev.event_id)).is_ok()
                 && atrium.reaction_keys_match(ev.relation.key, key)
             {
                 return ev.event_id.clone()
