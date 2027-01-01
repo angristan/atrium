@@ -1,0 +1,90 @@
+namespace atrium.worker
+
+// Linux native runner only. Opt in with:
+// ATRIUM_TRANSFER_INTEGRATION=1 \
+// BLOOD_NO_VERDICT_CACHE=1 ./scripts/test.sh app/transfer_integration_tests.blood --engine native
+priv layer StallTransfer: http.Client needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    fn read_body(mut handle: http.BodyHandle, limit: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let chunk = http.Client.read_body(mut handle, limit)?
+        if chunk.data == std.bytes.of_str("tail") {
+            // The first chunk has reached disk. Signal the parent while
+            // still holding the real writer lock and staging descriptor.
+            if (try std.sys.Stdio.write_out("R")).is_ok() { std.sys.Clock.sleep(std.time.millis(15_000)) }
+            fail .Request { method: .Get, url: "", kind: .BodyRead { detail: "writer was not interrupted" } }
+        }
+        move chunk
+    }
+    ..
+}
+
+priv fn interrupt_writer(root: str, mut st: WorkerState, cmd: atrium.WorkerCmd, path: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock,
+        http.Client, http.ClientStubCtrl, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, NotFound } {
+    // Blood's native runner dispatches the selected test by numeric argv.
+    let run = std.sys.command("/proc/self/exe")
+    run.args = std.os.args()
+    run.cwd = root.clone()
+    run.env = .Some(["ATRIUM_TRANSFER_INTEGRATION=writer"])
+    let child = std.sys.spawn_io(run, std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    let ready = std.bytes.Bytes.new()
+    assert child.read_stdout_within(mut ready, 5_000_000_000)? == 1 && ready.to_str()? == "R"
+    let dir = transfer_directory(st.db_path)
+    let entries = std.sys.Fs.list(dir)?
+    let name = for entry in entries {
+        if entry.name.starts_with(".download.blood-tmp-${child.pid()}-") { break entry.name.clone() }
+    } else { fail NotFound {} }
+    let partial = std.path.join(dir, name)
+    assert std.sys.Fs.read_text(partial)? == "first"
+    assert !recover_transfers(st.db_path)
+    let busy = dispatch_with_storage(mut st, cmd.clone())
+    assert busy.pop()? is .TransferFailed { reason: .Storage, .. }
+    assert http.ClientStubCtrl.request_count() == 0 && child.try_wait()?.is_none()
+    assert std.sys.Fs.read_text(partial)? == "first" && std.sys.Fs.read_text(path)? == "old"
+    partial
+}
+
+test "transfer survives a killed native writer and excludes competing processes" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(5)) } {
+        let mode = std.sys.Env.var("ATRIUM_TRANSFER_INTEGRATION") ?? return
+        if mode != "1" && mode != "writer" { return }
+        assert std.os.target() is .Linux
+        let st = signed_in_worker()
+        let source = transfer_fixture(mut st, "item", "mxc://srv/item", "file.dat", false)
+        let cmd = atrium.WorkerCmd.DownloadAndOpenFile { source: source.clone(), filename: "file.dat" }
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/item", 200, "firsttail")
+        if mode == "writer" {
+            let root = std.sys.Fs.read_link("/proc/self/cwd")?
+            let .Some(leaf) = atrium.platform.file_leaf(.Posix, root) else { fail NotFound {} }
+            assert leaf.starts_with(".atrium-transfer.blood-tmp-")
+            st.db_path = std.path.join(root, "device.sqlite")
+            provide { StallTransfer } {
+                let _ = dispatch_with_storage(mut st, move cmd)
+            }
+            fail NotFound {}
+        }
+        let tmp = std.r#test.TempDir.with_prefix("atrium-transfer")?
+        defer tmp.close_quiet()
+        st.db_path = tmp.join("device.sqlite")?
+        let path = hashed_attachment_path(st.db_path, source, "file.dat", "attachment.bin")
+        std.sys.write_text(path, "old")?
+        let partial = interrupt_writer(tmp.path(), mut st, cmd, path)?
+        // abort() kills and reaps the child. No orderly teardown ran.
+        assert std.sys.Fs.read_text(partial)? == "first" && std.sys.Fs.read_text(path)? == "old"
+        let dir = transfer_directory(st.db_path)
+        let other = std.path.join(dir, ".download.blood-tmp-not-ours")
+        let outside = std.path.join(std.path.parent(path)?, ".download.blood-tmp-1-2")
+        std.sys.write_text(other, "keep")?
+        std.sys.write_text(outside, "outside")?
+        assert recover_transfers(st.db_path) && !std.sys.Fs.exists(partial)?
+        assert std.sys.Fs.read_text(path)? == "old"
+        source.ticket += 1
+        let done = dispatch_with_storage(mut st, .DownloadAndOpenFile { source, filename: "file.dat" })
+        assert done.pop()? is .FileReadyToOpen { path: published, .. } && published == path
+        assert http.ClientStubCtrl.request_count() == 1 && std.sys.Fs.read_text(path)? == "firsttail"
+        assert std.sys.Fs.read_text(other)? == "keep" && std.sys.Fs.read_text(outside)? == "outside"
+        assert std.sys.Fs.list(dir)?.len() == 2
+        std.sys.Stdio.write_out("Transfer lock, killed writer, recovery and retry passed\n")?
+    }
+}
