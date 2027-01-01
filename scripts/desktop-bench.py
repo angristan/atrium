@@ -284,8 +284,8 @@ DEMO = {
     "ready": [[402, 8, 118, 18], [412, 145, 250, 58], [410, 785, 144, 18]],
     "scroll": [700, 400, 4], "scrolled": [[420, 230, 220, 80]],
     "composer": [600, 790, 1], "typed": [[402, 786, 7, 16]],
-    "search": "Control_L+k", "query": "p", "results": [[451, 180, 90, 30]],
-    "room": [160, 475, 1], "switched": [[402, 8, 126, 18], [402, 676, 245, 17]],
+    "search": "Control_L+k", "search_open_s": .75, "query": "p", "results": [[451, 180, 90, 30]],
+    "room": [160, 510, 1], "switched": [[402, 8, 126, 18], [402, 676, 245, 17]],
 }
 
 
@@ -513,9 +513,9 @@ def replay(screen, client, refs, plan, args, started, workspace, sync=None):
             # The first changed sample may already match every reference.
             samples.setdefault(first, final)
 
-    def prepare(action):
+    def prepare(action, delay=.35):
         screen.event(action)
-        time.sleep(.35)
+        time.sleep(delay)
 
     assisted = plan.get("restore") == "cinny-5.0.1"
     if assisted:
@@ -545,7 +545,7 @@ def replay(screen, client, refs, plan, args, started, workspace, sync=None):
     prepare(plan["composer"])
     capture("input", plan["typed"], "x")
     prepare("BackSpace")
-    prepare(plan["search"])
+    prepare(plan["search"], plan.get("search_open_s", .35))
     capture("search", plan["results"], plan["query"])
     prepare("Escape")
     capture("room", plan["switched"], plan["room"])
