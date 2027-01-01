@@ -1,0 +1,147 @@
+namespace matrix.store
+
+priv struct RxFixture {
+    rid: str
+    m1: str
+    rx_alice: str
+    rx_bob: str
+    rx_me: str
+    red_alice: str
+    red_me: str
+}
+
+priv fn rx_json(id: str, sender: str, target: str, key: str, ts: i64) -> str {
+    "{\"event_id\":\"$id\",\"sender\":\"$sender\",\"type\":\"m.reaction\",\"origin_server_ts\":$ts,\"content\":{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":\"$target\",\"key\":\"$key\"}}}"
+}
+
+priv fn rx_fixture() -> RxFixture {
+    RxFixture {
+        rid: "!rx:example.org"
+        m1: r#"{"event_id":"$m1","sender":"@alice:example.org","type":"m.room.message","origin_server_ts":1000,"content":{"msgtype":"m.text","body":"Draft"}}"#
+        rx_alice: rx_json("$$rx_alice", "@alice:example.org", "$$m1", "👍", 1100i64)
+        rx_bob: rx_json("$$rx_bob", "@bob:example.org", "$$m1", "👍", 1200i64)
+        rx_me: rx_json("$$rx_me", "@me:example.org", "$$m1", "👍", 1300i64)
+        red_alice: r#"{"event_id":"$red_alice","sender":"@alice:example.org","type":"m.room.redaction","origin_server_ts":1450,"redacts":"$rx_alice","content":{}}"#
+        red_me: r#"{"event_id":"$red_me","sender":"@me:example.org","type":"m.room.redaction","origin_server_ts":1400,"redacts":"$rx_me","content":{}}"#
+    }
+}
+
+priv fn rx_sync(batch: str, room_id: str, events_json: str, limited: bool = false) -> matrix.types.SyncResponse fails { matrix.types.MatrixError } {
+    let lim = if limited { "true" } else { "false" }
+    matrix.types.parse_sync_response_json(
+        "{\"next_batch\":\"$batch\",\"rooms\":{\"join\":{\"$room_id\":{\"timeline\":{\"limited\":$lim,\"events\":[$events_json]}}}}}"
+    )?
+}
+
+priv fn rx_page(room_id: str, events_json: str, end_tok: str = "") -> matrix.types.MessagesPage fails { matrix.types.MatrixError } {
+    matrix.types.parse_messages_page_json(room_id, "{\"start\":\"s1\",\"end\":\"$end_tok\",\"chunk\":[$events_json]}")?
+}
+
+priv fn assert_thumbs(msg: matrix.types.AggregatedMessage, expected: [str], my_id: str) {
+    assert msg.reactions.len() == 1u64
+    let rg = msg.reactions[0u64]
+    assert rg.key == "👍" && rg.count == expected.len() && rg.senders.len() == expected.len()
+    for sender in expected { assert rg.senders.contains(sender) }
+    assert rg.me_reacted == !my_id.is_empty() && rg.my_event_id == my_id
+}
+
+test "repeated reaction event IDs across history pages, context and live sync deduplicate per sender" {
+    let f = rx_fixture()
+    let rx_alice_dup = rx_json("$$rx_alice_dup", "@alice:example.org", "$$m1", "👍", 1350i64)
+    let rx_alice_party = rx_json("$$rx_alice_party", "@alice:example.org", "$$m1", "🎉", 1400i64)
+    let s = MatrixStore.new("@me:example.org")
+
+    s.apply_sync(rx_sync("b1", f.rid, "${f.m1},${f.rx_alice}")?)
+    let ctx_page = [
+        matrix.types.parse_timeline_event_str(f.rid, f.rx_alice)?,
+        matrix.types.parse_timeline_event_str(f.rid, f.rx_bob)?,
+        matrix.types.parse_timeline_event_str(f.rid, f.rx_alice)?,
+    ]
+    // Verifies event-ID deduplication across sync and duplicate entries within one page.
+    assert s.merge_room_page(f.rid, ctx_page).inserted == 1u64
+
+    s.prepend_history(f.rid, rx_page(f.rid, "$rx_alice_party,${f.rx_me},${f.rx_bob},${f.rx_alice},${f.m1}", "p0")?)
+    // Replaying existing IDs inserts nothing; adding a second Alice ID still keeps one vote per sender.
+    assert s.merge_room_page(f.rid, ctx_page).inserted == 0u64
+    s.apply_sync(rx_sync("b2", f.rid, "${f.rx_alice},${f.rx_bob},${f.rx_me},$rx_alice_dup")?)
+
+    let tl = s.aggregated_timeline(f.rid)
+    assert tl.len() == 1u64
+    let .Some(msg) = s.resolved_message(f.rid, "$$m1") else { assert false; return }
+    assert msg.reactions.len() == 2u64
+
+    let ti = if msg.reactions[0u64].key == "👍" { 0u64 } else { 1u64 }
+    let thumbs = msg.reactions[ti]
+    let party = msg.reactions[1u64 - ti]
+    assert thumbs.key == "👍" && thumbs.count == 3u64 && thumbs.senders.len() == 3u64
+    for sender in ["@alice:example.org", "@bob:example.org", "@me:example.org"] {
+        assert thumbs.senders.contains(sender)
+    }
+    assert thumbs.me_reacted && thumbs.my_event_id == "$$rx_me"
+    assert party.key == "🎉" && party.count == 1u64 && party.senders == ["@alice:example.org"]
+    assert !party.me_reacted && party.my_event_id.is_empty()
+}
+
+test "reaction redaction survives older page replay via history and context" {
+    let f = rx_fixture()
+    for path in ["history", "context"] {
+        let s = MatrixStore.new("@me:example.org")
+        s.apply_sync(rx_sync("b1", f.rid, "${f.m1},${f.rx_alice},${f.rx_bob},${f.rx_me}")?)
+        s.apply_sync(rx_sync("b2", f.rid, "${f.red_me},${f.red_alice}")?)
+
+        let older = rx_page(f.rid, "${f.rx_me},${f.rx_bob},${f.rx_alice},${f.m1}")?
+        if path == "history" {
+            s.prepend_history(f.rid, move older)
+        } else {
+            assert s.merge_room_page(f.rid, older.chunk.view_of()).inserted == 0u64
+        }
+        let tl_after_page = s.aggregated_timeline(f.rid)
+        assert tl_after_page.len() == 1u64
+        assert_thumbs(tl_after_page[0u64], ["@bob:example.org"], "")
+
+        s.apply_sync(rx_sync("b3", f.rid, "${f.rx_me},${f.rx_alice}")?)
+        let tl_after_sync = s.aggregated_timeline(f.rid)
+        assert tl_after_sync.len() == 1u64
+        assert_thumbs(tl_after_sync[0u64], ["@bob:example.org"], "")
+    }
+}
+
+test "redacted reaction stays removed after limited sync gap and older history replay" {
+    let f = rx_fixture()
+    let m2 = r#"{"event_id":"$m2","sender":"@bob:example.org","type":"m.room.message","origin_server_ts":5000,"content":{"msgtype":"m.text","body":"After gap"}}"#
+    let s = MatrixStore.new("@me:example.org")
+
+    s.apply_sync(rx_sync("b1", f.rid, "${f.m1},${f.rx_alice},${f.rx_bob},${f.rx_me}")?)
+    s.apply_sync(rx_sync("b2", f.rid, f.red_alice)?)
+    s.apply_sync(rx_sync("b3", f.rid, m2, true)?)
+    assert s.resolved_message(f.rid, "$$m1").is_none()
+
+    s.prepend_history(f.rid, rx_page(f.rid, "${f.rx_me},${f.rx_bob},${f.rx_alice},${f.m1}")?)
+    let tl = s.aggregated_timeline(f.rid)
+    assert tl.len() == 2u64 && tl[0u64].event.event_id == "$$m1" && tl[1u64].event.event_id == "$$m2"
+    assert_thumbs(tl[0u64], ["@bob:example.org", "@me:example.org"], "$$rx_me")
+    assert tl[1u64].reactions.is_empty()
+}
+
+test "context-first detached reactions deduplicate and respect sync and recorded redactions" {
+    let f = rx_fixture()
+    let s = MatrixStore.new("@me:example.org")
+    let detached = [
+        matrix.types.parse_timeline_event_str(f.rid, f.rx_alice)?,
+        matrix.types.parse_timeline_event_str(f.rid, f.rx_bob)?,
+    ]
+    assert s.merge_room_page(f.rid, detached).inserted == 2u64
+    assert s.merge_room_page(f.rid, detached).inserted == 0u64
+
+    s.apply_sync(rx_sync("b1", f.rid, "${f.m1},${f.red_alice}")?)
+    s.prepend_history(f.rid, rx_page(f.rid, "${f.rx_bob},${f.rx_alice},${f.m1}")?)
+
+    let tl = s.aggregated_timeline(f.rid)
+    assert tl.len() == 1u64
+    assert_thumbs(tl[0u64], ["@bob:example.org"], "")
+
+    s.record_redaction(f.rid, "$$rx_bob", "$$red_bob")
+    assert s.merge_room_page(f.rid, [matrix.types.parse_timeline_event_str(f.rid, f.rx_bob)?]).inserted == 0u64
+    let .Some(after) = s.resolved_message(f.rid, "$$m1") else { assert false; return }
+    assert after.reactions.is_empty()
+}
