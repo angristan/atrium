@@ -24,6 +24,7 @@ typedef struct {
     guint position, duration, paused_ticks;
     gboolean hold_resume, waiting;
     gint advance;
+    guint cancel_at, submitted;
     GByteArray *data;
     guint8 peaks[NOTE_BUCKETS]; // one peak per 20 ms, reduced after EOS
 } VoiceNote;
@@ -120,6 +121,11 @@ int32_t atrium_voice_note_test(uint64_t id, uint32_t op) {
     g_mutex_lock(&lock);
     VoiceNote *n = current_note;
     gboolean ok = FALSE;
+    if (op == 5) {
+        gint count = n && n->id == id && n->synthetic && n->status ? (gint)n->submitted : -1;
+        g_mutex_unlock(&lock);
+        return count;
+    }
     if (op == 4) ok = id && id == last_test_resume;
     else if (n && n->id == id && n->synthetic && n->playing && !n->status) {
         if (op == 1 && n->phase == NOTE_PAUSED) {
@@ -237,7 +243,10 @@ static gpointer note_run(gpointer user) {
         g_signal_connect(sink, "handoff", G_CALLBACK(note_ogg), n);
         gst_object_unref(sink);
     }
+    if (g_atomic_int_get(&n->cancel)) goto done;
     if (gst_element_set_state(pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) goto done;
+    if (n->cancel_at == 1) g_atomic_int_set(&n->cancel, 1);
+    if (g_atomic_int_get(&n->cancel)) goto done;
     if (!n->synthetic) {
         GstElement *dev = gst_bin_get_by_name(GST_BIN(pipe), "device");
         gboolean real = real_device(dev);
@@ -247,10 +256,17 @@ static gpointer note_run(gpointer user) {
     if (n->playing) {
         GstElement *src = gst_bin_get_by_name(GST_BIN(pipe), "input");
         GstBuffer *buf = gst_buffer_new_memdup(n->data->data, n->data->len);
-        GstFlowReturn flow;
-        g_signal_emit_by_name(src, "push-buffer", buf, &flow);
+        GstFlowReturn flow = GST_FLOW_FLUSHING;
+        if (!g_atomic_int_get(&n->cancel)) {
+            g_signal_emit_by_name(src, "push-buffer", buf, &flow);
+            n->submitted++;
+        }
+        if (n->cancel_at == 2) g_atomic_int_set(&n->cancel, 1);
         gst_buffer_unref(buf);
-        if (flow == GST_FLOW_OK) g_signal_emit_by_name(src, "end-of-stream", &flow);
+        if (flow == GST_FLOW_OK && !g_atomic_int_get(&n->cancel)) {
+            g_signal_emit_by_name(src, "end-of-stream", &flow);
+            n->submitted++;
+        }
         gst_object_unref(src);
         if (flow != GST_FLOW_OK) goto done;
     }
@@ -310,7 +326,7 @@ done:
 
 // Bit 0 selects playback; bit 1 selects synthetic devices (tests only).
 uint64_t atrium_voice_note_open(uint32_t mode, const uint8_t *bytes, size_t len) {
-    if (mode > 3 || len > NOTE_BYTES || !gst_init_check(NULL, NULL, NULL)) return 0;
+    if ((mode > 3 && mode != 7 && mode != 11) || len > NOTE_BYTES || !gst_init_check(NULL, NULL, NULL)) return 0;
     if ((mode & 1) ? (len < 4 || memcmp(bytes, "OggS", 4)) : len != 0) return 0;
     g_mutex_lock(&lock);
     uint64_t id = 0;
@@ -319,6 +335,8 @@ uint64_t atrium_voice_note_open(uint32_t mode, const uint8_t *bytes, size_t len)
         n->id = ++serial;
         n->playing = mode & 1;
         n->synthetic = mode & 2;
+        // Synthetic playback only: cancel on return from activation (7) or push (11).
+        n->cancel_at = mode >> 2;
         n->data = g_byte_array_new();
         if (len) g_byte_array_append(n->data, bytes, len);
         GThread *thread = g_thread_try_new("voice-note", note_run, n, NULL);

@@ -575,7 +575,7 @@ test "held Space never activates Record or Send or types after focus returns to 
             w.prefer(.Instant)
             keyboard_frame(mut s, mut w, mut sh)
             let actions = ui.key("atrium-root").child("note-overlay").child("note-card:5").child("actions")
-            let id = actions.child(if step == .Ready { "record" } else { "send:0" })
+            let id = actions.child(if step == .Ready { "record:0" } else { "send:0" })
             w.input_with(mut s, .Focus { id }, draw, handle_msg)
             keyboard_frame(mut s, mut w, mut sh)
             assert_row_focus(w, id)
@@ -707,9 +707,9 @@ test "gallery Play binds the rendered voice descriptor and keeps a fresh keyboar
     }
 }
 
-test "capture interruption withdraws staged and held Send even when confirmed in the same drain" {
+test "capture interruption and backoff withdraw staged and held Send even with same-drain recovery" {
     provide { atrium.voice.Native, std.sys.Clock.Test } {
-        for stage in ["held", "redrawn", "staged"] {
+        for stage in ["held", "redrawn", "staged", "offline-staged", "offline-held"] {
             let s = note_fixture()
             let h = NoteRuntime {}
             let v = VoiceRuntime {}
@@ -732,20 +732,22 @@ test "capture interruption withdraws staged and held Send even when confirmed in
             let stale = note_msg(s, .Send)
             w.input_with(mut s, .Down { x, y }, draw, handle_msg)
             assert w.pressed() == send
-            if stage == "staged" {
+            if stage == "staged" || stage == "offline-staged" {
                 w.input_with(mut s, .Up { x, y }, draw, handle_msg)
                 assert s.note.intent == .Some(.Send)
                 assert !note_pump(mut h, mut s, .AfterInput) && s.outgoing.is_empty()
             }
-            interrupt_capture(mut v, mut h, mut s, s.session_gen)
-            receive(mut s, .CaptureConfirmed { session_gen: s.session_gen })
+            if stage.starts_with("offline") { note_reconnect(mut s) } else {
+                interrupt_capture(mut v, mut h, mut s, s.session_gen)
+                receive(mut s, .CaptureConfirmed { session_gen: s.session_gen })
+            }
             assert !s.capture_blocked && s.note.intent.is_none()
             if stage == "redrawn" {
                 w.invalidate()
                 let _ = w.step_with(s, mut sh, text, draw)
                 assert w.rect_of(send).is_none()
             }
-            if stage != "staged" { w.input_with(mut s, .Up { x, y }, draw, handle_msg) }
+            if stage != "staged" && stage != "offline-staged" { w.input_with(mut s, .Up { x, y }, draw, handle_msg) }
             inbox_msg(mut s, move stale)
             assert s.note.intent.is_none()
             let _ = note_pump(mut h, mut s, .AfterDrain)
@@ -818,6 +820,77 @@ test "Gallery explains the voice size limit without downloading oversized clips"
             press_key(mut s, mut w, mut sh, .Enter)
             assert s.toasts.len() == 1 && s.toasts[0].message.contains(limit)
             assert s.note.intent.is_none() && s.pending_worker_cmds.is_empty()
+        }
+    }
+}
+
+priv fn note_reconnect(mut s: AppState) {
+    receive(mut s, .SyncErr { message: "offline", session_gen: s.session_gen, retry_after_ms: 500 })
+    receive(mut s, .SyncOk { session_gen: s.session_gen, is_initial: false,
+        sync: matrix.types.SyncResponse { next_batch: "recovered" } })
+}
+
+test "same-drain backoff retires held and staged Record and Resume while keeping Stop" {
+    for choice in [NoteChoice.Record, .Resume] {
+        let s = note_fixture()
+        s.note.joined = s.store.join_stamp(s.active_room_id)
+        s.note.step = if choice == .Resume { .Preview } else { .Ready }
+        if choice == .Resume { s.note.phase = .Paused }
+        let stale = note_msg(s, choice.clone())
+        let stop = note_msg(s, .Stop)
+        press_note(mut s, choice.clone())
+        assert s.note.intent == .Some(choice.clone())
+        note_reconnect(mut s)
+        assert s.note.intent.is_none()
+        inbox_msg(mut s, move stale)
+        assert s.note.intent.is_none()
+        press_note(mut s, choice.clone())
+        assert s.note.intent == .Some(choice.clone())
+        if choice == .Resume {
+            inbox_msg(mut s, move stop)
+            assert s.note.intent == .Some(.Stop)
+        }
+    }
+}
+
+test "direct Gallery activation tracks the second card across a ticket change unless focus moved" {
+    provide { ui.WindowHost, atrium.voice.Native, std.sys.Clock.Test } {
+        for moved in [false, true] {
+            let s = playable_note()
+            s.gallery_capacity = 2
+            let h = NoteRuntime {}
+            s.store.apply_sync(matrix.types.SyncResponse { next_batch: "more", joined_rooms: [
+                matrix.types.JoinedRoomSync { room_id: "!a:srv", timeline_events: [gallery_event("first", .File, 2)] }
+            ] })
+            s.store_revision += 1
+            s.drawer_tab = .Gallery
+            s.drawer_w = ui.motion.Track.rest(356.0)
+            s.pending_focus = .Gallery
+            let w = ui.Scene.open<Msg>(2048, 1180.0, 640.0)
+            let sh = ui.Window.headless(.Dark)
+            w.prefer(.Instant)
+            keyboard_frame(mut s, mut w, mut sh)
+            let first = w.focused()
+            assert s.gallery.anchor == "first" && first == gallery_focus_id(s)
+            let .Some(ev) = s.store.current_attachment("!a:srv", "note") else { fail NotFound {} }
+            let second = focus_target_id(.Gallery).child("media-note").child(note_play_key(s, note_binding(s, ev)))
+            assert w.control(second).is_some()
+            w.input_with(mut s, .Focus { id: second }, draw, handle_msg)
+            keyboard_frame(mut s, mut w, mut sh)
+            assert w.focused() == second && s.gallery.selected == 0
+            w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw, handle_msg)
+            assert s.gallery.selected == 1 && s.note.intent == .Some(.Play("note"))
+            assert note_pump(mut h, mut s, .AfterInput)
+            if moved {
+                w.input_with(mut s, .Focus { id: first }, draw, handle_msg)
+                let _ = w.step_host_with(s, mut sh, draw)
+                assert w.focused() == first
+            }
+            w.invalidate()
+            keyboard_frame(mut s, mut w, mut sh)
+            assert second != gallery_focus_id(s)
+            assert w.focused() == (if moved { first } else { gallery_focus_id(s) })
+            cancel_note(mut h, mut s)
         }
     }
 }
