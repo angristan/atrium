@@ -14,3 +14,91 @@ test "transfer bounds long cache names including the atomic suffix and keeps ext
         }
     }
 }
+
+test "transfer restart reclaims only abandoned staging files and respects a live owner" {
+    provide { http.Client.Stub(.empty()), std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+        std.sim.NetEnv, std.sys.Random.Fixed, std.sys.MemFs } {
+        let st = signed_in_worker()
+        st.db_path = "/device.sqlite"
+        let source = transfer_fixture(mut st, "item", "mxc://srv/item", "file.dat", false)
+        let dir = "/media-cache-transfers-v1"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let lock = std.path.join(dir, "owner.lock")
+        let staged = std.sys.AtomicFile.create(std.path.join(dir, "download"), 0o600)?
+        let written = try staged.write_all("partial")
+        let (tmp, fd) = staged.into_parts()
+        std.sys.Fs.close(move fd)?
+        assert written.is_ok()
+        let abandoned = tmp.to_str_lossy()
+        let other = std.path.join(dir, ".download.blood-tmp-a-1")
+        std.sys.write_text(other, "unrelated")?
+        let unrelated = "/.download.blood-tmp-1-2"
+        std.sys.write_text(unrelated, "outside")?
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/item", 200, "content")
+        let busy = std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, || -> Vec<atrium.WorkerEvent> {
+            dispatch_with_storage(mut st, .DownloadAndOpenFile { source: source.clone(), filename: "file.dat" })
+        })?
+        assert http.ClientStubCtrl.request_count() == 0 && busy.pop()? is .TransferFailed { reason: .Storage, .. }
+        assert std.sys.Fs.read_text(abandoned)? == "partial"
+        source.ticket += 1
+        let done = dispatch_with_storage(mut st, .DownloadAndOpenFile { source, filename: "file.dat" })
+        let .FileReadyToOpen { path, .. } = done.pop()? else { fail NotFound {} }
+        assert std.sys.Fs.read_text(path)? == "content" && !std.sys.Fs.exists(abandoned)?
+        assert std.sys.Fs.read_text(other)? == "unrelated" && std.sys.Fs.read_text(unrelated)? == "outside"
+    }
+}
+
+test "transfer account recovery skips symlinks, directories and active stages" {
+    provide { std.sys.MemFs } {
+        let db = "/device.sqlite"
+        let dir = transfer_directory(db)
+        let other = "/other"
+        let leaf = ".download.blood-tmp-123-45"
+        std.sys.Fs.create_dir_mode(other, 0o700)?
+        std.sys.write_text(std.path.join(other, leaf), "other")?
+        std.sys.Fs.symlink(other, dir)?
+        assert !recover_transfers(db)
+        assert std.sys.Fs.read_text(std.path.join(other, leaf))? == "other"
+        std.sys.Fs.remove(dir)?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let abandoned = std.path.join(dir, leaf)
+        let link = std.path.join(dir, ".download.blood-tmp-456-10")
+        let folder = std.path.join(dir, ".download.blood-tmp-789-10")
+        std.sys.write_text(abandoned, "orphan")?
+        std.sys.Fs.symlink(std.path.join(other, leaf), link)?
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        assert !std.sys.Fs.with_lock(std.path.join(dir, "owner.lock"), .ExclusiveNonBlocking, || -> bool {
+            recover_transfers(db)
+        })?
+        assert std.sys.Fs.exists(abandoned)?
+        assert recover_transfers(db) && !std.sys.Fs.exists(abandoned)?
+        assert std.sys.Fs.read_link(link)? == std.path.join(other, leaf)
+        assert std.sys.Fs.lstat(folder)?.kind is .Dir
+    }
+}
+
+priv layer RefuseTransferRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "rename")
+    }
+    ..
+}
+
+test "transfer publication failure preserves old bytes and removes the private temp" {
+    provide { http.Client.Stub(.empty()), std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+        std.sim.NetEnv, std.sys.Random.Fixed, std.sys.MemFs } {
+        let st = signed_in_worker()
+        st.db_path = "/device.sqlite"
+        let source = transfer_fixture(mut st, "item", "mxc://srv/item", "file.dat", false)
+        let path = hashed_attachment_path(st.db_path, source, "file.dat", "attachment.bin")
+        std.sys.write_text(path, "old")?
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/item", 200, "new")
+        provide { RefuseTransferRename } {
+            let failed = dispatch_with_storage(mut st, .DownloadAndOpenFile { source, filename: "file.dat" })
+            assert failed.pop()? is .TransferFailed { reason: .Storage, .. }
+        }
+        assert std.sys.Fs.read_text(path)? == "old"
+        let entries = std.sys.Fs.list(transfer_directory(st.db_path))?
+        assert entries.len() == 1 && entries[0].name == "owner.lock"
+    }
+}
