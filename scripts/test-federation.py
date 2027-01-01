@@ -71,6 +71,9 @@ def synapse(directory, client, federation, peer, peer_directory):
     config = {
         "server_name": f"{HOST}:{tls_port}",
         "report_stats": False,
+        "presence": {"enabled": True},
+        # Permit the opt-in and withdrawal back to back (default burst: one).
+        "rc_presence": {"per_user": {"per_second": 0.1, "burst_count": 2}},
         "default_room_version": "12",
         "trusted_key_servers": [],
         "federation_domain_whitelist": [peer],
@@ -146,6 +149,7 @@ def run(directory):
                 if marker in (b"login", b"routing", b"join", b"remote invite", b"remote join",
                               b"origin membership", b"tablet sync", b"joining device sync", b"joined room",
                               b"joining device membership", b"joined encryption", b"origin roster", b"exchange", b"restore",
+                              b"presence-private", b"presence-online", b"presence-withdraw",
                               b"receipts-main", b"receipts-thread", b"receipts-private", b"receipts-local",
                               b"receipts-flag", b"receipts-public",
                               b"pin encrypted message", b"concurrent pins", b"unpin after sync", b"poll",

@@ -1,0 +1,65 @@
+namespace atrium.worker
+
+priv fn synapse_presence(
+    mut a: WorkerState, alice: matrix.types.Session, mut b: WorkerState, bob: matrix.types.Session,
+    tx: std.sync.Sink<atrium.WorkerEvent>, pulse: std.sync.Sink<u8>,
+) needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { matrix.types.MatrixError } {
+    synapse_check((try std.sys.Stdio.write_out("presence-private\n")).is_ok())?
+    let app = atrium.AppState {
+        store: a.store.clone(), session_gen: a.active_session_gen, session: .Some(alice.clone()),
+        demo_mode: false, screen: .Workspace
+    }
+    let _ = atrium.handle_msg(mut app, .OpenSettingsTab(.Account), ui.Cmds.new<atrium.Msg>())
+    synapse_check(a.sync_presence == .Offline && b.sync_presence == .Offline && app.availability.published == .Offline)?
+    let observer = make_client_cfg(bob)
+    synapse_check(matrix.api.get_presence(observer, alice.user_id)?.presence == "offline")?
+    for state in [matrix.types.Presence.Online, .Offline] {
+        let marker = if state == .Online { "presence-online\n" } else { "presence-withdraw\n" }
+        synapse_check((try std.sys.Stdio.write_out(marker)).is_ok())?
+        let message = if state == .Online { "synthetic status" } else { "" }
+        let _ = atrium.handle_msg(mut app, .Presence(.Choose(state)), ui.Cmds.new<atrium.Msg>())
+        let _ = atrium.handle_msg(mut app, .Presence(.Message(message.clone())), ui.Cmds.new<atrium.Msg>())
+        synapse_check(app.pending_worker_cmds.is_empty())?
+        let _ = atrium.handle_msg(mut app, .Presence(.Save), ui.Cmds.new<atrium.Msg>())
+        synapse_check(app.pending_worker_cmds.len() == 1 && app.availability.busy)?
+        let cmd = app.pending_worker_cmds.pop() catch { _ => fail .Store { message: "Missing presence command" } }
+        let result = synapse_dispatch(mut a, move cmd)?
+        synapse_check(result is .PresenceResult { result: .Ok(pe), .. } && pe.presence == state.wire() && pe.status_msg == message)?
+        synapse_apply(mut app, move result)
+        synapse_check(!app.availability.busy && app.availability.published == state && a.sync_presence == state)?
+        let _ = synapse_sync(mut a, alice, tx, pulse)?
+        // Require a fresh event on the other account, including the offline transition.
+        let observed = false
+        for _ in 0..24 {
+            let delta = synapse_sync(mut b, bob, tx, pulse)?
+            for event in delta.presence_events {
+                if event.sender == alice.user_id && event.presence == state.wire() && event.status_msg == message {
+                    observed = true
+                }
+            }
+            if observed { break }
+        }
+        synapse_check(observed && b.sync_presence == .Offline)?
+        synapse_check(b.store.presence.get_view_str(alice.user_id) is .Some(saved)
+            && saved.presence == state.wire() && saved.status_msg == message)?
+        let current = matrix.api.get_presence(observer, alice.user_id)?
+        synapse_check(current.presence == state.wire() && current.status_msg == message)?
+    }
+}
+
+priv fn synapse_presence_disabled(port: u64, password: str)
+    needs { http.Client, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { matrix.types.MatrixError } {
+    let sess = matrix.api.login_password("http://127.0.0.1:${port}", matrix.api.LoginRequest {
+        user: "alice", password: password.clone()
+    })?
+    let st = WorkerState {
+        session: .Some(sess.clone()), active_session_gen: 1, store: matrix.store.MatrixStore.new(sess.user_id)
+    }
+    let result = synapse_dispatch(mut st, .Presence {
+        session_gen: 1, update: .Some(atrium.PresenceUpdate { state: .Online, message: "disabled fixture" })
+    })?
+    synapse_check(result is .PresenceResult { result: .Err(reason), .. } && reason.contains("disabled"))?
+    synapse_check(st.sync_presence == .Offline && st.store.presence.is_empty())?
+    let refreshed = synapse_dispatch(mut st, .Presence { session_gen: 1, update: .None })?
+    synapse_check(refreshed is .PresenceResult { result: .Ok(pe), .. } && pe.presence == "offline" && pe.status_msg.is_empty())?
+}

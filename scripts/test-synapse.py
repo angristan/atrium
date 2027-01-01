@@ -89,6 +89,9 @@ def run(directory, interop):
                            "type": "http", "resources": [{"names": ["client"]}]}],
         }
         if not interop:
+            config["presence"] = {"enabled": True}
+            # Permit the opt-in and withdrawal back to back (default burst: one).
+            config["rc_presence"] = {"per_user": {"per_second": 0.1, "burst_count": 2}}
             config["max_upload_size"] = "64K"
             config["allow_guest_access"] = True
             config["rc_registration"] = {"per_second": 1, "burst_count": 8}
@@ -150,6 +153,7 @@ def run(directory, interop):
                               b"origin membership", b"tablet sync", b"joining device sync", b"joined room",
                               b"joining device membership", b"joined encryption", b"direct echo",
                               b"origin roster", b"exchange", b"restore",
+                              b"presence-private", b"presence-online", b"presence-withdraw",
                               b"receipts-main", b"receipts-thread", b"receipts-private", b"receipts-local",
                               b"receipts-flag", b"receipts-public",
                               b"pin encrypted message", b"concurrent pins", b"unpin after sync",
@@ -162,6 +166,17 @@ def run(directory, interop):
                               b"logout", b"refresh-login", b"refresh-rotation", b"refresh-expiry"):
                     stage = marker.decode()
             sys.exit(f"Synapse scenario failed during {stage}.")
+
+    if not interop:
+        # Synapse acknowledges presence PUTs even when publication is disabled.
+        config["presence"] = {"enabled": False}
+        (directory / "homeserver.yaml").write_text(json.dumps(config))
+        with homeserver(command, directory, port):
+            result = subprocess.run([client], cwd=directory, timeout=30,
+                                    input=f"{port}\n{alice}\npresence-disabled".encode(),
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if result.returncode or result.stdout != b"passed\n":
+                sys.exit("Synapse scenario failed during disabled presence.")
 
 
 @contextmanager
