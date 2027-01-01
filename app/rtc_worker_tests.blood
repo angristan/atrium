@@ -156,3 +156,62 @@ test "sticky-only losing and unkeyed decryptions retire pending envelopes in bot
         assert ui.find_event_index(rid, "$$late1").is_none()
     }
 }
+
+test "key file recovery after idle sync shares one expiry cutoff with the UI despite clock rollback" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(.empty()) } {
+            let rid = "!r:srv"
+            let sender = matrix.crypto.CryptoMachine.new(matrix.crypto.OlmAccount.from_seeds(
+                "@bob:srv", "B", [3u8; 32], [4u8; 32]
+            ))
+            let payload = sender.encrypt_room_event(rid, "org.example.cursor", r#"{"sticky_key":"live"}"#)?
+            let .Some(session) = sender.outbound_sessions.get_view_str(rid) else { assert false; return }
+            let json = """
+                [{"algorithm":"m.megolm.v1.aes-sha2","room_id":"$rid","sender_key":"${sender.account.curve25519_key_b64()}",
+                  "session_id":"${session.session_id}","session_key":"${session.session_key_from_start()}"}]
+                """
+            std.sys.write_text("export.txt", matrix.recovery.key_export_fixture(json, "test"))?
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            for idle in [false, true] {
+                let st = signed_in_worker()
+                st.crypto = .Some(fixture_identity(storage_session()))
+                let now = atrium.overlays.wall_time_ms()
+                let jr = matrix.types.JoinedRoomSync { room_id: rid.clone() }
+                for i in 0..256 {
+                    jr.sticky_events.push(matrix.types.TimelineEvent {
+                        room_id: rid.clone(), event_id: "$$old$i", sender: "@bob:srv", event_type: "org.example.cursor"
+                        raw_content: "{\"sticky_key\":\"old$i\"}", sticky_duration_ms: .Some(600000), sticky_remaining_ms: .Some(100)
+                    })
+                }
+                jr.sticky_events.push(matrix.types.TimelineEvent {
+                    room_id: rid.clone(), event_id: "$$live", sender: "@bob:srv", event_type: "m.room.encrypted"
+                    is_encrypted: true, decrypted_ok: false, msgtype: .Encrypted, raw_content: payload.clone()
+                    sticky_duration_ms: .Some(600000), sticky_remaining_ms: .Some(200)
+                })
+                st.store.apply_sync(matrix.types.SyncResponse { next_batch: "a", joined_rooms: [jr] }, now)
+                let app = atrium.AppState { store: st.store.clone(), demo_mode: false, session_gen: 7 }
+                if idle {
+                    // Simulate a later empty poll followed by a backwards wall clock step.
+                    st.sync_in_flight_gen = .Some(7)
+                    assert finish_sync_reply(mut st, SyncDone {
+                        session_gen: 7, is_initial: false, was_manual: false, received_wall_ms: now + 100
+                        outcome: .Ok { resp: matrix.types.SyncResponse { next_batch: "idle" }, filter_id: "" }
+                    }).is_empty()
+                    assert st.store.next_batch == "idle"
+                } else {
+                    std.sys.Clock.Test.advance(std.time.millis(100))
+                }
+                let events = dispatch_with_storage(mut st, .ImportKeyFile {
+                    path: "export.txt", passphrase: "test", session_gen: 7
+                })
+                assert events.len() == 1 && events[0] is .KeysRecovered { decrypted_events: 1, .. }
+                let active = st.store.sticky_events(rid, "org.example.cursor", now + 100)
+                assert active.len() == 1 && active[0].event_id == "$$live"
+                app.wall_time_ms = now + 500
+                for event in move events { synapse_apply(mut app, move event) }
+                assert app.store.sticky_events(rid, "org.example.cursor", now + 100) == active
+                assert app.store.sticky_events(rid, "org.example.cursor", now + 200).is_empty()
+            }
+        }
+    }
+}
