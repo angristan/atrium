@@ -23,11 +23,15 @@ test "backup verification interrupts an active call on current unknown token wit
             refresh_serial: 0, count: 0, result: .Failed(err) }, tx, pulse)
         assert st.call.is_none() && !st.refresh_required && is_sync_in_flight_for_current(st)
         assert events.try_recv() is .Ok(.CallUpdate { update, .. }) && update.phase == .Invalid
+        assert events.try_recv() is .Ok(.CaptureInterrupted { session_gen: 7 })
+        let expired = finish_poll(mut st, .UnknownToken { soft_logout: true })
+        assert expired.len() == 1 && expired[0] is .SessionExpired { session_gen: 7, soft_logout: true, .. }
+        assert st.session.is_none()
     }
 }
 
 test "backup device checks gate rotation and capture on a current Matrix rejection only" {
-    for mode in ["unknown", "unrelated", "stale", "pending", "no-grant", "released-first", "released-last"] {
+    for mode in ["unknown", "unrelated", "stale", "pending", "no-grant", "released-first", "released-last", "unrelated-first", "unrelated-last"] {
         provide { std.sys.Host, http.Client.Stub(.empty()) } {
             let st = offering_without_refresh()?
             let .Some(sess) = st.session.clone() else { assert false; return }
@@ -38,7 +42,7 @@ test "backup device checks gate rotation and capture on a current Matrix rejecti
             let sync = matrix.api.BackupSync.start(sess, m, matrix.api.lookup_backup(sess, [77u8; 32])?)?
             st.backup.sync = .Some(sync.clone())
             st.backup.running = .Some(0)
-            let code = if mode == "unrelated" { "UNTRUSTED_CODE" } else { "M_UNKNOWN_TOKEN" }
+            let code = if mode.starts_with("unrelated") { "UNTRUSTED_CODE" } else { "M_UNKNOWN_TOKEN" }
             http.ClientStubCtrl.on_get("/_matrix/client/v3/account/whoami", 401, "{\"errcode\":\"${code}\"}")
             let gate = new_login_gate()
             let replies = std.sync.Channel.unbounded<WorkerInput>()
@@ -49,23 +53,96 @@ test "backup device checks gate rotation and capture on a current Matrix rejecti
                 epoch: 0, count: 0, local: false, task: .Upload(move page) }, sink)
             let .Ok(.BackupDone(done)) = move replies.try_recv() else { assert false; return }
             let .Failed(err) = done.result else { assert false; return }
-            assert err is .Http { status: 401, unknown_token, .. } && unknown_token == (mode != "unrelated")
+            assert err is .Http { status: 401, unknown_token, .. } && unknown_token == (!mode.starts_with("unrelated"))
             assert !std.text.show(err).contains("UNTRUSTED_CODE")
             if mode == "stale" || mode == "pending" { st.refresh_serial = 1 }
             if mode == "pending" { st.pending_refresh = .Some(sess.clone()) }
             let commands: Vec<atrium.WorkerCmd> = []
-            if mode.starts_with("released") { commands.push(.Call { session_gen: 7, action: .Release }) }
+            let release = mode.ends_with("-first") || mode.ends_with("-last")
+            if release { commands.push(.Call { session_gen: 7, action: .Release }) }
             let before = http.ClientStubCtrl.request_count()
-            let out = drain_voice_events(mut st, move commands, .None, mode == "released-last", .Some(move done))
-            let rejected = mode != "unrelated" && mode != "stale" && mode != "pending"
+            let out = drain_voice_events(mut st, move commands, .None, mode.ends_with("-last"), .Some(move done))
+            let rejected = !mode.starts_with("unrelated") && mode != "stale" && mode != "pending"
             assert st.refresh_required == (rejected && mode != "no-grant")
             assert st.backup.sync.is_some() && st.backup.status == .Paused
-            assert http.ClientStubCtrl.request_count() == before && begin_refresh(mut st, 0).is_none()
+            assert begin_refresh(mut st, 0).is_none()
+            if release && !rejected {
+                let requests = http.ClientStubCtrl.requests()
+                assert requests.len() > before && requests[requests.len() - 1].url.ends_with("/m.call.hangup/call_2")
+            } else { assert http.ClientStubCtrl.request_count() == before }
             let interrupted = false
             for event in out { if event is .CaptureInterrupted { session_gen: 7 } { interrupted = true } }
             assert interrupted == rejected
-            if rejected { assert st.call.is_none() }
+            if rejected || release { assert st.call.is_none() }
             else if mode != "pending" { assert st.call.is_some() }
+        }
+    }
+}
+
+test "Secret Storage fallback keeps typed rejection at account data and recipient lookup" {
+    for recipient in [false, true] {
+        provide { http.Client.Stub(.empty()) } {
+            stub_backup_version()
+            let path = "/_matrix/client/v3/user/%40alice%3Asrv/account_data/m.megolm_backup.v1"
+            let error = r#"{"errcode":"M_UNKNOWN_TOKEN","error":"private-body","soft_logout":true}"#
+            if recipient { http.ClientStubCtrl.on_get(path, 200, "{}") }
+            else { http.ClientStubCtrl.on_get(path, 401, error) }
+            let result = try verify_backup_key(renewable(), std.enc.hex_32([78u8; 32])) {
+                if recipient && http.ClientStubCtrl.request_count() == 2 {
+                    http.ClientStubCtrl.clear_routes()
+                    http.ClientStubCtrl.on_get("/_matrix/client/v3/room_keys/version", 401, error)
+                }
+                true
+            }
+            let .Err(err) = result else { assert false; return }
+            assert err is .Http { status: 401, unknown_token: true, soft_logout: true, .. }
+            assert !std.text.show(err).contains("private-body")
+            assert http.ClientStubCtrl.request_count() == if recipient { 3u64 } else { 2u64 }
+        }
+    }
+}
+
+test "only a fresh successful sync after rejection restores capture with or without rotation" {
+    for rotate in [false, true] {
+        provide { std.sys.Host, http.Client.Stub(.empty()) } {
+            let st = signed_in_worker()
+            if rotate { st.session = .Some(renewable()) }
+            st.sync_in_flight_gen = .Some(7)
+            st.backup.running = .Some(0)
+            let done = BackupReply { generation: 7, serial: 0, epoch: 0, refresh_serial: 0, count: 0,
+                result: .Failed(.Http { status: 401, unknown_token: true, retry_after_ms: 0, soft_logout: false }) }
+            let events = drain_voice_events(mut st, [], .None, false, .Some(move done))
+            assert events[0] is .CaptureInterrupted { session_gen: 7 }
+            assert st.refresh_required == rotate
+            let ok = SyncOutcome.Ok { resp: matrix.types.SyncResponse { next_batch: "n" }, filter_id: "" }
+            assert finish_poll(mut st, ok.clone()).is_empty()
+            assert dispatch_stubbed(mut st, .Call { session_gen: 7, action: watch() }).is_empty() && st.call.is_none()
+            let requests = std.sync.Channel.unbounded<SyncReq>()
+            let sink = requests.sink()
+            defer { sink.release(); requests.release() }
+            if rotate {
+                http.ClientStubCtrl.on_post("/_matrix/client/v3/refresh", 200,
+                    r#"{"access_token":"second","refresh_token":"rotated"}"#)
+                assert begin_refresh(mut st, 0).is_some()
+                let ready = finish_poll(mut st, .RefreshDue)
+                let .RefreshReady { serial, .. } = ready[0] else { assert false; return }
+                maybe_launch_sync(mut st, sink)
+                assert requests.try_recv().is_err()
+                assert dispatch_with_storage(mut st, .RefreshSaved { session_gen: 7, serial }).is_empty()
+            }
+            maybe_launch_sync(mut st, sink)
+            assert requests.try_recv().is_ok()
+            assert finish_poll(mut st, ok.clone(), 6).is_empty()
+            if rotate {
+                let failed = finish_poll(mut st, .Err { message: "offline", retry_after_ms: 0 })
+                assert failed.len() == 1 && failed[0] is .SyncErr { .. }
+                assert st.capture != .Allowed
+                st.force_sync_now = true
+                maybe_launch_sync(mut st, sink)
+                assert requests.try_recv().is_ok()
+            }
+            let confirmed = finish_poll(mut st, move ok)
+            assert confirmed[0] is .CaptureConfirmed { session_gen: 7 } && st.capture == .Allowed
         }
     }
 }
