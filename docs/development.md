@@ -92,6 +92,7 @@ The single-server run also checks:
 
 - [Account lifecycle](../app/synapse_registration.blood): register a disposable local user, change the password and sign in again. The fixture checks the homeserver, user and device before calling the SDK’s account deactivation API once with `erase: false`. Synapse must acknowledge the change and reject the session’s next `/whoami` with `401 M_UNKNOWN_TOKEN`. Atrium has no desktop deactivation control.
 - [Direct messages](../app/synapse_direct.blood): two devices create encrypted chats with the same person in sequence. The second device has yet to sync the first change. Both devices must receive the original room and both new associations in `m.direct`. Matrix replaces this whole account-data event, so truly concurrent writes can still lose updates.
+- [Ignoring users](../app/synapse_ignore.blood): Alice ignores Bob on one device and removes him from the list on another. Both devices hide a previously visible message. Bob’s topic change still arrives, and Alice sees his new message after Unignore. Synapse can omit messages sent during the ignore period.
 - [Search](../app/synapse_search.blood): typing queues no server request. An explicit submission fetches the first page, then the test requests a second page and opens an uncached hit through `/context`.
 
 The default run also exercises [interrupted enrollment](../app/synapse_enrollment.blood) and [cleanup after saving the verified identity](../app/synapse_enrollment_cleanup.blood). The [QR scenario](../app/synapse_qr.blood) uses a signed display and an unsigned reader. It converts the displayed modules to PNG in memory, bypassing the desktop file picker. The [sharing scenario](../app/synapse_sharing.blood) signs the second device separately, grants access on both sides, cancels and repeats a request, approves delivery, reopens the vault, restores history and forgets the key. It checks that replacement keys cannot inherit a grant.
@@ -188,6 +189,14 @@ ATRIUM_VOICE_LOOPBACK=1 BLOOD_NO_VERDICT_CACHE=1 \
 
 The native test uses `audiotestsrc` and `fakesink`. The other tests use headless controls, fixture bytes and stubbed HTTP. They require no devices, account or homeserver.
 
+The [X11 voice scenario](../scripts/test-desktop-voice.py) needs the isolated [desktop test environment](#desktop-integration-tests) with GStreamer, a separate `BLOOD_CACHE_DIR` and a release build compiled with `-DATRIUM_TEST_VOICE_X11` in the native Clang invocation. Use only a trusted build from this checkout. The flag forces synthetic voice messages and disables real call devices. Keep it out of distributed packages.
+
+```sh
+python3 -IB scripts/test-desktop-voice.py /path/to/atrium-test-voice
+```
+
+The script checks the build marker and runs a private copy. It records and discards a clip, then previews a second recording, pauses, resumes and stops it while paused. Synapse must show no upload before **Send**, then exactly one matching the `m.audio` event. A second account downloads the Ogg Opus bytes and checks the advertised duration. This run uses a plaintext room and no physical audio devices.
+
 ## macOS builds
 
 [Build the app](../README.md#build-and-run) on an Apple Silicon Mac with the Xcode Command Line Tools. The [build script](../scripts/build-app.sh) signs and verifies both bundles. For release builds it also checks arm64 and the macOS 15 deployment target. For distribution, follow the [Developer ID packaging and notarization guide](macos-release.md).
@@ -236,6 +245,9 @@ binary="$(nix build --no-link --print-out-paths -f .)/bin/atrium"
 | `python3 -IB scripts/test-desktop-link.py "$binary"` | [X11 link consent](../scripts/test-desktop-link.py): cancel, select the second URL, authorize one authenticated request, then verify that redaction closes the preview. The HTTPS proxy forwards ordinary traffic to Synapse and supplies preview capability and content. No site lookup, image request or browser launch. Requires Clang, `dbus-monitor` and Python `cryptography`. |
 | `python3 -IB scripts/test-desktop-search.py "$binary"` | [Two X11 profiles](../scripts/test-desktop-search.py) on Synapse: cancel, decline, accept and compare separate local results. A restart or account switch invalidates earlier consent. The offer leaves focus unchanged and saves nothing automatically. A closed target stays closed. The test fails on `/search`, URL previews or room message sends. |
 | `python3 -IB scripts/test-desktop-inbox.py "$binary"` | [Two X11 Inboxes](../scripts/test-desktop-inbox.py) on Synapse: verify refusal, reciprocal approval, different counts, idle expiry after 30 seconds, account replacement, explicit switching and a closed peer. The fixture checks that an invitation stays pending. |
+| `python3 -IB scripts/test-desktop-wayland.py "$binary"` | [Two Wayland kiosks](../scripts/test-desktop-wayland.py): Weston emits the review and approval key presses while Atrium is stopped. The panel must still need approval on resume. Check unchanged counts before manual refresh, different peer totals and revocation on dismissal. |
+
+Run the Wayland scenario only in a private environment with trusted processes. It enables Weston’s debug protocol and subscribes with `weston-debug` after login. The test checks key delivery at the compositor and samples the visible result. [Headless tests](../app/profile_query_view_tests.blood) control when Atrium consumes input relative to each frame.
 
 The display tests use Xvfb, `xvfb-run`, `xdotool`, `xprop`, Weston, Mesa’s Vulkan driver, ImageMagick, `wl-clipboard` and `xclip`. The service tests build probes with Blood. Install D-Bus, GNOME Keyring and Python with Jeepney for the private services. The signed-in desktop tests also require Synapse. Check native macOS window and clipboard behavior separately. Use synthetic profiles only.
 

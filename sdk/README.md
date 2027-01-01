@@ -26,6 +26,8 @@ pub fn sync_once(mut store: matrix.store.MatrixStore, client: matrix.api.ClientC
 
 For continuous polling use [`matrix.SyncLoop`](sync_loop.blood). Process and save each batch before returning `.Continue` or `.Stop`. A failed callback leaves that batch available for replay. See the [stop and resume example](../app/synapse.blood) and [retry tests](sync_loop_tests.blood).
 
+For [sticky events](../docs/matrix-store.md#sticky-events), pass the receipt time in milliseconds as the second argument to `apply_sync`. Use the same clock for expiry and late decryption.
+
 To try [Simplified Sliding Sync](../docs/sliding-sync.md), use a separate device. `matrix.api.open_sliding_sync` checks the homeserver’s experimental API. Pages contain partial room state. Keep them separate from `MatrixStore.apply_sync` and save device messages before accepting a page.
 
 ## Media downloads

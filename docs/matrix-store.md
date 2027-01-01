@@ -30,6 +30,22 @@ Track [receipts](../sdk/thread_store_tests.blood) by scope. An unthreaded receip
 
 For preferences that expire on departure, compare `join_stamp(room_id)` only within the same account and room. `None` gives no confirmed join; `Some("")` identifies a legacy joined cache. A [recorded leave and rejoin](../sdk/join_stamp_tests.blood) changes the stamp. Atrium uses it to reject stale [thread mutes](../app/thread_alerts.blood) and [call history](../app/call_history.blood). A fresh leave and rejoin in one continuous incremental timeline can change the stamp. Full state, limited timelines and backfilled history alone cannot establish that transition.
 
+## Sticky events
+
+A [sticky event](https://spec.matrix.org/v1.20/client-server-api/#sticky-events) is a message the homeserver keeps including in relevant syncs for a limited time. **Expiry does not delete the message.** For example, a shared whiteboard could use `{"sticky_key":"pen","x":12,"y":4}` to publish one participant’s cursor.
+
+1. Call `matrix.api.get_versions` for the target homeserver. [`supports_sticky_events`](../sdk/sticky.blood) requires an advertised Matrix v1.20 or later v1 release. An older server could silently ignore the duration.
+2. Verify membership and room encryption. Supply the final event type and JSON in `matrix.api.StickySend`. For encrypted rooms, encrypt the content first and send `m.room.encrypted`. The SDK sends those bytes as supplied.
+3. `send_sticky_event` returns an event ID. For scheduled delivery, obtain [`delay_limits`](../sdk/delayed.blood) first. `delay_sticky_event` returns a delay ID and the sticky period starts on release. Neither function retries as an ordinary message. See the [request examples](../sdk/sticky_tests.blood).
+
+Pass the receipt time in milliseconds to `store.apply_sync(batch, received_ms)`. Read `store.sticky_events(room_id, event_type, now_ms)` with the same clock. The [in-memory map](../sdk/rtc_store.blood) groups by sender, decrypted type and string `sticky_key` within each joined room. Among competing updates, the latest intended expiry wins, then the lexicographically greatest event ID. A winning event containing only a key can clear a cursor. Your application interprets the content and checks its encryption status.
+
+Local expiry uses the server’s remaining duration at receipt. Decrypting an event later does not extend it. For [key recovery outside sync](../app/rtc_worker_tests.blood), call `advance_sticky_clock(now_ms)` before applying the decrypted batch. Forward the returned cutoff to any second store before delivering the updates. The cutoff never moves backward, so a large forward clock error can suppress otherwise live entries. History and SQLite reloads do not recreate this map.
+
+Each room has separate limits of 256 general keys, 256 pending encrypted events and 256 MatrixRTC bodies. Each raw body is limited to 64 KiB. That permits up to 48 MiB of raw content per room per store, excluding metadata and timeline copies. There is no global byte limit. [`rtc_sessions`](../sdk/rtc_store.blood) can still track memberships beyond the RTC body limit. A full pending queue can miss encrypted updates.
+
+The [map tests](../sdk/sticky_store_tests.blood) cover replacement, expiry, redaction and late keys. Our Synapse 1.165.0 fixture advertises versions through v1.17 with `org.matrix.msc4354` disabled. Stable sticky delivery still needs a compatible homeserver.
+
 ## Local echoes
 
 1. Give the event a temporary event ID and a unique transaction ID. Call `add_local_echo` to display it immediately.
