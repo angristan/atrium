@@ -8,14 +8,9 @@ pub struct NoteSource {
 }
 
 pub fn note_source(store: matrix.store.MatrixStore, room: str, event: str) -> Option<NoteSource> {
-    let .Some(index) = store.find_event_index(room, event) else { return .None }
-    let .Some(rows) = store.timelines.get_view_str(room) else { return .None }
-    let .Some(ev) = rows.get_view(index) else { return .None }
-    if ev.event_type != "m.room.message" || ev.event_id != event || ev.room_id != room || ev.msgtype != .Audio || ev.media_info.voice.is_none() ||
-        ev.is_local_echo || ev.media_info.size > atrium.voice.NOTE_LIMIT || ev.media_url.is_empty() ||
-        store.is_user_ignored(ev.sender) || (ev.is_encrypted && ev.encrypted_file.is_none()) ||
-        (ev.encrypted_file is .Some(file) && file.url != ev.media_url) { return .None }
-    .Some(NoteSource { event: event.clone(), url: ev.media_url.clone(), file: ev.encrypted_file.clone() })
+    let .Some(ev) = store.current_attachment(room, event) else { return .None }
+    if ev.msgtype != .Audio || ev.media_info.voice.is_none() || ev.media_info.size > atrium.voice.NOTE_LIMIT { return .None }
+    .Some(NoteSource { event: event.clone(), url: move ev.media_url, file: move ev.encrypted_file })
 }
 
 @derive(Eq, Show)
@@ -39,6 +34,7 @@ priv struct NoteRuntime {
     audio: Option<atrium.voice.Recorder> = .None
     clip: Option<atrium.voice.Clip> = .None
     source: Option<NoteSource> = .None
+    source_revision: u64 = 0
     deadline: u64 = 0
 }
 
@@ -84,11 +80,17 @@ priv fn cancel_note(mut h: NoteRuntime, mut s: AppState, message: str = "") need
     if !message.is_empty() { s.push_toast(message, true, s.clock.now_ns()) }
 }
 
-priv fn note_current(h: NoteRuntime, s: AppState) -> bool {
+priv fn note_current(mut h: NoteRuntime, s: AppState, loading_result: bool = false) -> bool {
     let .Some(target) = h.target else { return false }
     if !note_allowed(s, h.clip.is_some()) || s.note.ticket != h.serial || !target_matches(s, target) ||
         room_is_encrypted(s, target.room) != h.encrypted { return false }
-    if h.source is .Some(src) { return note_source(s.store, target.room, src.event) == h.source }
+    if h.source is .Some(src) {
+        // Playback ticks must not scan room history. Always recheck before playing received bytes.
+        if !loading_result && h.source_revision == s.store_revision { return true }
+        if note_source(s.store, target.room, src.event) != h.source { return false }
+        h.source_revision = s.store_revision
+        return true
+    }
     s.composer_mode is .Normal && s.draft.is_empty()
 }
 
@@ -96,7 +98,7 @@ pub enum NoteDownload { Audio(Vec<u8>), Cancelled, Network, Permission, Integrit
 
 priv fn note_loaded(mut h: NoteRuntime, mut s: AppState, generation: u64, ticket: u64, result: NoteDownload)
     needs { atrium.voice.Native, std.sys.Clock } {
-    if s.note.step != .Loading || generation != s.session_gen || ticket != h.serial || !note_current(h, s) ||
+    if s.note.step != .Loading || generation != s.session_gen || ticket != h.serial || !note_current(mut h, s, true) ||
         s.note.intent.is_some() || std.sys.Clock.now() >= h.deadline { return }
     let message = match result {
         .Audio(data) => {
@@ -121,7 +123,7 @@ priv fn note_loaded(mut h: NoteRuntime, mut s: AppState, generation: u64, ticket
 priv fn note_tick(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
     needs { atrium.voice.Native, std.sys.Clock } fails { atrium.voice.Error } {
     let timed_out = s.note.step == .Loading && std.sys.Clock.now() >= h.deadline
-    let cancelled = quit || (h.target.is_some() && !note_current(h, s)) || s.note.intent is .Some(.Cancel)
+    let cancelled = quit || (h.target.is_some() && !note_current(mut h, s)) || s.note.intent is .Some(.Cancel)
     if cancelled || timed_out {
         if s.note.step == .Loading && h.target is .Some(target) {
             s.pending_worker_cmds.push(.CancelNoteDownload { session_gen: target.generation, ticket: h.serial })
@@ -143,6 +145,7 @@ priv fn note_tick(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
             .Play(event) => {
                 let .Some(src) = note_source(s.store, s.active_room_id, event) else { fail .MediaFailed }
                 h.source = .Some(src.clone())
+                h.source_revision = s.store_revision
                 h.deadline = std.sys.Clock.now() + 30000000000u64
                 s.note.step = .Loading
                 s.pending_worker_cmds.push(.DownloadNote {
@@ -150,7 +153,7 @@ priv fn note_tick(mut h: NoteRuntime, mut s: AppState, quit: bool) -> bool
                 })
             }
             .Record => {
-                if s.note.step != .Ready || !note_allowed(s) || !note_current(h, s) { return false }
+                if s.note.step != .Ready || !note_allowed(s) || !note_current(mut h, s) { return false }
                 h.audio = .Some(atrium.voice.record_note()?)
                 s.note.step = .Recording
             }
