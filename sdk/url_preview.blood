@@ -1,0 +1,184 @@
+namespace matrix.api
+
+/// Untrusted, single-line plain text only. Never interpret as HTML or use
+/// returned metadata as a navigation target. Empty OpenGraph data is valid.
+@derive(Eq, Show)
+pub struct UrlPreview {
+    pub title: str = ""
+    pub description: str = ""
+    pub site_name: str = ""
+    pub image: Option<UrlPreviewImage> = .None
+}
+
+/// Inert metadata, not permission to load the image.
+@derive(Eq, Show)
+pub struct UrlPreviewImage {
+    pub mxc: matrix.types.MxcUri
+    pub size_bytes: Option<u64>
+    pub width: Option<u64>
+    pub height: Option<u64>
+}
+
+/// No transport messages, request targets, headers or server-supplied strings.
+@derive(Copy, Eq, Show)
+pub enum UrlPreviewError {
+    InvalidUrl
+    InvalidSession
+    Disabled
+    InvalidResponse
+    Transport
+    Http(u16)
+}
+
+priv fn preview_control(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || c == 0x061c || (c >= 0x200b && c <= 0x200f)
+        || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+}
+
+priv fn preview_host(host: str) -> bool {
+    if host.len() > 253 || host.contains(":") || !matrix.types.valid_server_name(host) { return false }
+    let labels = std.text.ascii_lower_str(host).split(".")
+    if labels.len() < 2 { return false }
+    let suffix = labels[labels.len() - 1].clone()
+    if suffix.len() < 2 { return false }
+    for i in 0..suffix.len() {
+        if !std.text.is_ascii_alpha(suffix.byte(i)) { return false }
+    }
+    for label in labels {
+        if label.starts_with("xn--") { return false }
+    }
+    match suffix {
+        "localhost" | "local" | "localdomain" | "lan" | "home" | "internal" | "intranet"
+        | "corp" | "private" | "arpa" | "onion" | "i2p" | "invalid" | "test" | "example" => false
+        _ => true
+    }
+}
+
+/// Conservative ASCII HTTPS subset: dotted DNS names only, default port,
+/// no credentials, fragments (often carry secrets), IP literals or IDNs.
+/// This is a local syntax check; the homeserver must enforce DNS, address
+/// and redirect policy at every hop, including after re-resolution.
+pub fn valid_preview_url(url: str) -> bool {
+    if url.len() > 2048 || !url.starts_with("https://") { return false }
+    let end = std.num.min(url.find_from("/", 8) ?? url.len(), url.find_from("?", 8) ?? url.len())
+    let host_end = if url[8..end].ends_with(":443") { end - 4 } else { end }
+    if !preview_host(url[8..host_end]) { return false }
+    for i in end..url.len() {
+        let b = url.byte(i)
+        if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) { continue }
+        match b {
+            '-' | '.' | '_' | '~' | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';'
+            | '=' | ':' | '@' | '/' | '?' | '%' => {}
+            _ => return false
+        }
+    }
+    let decoded = ""
+    if (try std.enc.push_percent_decode(mut decoded, url)) is .Err(_) { return false }
+    for ch in decoded.chars() {
+        if preview_control(ch) || ch == '\\' { return false }
+    }
+    true
+}
+
+priv fn preview_object(body: [u8]) -> std.json.Doc fails { UrlPreviewError } {
+    if body.len > 65_536 { fail .InvalidResponse }
+    let doc = std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: 16, surrogates: .Reject }) catch { _ => fail .InvalidResponse }
+    let c = std.json.Cursor.new(doc.raw())
+    if !(unique_send_fields(c) ?? false) || (try c.field("error")).is_ok() || (try c.field("errcode")).is_ok() {
+        fail .InvalidResponse
+    }
+    move doc
+}
+
+/// Matrix v1.20: omission means available. Malformed flags fail closed.
+pub fn url_preview_enabled(caps: Capabilities) -> bool fails { UrlPreviewError } {
+    if caps.raw_json.len() > 65_536 { fail .InvalidResponse }
+    let doc = preview_object(std.bytes.of_str(caps.raw_json))?
+    let c = std.json.Cursor.new(doc.raw())
+    let flag = c.get_field("m.preview_url") catch { _ => fail .InvalidResponse }
+    let .Some(value) = flag else { return true }
+    if !(unique_send_fields(value) ?? false) { fail .InvalidResponse }
+    let enabled = value.field("enabled") catch { _ => fail .InvalidResponse }
+    enabled.as_bool() catch { _ => fail .InvalidResponse }
+}
+
+priv fn preview_text(c: std.json.Cursor, key: str, limit: u64) -> str {
+    let raw = c.str_or(key, "") ?? ""
+    let out = ""
+    let space = false
+    let pos = 0u64
+    while pos < raw.len() {
+        let d = std.text.decode_char(raw, pos)
+        if preview_control(d.c) || std.text.is_whitespace(d.c) {
+            space = !out.is_empty()
+        } else {
+            if out.len() + d.len + (if space { 1u64 } else { 0u64 }) > limit { break }
+            if space { out.push(" ") }
+            out.push(raw[pos..pos + d.len])
+            space = false
+        }
+        pos += d.len
+    }
+    move out
+}
+
+priv fn preview_number(c: std.json.Cursor, key: str, limit: u64) -> Option<u64> {
+    let .Ok(field) = try c.field(key) else { return .None }
+    let n = field.as_u64() ?? 0
+    if n == 0 || n > limit { return .None }
+    .Some(n)
+}
+
+priv fn preview_image(c: std.json.Cursor) -> Option<UrlPreviewImage> {
+    let uri = c.str_or("og:image", "") ?? ""
+    if uri.len() > 512 { return .None }
+    let .Ok(mxc) = try matrix.types.parse_mxc(uri) else { return .None }
+    if !matrix.types.valid_server_name(mxc.server) { return .None }
+    for i in 0..mxc.media_id.len() {
+        let b = mxc.media_id.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '-' && b != '_' { return .None }
+    }
+    .Some(UrlPreviewImage {
+        mxc, size_bytes: preview_number(c, "matrix:image:size", 9_007_199_254_740_991)
+        width: preview_number(c, "og:image:width", 65_535), height: preview_number(c, "og:image:height", 65_535)
+    })
+}
+
+/// Discloses the full URL including query to the configured homeserver.
+/// Obtain explicit consent first; avoid links from encrypted rooms. Supply
+/// current capabilities when known and a plain HTTP client without redirect,
+/// retry or logging middleware. Cancellation is checked immediately before I/O.
+pub fn get_url_preview_if(
+    cfg: ClientConfig, url: str, ts: Option<u64>, caps: Option<Capabilities>, allowed: () -> bool,
+) -> Option<UrlPreview> needs { http.Client } fails { UrlPreviewError } {
+    if !valid_preview_url(url) { fail .InvalidUrl }
+    if caps is .Some(known) && !url_preview_enabled(known)? { fail .Disabled }
+    let .Some(base) = login_origin(cfg.homeserver) else { fail .InvalidSession }
+    if !base.starts_with("https://") || !valid_access_token(cfg.access_token) { fail .InvalidSession }
+    let target = "${base}/_matrix/client/v1/media/preview_url?url=${matrix.types.url_encode_component(url)}"
+    if ts is .Some(ms) { target.push("&ts=${ms}") }
+    let req = build_request(.Get, target, cfg.access_token, cfg.timeout_ms, 65_536) catch { _ => fail .InvalidSession }
+    if !allowed() { return .None }
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Response { kind: .Status, status, .. } => fail .Http(status)
+        http.ClientError.Response { .. } => fail .InvalidResponse
+        _ => fail .Transport
+    }
+    if resp.status != 200 { fail .Http(resp.status) }
+    let doc = preview_object(resp.bytes())?
+    let c = std.json.Cursor.new(doc.raw())
+    .Some(UrlPreview {
+        title: preview_text(c, "og:title", 256), description: preview_text(c, "og:description", 1024)
+        site_name: preview_text(c, "og:site_name", 128), image: preview_image(c)
+    })
+}
+
+/// As for get_url_preview_if, only after consent to disclose this URL to
+/// the homeserver. ts is a preferred point in time in milliseconds since epoch.
+pub fn get_url_preview(
+    cfg: ClientConfig, url: str, ts: Option<u64> = .None, caps: Option<Capabilities> = .None,
+) -> UrlPreview needs { http.Client } fails { UrlPreviewError } {
+    let result = (get_url_preview_if(cfg, url, ts, caps) { true })?
+    let .Some(preview) = result else { fail .InvalidResponse }
+    move preview
+}

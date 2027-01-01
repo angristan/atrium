@@ -1,0 +1,127 @@
+namespace matrix.api
+
+priv const PREVIEW_LINK: str = "https://news.example.org/a%20b?x=1&ts=2+3"
+priv const PREVIEW_REQUEST: str = "https://matrix.example.org/_matrix/client/v1/media/preview_url?url=https%3A%2F%2Fnews.example.org%2Fa%2520b%3Fx%3D1%26ts%3D2%2B3"
+
+test "URL preview sends one authenticated homeserver GET even with legacy media configured" {
+    provide { http.Client.Stub(.empty()) } {
+        let cfg = test_config()
+        cfg.authenticated_media = false
+        let target = "${PREVIEW_REQUEST}&ts=0"
+        http.ClientStubCtrl.on(.Get, .Url { url: target.clone() }, 200,
+            r#"{"og:title":"  Hello\u0000\nworld\u202e! ","og:site_name":"News","og:description":"\tRésumé\r\nhere","og:image":"mxc://cdn.example.org/id_1","matrix:image:size":102400,"og:image:width":48,"og:image:height":32,"og:url":"https://other.example.org"}"#)
+        let caps = Capabilities { raw_json: r#"{"m.preview_url":{"enabled":true}}"# }
+        let got = (get_url_preview_if(cfg, PREVIEW_LINK, .Some(0), .Some(caps)) { true })?
+        assert got is .Some(p) && p.title == "Hello world !" && p.description == "Résumé here" && p.site_name == "News"
+            && p.image is .Some(img) && img.mxc.server == "cdn.example.org" && img.mxc.media_id == "id_1"
+            && img.size_bytes == .Some(102400) && img.width == .Some(48) && img.height == .Some(32)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == target && sent[0].method == .Get
+        assert sent[0].headers.get("Authorization") == .Some("Bearer syt_test_token_123")
+        assert sent[0].max_response_bytes == 65_536 && sent[0].body is .Empty
+    }
+}
+
+test "URL preview distinguishes empty OpenGraph from withdrawal and absent from disabled capabilities" {
+    provide { http.Client.Stub(.empty()) } {
+        let cfg = test_config()
+        let disabled = Capabilities { raw_json: r#"{"m.preview_url":{"enabled":false}}"# }
+        assert !url_preview_enabled(disabled)?
+        assert (try (get_url_preview_if(cfg, PREVIEW_LINK, .None, .Some(disabled)) { true })) is .Err(.Disabled)
+        assert (get_url_preview_if(cfg, PREVIEW_LINK, .None, .None) { false })?.is_none()
+        for raw in ["[]", "{}{}", r#"{"m.preview_url":{}}"#, r#"{"m.preview_url":{"enabled":1}}"#,
+            r#"{"m.preview_url":{"enabled":true,"enabled":false}}"#, r#"{"m.preview_url":{},"m.preview_url":{"enabled":true}}"#] {
+            let bad = Capabilities { raw_json: raw.clone() }
+            assert (try (get_url_preview_if(cfg, PREVIEW_LINK, .None, .Some(bad)) { true })) is .Err(.InvalidResponse)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on(.Get, .Url { url: PREVIEW_REQUEST }, 200, "{}")
+        let caps = Capabilities { raw_json: "{}" }
+        assert (get_url_preview_if(cfg, PREVIEW_LINK, .None, .Some(caps)) { true })? == .Some(UrlPreview {})
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "URL preview requires an unambiguous HTTPS DNS URL before I/O" {
+    assert valid_preview_url("https://News.example.org:443?q=%C3%A9")
+    let long = std.enc.hex_str(Vec.filled(1024, 1u8))
+    provide { http.Client.Stub(.empty()) } {
+        for link in ["", "http://example.org", "//example.org", "file:///etc/hosts", "mxc://server/id",
+            "https://localhost", "https://node.LOCAL", "https://secret.home.arpa", "https://x.internal", "https://router",
+            "https://127.0.0.1", "https://127.1", "https://0x7f000001", "https://10.0.0.1", "https://[::1]",
+            "https://user:pw@example.org", "https://@example.org", "https://x%40example.org", "https://xn--foo.org",
+            "https://example.org:8080", "https://example.org.", "https://x..org", "https://example.org\\@evil.org",
+            "https://example.org/#secret", "https://example.org/\n", "https://example.org/ ", "https://example.org/%",
+            "https://example.org/%0a", "https://example.org/%5C", "https://example.org/%E2%80%AE", "https://example.org/${long}"] {
+            assert !valid_preview_url(link)
+            assert (try get_url_preview(test_config(), link)) is .Err(.InvalidUrl)
+        }
+        for cfg in [ClientConfig { homeserver: "https://example.org" },
+            ClientConfig { homeserver: "http://127.0.0.1", access_token: "token" },
+            ClientConfig { homeserver: "https://example.org", access_token: "token\n" }] {
+            assert (try get_url_preview(cfg, PREVIEW_LINK)) is .Err(.InvalidSession)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "URL preview errors never echo the request or follow redirects, media or legacy endpoints" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_error(.Get, .Url { url: PREVIEW_REQUEST },
+            .Connect { detail: "${PREVIEW_LINK} Bearer syt_test_token_123" })
+        assert (try get_url_preview(test_config(), PREVIEW_LINK)) is .Err(.Transport)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+    for status in [201u16, 302u16, 307u16, 401u16, 403u16, 404u16, 405u16, 429u16, 500u16] {
+        provide { http.Client.Stub(.empty()) } {
+            let body = "{\"errcode\":\"${PREVIEW_LINK}\",\"error\":\"Bearer syt_test_token_123\"}"
+            let headers = http.ClientHeaders.new()
+            headers.set("Location", PREVIEW_LINK)?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: PREVIEW_REQUEST }, status,
+                move headers, std.bytes.of_str(body)))
+            let result = try get_url_preview(test_config(), PREVIEW_LINK)
+            assert result is .Err(.Http(code)) && code == status
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "URL preview rejects oversized responses at the transport or parser boundary" {
+    let long = std.enc.hex_str(Vec.filled(32_768, 1u8))
+    let body = "{\"og:title\":\"${long}\"}"
+    assert (try preview_object(std.bytes.of_str(body))) is .Err(.InvalidResponse)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: PREVIEW_REQUEST }, 200, body)
+        let result = try get_url_preview(test_config(), PREVIEW_LINK)
+        assert result is .Err(.InvalidResponse)
+    }
+}
+
+test "URL preview enforces depth and object bounds even with stub responses" {
+    for body in ["[]", "null", "{}{}", "{", r#"{"error":"private"}"#, r#"{"og:title":"a","og:title":"b"}"#,
+        r#"{"x":[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]}"#] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Get, .Url { url: PREVIEW_REQUEST }, 200, body)
+            assert (try get_url_preview(test_config(), PREVIEW_LINK)) is .Err(.InvalidResponse)
+        }
+    }
+}
+
+test "URL preview truncates at UTF-8 boundaries and drops malformed or external images" {
+    let text = std.enc.hex_str(Vec.filled(127, 1u8))
+    let long = std.enc.hex_str(Vec.filled(1024, 1u8))
+    for uri in ["https://cdn.example.org/id", "mxc://user@host/id", "mxc://host/id?x=1", "mxc://host/..", "mxc://host/id"] {
+        provide { http.Client.Stub(.empty()) } {
+            let body = "{\"og:title\":\"${text}aé\",\"og:description\":\"${long}\",\"og:site_name\":3,\"og:image\":\"${uri}\",\"og:image:width\":-1,\"og:image:height\":999999,\"matrix:image:size\":\"3\"}"
+            http.ClientStubCtrl.on(.Get, .Url { url: PREVIEW_REQUEST }, 200, body)
+            let p = get_url_preview(test_config(), PREVIEW_LINK)?
+            assert p.title == "${text}a" && p.description.len() == 1024 && p.site_name.is_empty()
+            if uri == "mxc://host/id" {
+                assert p.image is .Some(img) && img.width.is_none() && img.height.is_none() && img.size_bytes.is_none()
+            } else {
+                assert p.image.is_none()
+            }
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
