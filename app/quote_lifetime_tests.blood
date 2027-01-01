@@ -342,15 +342,99 @@ test "ordinary evicted parents allow inline quotes and one fresh lookup for reta
         edit.sender = "@a:srv"
         edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "parent" }
         edit.raw_content = r#"{"m.new_content":{"msgtype":"m.text","body":""}}"#
+        for limited in [false, true] {
+            let copy = s.clone()
+            let page: Vec<matrix.types.TimelineEvent> = [edit.clone()]
+            if limited { page.push(new_reply.clone()) }
+            receive(mut copy, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+                next_batch: "edited", joined_rooms: [matrix.types.JoinedRoomSync {
+                    room_id: "!a:srv", timeline_limited: limited, timeline_events: move page
+                }]
+            } })
+            let edited = copy.store.aggregated_timeline("!a:srv")[0].clone()
+            assert atrium.timeline.resolve_reply_quote(copy, edited) == ("parent", "", "[Message]")
+            queue_reply_preview(mut copy, edited)
+            assert copy.requested_reply_events.is_empty()
+        }
+    }
+}
+
+test "matching edits retire evicted parent lookups across sync, history, context, threads and late keys" {
+    let base = live_room()
+    let child = join_with_reply(mut base)
+    let parent = inbox_event("parent")
+    parent.sender = "@a:srv"
+    let _ = late_sync(mut base, [move parent])
+    let reply = child.event.clone()
+    reply.body = "> <@alias:srv> original\n\nvisible"
+    receive(mut base, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
+        next_batch: "gap", joined_rooms: [matrix.types.JoinedRoomSync {
+            room_id: "!a:srv", timeline_limited: true, prev_batch: "cursor", timeline_events: [move reply]
+        }]
+    } })
+    let missing = base.store.aggregated_timeline("!a:srv")[0].clone()
+    for drop in [false, true] {
+        let s = base.clone()
+        queue_reply_preview(mut s, missing)
+        assert s.pending_worker_cmds.any { cmd => cmd is .FetchEventPreview { event_id: "parent", .. } }
+        let serial = s.reply_request_id
+        let edit = inbox_event("edit")
+        edit.sender = "@a:srv"
+        edit.relation = matrix.types.EventRelation { kind: .Replace, event_id: "parent" }
+        edit.raw_content = r#"{"m.new_content":{"msgtype":"m.text","body":""}}"#
         receive(mut s, .SyncOk { session_gen: 7, is_initial: false, sync: matrix.types.SyncResponse {
-            next_batch: "edited", joined_rooms: [matrix.types.JoinedRoomSync {
-                room_id: "!a:srv", timeline_limited: true, timeline_events: [move new_reply, move edit]
+            next_batch: "after", joined_rooms: [matrix.types.JoinedRoomSync {
+                room_id: "!a:srv", timeline_limited: drop,
+                timeline_events: [if drop { inbox_event("unrelated") } else { move edit }]
             }]
         } })
-        let edited = s.store.aggregated_timeline("!a:srv")[0].clone()
-        assert atrium.timeline.resolve_reply_quote(s, edited) == ("parent", "", "[Message]")
-        queue_reply_preview(mut s, edited)
-        assert s.requested_reply_events.is_empty()
+        assert !s.requested_reply_events.contains("parent")
+        for cmd in s.pending_worker_cmds { assert !(cmd is .FetchEventPreview { .. }) }
+        receive(mut s, .EventPreviewFetched {
+            room_id: "!a:srv", event_id: "parent", request_id: serial, session_gen: 7,
+            sender: "@a:srv", body: "late original", is_notice: false
+        })
+        if drop { assert !s.fetched_reply_previews.contains("parent") }
+        else { assert s.fetched_reply_previews.get("parent")?.body.is_empty() }
+    }
+    for path in ["sync", "history", "context", "thread", "decrypt", "other sender"] {
+        for fetched in [false, true] {
+            let s = base.clone()
+            let result = start_parent_lookup(mut s, missing, "@a:srv", "fetched original")?
+            if fetched { receive(mut s, result.clone()) }
+            let edit = matrix.types.parse_timeline_event_str("!a:srv", r#"{
+                "event_id":"$edit","sender":"@a:srv","type":"m.room.message","origin_server_ts":80,
+                "content":{"body":"* ","msgtype":"m.text","m.new_content":{"msgtype":"m.text","body":""},
+                    "m.relates_to":{"rel_type":"m.replace","event_id":"parent"}}
+            }"#)?
+            if path == "other sender" { edit.sender = "@wrong:srv" }
+            match path {
+                "history" => receive(mut s, .HistoryPage { room_id: "!a:srv", session_gen: 7,
+                    page: matrix.types.MessagesPage { start: "cursor", chunk: [move edit] }
+                })
+                "context" => receive(mut s, .EventContextLoaded {
+                    room_id: "!a:srv", event_id: "$$edit", session_gen: 7, request_id: 1, events: [move edit]
+                })
+                "thread" => {
+                    assert ingest_thread_events(mut s, "!a:srv", 1, [move edit])
+                    bump_store_rev(mut s)
+                }
+                "decrypt" => {
+                    let _ = late_sync(mut s, [late_locked(edit)])
+                    let _ = late_unlock(mut s, move edit)
+                }
+                _ => { let _ = late_sync(mut s, [move edit]) }
+            }
+            if path != "other sender" {
+                assert atrium.timeline.resolve_reply_quote(s, missing) == ("parent", "", "[Message]")
+                assert !s.requested_reply_events.contains("parent")
+            }
+            receive(mut s, move result)
+            let (_, _, body) = atrium.timeline.resolve_reply_quote(s, missing)
+            assert body == (if path == "other sender" { "fetched original" } else { "[Message]" })
+            queue_reply_preview(mut s, missing)
+            assert s.requested_reply_events.is_empty()
+        }
     }
 }
 

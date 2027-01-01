@@ -1619,6 +1619,7 @@ fn queue_picker_media_downloads(mut s: AppState) {
 
 /// Keep the stable identity even when a late response must discard its text.
 pub struct ReplyPreview {
+    pub evicted: bool = false
     pub locally_resolved: bool = false
     pub is_notice: bool = false
     pub room_id: str
@@ -1649,12 +1650,29 @@ priv fn suppress_parent_fallback(store: matrix.store.MatrixStore, parent: matrix
         || store.is_user_ignored(parent.sender) || matrix.store.notice_message(parent)
 }
 
+// A replacement can arrive after the parent has left the local window.
+// Only touch previews for targets in this delta, using the parent's known
+// sender, never the display name or an inline quotation.
+priv fn observe_reply_edits(mut s: AppState, rid: str, events: [matrix.types.TimelineEvent]) {
+    if s.fetched_reply_previews.is_empty() { return }
+    for ev in events {
+        if ev.relation.kind != .Replace || ev.event_type != "m.room.message" || ev.state_key.is_some()
+            || ev.room_id != rid || ev.sender.is_empty() || ev.event_id.is_empty() || ev.send_failed
+            || ev.msgtype == .Redacted || (ev.is_encrypted && !ev.decrypted_ok)
+            || s.store.known_redaction(rid, ev.event_id) { continue }
+        let .Some(slot) = s.fetched_reply_previews.index_of_str_opt(ev.relation.event_id) else { continue }
+        let previews = s.fetched_reply_previews.values_view_mut()
+        if previews[slot].room_id != rid || previews[slot].sender_id != ev.sender { continue }
+        previews[slot].locally_resolved = true
+        previews[slot].body = ""
+        previews[slot].display = ""
+    }
+}
+
 // The SDK drops the old server window on a limited sync. Keep only the
 // identities needed by replies in the new window and surviving local echoes.
 // Never copy the parent's original body: its winning edit may also be evicted.
-priv fn preserve_reply_markers(
-    mut s: AppState, jr: matrix.types.JoinedRoomSync, ignore_update: bool, mut ordinary: Vec<(str, str, str)>,
-) -> Set<str> {
+priv fn preserve_reply_markers(mut s: AppState, jr: matrix.types.JoinedRoomSync) -> Set<str> {
     let rid = jr.room_id
     let targets: Set<str> = Set.new()
     for ev in jr.timeline_events {
@@ -1667,42 +1685,21 @@ priv fn preserve_reply_markers(
             let id = atrium.timeline.explicit_reply_target(ev.relation)
             if !id.is_empty() { let _ = targets.insert(move id) }
         }
-        // An edit may arrive in the very window that drops its target.
-        let incoming: Set<str> = Set.new()
-        for ev in jr.timeline_events {
-            if ev.relation.kind != .Replace || !targets.contains_str(ev.relation.event_id) { continue }
-            let target = ev.relation.event_id
-            if s.store.find_event_index(rid, target) is .Some(i) && rows.get_view(i) is .Some(parent) {
-                if parent.sender == ev.sender && parent.event_type == ev.event_type && parent.state_key.is_none() {
-                    let _ = incoming.insert(target.clone())
-                }
-            } else if ev.event_type == "m.room.message" && s.fetched_reply_previews.index_of_str_opt(target) is .Some(slot) {
-                // A later limited page can edit a parent known only from /event.
-                let previews = s.fetched_reply_previews.values_view_mut()
-                if previews[slot].room_id == rid && previews[slot].sender_id == ev.sender {
-                    previews[slot].locally_resolved = true
-                    previews[slot].body = ""
-                    previews[slot].display = ""
-                }
-            }
-        }
         let resolved = s.store.message_previews(rid, targets.items_view())
         for id in targets.items_view() {
             let .Some(i) = s.store.find_event_index(rid, id) else { continue }
             let .Some(parent) = rows.get_view(i) else { continue }
             let prior = s.fetched_reply_previews.get_view_str(id)
             let notice = matrix.store.notice_message(parent) || (prior is .Some(p) && p.room_id == rid && p.is_notice)
-            let suppress = notice || suppress_parent_fallback(s.store, parent) || incoming.contains_str(id)
+            let suppress = notice || suppress_parent_fallback(s.store, parent)
                 || resolved.edits.contains_str(id) || resolved.suppressed.contains_str(id)
                 || (prior is .Some(p) && p.room_id == rid && p.locally_resolved)
-            if suppress {
-                s.fetched_reply_previews.insert(id.clone(), ReplyPreview {
-                    room_id: rid.clone(), sender_id: parent.sender.clone(), is_notice: notice, locally_resolved: true
-                })
-            } else if ignore_update {
-                // Account data in this sync can newly ignore the evicted sender.
-                ordinary.push((rid.clone(), id.clone(), parent.sender.clone()))
-            }
+            // Keep the sender even for ordinary parents. They still allow a
+            // lookup, but a matching edit can now invalidate it in flight.
+            s.fetched_reply_previews.insert(id.clone(), ReplyPreview {
+                room_id: rid.clone(), sender_id: parent.sender.clone(), is_notice: notice,
+                evicted: true, locally_resolved: suppress
+            })
         }
     }
     move targets
@@ -1711,14 +1708,19 @@ priv fn preserve_reply_markers(
 // Scan the preview cache once even when many rooms replace their timelines.
 priv fn prune_reply_markers(mut s: AppState, windows: Map<str, Set<str>>) {
     if windows.is_empty() { return }
-    let removed: Vec<str> = []
+    let removed: Set<str> = Set.new()
     for id in s.fetched_reply_previews.keys_view() {
-        if s.fetched_reply_previews.get_view_str(id) is .Some(p) && p.locally_resolved
+        if s.fetched_reply_previews.get_view_str(id) is .Some(p) && (p.locally_resolved || p.evicted)
             && windows.get_view_str(p.room_id) is .Some(targets) && !targets.contains_str(id) {
-            removed.push(id.clone())
+            let _ = removed.insert(id.clone())
         }
     }
-    for id in removed { let _ = s.fetched_reply_previews.remove(id) }
+    if removed.is_empty() { return }
+    for id in removed.items_view() {
+        let _ = s.fetched_reply_previews.remove(id)
+        let _ = s.requested_reply_events.remove(id)
+    }
+    s.pending_worker_cmds.retain { cmd => !(cmd is .FetchEventPreview { event_id, .. } && removed.contains_str(event_id)) }
 }
 
 priv fn discard_reply_previews(mut s: AppState, departed: str = "") {
@@ -1755,7 +1757,8 @@ priv fn discard_reply_previews(mut s: AppState, departed: str = "") {
     for id in s.requested_reply_events.keys_view() {
         if s.requested_reply_events.get_view_str(id) is .Some(req)
             && (req.room_id == departed || !keep_reply_preview(s.store, req.room_id, id)
-                || s.store.find_event_index(req.room_id, id).is_some()) {
+                || s.store.find_event_index(req.room_id, id).is_some()
+                || (s.fetched_reply_previews.get_view_str(id) is .Some(p) && p.room_id == req.room_id && p.locally_resolved)) {
             removed.push(id.clone())
         }
     }
@@ -4226,6 +4229,7 @@ priv fn apply_decrypted_rooms(
     for (rid, events) in move rooms {
         let accepted = s.store.apply_decrypted_events(rid, move events)
         if accepted.is_empty() { continue }
+        observe_reply_edits(mut s, rid, accepted.view_of())
         notify_batch(mut s, rid, now, mut eff)
         changed = true
         if rid == s.active_room_id { follow_open_thread(mut s) }
@@ -4475,8 +4479,6 @@ fn apply_worker_event(
             let notif_candidates: Vec<(str, Vec<str>)> = []
             let msg_senders_by_room: Vec<(str, Set<str>)> = []
             let reply_windows: Map<str, Set<str>> = Map.new()
-            let ignore_update = sync.account_data.any { ev => ev.event_type == "m.ignored_user_list" }
-            let ordinary_parents: Vec<(str, str, str)> = []
             for room_id in s.store.interrupted_joins(sync) { detach_room(mut s, room_id) }
             for room_id in sync.left_room_ids { detach_room(mut s, room_id) }
             for jr in sync.joined_rooms {
@@ -4495,13 +4497,14 @@ fn apply_worker_event(
                 if jr.replaces_timeline() {
                     // The store is about to drop the previous server window.
                     // Its thread cursors and in-flight replies no longer match.
-                    let targets = preserve_reply_markers(mut s, jr, ignore_update, mut ordinary_parents)
+                    let targets = preserve_reply_markers(mut s, jr)
                     reply_windows.insert(jr.room_id.clone(), move targets)
                     forget_thread_pages(mut s, jr.room_id)
                     if jr.room_id == s.active_room_id && (s.drawer_tab is .Thread) {
                         refresh_thread = true
                     }
                 }
+                observe_reply_edits(mut s, jr.room_id, jr.timeline_events.view_of())
                 let senders: Set<str> = Set.new()
                 for tev in jr.timeline_events {
                     if !tev.delay_id.is_empty() { settle_schedule(mut s, jr.room_id, tev) }
@@ -4548,11 +4551,6 @@ fn apply_worker_event(
                 reconcile_quiet_threads(mut s.journal, s.store)
             }
             prune_calls(mut s, "", false, sync.account_data)
-            for (room_id, id, sender_id) in move ordinary_parents {
-                if s.store.is_user_ignored(sender_id) {
-                    s.fetched_reply_previews.insert(move id, ReplyPreview { room_id, sender_id, locally_resolved: true })
-                }
-            }
             reconcile_dm_creations(mut s)
             if s.modal is .Settings && !s.availability.dirty && !sync.presence_events.is_empty() {
                 reset_presence_draft(mut s)
@@ -4846,6 +4844,7 @@ fn apply_worker_event(
             // The worker already advanced its cursor. A failed Leave must
             // still allow the next request to use that same cursor.
             if !history_cursor_matches(s.store, room_id, page.start) { return move eff }
+            observe_reply_edits(mut s, room_id, page.chunk.view_of())
             s.store.prepend_history(room_id, move page)
             notify_batch(mut s, room_id, now_ns, mut eff)
             bump_store_rev(mut s)
@@ -5123,7 +5122,12 @@ fn apply_worker_event(
                 return move eff
             }
             if s.store.find_event_index(room_id, event_id).is_some() { return move eff }
-            let preview = ReplyPreview { room_id: room_id.clone(), sender_id: sender.clone(), is_notice }
+            let evicted = false
+            if s.fetched_reply_previews.get_view_str(event_id) is .Some(p) && p.room_id == room_id {
+                if p.locally_resolved || (p.evicted && p.sender_id != sender) { return move eff }
+                evicted = p.evicted
+            }
+            let preview = ReplyPreview { room_id: room_id.clone(), sender_id: sender.clone(), is_notice, evicted }
             if !s.store.is_user_ignored(sender) && (!is_notice || matrix.store.server_notice_room(s.store, room_id)) {
                 preview.display = sender.clone()
                 if s.store.members.get_view_str(room_id) is .Some(rmap)
