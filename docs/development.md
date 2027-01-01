@@ -124,7 +124,7 @@ The native test uses `audiotestsrc` and `fakesink`. The other tests use headless
 
 ## macOS builds
 
-[Build the app](../README.md#build-and-run) on an Apple Silicon Mac with the Xcode Command Line Tools. The [build script](../scripts/build-app.sh) signs and verifies both bundles. For release builds it also checks arm64 and the macOS 15 deployment target.
+[Build the app](../README.md#build-and-run) on an Apple Silicon Mac with the Xcode Command Line Tools. The [build script](../scripts/build-app.sh) signs and verifies both bundles. For release builds it also checks arm64 and the macOS 15 deployment target. For distribution, follow the [Developer ID packaging and notarization guide](macos-release.md).
 
 ```sh
 ./scripts/build-app.sh --dev
@@ -183,6 +183,6 @@ On Linux the default state and configuration roots are `~/.local/state` and `~/.
 
 [Linux](../.github/workflows/ci.yml) runs checks and release linking in parallel on pull requests and pushes to `main`, skipping documentation-only changes. Both jobs verify the compiler archive and fetch locked dependencies before going offline. Owner pushes to `main` save compiler objects. Pull requests can reuse them. CI runs every test afresh.
 
-[macOS](../.github/workflows/macos.yml) runs on `main` for changes to platform integration, build scripts, the app icon or package inputs. It runs the suite and verifies the ad hoc signatures on development and release bundles. Manual runs offer macOS 26 (default) or 15.
+[macOS](../.github/workflows/macos.yml) runs on `main` for changes to platform integration, build and packaging scripts, the app icon or package inputs. It runs [offline packaging tests](../scripts/test-package-macos.py) with mock Apple tools, runs the Blood suite and verifies the ad hoc signatures on development and release bundles. CI never submits a release to Apple. Manual runs offer macOS 26 (default) or 15.
 
 Both workflows run on `v*` tags. Use **Run workflow** to check a branch with a cold cache.
