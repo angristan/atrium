@@ -42,7 +42,7 @@ To attach a local file, copy one file in your file manager, focus the room or th
 
 Choose **English** or **Français** at sign-in or under **Settings → Appearance** for this profile. Localization is partial in both languages. In messages and drafts, the first strong character sets paragraph direction. In mixed right-to-left and left-to-right text, arrow keys move visually and Shift extends the selection in text order. The surrounding interface stays left-to-right.
 
-**Appearance** also controls contrast, text size, density and zoom (75% to 160%; `⌘0` resets it). Under **Motion**, **Reduced** keeps some fades and **Instant** skips transitions. Both pause GIF playback in Atrium. These settings don’t control external players.
+**Appearance** also controls contrast, text size, density and zoom (75% to 160%; `⌘0` resets it). Use **↑** and **↓** to reach settings outside the visible panel. Under **Motion**, **Reduced** keeps some fades and **Instant** skips transitions. Both pause GIF playback in Atrium. These settings don’t control external players.
 
 Press **F6** to cycle through the room list, timeline, open thread or split pane, and composer. **Shift+F6** goes back. In a list, use **↑**, **↓**, **Home** or **End** to move. Press **Enter** to open the focused room or reply to a focused timeline message.
 
@@ -101,7 +101,11 @@ The [download limit](../app/transfer_worker.blood) is 256 MiB for unencrypted fi
 
 In an empty room composer, choose **Share a location** and enter a latitude and longitude, for example `48.8566, 2.3522`. A plain `geo:` URI also works. Choose **Preview**, check the room, encryption status and coordinates, then choose **Send location**. Atrium does not look up your location or contact a map service.
 
-The optional [Linux voice package](development.md#optional-linux-voice-calls) supports one-to-one voice calls and [voice messages](development.md#voice-messages-on-linux). In a two-person, invite-only room, use **Voice** to check the other person’s Matrix ID before calling or listening for an invitation. The system routes audio by default. Choose **List audio devices** to [select a microphone or output](voice-devices.md) for this call.
+The optional [Linux voice package](development.md#optional-linux-voice-calls) supports one-to-one voice calls and [voice messages](development.md#voice-messages-on-linux). In a two-person, invite-only room, choose **Voice** to check the other person’s Matrix ID before calling or listening for an invitation. The system routes audio by default. Choose **List audio devices** to [select a microphone or output](voice-devices.md) for this call.
+
+Press **Shift+F9** to focus Voice or review an incoming call. Use **Tab** and **Shift+Tab** to move between controls, then **Enter** or **Space** to activate one. An invitation leaves the keyboard in your draft until you move it. Use **Hang up** to end a call.
+
+To record a voice message, choose the waveform in an empty composer. Check the room before pressing **Record**. Press **Stop** to review the clip, then **Play**, **Cancel** or **Send**. You can pause and resume both previews and received messages. After five minutes total on pause, playback stops.
 
 ### Call history
 

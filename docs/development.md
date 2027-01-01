@@ -82,7 +82,7 @@ The [Synapse scenario](../app/synapse.blood) runs separately from the regular su
 The default and federated runs exercise these paths through the worker and simulated desktop state:
 
 - [Presence](../app/synapse_presence.blood): another account sees the initial offline state, Online and Away with status messages, then withdrawal. It checks both sync and direct reads. The single-server run also restarts Synapse with presence disabled. An acknowledged but ignored update must leave sync offline.
-- [Typing](../app/synapse_typing.blood): Bob observes Alice start and stop. Alice then renews a ten-second indicator by editing every five seconds. Each edit must receive HTTP 200. Bob lets his own 21-second indicator expire and must see a fresh update with just Alice, then an empty list after she stops editing. The timings include server scheduling and sync.
+- [Typing](../app/synapse_typing.blood): Bob sees Alice start, then sees only himself after her explicit stop. Alice starts again and renews a ten-second indicator by editing every five seconds. Each edit must receive HTTP 200. After Bob’s 21-second indicator expires, he must see a fresh update with just Alice, then an empty list after she stops editing. The timings include server scheduling and sync. Federated servers have independent timers, so these observations cannot establish exact expiry or uninterrupted visibility.
 - [History visibility](../app/synapse_visibility.blood): two devices review the same state. The [worker](../app/room_policy_worker.blood) rechecks permission and the reviewed event ID before writing. One device saves `invited`. The other’s queued `world_readable` change fails, as does a member’s attempt without permission. All three devices then observe a fresh `joined` change.
 - [Message pins](../app/synapse_pins.blood): a second device adds a pin before the first syncs. A stale unpin rolls back; after sync the first device can remove each pin separately. Pinning [checks the target](../app/dispatch.blood) first. Pin and unpin both [recheck authority and the full list](../sdk/server_state.blood#L235-L259). Matrix offers no atomic conditional write for pins or visibility.
 
@@ -122,6 +122,8 @@ The [federation ACL check](../app/synapse_server_acl.blood) uses distinct loopba
 
 In both peer modes, the Python client edits text into an unknown subtype and sends replies with misleading media fields and spoilers. [Atrium checks](../app/interop.blood) literal bodies, edited quotes, hidden spoilers and empty media fields live and again when a new worker opens the cache with Synapse stopped. After restart, incremental sync must deliver the new event without replaying prior events. The Atrium process stays running.
 
+The [peer](../scripts/synapse_peer.py) also replaces one file and removes the source from another. Atrium checks both original event IDs, including after offline reopen and a further edit on incremental sync. Only the current URL, filename, size and encryption metadata may reach the transfer lookup. The encrypted fixture checks descriptor selection using opaque bytes. The separate [attachment test](../app/synapse.blood) downloads and decrypts a real payload.
+
 In the encrypted run, [a second Python device](../scripts/synapse_vodozemac.py) signs in to the worker’s account and initiates verification. [Atrium](../app/interop.blood) compares all three decimal values and all seven emoji indices over a private pipe before confirming. Both sides check the device keys and exchange `done`. The account’s cross-signing status must stay unchanged.
 
 The peers also exchange `m.sticker` events with different uploaded PNG URLs. Both check the exact fallback text and metadata. The encrypted case protects the room events; the two one-pixel PNG uploads are ordinary sticker assets. With automatic media loading off, the test rejects any queued network download command.
@@ -142,6 +144,8 @@ nix build --offline -f . voice
 Offline builds require the pinned inputs in the Nix store. Run the wrapper in `bin` so GStreamer finds the packaged plugins and scanner. The default Nix package and Flatpak omit voice. A generic Blood build without GStreamer headers still links and explains the missing support when you choose **Voice**.
 
 In an invite-only room with two joined members, choose **Voice** and check the full Matrix ID and encryption status. **Listen for calls** watches only that room while it stays open. **Call** or **Accept** permits a peer connection and microphone use. A connection can expose your IP address. In a plaintext room, homeservers can read call details. Encrypted rooms do not establish that the other device is trusted.
+
+The [keyboard tests](../app/voice_keyboard_tests.blood) cover Shift+F9, focus return and new invitations while typing. The [call](../app/voice_guard_tests.blood) and [voice message](../app/note_guard_tests.blood) tests check that queued input cannot authorize a new review. On Wayland, a review needs two successful submissions of the same controls across a compositor callback. [Frame tests](../app/profile_query_view_tests.blood) cover skipped submissions and retries. A callback establishes compositor progress; it cannot tell us when someone saw the frame.
 
 The [audio device picker](voice-devices.md) lists direct ALSA endpoints on request. [Synthetic device tests](../app/voice_tests.blood) exercise removal, cancellation and muting while a microphone or output opens. They leave physical driver behavior untested.
 
@@ -170,6 +174,8 @@ The [voice package](#optional-linux-voice-calls) also supports voice messages. I
 
 Recording stops at two minutes. Clips shorter than half a second or larger than 4 MiB are rejected. Unsent recordings stay in memory and are discarded when you leave the room, change sessions, hide the window or quit. After **Send**, the protected attachment journal handles retries and restarts. In an unencrypted room the media server receives the audio in plaintext.
 
+Recorded previews and received clips use a single player. **Pause** keeps your position. **Resume** continues from there and **Stop** ends playback. Playback also stops after five minutes of accumulated pause time. The [native tests](../app/voice_note_tests.blood) cover pause, resume and cancellation with synthetic audio.
+
 The [SDK](../sdk/attachment.blood) sends `m.room.message` with `msgtype: m.audio`, `info.duration` in milliseconds, `org.matrix.msc3245.voice: {}` and an `org.matrix.msc1767.audio` object containing duration and waveform. Clients without voice-specific rendering can read the audio attachment. Atrium plays Ogg Opus directly in memory when you click a voice card. It checks encrypted attachments before playback. Other codecs and longer recordings are outside the current player’s limits. Generic builds and Flatpak show voice messages without recording or playback controls.
 
 To test in the same isolated media environment as the call tests:
@@ -177,7 +183,7 @@ To test in the same isolated media environment as the call tests:
 ```sh
 ATRIUM_VOICE_LOOPBACK=1 BLOOD_NO_VERDICT_CACHE=1 \
   ./scripts/test.sh app/voice_note_tests.blood app/note_runtime_tests.blood \
-  app/note_download_tests.blood sdk/voice_note_tests.blood
+  app/note_download_tests.blood app/note_guard_tests.blood sdk/voice_note_tests.blood
 ```
 
 The native test uses `audiotestsrc` and `fakesink`. The other tests use headless controls, fixture bytes and stubbed HTTP. They require no devices, account or homeserver.
@@ -204,7 +210,7 @@ nix build --no-link -f . tests.graphics
 
 The [graphics test](../scripts/test-graphics.py) uses software Vulkan, Xvfb and headless Weston. It checks deterministic 1× and 2× captures, input, window identity, redraw and shutdown. It runs without a logged-in desktop. Generic Linux CI checks that the program links; the Nix test exercises the graphical build. See the [Flatpak instructions and runtime checks](flatpak.md) and [desktop benchmarks](desktop-benchmarks.md).
 
-The [search field test](../app/search_consent_tests.blood) checks logical text after paste, IME input, selection, copy and submission. The graphics test changes one digit at a time and compares pixels to determine their order. On Linux, Blood 0.0.28 can display `12345` as `54321` beside Arabic text. The test reports this specific reversal as `XFAIL`. Other unexpected digit orders fail the suite.
+The [search field test](../app/search_consent_tests.blood) checks logical text after paste, IME input, selection, copy and submission. The [Linux editor tests](../app/search_editor_tests.blood) exercise dragging across mixed scripts, caret movement, deletion and preedit cancellation. The graphics test changes one digit at a time and compares pixels. It requires `12345`, `١٢٣٤٥` and `۱۲۳۴۵` to keep their order beside Arabic text. Caret positions within complex ligatures remain approximate.
 
 ### Desktop integration tests
 
