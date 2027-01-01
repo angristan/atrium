@@ -42,8 +42,16 @@ priv enum MediaWork {
     Profile { session: matrix.types.Session, session_gen: u64, allow_local_http: bool }
 }
 
+// The UI publishes only its bounded set of still-wanted automatic requests.
+// No session credentials, attachment keys or image data cross this mutex.
+priv struct MediaInterest {
+    gen: u64 = 0
+    urls: Map<str, u64> = Map.new()
+}
+
 /// Linear launch bundle moved into each parallel media worker thread.
 priv linear struct MediaWorkerLaunch {
+    priv interest: Shared<std.sync.Mutex<MediaInterest>>
     reply_sink: std.sync.Sink<WorkerInput>
     job_ch: std.sync.Channel<MediaWork>
     ev_sink: std.sync.Sink<atrium.WorkerEvent>
@@ -107,6 +115,7 @@ priv linear struct SyncWorkerLaunch {
 
 /// Linear launch bundle moved into the dedicated Matrix OS worker thread.
 priv linear struct WorkerLaunch {
+    priv interest: Shared<std.sync.Mutex<MediaInterest>>
     urgent_sink: std.sync.Sink<MediaWork>
     login_gate: LoginGate
     cmd_ch: std.sync.Channel<WorkerInput>
@@ -121,6 +130,7 @@ priv linear struct WorkerLaunch {
 /// Blocking `/sync` long-polling runs on its own dedicated `atrium-sync` thread so
 /// interactive sends, reactions, pagination, threads, and verification never stall.
 pub linear struct MatrixWorker {
+    priv interest: Shared<std.sync.Mutex<MediaInterest>>
     priv login_gate: LoginGate
     priv writer: Writer
     priv cmd_sink: std.sync.Sink<WorkerInput>
@@ -391,7 +401,9 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
 
     let urgent_ch = std.sync.Channel.unbounded<MediaWork>()
     let urgent_sink = urgent_ch.sink()
+    let interest = Shared.new_mutex(MediaInterest {})
     let urgent_launch = MediaWorkerLaunch {
+        interest: interest.share()
         reply_sink: cmd_sink.share()
         job_ch: move urgent_ch
         ev_sink: ev_sink.share()
@@ -404,7 +416,9 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         .Ok(t) => move t
         .Err(err) => {
             let _ = stop_writer(move writer)
-            let MediaWorkerLaunch { job_ch: uc, ev_sink: ue, wake_tx: uw, reply_sink: ur } = move err.arg
+            let MediaWorkerLaunch { interest: copy, job_ch: uc, ev_sink: ue, wake_tx: uw, reply_sink: ur } = move err.arg
+            copy.release_mutex()
+            interest.release_mutex()
             ur.release()
             uc.release()
             ue.release()
@@ -425,6 +439,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
 
     let login_gate = new_login_gate()
     let launch = WorkerLaunch {
+        interest: interest.share()
         urgent_sink: urgent_sink.share()
         login_gate: share_login_gate(login_gate)
         cmd_ch: move cmd_ch
@@ -439,7 +454,9 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         .Ok(t) => move t
         .Err(err) => {
             let _ = stop_writer(move writer)
-            let WorkerLaunch { urgent_sink: urgent, login_gate: gate, cmd_ch: c, cmd_self_sink: cs, ev_sink: e, wake_tx: ws } = move err.arg
+            let WorkerLaunch { interest: copy, urgent_sink: urgent, login_gate: gate, cmd_ch: c, cmd_self_sink: cs, ev_sink: e, wake_tx: ws } = move err.arg
+            copy.release_mutex()
+            interest.release_mutex()
             urgent.release()
             urgent_sink.close()
             urgent_sink.release()
@@ -460,6 +477,7 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
     }
 
     MatrixWorker {
+        interest: move interest
         login_gate: move login_gate
         writer: move writer
         cmd_sink: move cmd_sink
@@ -469,6 +487,14 @@ pub fn MatrixWorker.start() -> MatrixWorker needs {
         thread: move thread
         urgent_media_thread: move urgent_media_thread
         waker_thread: move waker_thread
+    }
+}
+
+/// Publish independently of the Matrix actor, even when it is blocked in HTTP.
+pub fn MatrixWorker.set_media_interest(w: MatrixWorker, gen: u64, urls: Map<str, u64>) {
+    w.interest.with_mutex { mut state =>
+        state.gen = gen
+        state.urls = urls.clone()
     }
 }
 
@@ -514,7 +540,8 @@ pub fn MatrixWorker.shutdown(
     max_wait_ms: Option<u64> = .None,
     exit_code: u8 = 0u8,
 ) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
-    let MatrixWorker { login_gate, writer, cmd_sink, urgent_media_sink, ev_ch, wake_rx, thread, urgent_media_thread, waker_thread } = move w
+    let MatrixWorker { interest, login_gate, writer, cmd_sink, urgent_media_sink, ev_ch, wake_rx, thread, urgent_media_thread, waker_thread } = move w
+    interest.release_mutex()
     close_login_gate(login_gate)
     defer release_login_gate(move login_gate)
     let status = if stop_writer(move writer) { exit_code } else { 5u8 }
@@ -4818,12 +4845,29 @@ pub fn cached_avatar_file_path(db_path: str, mxc_url: str) -> str needs { std.sy
     ""
 }
 
+priv fn withdrawn(
+    interest: Shared<std.sync.Mutex<MediaInterest>>, job: MediaDownloadJob,
+    events: std.sync.Sink<atrium.WorkerEvent>, wake: std.sync.Sink<u8>,
+) -> bool {
+    if job.viewport_id == 0 { return false }
+    let wanted = interest.with_mutex { mut state =>
+        state.gen == job.session_gen && state.urls.lookup(job.mxc_url) == .Some(job.viewport_id)
+    }
+    if wanted { return false }
+    emit_event(events, wake, .MediaWithdrawn {
+        session_gen: job.session_gen, mxc_url: job.mxc_url.clone(), viewport_id: job.viewport_id
+    })
+    true
+}
+
 priv fn run_media_job_http(
+    interest: Shared<std.sync.Mutex<MediaInterest>>,
     job: MediaDownloadJob,
     reply_sink: std.sync.Sink<WorkerInput>,
     ev_sink: std.sync.Sink<atrium.WorkerEvent>,
     wake_tx: std.sync.Sink<u8>,
 ) needs { http.Client, std.sys.Fs } {
+    if withdrawn(interest, job, ev_sink, wake_tx) { return }
     let mxc_url = job.mxc_url.clone()
     let sgen = job.session_gen
     let .Ok(mxc) = (try matrix.types.parse_mxc(mxc_url)) else {
@@ -4872,11 +4916,13 @@ priv fn run_media_job_http(
     if !cache_path.is_empty() {
         if (try std.sys.Fs.read(cache_path)) is .Ok(cached_bytes) {
             if !cached_bytes.is_empty() {
+                if withdrawn(interest, job, ev_sink, wake_tx) { return }
                 let plain_res: Result<Vec<u8>, matrix.types.MatrixError> = match job.encrypted_file {
                     .Some(ef) => try matrix.crypto.decrypt_attachment(cached_bytes.view_of(), ef)
                     .None => .Ok(move cached_bytes)
                 }
                 if move plain_res is .Ok(plain) {
+                    if is_enc && withdrawn(interest, job, ev_sink, wake_tx) { return }
                     let decoded_opt = if job.crop_square {
                         atrium.media.decode_media_bytes_avatar(mxc_url, plain.view_of(), decode_cap)
                     } else {
@@ -4892,6 +4938,7 @@ priv fn run_media_job_http(
         }
     }
 
+    if withdrawn(interest, job, ev_sink, wake_tx) { return }
     // 2. Network fetch (raw media for E2EE attachments, animated emotes, and full-res Lightbox;
     // thumbnail with raw fallback for inline previews).
     let cfg = make_client_cfg(
@@ -4903,10 +4950,14 @@ priv fn run_media_job_http(
         try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
     } else {
         let t = try matrix.api.download_thumbnail(cfg, mxc.server, mxc.media_id, w, h, thumb_method)
-        if t is .Ok(bytes) { .Ok(move bytes) } else { try matrix.api.download_media(cfg, mxc.server, mxc.media_id) }
+        if t is .Ok(bytes) { .Ok(move bytes) } else {
+            if withdrawn(interest, job, ev_sink, wake_tx) { return }
+            try matrix.api.download_media(cfg, mxc.server, mxc.media_id)
+        }
     }
     match move dl_res {
         .Ok(raw) => {
+            if withdrawn(interest, job, ev_sink, wake_tx) { return }
             let plain_res: Result<Vec<u8>, matrix.types.MatrixError> = match job.encrypted_file {
                 .Some(ef) => try matrix.crypto.decrypt_attachment(raw.view_of(), ef)
                 .None => .Ok(raw.clone())
@@ -4915,6 +4966,7 @@ priv fn run_media_job_http(
                 .Ok(plain) => {
                     // Decode and validate BEFORE persisting to disk cache so corrupt/truncated
                     // responses never poison the cache.
+                    if is_enc && withdrawn(interest, job, ev_sink, wake_tx) { return }
                     let decoded_opt = if job.crop_square {
                         atrium.media.decode_media_bytes_avatar(mxc_url, plain.view_of(), decode_cap)
                     } else {
@@ -5008,12 +5060,13 @@ pub fn prune_media_cache_dir(
 }
 
 priv fn run_media_work_http(
+    interest: Shared<std.sync.Mutex<MediaInterest>>,
     move work: MediaWork, ev_sink: std.sync.Sink<atrium.WorkerEvent>, wake_tx: std.sync.Sink<u8>,
     reply_sink: std.sync.Sink<WorkerInput>,
 ) needs { http.Client, std.sys.Fs, std.sys.Clock } {
     match move work {
         .PruneCache(dir) => { let _ = prune_media_cache_dir(dir) }
-        .Download(job) => run_media_job_http(job, reply_sink, ev_sink, wake_tx)
+        .Download(job) => run_media_job_http(interest, job, reply_sink, ev_sink, wake_tx)
         .Profile { session, session_gen, .. } => {
             let cfg = make_client_cfg(session, 8_000u64)
             match try matrix.api.get_profile(cfg, session.user_id) {
@@ -5041,7 +5094,8 @@ priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
-    let MediaWorkerLaunch { job_ch, ev_sink, wake_tx, reply_sink } = move launch
+    let MediaWorkerLaunch { interest, job_ch, ev_sink, wake_tx, reply_sink } = move launch
+    defer interest.release_mutex()
     defer {
         reply_sink.release()
         job_ch.release()
@@ -5074,10 +5128,10 @@ priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
                     http.LiteralLookup,
                     http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
                 } {
-                    run_media_work_http(move work, ev_sink, wake_tx, reply_sink)
+                    run_media_work_http(interest, move work, ev_sink, wake_tx, reply_sink)
                 }
             } else {
-                run_media_work_http(move work, ev_sink, wake_tx, reply_sink)
+                run_media_work_http(interest, move work, ev_sink, wake_tx, reply_sink)
             }
         }
     }
@@ -5150,6 +5204,7 @@ priv fn dispatch_deferred_media_to_pool(
 }
 
 priv fn spawn_media_worker_pool(
+    interest: Shared<std.sync.Mutex<MediaInterest>>,
     count: u64,
     name_prefix: str,
     reply_sink: std.sync.Sink<WorkerInput>,
@@ -5166,6 +5221,7 @@ priv fn spawn_media_worker_pool(
         let jch = std.sync.Channel.unbounded<MediaWork>()
         let jsink = jch.sink()
         let ml = MediaWorkerLaunch {
+            interest: interest.share()
             reply_sink: reply_sink.share()
             job_ch: move jch
             ev_sink: ev_sink.share()
@@ -5178,7 +5234,8 @@ priv fn spawn_media_worker_pool(
                 threads.push(move mt)
             }
             .Err(err) => {
-                let MediaWorkerLaunch { job_ch: c, ev_sink: e, wake_tx: w, reply_sink: r } = move err.arg
+                let MediaWorkerLaunch { interest: copy, job_ch: c, ev_sink: e, wake_tx: w, reply_sink: r } = move err.arg
+                copy.release_mutex()
                 r.release()
                 c.release()
                 e.release()
@@ -5196,7 +5253,8 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, std.sys.Dns, std.sys.Fs,
 } {
-    let WorkerLaunch { urgent_sink, login_gate, cmd_ch, cmd_self_sink, ev_sink, wake_tx } = move launch
+    let WorkerLaunch { interest, urgent_sink, login_gate, cmd_ch, cmd_self_sink, ev_sink, wake_tx } = move launch
+    defer interest.release_mutex()
     defer urgent_sink.release()
     defer release_login_gate(move login_gate)
 
@@ -5242,8 +5300,8 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
     // Spawn 16 high-priority interactive media threads (visible picker emotes, avatars, inline images)
     // and 2 isolated low-priority background threads (`cache_only` disk pre-warming + cache pruning)
     // so large custom emoji packs load rapidly without blocking interactive sync.
-    let (media_sinks, media_threads) = spawn_media_worker_pool(16u64, "atrium-media", cmd_self_sink, ev_sink, wake_tx)
-    let (bg_media_sinks, bg_media_threads) = spawn_media_worker_pool(2u64, "atrium-bg-cache", cmd_self_sink, ev_sink, wake_tx)
+    let (media_sinks, media_threads) = spawn_media_worker_pool(interest, 16u64, "atrium-media", cmd_self_sink, ev_sink, wake_tx)
+    let (bg_media_sinks, bg_media_threads) = spawn_media_worker_pool(interest, 2u64, "atrium-bg-cache", cmd_self_sink, ev_sink, wake_tx)
     cmd_self_sink.release()
 
     // The Matrix actor exclusively owns the SQLite writer until logout.
