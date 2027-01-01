@@ -1,0 +1,65 @@
+namespace atrium
+
+// Unlike the profile switcher, this path never creates directories, probes
+// an account, takes a lock, launches a process or raises the other window.
+priv fn offer_search(
+    mut wire: ProfileWire, s: AppState, root: str, current: DesktopProfile, move p: PendingQuery, host_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if p.gen != s.session_gen || p.expires <= s.clock.now_ns() || s.window_hidden || !(s.modal is .None)
+        || s.picker_open || s.context_menu.is_some() || !s.can_forward_search() || p.query.source != current.name()
+        || p.query.source != s.profiles.current.name() || p.query.source == p.query.target
+        || local_search_body(s) != .Some(p.query.body.clone()) || s.store.join_stamp(p.room) != p.stamp
+        || s.leaving_rooms.contains_str(p.room) { return false }
+    let .Some(target) = profile_target(p.query.target) else { return false }
+    let dir = target.directory(root)
+    if !atrium.platform.profile_dir_exists(dir, target) { return false }
+    p.query.sent_ns = host_ns
+    begin_profile_forward(mut wire, profile_socket(dir, target), query_frame(p.query), host_ns)
+}
+
+priv fn start_search_offer(
+    mut wire: ProfileWire, mut s: AppState, current: DesktopProfile, host_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let .Some(p) = move s.handoff.outgoing.take() else { return false }
+    if p.gen != s.session_gen || !profile_can_search(s) { return true }
+    if atrium.platform.app_dir_for(std.os.target(), .State) is .Some(root)
+        && offer_search(mut wire, s, root, current, move p, host_ns) {
+        s.handoff.sending = .Some(s.session_gen)
+    } else {
+        s.push_toast(s.language.text(.ProfileSearchUnconfirmed), true, s.clock.now_ns())
+    }
+    true
+}
+
+priv fn finish_search_offer(mut wire: ProfileWire, mut s: AppState, host_ns: u64) -> bool
+    needs { std.sys.Net, std.os.Libc } {
+    let .Some(ack) = profile_ack(mut wire, host_ns) else { return false }
+    if s.handoff.sending.take() == .Some(s.session_gen) && profile_can_search(s) {
+        let ok = ack == SEARCH_OFFERED
+        let message = s.language.text(if ok { .ProfileSearchOffered } else { .ProfileSearchUnconfirmed })
+        s.push_toast(message, !ok, s.clock.now_ns())
+    }
+    true
+}
+
+priv fn retire_search_offers(mut wire: ProfileWire, mut s: AppState) needs { std.sys.Net } {
+    close_profile_wire(std.mem.replace(mut wire, profile_wire()))
+    s.handoff = SearchHandoff { serial: s.handoff.serial + 1 }
+    if s.profiles.review.is_some() {
+        if s.modal is .Profiles { close_query_review(mut s) }
+        s.profiles.review = .None
+    }
+}
+
+// The listener has an fd wake, individual streams are short-lived. Only
+// poll while bytes are pending, then sleep until a review actually expires.
+priv fn profile_wait_ms(wire: ProfileWire, s: AppState, wait: u64) -> u64 {
+    let limit = if profile_wire_busy(wire) { std.num.min(wait, 16u64) } else { wait }
+    let now = s.clock.now_ns()
+    let due = std.u64.MAX
+    if s.profiles.review is .Some(r) { due = r.expires }
+    if s.handoff.incoming is .Some(p) { due = std.num.min(due, p.expires) }
+    if due == std.u64.MAX { return limit }
+    if due <= now { return 0 }
+    std.num.min(limit, 1u64 + (due - now - 1u64) / 1_000_000u64)
+}

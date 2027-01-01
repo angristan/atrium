@@ -55,7 +55,7 @@ priv fn forward_request(path: str, payload: str, timeout_ms: i32) -> u8 needs { 
     if (std.sys.Net.recv_upto(fd, mut ack, 1) ?? 0u64) == 1 { ack.view_of()[0] } else { 0u8 }
 }
 
-priv enum WindowRequest { Focus, Link(LinkRequest) }
+priv enum WindowRequest { Focus, Link(LinkRequest), Search }
 
 priv fn window_request(s: AppState, busy: bool, current: DesktopProfile, payload: str) -> Option<WindowRequest> {
     if payload == profile_signal(current) { return .Some(.Focus) }
@@ -65,28 +65,31 @@ priv fn window_request(s: AppState, busy: bool, current: DesktopProfile, payload
     .Some(.Link(move req))
 }
 
-priv fn receive_link(listener: Option<std.os.Fd>, s: AppState, busy: bool, current: DesktopProfile, x11: bool) -> Option<WindowRequest>
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc, atrium.platform.LinuxShell } {
-    let .Some(server) = listener else { return .None }
-    let .Ok(fd) = move (try std.sys.Net.accept_nonblocking(server)) else { return .None }
-    defer { let _ = try std.sys.Net.close(move fd) }
-    if !same_user(fd) { return .None }
-    let buf = std.bytes.Bytes.new()
-    // Bound the UI thread's work even for a slow or incomplete local writer.
-    // The launcher sends the complete small frame in one write.
-    for _ in 0..3 {
-        if !link_readable(fd, 5) { return .None }
-        let room = LINK_LIMIT + 1 - buf.len()
-        let .Ok(n) = try std.sys.Net.recv_upto(fd, mut buf, room) else { return .None }
-        if buf.len() > LINK_LIMIT { return .None }
-        if n == 0 {
-            let .Ok(uri) = try buf.to_str() else { return .None }
-            let .Some(req) = window_request(s, busy, current, uri) else { return .None }
-            let manual = req is .Focus && std.os.target() is .Linux && (!x11 || !atrium.platform.focus_x11())
-            let ack = if manual { 2u8 } else { 1u8 }
-            if (try std.sys.Net.send(fd, [ack])).is_err() { return .None }
-            return .Some(move req)
+// A search acknowledgement means only that the recipient can review the
+// offer. No response reports whether it was opened or matched any messages.
+priv const SEARCH_OFFERED: u8 = 3
+
+priv fn receive_link(
+    mut wire: ProfileWire, listener: Option<std.os.Fd>, mut s: AppState,
+    busy: bool, current: DesktopProfile, x11: bool, since_ns: u64, host_ns: u64,
+) -> Option<WindowRequest> needs { std.sys.Unix, std.sys.Net, std.os.Libc, atrium.platform.LinuxShell } {
+    let .Some(frame) = move profile_receive(mut wire, listener, host_ns) else { return .None }
+    if frame.starts_with(SEARCH_PREFIX) {
+        if busy || current.name() != s.profiles.current.name() || !stage_profile_query(mut s, frame, since_ns, host_ns) {
+            let _ = profile_answer(mut wire, 0)
+            return .None
         }
+        if !profile_answer(mut wire, SEARCH_OFFERED) {
+            s.handoff.incoming = .None
+            return .None
+        }
+        return .Some(.Search)
     }
-    .None
+    let .Some(req) = move window_request(s, busy, current, frame) else {
+        let _ = profile_answer(mut wire, 0)
+        return .None
+    }
+    let manual = req is .Focus && std.os.target() is .Linux && (!x11 || !atrium.platform.focus_x11())
+    if !profile_answer(mut wire, if manual { 2u8 } else { 1u8 }) { return .None }
+    .Some(move req)
 }
