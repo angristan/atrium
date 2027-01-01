@@ -1,0 +1,156 @@
+namespace atrium.timeline
+
+// Use the composer's directional runs without wrapping or right-aligning
+// against an artificial document width. All stops stay in logical bytes.
+priv fn search_line(mut v: ui.View<atrium.Msg>, text: str, font: ui.Font) -> EdLine {
+    let line = EdLine { start: 0, end: text.len(), stops: [0], xs: [0.0], hard: true }
+    let bytes = std.bytes.of_str(text)
+    let p = 0u64
+    let x = 0.0f32
+    while p < text.len() {
+        let q = ui.next_utf8_cluster(bytes, p, text.len())
+        x += atrium.theme.measure_runs(mut v, bytes[p..q], font)
+        line.stops.push(q)
+        line.xs.push(x)
+        p = q
+    }
+    let order = reading_order(bytes.view_of())
+    let levels = paragraph_levels(text, bytes.view_of(), 0, text.len(), order.rtl)
+    place_runs(mut v, mut line, bytes.view_of(), font, 0.0, levels.view_of(), order.rtl)
+    move line
+}
+
+priv fn search_scroll(line: EdLine, caret: u64, previous: f32, width: f32) -> f32 {
+    let room = std.f32.max(0.0, width - 1.5)
+    let end = std.f32.max(0.0, x_of(line, if line.rtl { 0 } else { line.end }) - room)
+    let x = x_of(line, caret)
+    let margin = std.f32.min(room * 0.2, 14.0)
+    let offset = std.f32.min(previous, end)
+    if x < offset { offset = x - margin }
+    if x > offset + room { offset = x - room + margin }
+    std.f32.clamp(offset, 0.0, end)
+}
+
+priv fn search_hit(line: EdLine, x: f32, field: ui.TextField) -> u64 {
+    let at = stop_at_x(line, x)
+    if field.marked_line.is_empty() || at <= field.marked.anchor { return at }
+    if at < field.marked.caret { return std.num.min(field.selection.anchor, field.selection.caret) }
+    at - field.marked.caret + std.num.max(field.selection.anchor, field.selection.caret)
+}
+
+priv fn search_event(s: atrium.AppState, field: ui.TextField, line: EdLine, scroll: f32, move e: ui.InputEvent) -> ui.Reply<atrium.Msg> {
+    let sel = field.selection
+    let input: atrium.SearchInput = match move e.kind {
+        .Focus => .Focus(true)
+        .Blur => .Focus(false)
+        .Composing { text, caret } => .Mark { text: move text, caret }
+        .Down { button: .Left, .. } => .Press {
+            at: search_hit(line, e.x + scroll - ED_PAD_X, field), x: e.x, extend: e.mods.shift, ns: e.time_ns
+        }
+        .Move if s.search_editor.dragging => .Drag(search_hit(line, e.x + scroll - ED_PAD_X, field))
+        .Up { .. } | .Cancel => .Release
+        .Key { key, .. } => {
+            if key is .Escape && !s.search_editor.preedit.is_empty() { .Mark { text: "", caret: 0 } }
+            else if key is .Escape && sel.anchor != sel.caret { .Select(atrium.DraftSel.at(sel.caret)) }
+            else {
+                let .Move { unit, right, extend } = ui.edit_key(key, e.mods) else { return .Pass }
+                if !field.marked_line.is_empty() { return .Take }
+                // Shift extends a logical range. Plain arrows follow visual
+                // grapheme stops, including transitions into numeric runs.
+                let at = if !extend && unit is .Grapheme && sel.anchor != sel.caret {
+                    if right == (x_of(line, sel.anchor) < x_of(line, sel.caret)) { sel.caret } else { sel.anchor }
+                } else if !extend && unit is .Grapheme && !line.runs.is_empty() {
+                    next_visual_stop(line, sel.caret, right) ?? sel.caret
+                } else { ui.edit_step(field.value, 0, field.value.len(), sel.caret, right, unit) }
+                .Select(atrium.DraftSel { anchor: if extend { sel.anchor } else { at }, caret: at })
+            }
+        }
+        _ => return .Pass
+    }
+    .Send(.SearchInput { stamp: s.search_stamp(), input: move input, scroll })
+}
+
+priv fn paint_search(mut v: ui.View<atrium.Msg>, line: EdLine, text: str, font: ui.Font, pal: atrium.theme.Palette,
+    scroll: f32, width: f32, selection: atrium.DraftSel, composing: bool, caret: Option<f32>,
+) {
+    let h = editor_line_h(font.size_pt)
+    let bg = v.style(ui.Style { bg: .Some(pal.bg_input), clip_children: true, blocks_input: false })
+    v.stack("ink", ui.Box { style: bg, w: .Fill, h: .Fill }) { mut v =>
+        for run in line.runs {
+            if run.left + run.width < scroll || run.left > scroll + width { continue }
+            let start = line.stops[run.first]
+            let end = line.stops[run.last]
+            if selection.lo() != selection.hi() && selection.lo() < end && selection.hi() > start {
+                let (x, w) = mark_bounds(line, run, selection.lo(), selection.hi())
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(ED_PAD_X + x - scroll, if composing { 17.0 + h / 2.0 } else { 17.0 - h / 2.0 },
+                        w, if composing { 1.0 } else { h })
+                    fill: if composing { pal.ink_muted } else { pal.accent_soft }
+                })
+            }
+            // Large pastes can exceed the host width cache and the glyph
+            // budget for a frame. Keep shaping context outside the clip.
+            let first = run.first
+            let last = run.last
+            if last - first > 256 {
+                while first + 12 < last {
+                    let x = line.xs[first + 12]
+                    if (if run.rtl { x <= scroll + width } else { x >= scroll }) { break }
+                    first += 1
+                }
+                while last > first + 12 {
+                    let x = line.xs[last - 12]
+                    if (if run.rtl { x >= scroll } else { x <= scroll + width }) { break }
+                    last -= 1
+                }
+            }
+            let edge = if first == run.first { run.left + (if run.rtl { run.width } else { 0.0 }) } else { line.xs[first] }
+            atrium.theme.paint_runs(mut v, text[line.stops[first]..line.stops[last]], font, pal.ink_primary,
+                ED_PAD_X + edge - scroll, h, run.rtl)
+        }
+        if caret is .Some(x) {
+            let st = v.style(ui.Style { bg: .Some(atrium.theme.accent_ink(pal.is_dark)) })
+            v.row("cursor", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.spacer("x", .Fixed { pt: ED_PAD_X + std.f32.max(0.0, x - scroll) }, .Fixed { pt: 1.0 })
+                v.rect("caret", ui.Box { style: st, w: .Fixed { pt: 1.5 }, h: .Fixed { pt: h } })
+            }
+        }
+    }
+    v.decorative()
+}
+
+// Keep one editable, labelled control for focus, accessibility, platform
+// clipboard and native edit commands. Paint only the directional runs in
+// that same viewport: Linux shapes a stock field as a single HarfBuzz run.
+pub fn search_field(mut v: ui.View<atrium.Msg>, s: atrium.AppState, pal: atrium.theme.Palette, label: str,
+    move value: str, spec: ui.FieldSpec, width: f32, font: ui.Font,
+) {
+    let editor = s.search_editor
+    let f = ui.TextField { value: move value, rev: editor.field.rev, selection: editor.field.selection }
+    let focused = editor.focused && s.search_controls_active()
+    let composing = focused && !editor.preedit.is_empty()
+    if composing { f.preedit(editor.preedit, editor.clause, editor.clause) }
+    let display = if composing { f.marked_line } else { f.value }
+    let line = search_line(mut v, display, font)
+    let at = if composing { f.clause.caret } else { f.selection.caret }
+    let scroll = if focused { search_scroll(line, at, editor.scroll, width) } else { 0.0 }
+    let stamp = s.search_stamp()
+    let ink = if display.is_empty() { spec.style } else {
+        v.style(ui.Style { color: .Some(ui.Color.clear()), caret_ink: .Some(ui.Color.clear()), ..v.lookup_style(spec.style) })
+    }
+    v.text_field(s.search_field_key(), label, f, ui.FieldSpec { style: ink, ..spec }) { move change =>
+        atrium.search_change(stamp, move change, scroll)
+    }
+    v.on_input(|move e| search_event(s, f, line, scroll, move e))
+    if s.async_search_paste() { v.on_key(.Char { ch: 118 }, ui.Mods { cmd: true }, .PasteSearch(stamp)) }
+    if !s.device_search() && s.search_controls_active() && s.can_page_search() {
+        v.on_key(.Char { ch: 106 }, ui.Mods { cmd: true },
+            .MoreServerResults { gen: s.session_gen, request_id: s.search_request_id })
+    }
+    if !display.is_empty() {
+        let span = if composing { f.marked } else { f.selection }
+        let selection = if focused { atrium.DraftSel { anchor: span.anchor, caret: span.caret } } else { atrium.DraftSel {} }
+        let caret: Option<f32> = if focused { .Some(x_of(line, at)) } else { .None }
+        paint_search(mut v, line, display, font, pal, scroll, width, selection, composing, caret)
+    }
+}

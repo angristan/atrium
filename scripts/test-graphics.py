@@ -185,11 +185,7 @@ def check_search_digits(capture):
             raise RuntimeError(f"Overlapping search digits: {positions}")
         order = "".join(digit for _, digit in sorted(zip(positions, digits)))
         print(f"Room search ({tag}): {digits} rendered as {order}, digit centers {positions}")
-        # Blood 0.0.28 shapes the whole Linux field in one HarfBuzz buffer.
-        # Remove this exception when field painting supports directional runs.
-        if tag == "rtl" and order == "54321":
-            print("XFAIL: Blood 0.0.28 reverses room search digits beside Arabic")
-        elif order != digits:
+        if order != digits:
             raise RuntimeError(f"Unexpected {tag} search digit order: {order}")
 
 

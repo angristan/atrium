@@ -189,10 +189,37 @@ def exercise(binary, wayland):
             run("xdotool", "mousemove", "--window", window, "550", "589", "click", "1")
             key("ctrl+v")
             wait_for(app, lambda: visible(room, pasted), "Missing pasted image in room")
+
+        # A search paste goes through the desktop worker. Copy back from
+        # the focused control to check the original logical order, including
+        # when Atrium is itself the selection owner.
+        key("ctrl+f")
+        search = "مرحبا 12345".encode()
+        with selection(wayland, mime, search) as owner:
+            key("ctrl+v")
+
+            def search_ink():
+                pixels = region("95x22+930+71")
+                return sum(min(r, g, b) > 180 for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3])) > 55
+
+            wait_for(app, search_ink, "Search did not show mixed text")
+            key("ctrl+a", "ctrl+x")
+            wait_for(app, lambda: owner.poll() is not None, "Search cut did not take ownership")
+            if read(wayland, mime) != search:
+                raise RuntimeError("Search cut changed logical text")
+        wait_for(app, lambda: not search_ink(), "Search cut did not clear the field")
+        key("ctrl+v")
+        wait_for(app, search_ink, "Search did not paste its own selection")
+        # The caret at the end of the RTL paragraph is at its left edge.
+        # Move visually between 1 and 2, then select the second digit.
+        key("Right", "shift+Right", "ctrl+c")
+        wait_for(app, lambda: read(wayland, mime) == b"2", "Search selected the wrong digit")
+        key("ctrl+a", "ctrl+c")
+        wait_for(app, lambda: read(wayland, mime) == search, "Search copy changed logical text")
         key("ctrl+q")
         if app.wait(timeout=5) != 0:
             raise RuntimeError("Unclean exit")
-    print(f"{'Wayland' if wayland else 'X11'}: UTF-8 paste, external copy/cut, self-paste, file review/cancel/send and thread/room PNG attachments")
+    print(f"{'Wayland' if wayland else 'X11'}: UTF-8 paste, external copy/cut, self-paste, mixed search selection, file review/cancel/send and thread/room PNG attachments")
 
 
 def main():

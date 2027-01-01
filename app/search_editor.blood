@@ -1,0 +1,137 @@
+namespace atrium
+
+// The query remains the sole committed value. Lend it to TextField during an
+// edit so Blood owns grapheme boundaries, grouping and bounded undo snapshots.
+pub struct SearchEditor {
+    pub field: ui.TextField = ui.TextField {}
+    pub focused: bool = false
+    pub dragging: bool = false
+    pub scroll: f32 = 0.0
+    pub preedit: str = ""
+    pub clause: u64 = 0
+    serial: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct SearchStamp {
+    gen: u64
+    request: u64
+    device: bool
+    serial: u64
+}
+
+pub fn AppState.async_search_paste(s: AppState) -> bool { s.clipboard.async_text }
+
+pub fn AppState.search_stamp(s: AppState) -> SearchStamp {
+    SearchStamp { gen: s.session_gen, request: s.search_request_id, device: s.device_search(), serial: s.search_editor.serial }
+}
+
+priv fn reset_search_editor(mut s: AppState) {
+    let n = s.room_search_query.len()
+    if s.device_search() && s.room_search_query.starts_with("/local ") { n -= 7 }
+    let field = ui.TextField { rev: s.search_editor.field.rev + 1 }
+    field.selection.anchor = n
+    field.selection.caret = n
+    s.search_editor = SearchEditor { field: move field, serial: s.search_editor.serial + 1, focused: s.search_editor.focused && s.search_controls_active() }
+}
+
+@derive(Eq, Show)
+pub enum SearchInput {
+    Focus(bool)
+    Mark { text: str, caret: u64 }
+    Press { at: u64, x: f32, extend: bool, ns: u64 }
+    Drag(u64)
+    Release
+    Select(DraftSel)
+    Insert { text: str, ns: u64, composed: bool }
+    Paste(str)
+    Delete(bool)
+    Cut
+    History(bool)
+}
+
+// Convert the toolkit's edit at the boundary. Selection offsets belong to
+// the displayed body, never to the private "/local " prefix.
+pub fn search_change(stamp: SearchStamp, move c: ui.FieldChange, scroll: f32) -> Msg {
+    let selection = DraftSel { anchor: c.selection.anchor, caret: c.selection.caret }
+    let input: SearchInput = match c.operation {
+        .Select => .Select(selection)
+        .Type | .Commit => .Insert { text: move c.text, ns: c.time_ns, composed: c.operation is .Commit }
+        .Paste => .Paste(move c.text)
+        .Backspace | .ForwardDelete => .Delete(c.operation is .ForwardDelete)
+        .Cut => .Cut
+        .Undo | .Redo => .History(c.operation is .Redo)
+    }
+    .SearchInput { stamp, input: move input, selection: .Some(selection), scroll }
+}
+
+priv fn search_paste_current(s: AppState, stamp: SearchStamp) -> bool {
+    stamp == s.search_stamp() && s.search_editor.focused && s.search_controls_active()
+        && s.window_focused && !s.window_hidden && s.signout is .Idle && s.pending_final_save.is_none()
+        && s.search_editor.preedit.is_empty() && (!stamp.device || s.can_save_search())
+}
+
+priv fn blur_search(mut s: AppState) {
+    s.search_editor.focused = false
+    s.search_editor.field.blur()
+    s.search_editor.preedit = ""
+    s.search_editor.dragging = false
+    s.search_editor.scroll = 0.0
+    s.search_editor.serial += 1
+}
+
+priv fn search_input(mut s: AppState, stamp: SearchStamp, move input: SearchInput, selection: Option<DraftSel>, scroll: f32) {
+    if stamp.gen != s.session_gen || stamp.request != s.search_request_id || stamp.device != s.device_search() { return }
+    if !(input is .Focus(false) | .Release) && (!s.search_controls_active() || s.window_hidden
+        || !(s.signout is .Idle) || (stamp.device && !s.can_save_search())) { return }
+    if input is .Focus(false) { blur_search(mut s); return }
+    // A pointer press may acquire focus before its captured reply runs.
+    if stamp.serial != s.search_editor.serial && !(input is .Press { .. } | .Release) { return }
+    s.search_editor.serial += 1
+    s.search_editor.scroll = scroll
+    if input is .Focus(true) { s.search_editor.focused = true; return }
+    if input is .Release {
+        s.search_editor.field.release()
+        s.search_editor.dragging = false
+        return
+    }
+    if input is .Mark { text, caret } {
+        let clean = ui.field_single_line(text)
+        s.search_editor.clause = std.num.min(caret, clean.len())
+        s.search_editor.preedit = move clean
+        return
+    }
+    if stamp.device && !s.room_search_query.starts_with("/local ") { return }
+    let composing = !s.search_editor.preedit.is_empty()
+    s.search_editor.preedit = ""
+    let f = std.mem.replace(mut s.search_editor.field, ui.TextField {})
+    f.value = if stamp.device { s.room_search_query[7..s.room_search_query.len()].clone() } else { std.mem.take(mut s.room_search_query) }
+    if selection is .Some(sel) && (sel.anchor != f.selection.anchor || sel.caret != f.selection.caret) { f.select(sel.anchor, sel.caret) }
+    let rev = f.rev
+    match move input {
+        .Press { at, x, extend, ns } => { f.press(at, x, extend, ns); s.search_editor.dragging = true }
+        .Drag(at) => f.drag(at)
+        .Select(sel) => f.select(sel.anchor, sel.caret)
+        .Insert { text, ns, composed } => {
+            if composed || composing { let _ = f.commit_ime(text, ns) } else { let _ = f.commit(text, ns) }
+        }
+        .Paste(text) => { let _ = f.paste(text) }
+        .Cut => { let _ = f.cut() }
+        .Delete(forward) => {
+            let change = ui.FieldChange { operation: if forward { .ForwardDelete } else { .Backspace }, selection: f.selection }
+            let _ = f.apply_change(change)
+        }
+        .History(redo) => {
+            let change = ui.FieldChange { operation: if redo { .Redo } else { .Undo }, selection: f.selection }
+            let _ = f.apply_change(change)
+        }
+        .Focus(_) | .Release | .Mark { .. } => {}
+    }
+    let changed = f.rev != rev
+    if stamp.device {
+        if changed { s.room_search_query = "/local ${f.value}" }
+        f.value = ""
+    } else { s.room_search_query = std.mem.take(mut f.value) }
+    s.search_editor.field = move f
+    if changed { reset_server_search(mut s) }
+}
