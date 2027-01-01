@@ -174,16 +174,29 @@ class Desktop:
         if len(tops) == 3 and all(60 <= b - a <= 80 for a, b in zip(tops, tops[1:])):
             return [200 + top + 19 for top in tops]
 
-    def verification_visible(self):
-        # The login submit button (including its busy state) extends to x=639.
-        # Only the verification action reaches this far right at 960x720.
-        pixels = self.region("60x180+650+440", "rgb")
-        return sum(r > 140 and r > g + 80 for r, g in zip(pixels[::3], pixels[1::3])) > 800
+    def recovery_visible(self):
+        # At 960x720 new accounts land in Preferences > Security. Require
+        # both the fourth row's selected fill and the Check eligibility label.
+        nav = self.region("30x20+255+237")
+        if sum(48 <= p <= 60 for p in nav) < 500:
+            return False
+        action = self.region("125x24+338+220", "rgb")
+        return sum(r > 140 and r > g + 35 for r, g in zip(action[::3], action[1::3])) > 180
+
+    def dismiss_recovery(self):
+        self.wait(self.recovery_visible, "Missing first-login Security recovery prompt")
+        # Preferences covers the timeline. Check the backdrop on the
+        # exposed workspace rail, then check the room after dismissal.
+        rail = "65x600+0+40"
+        dimmed = sum(self.region(rail))
+        self.x("key", "Escape")
+        self.wait(lambda: not self.recovery_visible() and sum(self.region(rail)) > dimmed * 1.1,
+                  "Recovery prompt did not release the workspace")
 
     def login(self, port, password, user_name="alice"):
         server, user, secret = self.wait(self.login_fields, "Login form missing")
-        if self.verification_visible():
-            raise RuntimeError("Verification detector matched the sign-in form")
+        if self.recovery_visible():
+            raise RuntimeError("Recovery detector matched the sign-in form")
         self.click(480, server)
         self.x("key", "ctrl+a")
         self.type(f"http://127.0.0.1:{port}")
@@ -244,9 +257,7 @@ def profile(directory):
 def encrypted_login(app, port, user, password):
     app.login(port, password, user)
 
-    app.wait(app.verification_visible, "Missing verification dialog")
-    app.x("key", "Escape")
-    app.wait(lambda: not app.verification_visible(), "Verification dialog did not close")
+    app.dismiss_recovery()
     if credentials(app.env, "dev.atrium.matrix.storage") != 1:
         raise RuntimeError("Missing private storage key")
 
@@ -369,8 +380,8 @@ def encrypted_scenario(binary, root, left, right):
                     raise RuntimeError(f"{error}; one-time key count fell={claimed}, pending to-device={pending}, "
                                        f"Megolm store grew={keys > keys_before}, "
                                        f"timeline grew={rows > rows_before}, "
-                                       f"sender verification visible={sender.verification_visible()}, "
-                                       f"receiver verification visible={receiver.verification_visible()}, "
+                                       f"sender recovery visible={sender.recovery_visible()}, "
+                                       f"receiver recovery visible={receiver.recovery_visible()}, "
                                        f"message dimmed={receiver.shows(pattern, dimmed=True)}") from None
 
             exchange(a, b, bob, question, [alice], "question")
@@ -489,16 +500,14 @@ def scenario(binary, root, env):
             if not list(state.glob("account-*/store/timeline.sqlite")):
                 raise RuntimeError("Missing protected timeline")
 
-            # Wait for the first-login verification dialog to dim the room,
-            # then dismiss it and wait for the full-brightness timeline.
-            def initial_room():
-                return next((marker for marker in rooms if app.shows(marker, dimmed=True)), None)
+            app.dismiss_recovery()
 
-            first = app.wait(initial_room, "Missing initial room or verification dialog")
+            def initial_room():
+                return next((marker for marker in rooms if app.shows(marker)), None)
+
+            first = app.wait(initial_room, "Missing initial room after onboarding")
             target, = rooms.keys() - {first}
             name, path = rooms[target]
-            app.x("key", "Escape")
-            app.wait(lambda: app.shows(first), "Verification dialog did not close")
             app.x("key", "ctrl+k")
             app.wait(lambda: sum(p > 100 for p in app.region("210x38+350+119")) > 75,
                      "Quick switcher did not open")
