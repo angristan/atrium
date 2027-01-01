@@ -104,7 +104,7 @@ test "an incremental leave and rejoin invalidates the menu and old rollbacks eve
             receive(mut s, .PinsRejected {
                 room_id: "!a:srv", attempted: ["$$m"], current: [], session_gen: 7, serial: s.menu_serial, joined: .Some("")
             })
-            assert s.store.rooms.get("!a:srv")?.pinned_event_ids == ["$$m"]
+            assert s.store.rooms.get("!a:srv")?.pinned_event_ids.is_empty()
         } else {
             inbox_msg(mut s, move click)
             assert s.pending_worker_cmds.is_empty() && s.store.rooms.get("!a:srv")?.pinned_event_ids.is_empty()
@@ -123,4 +123,123 @@ test "a pin on a confirmed echo carries only its original transaction and canoni
     inbox_msg(mut s, move click)
     assert s.pending_worker_cmds.len() == 1 && s.pending_worker_cmds[0] is .SetPinnedEvents(pin)
         && pin.echo_txn == txn && !txn.is_empty() && pin.id == "$$real"
+}
+
+test "rejoin drops a pin preview even when sync retains the same message and sends no pin state" {
+    let s = live_room()
+    s.store.next_batch = "first"
+    let _ = s.store.merge_room_events("!a:srv", [inbox_event("$$m")])
+    let click = pin_menu(mut s, "$$m", "@other:srv")
+    inbox_msg(mut s, move click)
+    let .SetPinnedEvents(pin) = s.pending_worker_cmds[0].clone() else { assert false; return }
+    assert s.store.ordinary_pin_ids("!a:srv") == ["$$m"]
+    let _ = push_sync(mut s, call_departure(true))
+    assert s.store.find_event_index("!a:srv", "$$m").is_some()
+    assert s.store.join_stamp("!a:srv") != pin.source.joined
+    receive(mut s, .PinsRejected {
+        room_id: "!a:srv", attempted: pin.after(), current: [], session_gen: 7,
+        serial: pin.serial, joined: pin.source.joined.clone()
+    })
+    let _ = push_sync(mut s, push_slice("$$later"))
+    assert s.store.ordinary_pin_ids("!a:srv").is_empty()
+}
+
+priv fn pin_state_update(ids: Vec<str>) -> matrix.types.SyncResponse {
+    matrix.types.SyncResponse { next_batch: "pins", joined_rooms: [matrix.types.JoinedRoomSync {
+        room_id: "!a:srv", state_events: [matrix.types.TimelineEvent {
+            room_id: "!a:srv", event_type: "m.room.pinned_events", state_key: .Some(""), event_id: "$$state"
+            sender: "@other:srv", raw_content: "{\"pinned\":${std.json.encode(ids)}}"
+        }]
+    }] }
+}
+
+test "a synced list supersedes a rejected preview even if the IDs match" {
+    let lists: Vec<Vec<str>> = [["$$m"], ["$$new"]]
+    for ids in lists {
+        let s = live_room()
+        let _ = s.store.merge_room_events("!a:srv", [inbox_event("$$m")])
+        let click = pin_menu(mut s, "$$m", "@other:srv")
+        inbox_msg(mut s, move click)
+        let .SetPinnedEvents(pin) = s.pending_worker_cmds[0].clone() else { assert false; return }
+        let _ = push_sync(mut s, pin_state_update(ids))
+        receive(mut s, .PinsRejected {
+            room_id: "!a:srv", attempted: pin.after(), current: [], session_gen: 7,
+            serial: pin.serial, joined: pin.source.joined.clone()
+        })
+        assert s.store.ordinary_pin_ids("!a:srv") == ids
+        let _ = push_sync(mut s, call_departure(true))
+        assert s.store.ordinary_pin_ids("!a:srv") == ids
+    }
+}
+
+test "rejoin restores the confirmed list before a chain of pin edits and accepts new state in that batch" {
+    for changed in [false, true] {
+        let s = live_room()
+        let _ = s.store.merge_room_events("!a:srv", [inbox_event("$$m"), inbox_event("$$other")])
+        s.store.apply_sync(pin_state_update(["$$m"]))
+        for id in ["$$m", "$$other"] {
+            let click = pin_menu(mut s, id, "@other:srv")
+            inbox_msg(mut s, move click)
+        }
+        assert s.store.ordinary_pin_ids("!a:srv") == ["$$other"]
+        let sync = call_departure(true)
+        if changed {
+            let newer = pin_state_update(["$$new"])
+            let event = newer.joined_rooms[0].state_events[0].clone()
+            event.event_id = "$$new_state"
+            sync.joined_rooms[0].timeline_events.push(move event)
+        }
+        let _ = push_sync(mut s, move sync)
+        let expected: Vec<str> = if changed { ["$$new"] } else { ["$$m"] }
+        assert s.store.ordinary_pin_ids("!a:srv") == expected
+    }
+}
+
+test "a failed second edit keeps a worker-confirmed first pin ahead of sync" {
+    let s = live_room()
+    let _ = s.store.merge_room_events("!a:srv", [inbox_event("$$m"), inbox_event("$$other")])
+    for id in ["$$m", "$$other"] {
+        let click = pin_menu(mut s, id, "@other:srv")
+        inbox_msg(mut s, move click)
+    }
+    let .SetPinnedEvents(pin) = s.pending_worker_cmds[1].clone() else { assert false; return }
+    assert pin.before == ["$$m"]
+    receive(mut s, .PinsRejected {
+        room_id: "!a:srv", attempted: pin.after(), current: ["$$m"], session_gen: 7,
+        serial: pin.serial, joined: pin.source.joined.clone()
+    })
+    let _ = push_sync(mut s, push_slice("$$later"))
+    assert s.store.ordinary_pin_ids("!a:srv") == ["$$m"]
+    let _ = push_sync(mut s, call_departure(true))
+    assert s.store.ordinary_pin_ids("!a:srv") == ["$$m"]
+}
+
+test "keyboard message menu can pin and unpin a preview before sync" {
+    provide { ui.WindowHost, ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = open_test_journal()?
+        let _ = s.store.merge_room_events("!a:srv", [inbox_event("$$m")])
+        bump_store_rev(mut s)
+        s.pending_focus = .Composer
+        let w = ui.Scene.open<Msg>(512, 600.0, 400.0)
+        let sh = ui.Window.headless(.Dark)
+        w.prefer(.Instant)
+        keyboard_frame(mut s, mut w, mut sh)
+        press_key(mut s, mut w, mut sh, .F { n: 6 }, ui.Mods { shift: true })
+        press_key(mut s, mut w, mut sh, .End)
+        let row = timeline_scroll_id().child("msg-$$m")
+        let pin = ui.key("atrium-root").child("cm-overlay").child("cm-pos").child("cm-card").child("cm-pin")
+        for pinned in [true, false] {
+            assert_row_focus(w, row)
+            press_key(mut s, mut w, mut sh, .F { n: 10 }, ui.Mods { shift: true })
+            for _ in 0..20 {
+                if w.focused() == pin { break }
+                press_key(mut s, mut w, mut sh, .Down)
+            }
+            assert_row_focus(w, pin)
+            press_key(mut s, mut w, mut sh, .Enter)
+            assert s.context_menu.is_none() && s.store.ordinary_pin_ids("!a:srv").contains("$$m") == pinned
+            assert_row_focus(w, row)
+        }
+        assert s.pending_worker_cmds.len() == 2
+    }
 }
