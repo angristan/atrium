@@ -1,0 +1,140 @@
+namespace matrix.api
+
+priv struct MediaProbe {
+    priv bytes: Vec<u8> = []
+    priv updates: Vec<MediaProgress> = []
+    priv stop_after: u64 = std.u64.MAX
+    priv reject: bool = false
+}
+
+priv fn collect_media(cfg: ClientConfig, mut probe: MediaProbe, uri: str = "mxc://srv/item")
+    -> Option<MediaProgress> needs { http.Client } fails { matrix.types.MatrixError } {
+    download_media_to<MediaProbe>(cfg, uri, mut probe, { p => p.bytes.len() < p.stop_after },
+        |mut p: MediaProbe, move bytes: Vec<u8>, move progress: MediaProgress| -> Result<(), matrix.types.MatrixError> {
+            if p.reject { return .Err(.Store { message: "write failed" }) }
+            assert !bytes.is_empty() && bytes.len() <= http.CLIENT_READ_CHUNK_BYTES
+            p.bytes.push_bytes(bytes.view_of())
+            assert progress.received == p.bytes.len()
+            p.updates.push(progress)
+            .Ok(())
+        })?
+}
+
+test "media stream falls back before delivery and reports cumulative binary bytes" {
+    for status in [404u16, 405u16] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(2)) } {
+            http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/item", status, "discard")
+            let headers = http.ClientHeaders.new()
+            headers.append("Content-Length", "3")?
+            http.ClientStubCtrl.add_route(.ok(.Get, .Exact { path: "/_matrix/media/v3/download/srv/item" }, 200, move headers, [0, 255, 1]))
+            let probe = MediaProbe {}
+            let cfg = test_config()
+            cfg.max_media_bytes = 3
+            let result = collect_media(cfg, mut probe)?
+            assert result is .Some(p) && p.received == 3 && p.total == .Some(3)
+            assert probe.bytes == [0, 255, 1]
+            assert probe.updates.len() == 2 && probe.updates[0].received == 2 && probe.updates[0].total == .Some(3)
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 2 && requests[0].max_response_bytes == 3
+            assert requests[0].headers.get("Authorization") == .Some("Bearer syt_test_token_123")
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "media stream distinguishes empty legacy success, invalid input and cancellation" {
+    provide { http.Client.Stub(.empty()) } {
+        let cfg = test_config()
+        cfg.authenticated_media = false
+        cfg.max_media_bytes = 0
+        let probe = MediaProbe { stop_after: 0 }
+        assert (try collect_media(cfg, mut probe, "mxc://srv/../private")) is .Err(.InvalidId { raw: "", .. })
+        assert collect_media(cfg, mut probe)?.is_none()
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_get("/_matrix/media/v3/download/srv/item", 200, "")
+        probe.stop_after = 1
+        let result = collect_media(cfg, mut probe)?
+        assert result is .Some(p) && p.received == 0 && p.total.is_none()
+        assert http.ClientStubCtrl.requests()[0].max_response_bytes > 0
+        assert probe.updates.is_empty() && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "media stream never retries after a partial write, cancellation, sink error or overflow" {
+    for mode in ["cancel", "reject", "overflow", "read"] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(2)) } {
+            http.ClientStubCtrl.set_default_reply(.Some(.BodyErr {
+                prefix: std.bytes.of_str("abcd"), kind: .BodyRead { detail: "private" }
+            }))
+            let cfg = test_config()
+            cfg.max_media_bytes = if mode == "overflow" { 3u64 } else { 4u64 }
+            let probe = MediaProbe { reject: mode == "reject" }
+            if mode == "cancel" { probe.stop_after = 2 }
+            let result = try collect_media(cfg, mut probe)
+            if mode == "cancel" {
+                assert result is .Ok(.None) && probe.bytes.len() == 2
+            } else if mode == "reject" {
+                assert result is .Err(.Store { .. }) && probe.bytes.is_empty()
+            } else {
+                assert result is .Err(.Transport { message }) && !message.contains("private")
+                assert probe.bytes.len() == (if mode == "overflow" { 2u64 } else { 4u64 })
+                assert probe.updates[0].total.is_none()
+            }
+            assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "media stream rejects partial HTTP responses, length mismatches and ambiguous lengths" {
+    for status in [206u16, 403u16, 204u16] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/item", status, "private")
+            let probe = MediaProbe {}
+            let result = try collect_media(test_config(), mut probe)
+            assert result is .Err(.Http { status: code, message, .. }) && code == status && !message.contains("private")
+            assert probe.bytes.is_empty() && http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+    for length in ["2", "4", "3", "x", "18446744073709551616"] {
+        provide { http.Client.Stub(.empty()) } {
+            let headers = http.ClientHeaders.new()
+            headers.append("content-length", length)?
+            if length == "3" { headers.append("Content-Length", "3")? }
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, headers, body: [1, 2, 3] }))
+            let probe = MediaProbe {}
+            assert (try collect_media(test_config(), mut probe)) is .Err(.Transport { .. })
+            assert probe.bytes.is_empty() && http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "media stream rechecks permission before legacy fallback and closes the rejected response" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/_matrix/client/v1/media/download/srv/item", 404, "discard")
+        let bytes = 0u64
+        let result = download_media_to<u64>(test_config(), "mxc://srv/item", mut bytes,
+            { _ => http.ClientStubCtrl.request_count() == 0 },
+            |mut n: u64, move chunk: Vec<u8>, move _p: MediaProgress| -> Result<(), matrix.types.MatrixError> {
+                n += chunk.len()
+                .Ok(())
+            })?
+        assert result.is_none() && bytes == 0
+        assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "media stream rejects declared excess, partial or encoded representations before writing" {
+    for name in ["Content-Length", "Content-Range", "Content-Encoding", "Transfer-Encoding"] {
+        provide { http.Client.Stub(.empty()) } {
+            let headers = http.ClientHeaders.new()
+            headers.append(name, "5")?
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, headers, body: [1, 2, 3, 4, 5] }))
+            http.ClientStubCtrl.set_chunk_size(1)
+            let cfg = test_config()
+            cfg.max_media_bytes = 4
+            let probe = MediaProbe {}
+            assert (try collect_media(cfg, mut probe)) is .Err(.Transport { .. })
+            assert probe.bytes.is_empty() && http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}

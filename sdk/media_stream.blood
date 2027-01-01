@@ -1,0 +1,131 @@
+namespace matrix.api
+
+/// Payload bytes through the current chunk. Only an unambiguous Content-Length
+/// on an identity response supplies a total; reaching it does not confirm EOF.
+@derive(Copy, Eq, Show)
+pub struct MediaProgress {
+    pub received: u64
+    pub total: Option<u64>
+}
+
+priv fn media_length(headers: http.ClientHeaders) -> Option<u64> fails { matrix.types.MatrixError } {
+    if headers.contains("Content-Range") {
+        fail .Transport { message: "unexpected media representation" }
+    }
+    let chunked = false
+    let identity = false
+    let length: Option<u64> = .None
+    for entry in headers.entries() {
+        if entry.name.eq_ignore_ascii_case("Content-Encoding") {
+            if identity || !headers.get("Content-Encoding").unwrap_or("").trim().eq_ignore_ascii_case("identity") {
+                fail .Transport { message: "unsupported media encoding" }
+            }
+            identity = true
+        } else if entry.name.eq_ignore_ascii_case("Transfer-Encoding") {
+            if chunked || !headers.get("Transfer-Encoding").unwrap_or("").trim().eq_ignore_ascii_case("chunked") {
+                fail .Transport { message: "unsupported media transfer encoding" }
+            }
+            chunked = true
+        } else if entry.name.eq_ignore_ascii_case("Content-Length") {
+            if length.is_some() || headers.contains("Transfer-Encoding") {
+                fail .Transport { message: "ambiguous media length" }
+            }
+            let raw = std.text.from_utf8_slice(entry.value) catch {
+                _ => fail .Transport { message: "invalid media length" }
+            }
+            let value = raw.trim()
+            if value.is_empty() { fail .Transport { message: "invalid media length" } }
+            for i in 0..value.len() {
+                if value.byte(i) < '0' || value.byte(i) > '9' {
+                    fail .Transport { message: "invalid media length" }
+                }
+            }
+            let n = std.num.parse_u64(value) catch {
+                _ => fail .Transport { message: "invalid media length" }
+            }
+            length = .Some(n)
+        }
+    }
+    length
+}
+
+priv fn read_media<S>(
+    mut body: http.BodyHandle, headers: http.ClientHeaders, limit: u64, mut sink: S,
+    allowed: S -> bool, write: |mut S, move Vec<u8>, move MediaProgress| -> Result<(), matrix.types.MatrixError>,
+) -> Option<MediaProgress> needs { http.Client } fails { matrix.types.MatrixError } {
+    let total = media_length(headers)?
+    if total is .Some(n) && n > limit {
+        fail .Transport { message: "media exceeds size limit" }
+    }
+    let received = 0u64
+    while allowed(sink) {
+        // Probe one byte past the remaining budget, including at the exact cap.
+        let remaining = (total ?? limit) - received
+        let ask = if remaining < http.CLIENT_READ_CHUNK_BYTES { remaining + 1 } else { http.CLIENT_READ_CHUNK_BYTES }
+        let chunk = http.Client.read_body(mut body, ask) catch {
+            _ => fail .Transport { message: "media read failed" }
+        }
+        let size = chunk.data.len()
+        if size > remaining || size > ask || (size == 0 && !chunk.done) {
+            fail .Transport { message: "invalid media body or size limit exceeded" }
+        }
+        received += size
+        if chunk.done && total is .Some(expected) && received != expected {
+            fail .Transport { message: "incomplete media body" }
+        }
+        if !allowed(sink) { return .None }
+        let progress = MediaProgress { received, total }
+        let http.ClientBodyChunk { data, done } = move chunk
+        if size > 0 { write(mut sink, move data, progress)? }
+        if done { return .Some(progress) }
+    }
+    .None
+}
+
+/// Stream one MXC download into caller-owned state. `write` must accept all
+/// bytes synchronously or fail. Publish output only on Some, after EOF and
+/// close; discard partial writes on failure or cancellation (None). `allowed`
+/// is checked before each GET and around reads; it cannot interrupt blocked I/O.
+/// Reactor delivers incremental data. ClientFetch buffers the body during open.
+/// Only HTTP 200 is a complete download. Error bodies are never sent to the
+/// sink or reflected in diagnostics; HTTP failures retain status and Retry-After.
+pub fn download_media_to<S>(
+    cfg: ClientConfig, uri: str, mut sink: S,
+    allowed: S -> bool, write: |mut S, move Vec<u8>, move MediaProgress| -> Result<(), matrix.types.MatrixError>,
+) -> Option<MediaProgress> needs { http.Client } fails { matrix.types.MatrixError } {
+    let mxc = matrix.types.parse_mxc(uri) catch {
+        _ => fail .InvalidId { kind: "mxc_uri", raw: "" }
+    }
+    let base = validated_base_url(cfg.homeserver) catch {
+        _ => fail .InvalidId { kind: "homeserver", raw: "" }
+    }
+    let authenticated = cfg.authenticated_media
+    loop {
+        let url = if authenticated {
+            matrix.types.build_authenticated_media_url(base, mxc.server, mxc.media_id)
+        } else {
+            matrix.types.build_legacy_media_url(base, mxc.server, mxc.media_id)
+        }
+        let req = build_request(.Get, url, cfg.access_token, cfg.timeout_ms, cfg.max_media_bytes)?
+        if !allowed(sink) { return .None }
+        let opened = http.Client.open(req) catch {
+            _ => fail .Transport { message: "media request failed" }
+        }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+        if status != 200 {
+            http.Client.close_body(move body) catch {
+                _ => fail .Transport { message: "media close failed" }
+            }
+            if authenticated && (status == 404 || status == 405) {
+                authenticated = false
+                continue
+            }
+            fail .Http { status, errcode: "", message: "HTTP ${status}", retry_after_ms: parse_retry_after_header_ms(headers) }
+        }
+        let result = try read_media(mut body, headers, req.max_response_bytes, mut sink, allowed, write)
+        http.Client.close_body(move body) catch {
+            _ => fail .Transport { message: "media close failed" }
+        }
+        return result?
+    }
+}
