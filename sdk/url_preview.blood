@@ -27,7 +27,27 @@ pub enum UrlPreviewError {
     Disabled
     InvalidResponse
     Transport
-    Http(u16)
+    /// Only a complete, unambiguous 401 M_UNKNOWN_TOKEN can reject a bearer.
+    Http { status: u16, unknown_token: bool, soft_logout: bool }
+}
+
+priv fn preview_rejection(c: std.json.Cursor) -> Option<bool> fails { std.json.Bad } {
+    if c.field("errcode")?.as_str()? != "M_UNKNOWN_TOKEN" { return .None }
+    // A challenge or a malformed error must never drive a session transition.
+    for key in ["flows", "params", "completed", "session"] {
+        if c.get_field(key)?.is_some() { return .None }
+    }
+    if c.get_field("error")? is .Some(message) && message.kind()? != .Str { return .None }
+    if c.get_field("soft_logout")? is .Some(soft) { return .Some(soft.as_bool()?) }
+    .Some(false)
+}
+
+priv fn preview_http_error(status: u16, body: [u8]) -> UrlPreviewError {
+    if status == 401 && (try preview_json(body)) is .Ok(doc)
+        && (preview_rejection(std.json.Cursor.new(doc.raw())) ?? .None) is .Some(soft_logout) {
+        return .Http { status, unknown_token: true, soft_logout }
+    }
+    .Http { status, unknown_token: false, soft_logout: false }
 }
 
 priv fn preview_control(c: u32) -> bool {
@@ -80,11 +100,17 @@ pub fn valid_preview_url(url: str) -> bool {
     true
 }
 
-priv fn preview_object(body: [u8]) -> std.json.Doc fails { UrlPreviewError } {
+priv fn preview_json(body: [u8]) -> std.json.Doc fails { UrlPreviewError } {
     if body.len > 65_536 { fail .InvalidResponse }
     let doc = std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: 16, surrogates: .Reject }) catch { _ => fail .InvalidResponse }
+    if !(unique_send_fields(std.json.Cursor.new(doc.raw())) ?? false) { fail .InvalidResponse }
+    move doc
+}
+
+priv fn preview_object(body: [u8]) -> std.json.Doc fails { UrlPreviewError } {
+    let doc = preview_json(body)?
     let c = std.json.Cursor.new(doc.raw())
-    if !(unique_send_fields(c) ?? false) || (try c.field("error")).is_ok() || (try c.field("errcode")).is_ok() {
+    if (try c.field("error")).is_ok() || (try c.field("errcode")).is_ok() {
         fail .InvalidResponse
     }
     move doc
@@ -160,11 +186,11 @@ pub fn get_url_preview_if(
     let req = build_request(.Get, target, cfg.access_token, cfg.timeout_ms, 65_536) catch { _ => fail .InvalidSession }
     if !allowed() { return .None }
     let resp = http.Client.execute(req) catch {
-        http.ClientError.Response { kind: .Status, status, .. } => fail .Http(status)
+        http.ClientError.Response { kind: .Status, status, body, .. } => fail preview_http_error(status, body)
         http.ClientError.Response { .. } => fail .InvalidResponse
         _ => fail .Transport
     }
-    if resp.status != 200 { fail .Http(resp.status) }
+    if resp.status != 200 { fail preview_http_error(resp.status, resp.bytes()) }
     let doc = preview_object(resp.bytes())?
     let c = std.json.Cursor.new(doc.raw())
     .Some(UrlPreview {
