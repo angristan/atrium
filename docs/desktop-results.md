@@ -1,6 +1,8 @@
 # Atrium and Cinny Desktop on Linux
 
-On this X11 workload, Atrium switched rooms faster in **77 of 80** paired launches and used less memory in every pair. Cinny finished scrolling sooner in **80 of 80** pairs and filtered the room list faster in **77 of 80**. Both took about 26 ms to show a typed character.
+On this X11 workload, the pooled matched (`both`) observations give Atrium a lower room-switch time in **77 of 80** and lower CPU, RSS and PSS in **80 of 80** for each measure. Cinny has a lower scroll time in **80 of 80** and a lower room-filter time in **77 of 80**. The pooled median typing times are **25.78 ms for Atrium** and **26.32 ms for Cinny**. These are descriptive results for these runs, not a universal ranking.
+
+The `both` row combines 40 cold and 40 warm matched observations. Cold and warm observations within a pair reuse the same profile and are not independent replicates; these counts are not a significance test.
 
 We measured [Atrium `bbe0f5f`](https://github.com/angristan/atrium/tree/bbe0f5f5ff29871346d6edfd5fa4e0dd46040044) and [Cinny Desktop 5.0.1](https://github.com/cinnyapp/cinny-desktop/releases/tag/v5.0.1) on one machine. Both used the same eight rooms on a local Synapse server. Each had its own synthetic account. The test covers signed-in, unencrypted text chats with 80 messages per room.
 
@@ -58,6 +60,29 @@ python3 -IB scripts/desktop_results.py \
 ```
 
 The reader checks the original per-run summaries before pooling individual observations. The p95 is the 38th sorted observation out of 40. Divide KiB by 1,024 for MiB. `run_medians` and `order_medians` show the two runs and the two positions within a pair. The room switch, scroll, room filter and memory rankings held in both runs. The faster cold typing median changed hands.
+
+For matched left-right differences, add `--paired`:
+
+```sh
+python3 -IB scripts/desktop_results.py --paired \
+  docs/benchmarks/bbe0f5f-ac.jsonl docs/benchmarks/bbe0f5f-ca.jsonl
+```
+
+Here `left` is Atrium and `right` is Cinny. The cold and warm rows each have 40 matched observations per included metric; `both` has 80. These `both` values are rounded for display, but the counts are exact. `lower / equal / higher` count negative, zero and positive Atrium-minus-Cinny deltas.
+
+| Metric | `left_median` | `right_median` | `median_delta` | lower / equal / higher |
+| --- | ---: | ---: | ---: | ---: |
+| `scroll_ms` (ms) | 258.817 | 100.111 | +156.647 | 0 / 0 / 80 |
+| `input_ms` (ms) | 25.784 | 26.319 | +0.320 | 36 / 0 / 44 |
+| `search_ms` (ms) | 31.574 | 18.842 | +12.123 | 3 / 0 / 77 |
+| `room_ms` (ms) | 46.134 | 107.060 | -57.258 | 77 / 0 / 3 |
+| `cpu_percent` (%) | 0.033 | 1.849 | -1.733 | 80 / 0 / 0 |
+| `rss_KiB` (KiB) | 193,938 | 470,840 | -278,860 | 80 / 0 / 0 |
+| `pss_KiB` (KiB) | 143,854 | 335,006.5 | -191,305 | 80 / 0 / 0 |
+
+For CPU, the delta is in percentage points. The cold/warm lower-equal-higher counts are 40/0/0 and 37/0/3 for room switch, 0/0/40 and 0/0/40 for scroll, and 2/0/38 and 1/0/39 for search. Positive scroll and search deltas mean Cinny was lower; negative room and resource deltas mean Atrium was lower. Atrium's CPU, RSS and PSS were lower in all 40 cold and all 40 warm matches for each metric.
+
+No startup delta is emitted for these files: Cinny's assisted chooser/workspace steps are not comparable with Atrium's automatic startup. The logs also predate first-change metrics. Sync and network counters remain unpaired because their observation windows differ.
 
 This host also ran development builds. One-minute load averages at the start and end were 3.87 → 10.15 and 9.96 → 7.19. Atrium’s median cold launch moved from 541 to 629 ms; Cinny’s median warm assisted launch moved from 968 to 1,164 ms. Repeat on a quiet machine before attributing small changes to the clients.
 

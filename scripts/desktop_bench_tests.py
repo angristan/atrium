@@ -78,6 +78,43 @@ class ResultTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 results["parse"](invalid)
 
+    def test_paired_differences_respect_run_pair_and_cache_mode(self):
+        for first in (False, True):
+            runs = [results["parse"](self.run_rows(rev, first)) for rev in (False, True)]
+            cold, warm, both = results["paired"](*runs)
+            self.assertEqual((cold["left"], cold["right"]), ("atrium", "cinny"))
+            self.assertEqual([cold["mode"], warm["mode"], both["mode"]], ["cold", "warm", "both"])
+            for row, count in ((cold, 4), (warm, 4), (both, 8)):
+                stats = row["summary"]
+                expected = {f"{action}_ms" for action in results["ACTIONS"]} | {
+                    "cpu_percent", "rss_KiB", "pss_KiB",
+                }
+                if first:
+                    expected |= results["FIRST"]
+                self.assertEqual(set(stats), expected)
+                self.assertEqual(stats["room_ms"], dict(n=count, left_median=25, right_median=25,
+                                                        median_delta=0, lower=count//2, equal=0, higher=count//2))
+                self.assertEqual(stats["input_ms"]["equal"], count)
+                self.assertEqual("input_first_change_ms" in stats, first)
+                for key in ("startup_ms", "chooser_ms", "assisted_workspace_ms", "sync_200",
+                            "sync_observed_ms", "sync_body_bytes", "sync_window_ms"):
+                    self.assertNotIn(key, stats)
+
+    def test_paired_delta_uses_raw_differences_instead_of_subtracting_medians(self):
+        runs = [results["parse"](self.run_rows(rev)) for rev in (False, True)]
+        for (_, groups), left, right in zip(runs, ([5, 6], [7, 80]), ([10, 90], [1, 81]), strict=True):
+            for name, values in (("atrium", left), ("cinny", right)):
+                for (_, sample), value in zip(groups[name, "warm"], values, strict=True):
+                    sample["input_ms"] = value
+        _, warm, both = results["paired"](*runs)
+        # Differences [-5, -84, 6, -1]. The two separate medians differ by -39.
+        self.assertEqual(warm["summary"]["input_ms"], dict(n=4, left_median=6.5, right_median=45.5,
+                                                          median_delta=-3, lower=3, equal=0, higher=1))
+        self.assertEqual(both["summary"]["input_ms"]["equal"], 4)
+        _, reverse, _ = results["paired"](*reversed(runs))
+        self.assertEqual(reverse["summary"]["input_ms"]["median_delta"], 3)
+        self.assertEqual(reverse["summary"]["input_ms"]["higher"], 3)
+
     def test_reject_mismatched_runs(self):
         a = results["parse"](self.run_rows())
         changed = self.run_rows(True)
@@ -85,6 +122,8 @@ class ResultTests(unittest.TestCase):
         for b in (a, results["parse"](changed), results["parse"](self.run_rows(True, True))):
             with self.assertRaises(ValueError):
                 list(results["combine"](a, b))
+            with self.assertRaises(ValueError):
+                list(results["paired"](a, b))
 
     def test_complete_workload_fits_the_observation_window(self):
         row = next(r for r in self.run_rows() if "pair" in r)
@@ -136,6 +175,7 @@ class ResultTests(unittest.TestCase):
         report = list(results["combine"](a, b))
         self.assertEqual(report[2]["client"], "atrium-base")
         self.assertEqual(report[2]["summary"]["startup_ms"]["median"], 950)
+        self.assertEqual(list(results["paired"](a, b))[-1]["summary"]["startup_ms"]["median_delta"], -720)
         for field in ("client", "expected", "probe"):
             rows = revision_run(False)
             if field == "client":

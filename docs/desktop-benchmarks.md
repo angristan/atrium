@@ -137,6 +137,20 @@ The [reader](../scripts/desktop_results.py) checks matching build, plan and cali
 
 Each output line pools one client and cache mode. Median and p95 come from the individual observations. `run_medians` follows file order; `order_medians` separates pairs where this client ran first from pairs where it ran second. Use both to spot drift. Matching metadata cannot rule out changes in background load.
 
+#### Read matched differences
+
+Add `--paired` to the same two validated files:
+
+```sh
+python3 -IB scripts/desktop_results.py --paired /tmp/desktop.jsonl /tmp/reversed.jsonl
+```
+
+The reader performs the same build, plan, metadata, calibration, order, summary and failure checks before matching by run, pair ID and mode. The first header client in the first file is `left`; the other is `right`. It emits `cold`, `warm` and `both` JSONL rows. For each included metric, `n` is the number of matched observations, `left_median` and `right_median` are the separate medians, and `median_delta` is the median of the raw per-observation `left - right` values, not the difference between the medians. `lower`, `equal` and `higher` count negative, zero and positive deltas. A negative timing delta means the left client was faster in that observation; a negative CPU or memory delta means lower measured use.
+
+Only `startup_ms` when both sides use automatic startup, `scroll_ms`, `input_ms`, `search_ms`, `room_ms`, their optional `*_first_change_ms` fields, `cpu_percent`, `rss_KiB` and `pss_KiB` are compared. Assisted startup steps, process counts and sync/network counters are omitted; sync totals with different `sync_window_ms` windows are not bandwidth comparisons.
+
+`both` pools the already-matched cold and warm observations. Cold and warm observations within a pair are repeated measures on the same profile, not independent replicates. The counts and medians describe this workload; they do not by themselves establish statistical significance or causation.
+
 ### Compare two Atrium builds
 
 Use the same toolchain, release flags and libraries for both executables. To compare a proposed change with an earlier revision, create these plans in place of the two-client example:

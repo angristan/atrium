@@ -1,4 +1,4 @@
-"""Check and pool two opposite-order live runs of scripts/desktop-bench.py."""
+"""Check and pool or pair two opposite-order live runs of scripts/desktop-bench.py."""
 
 import argparse
 import json
@@ -17,6 +17,10 @@ REQUIRED = {f"{action}_ms" for action in ACTIONS} | {
     "sync_200", "sync_errors", "sync_body_bytes", "sync_window_ms", "forced_exit",
 }
 MODES = ("cold", "warm")
+PAIRED_FIELDS = (("startup_ms",)
+                 + tuple(f"{action}_ms" for action in ACTIONS)
+                 + tuple(f"{action}_first_change_ms" for action in ACTIONS)
+                 + ("cpu_percent", "rss_KiB", "pss_KiB"))
 
 
 def check(ok, reason):
@@ -123,7 +127,8 @@ def parse(records):
     return calibration, groups
 
 
-def combine(a, b):
+def validate(a, b):
+    """Check that two parsed runs are the same experiment in opposite order."""
     cal, first = a
     other, second = b
     check(list(cal) == list(reversed(other)), "Repeat with reversed client order")
@@ -132,6 +137,14 @@ def combine(a, b):
         left = [row for _, row in group]
         right = [row for _, row in second[key]]
         check(left[0].keys() == right[0].keys(), "Different metrics across runs")
+    return cal, first, second
+
+
+def combine(a, b):
+    _, first, second = validate(a, b)
+    for key, group in first.items():
+        left = [row for _, row in group]
+        right = [row for _, row in second[key]]
         pooled = bench["summary"](left + right)
         for field, info in pooled.items():
             info["run_medians"] = [median(row[field] for row in rows) for rows in (left, right)]
@@ -140,12 +153,57 @@ def combine(a, b):
         yield dict(client=key[0], mode=key[1], summary=pooled)
 
 
+def paired(a, b):
+    """Yield per-mode summaries of matched left-minus-right observations."""
+    cal, first, second = validate(a, b)
+    left, right = cal
+    matches = {}
+    for run, groups in enumerate((first, second)):
+        for mode in MODES:
+            left_group = groups[left, mode]
+            right_group = groups[right, mode]
+            check(len(left_group) == len(right_group), "Unmatched pairs")
+            for pair_id, ((_, left_row), (_, right_row)) in enumerate(
+                    zip(left_group, right_group, strict=True), 1):
+                # parse() validates every pair ID and reads them in numeric
+                # order, so this index recovers that ID. Launch position is
+                # deliberately not used to match the two clients.
+                key = (run, pair_id, mode)
+                check(key not in matches, "Duplicate paired observation")
+                matches[key] = left_row, right_row
+
+    for mode in (*MODES, "both"):
+        observations = [observation for (_, _, row_mode), observation in matches.items()
+                        if row_mode == mode or mode == "both"]
+        check(observations, "No paired observations")
+        common = set(observations[0][0]) & set(observations[0][1])
+        for left_row, right_row in observations[1:]:
+            common &= left_row.keys() & right_row.keys()
+        summary = {}
+        for field in PAIRED_FIELDS:
+            if field not in common:
+                continue
+            left_values = [left_row[field] for left_row, _ in observations]
+            right_values = [right_row[field] for _, right_row in observations]
+            deltas = [left_row[field] - right_row[field]
+                      for left_row, right_row in observations]
+            summary[field] = dict(
+                n=len(observations), left_median=median(left_values),
+                right_median=median(right_values), median_delta=median(deltas),
+                lower=sum(delta < 0 for delta in deltas),
+                equal=sum(delta == 0 for delta in deltas),
+                higher=sum(delta > 0 for delta in deltas))
+        yield dict(left=left, right=right, mode=mode, summary=summary)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--paired", action="store_true", help="report matched left-right differences")
     parser.add_argument("runs", type=Path, nargs=2, metavar="JSONL")
+    args = parser.parse_args()
     try:
-        results = list(combine(*(parse(map(json.loads, path.read_text().splitlines()))
-                                 for path in parser.parse_args().runs)))
+        runs = [parse(map(json.loads, path.read_text().splitlines())) for path in args.runs]
+        results = list((paired if args.paired else combine)(*runs))
     except (KeyError, OSError, TypeError, ValueError, OverflowError) as error:
         parser.error(str(error))
     for result in results:
