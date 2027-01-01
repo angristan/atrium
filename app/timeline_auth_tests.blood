@@ -1,0 +1,120 @@
+namespace atrium.worker
+
+priv fn timeline_reader() -> WorkerState {
+    let st = signed_in_worker()
+    st.store.rooms.insert("room", matrix.types.RoomSummary { room_id: "room", membership: "join", prev_batch: "a" })
+    st
+}
+
+test "timeline reads observe only explicit rejection of the live session bearer and settle once" {
+    let reads: Vec<atrium.WorkerCmd> = [
+        .LoadRoomMembers { room_id: "room", session_gen: 7 },
+        .FetchEventPreview { room_id: "room", event_id: "missing", request_id: 8, session_gen: 7 },
+        .LoadOlderMessages { room_id: "room", from_token: "a", session_gen: 7 },
+        .LoadEventContext { room_id: "room", event_id: "hit", request_id: 8, session_gen: 7 },
+        .LoadThreadRoots { room_id: "room", participated: false, from_token: "", request_id: 8, session_gen: 7 },
+        .LoadThreadReplies { room_id: "room", root_event_id: "root", need_root: true, request_id: 8, session_gen: 7 },
+        .JumpToTimestamp { room_id: "room", ts_ms: 10, request_id: 8, session_gen: 7 },
+        .SearchServerEvents { query: "deploy", account: atrium.local.account_id(storage_session()), request_id: 8, session_gen: 7 }
+    ]
+    for cmd in reads {
+        for (status, code) in [(401u16, "M_UNKNOWN_TOKEN"), (401u16, "M_FORBIDDEN"), (403u16, "M_UNKNOWN_TOKEN")] {
+            provide { http.Client.Stub(.empty()) } {
+                let st = timeline_reader()
+                let body = "{\"errcode\":\"${code}\"}"
+                http.ClientStubCtrl.on(.Get, .Any, status, body)
+                http.ClientStubCtrl.on(.Post, .Any, status, body)
+                st.active_session_gen = 8
+                assert dispatch_stubbed(mut st, cmd.clone()).is_empty() && http.ClientStubCtrl.request_count() == 0
+                st.active_session_gen = 7
+                let out = dispatch_stubbed(mut st, cmd.clone())
+                let rejected = status == 401 && code == "M_UNKNOWN_TOKEN"
+                let count = if cmd is .JumpToTimestamp { .. } && !rejected { 2u64 } else { 1u64 }
+                assert http.ClientStubCtrl.request_count() == count
+                for req in http.ClientStubCtrl.requests() { assert req.headers.get("Authorization") == .Some("Bearer test") }
+                assert (st.capture == .Blocked) == rejected && !st.refresh_required && st.after_refresh.is_empty()
+                if rejected {
+                    assert st.force_sync_now && out[0] is .CaptureInterrupted { session_gen: 7 }
+                    let receipt = dispatch_stubbed(mut st, .SendReadReceipt {
+                        room_id: "room", event_id: "hit", receipt_type: "m.read", thread_id: ""
+                    })
+                    assert receipt.len() == 1 && receipt[0] is .ReceiptFailed { session_gen: 7, .. }
+                    assert http.ClientStubCtrl.request_count() == count && st.after_refresh.is_empty()
+                }
+                let index = if rejected { 1u64 } else { 0u64 }
+                if cmd is .FetchEventPreview { .. } { assert out.len() == index; continue }
+                assert out.len() == index + 1
+                match cmd {
+                    .LoadRoomMembers { .. } => assert out[index] is .SessionError { session_gen: 7, .. }
+                    .LoadOlderMessages { .. } => assert out[index] is .HistoryErr { from_token: "a", .. }
+                    .LoadEventContext { .. } => assert out[index] is .EventContextLoaded { request_id: 8, error, .. } && !error.is_empty()
+                    .LoadThreadRoots { .. } => assert out[index] is .ThreadRootsLoaded { request_id: 8, batch, .. } && batch.failed
+                    .LoadThreadReplies { .. } => assert out[index] is .ThreadRepliesLoaded { request_id: 8, error, .. } && !error.is_empty()
+                    .JumpToTimestamp { .. } => assert out[index] is .JumpToTimestampErr { request_id: 8, .. }
+                    .SearchServerEvents { .. } => assert out[index] is .SearchServerErr { request_id: 8, .. }
+                    _ => assert false
+                }
+            }
+        }
+    }
+}
+
+test "date lookup stops on rejection in either direction or the selected context" {
+    for found in [true, false] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = timeline_reader()
+            st.session = .Some(renewable())
+            http.ClientStubCtrl.on(.Get, .Target { target: "/_matrix/client/v1/rooms/room/timestamp_to_event?ts=10&dir=f" },
+                if found { 200u16 } else { 404u16 }, r#"{"event_id":"hit"}"#)
+            http.ClientStubCtrl.on(.Get, .Any, 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+            let out = dispatch_stubbed(mut st, .JumpToTimestamp { room_id: "room", ts_ms: 10, request_id: 9, session_gen: 7 })
+            assert http.ClientStubCtrl.request_count() == 2 && st.capture == .Blocked && st.refresh_required
+            assert out.len() == 2 && out[1] is .JumpToTimestampErr { request_id: 9, bearer_rejected: true, .. }
+            assert st.after_refresh.is_empty()
+        }
+    }
+}
+
+test "rejected later pages keep the successful prefix and never request another page or root" {
+    for path in ["messages", "relations", "root"] {
+        provide { http.Client.Stub(.empty()) } {
+            let st = timeline_reader()
+            let history = path == "messages"
+            let target = if history { "/_matrix/client/v3/rooms/room/messages?dir=b&from=a&limit=100" }
+                else { "/_matrix/client/v1/rooms/room/relations/root/m.thread?limit=50" }
+            let cursor = if history { r#""start":"a","end":"b","# } else if path == "relations" { r#""next_batch":"b","# } else { "" }
+            let row = r#"{"event_id":"reply","type":"m.room.message","sender":"@a:srv","content":{"body":"Reply","msgtype":"m.text","m.relates_to":{"rel_type":"m.thread","event_id":"root"}}}"#
+            http.ClientStubCtrl.on(.Get, .Target { target }, 200, "{${cursor}\"chunk\":[${row}]}")
+            http.ClientStubCtrl.on(.Get, .Any, 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+            let cmd: atrium.WorkerCmd = if history { .LoadOlderMessages { room_id: "room", from_token: "a", session_gen: 7 } }
+                else { .LoadThreadReplies { room_id: "room", root_event_id: "root", need_root: true, request_id: 8, session_gen: 7 } }
+            let out = dispatch_stubbed(mut st, move cmd)
+            assert http.ClientStubCtrl.request_count() == 2 && st.capture == .Blocked && st.after_refresh.is_empty()
+            assert out.len() == 2 && out[0] is .CaptureInterrupted { session_gen: 7 }
+            if history {
+                assert out[1] is .HistoryPage { page, bearer_rejected: true, .. } && page.end == "b" && page.chunk.len() == 1
+                assert atrium.history_cursor_matches(st.store, "room", "b")
+            } else {
+                let next = if path == "relations" { "b" } else { "" }
+                assert out[1] is .ThreadRepliesLoaded { error, next_token, events, bearer_rejected: true, .. }
+                    && !error.is_empty() && next_token == next && events.len() == 1
+            }
+        }
+    }
+}
+
+test "rejected reply lookup overtakes queued call consent in the same drain" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let st = call_fixture_worker()
+        stub_call_room("")
+        assert call_dispatch(mut st, watch())?.phase == .Idle
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/rooms/room/event/missing", 401, r#"{"errcode":"M_UNKNOWN_TOKEN"}"#)
+        let out = drain_voice_events(mut st, [queued_dial(), .FetchEventPreview {
+            room_id: "room", event_id: "missing", request_id: 8, session_gen: 7
+        }])
+        assert http.ClientStubCtrl.request_count() == 1 && st.capture == .Blocked
+        assert st.call.is_none() && st.after_refresh.is_empty()
+        assert out.any { e => e is .CaptureInterrupted { session_gen: 7 } }
+    }
+}

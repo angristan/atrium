@@ -1,5 +1,21 @@
 namespace atrium.worker
 
+priv fn timeline_rejected(cfg: matrix.api.ClientConfig, err: matrix.types.MatrixError) -> bool {
+    !cfg.access_token.is_empty() && err is .Http { status: 401, errcode: "M_UNKNOWN_TOKEN", .. }
+}
+
+// A timestamp past the last event may need the reverse lookup. Never
+// attempt it with credentials the forward lookup just rejected.
+priv fn timestamp_target(cfg: matrix.api.ClientConfig, room_id: str, ts_ms: i64)
+    -> str needs { http.Client } fails { matrix.types.MatrixError } {
+    match try matrix.api.timestamp_to_event(cfg, room_id, ts_ms, "f") {
+        .Ok(res) => { if !res.event_id.is_empty() { return move res.event_id } }
+        .Err(err) => { if timeline_rejected(cfg, err) { fail err } }
+    }
+    let previous = matrix.api.timestamp_to_event(cfg, room_id, ts_ms, "b")?
+    move previous.event_id
+}
+
 priv fn decrypt_history(
     mut st: WorkerState,
     room_id: str,
@@ -17,13 +33,14 @@ priv fn decrypt_history(
 }
 
 /// Bound each worker turn while keeping the next token, even if a filter hid
-/// every event on a page. A partial batch can resume at the failed request.
+/// every event on a page. Report a bearer rejection alongside any successful
+/// prefix so the actor can stop capture without losing the resume cursor.
 priv fn fetch_history(
     mut st: WorkerState,
     cfg: matrix.api.ClientConfig,
     room_id: str,
     from_token: str,
-) -> matrix.types.MessagesPage needs { http.Client } fails { matrix.types.MatrixError } {
+) -> (matrix.types.MessagesPage, bool) needs { http.Client } fails { matrix.types.MatrixError } {
     let batch = matrix.types.MessagesPage { start: from_token.clone(), end: from_token.clone() }
     let visible = 0u64
     let seen: Set<str> = Set.new()
@@ -31,6 +48,7 @@ priv fn fetch_history(
         let _ = seen.insert(batch.end.clone())
         let page = matrix.get_messages(cfg, room_id, batch.end, "b", 100u64) catch { err => {
             if i == 0u64 { fail err }
+            if timeline_rejected(cfg, err) { return (move batch, true) }
             break
         } }
         let events = decrypt_history(mut st, room_id, move page.chunk)
@@ -43,7 +61,7 @@ priv fn fetch_history(
         batch.end = if seen.contains(page.end) { "" } else { move page.end }
         if batch.end.is_empty() || visible >= 40u64 { break }
     }
-    batch
+    (move batch, false)
 }
 
 /// Context describes a historical point in the room. Only its timeline belongs
@@ -75,6 +93,7 @@ priv fn fetch_event_context(
 /// Keep a bounded batch per worker command. The drawer can resume long
 /// threads, including when a later page failed after some replies arrived.
 priv struct ThreadBatch {
+    priv rejected: bool = false
     pub events: Vec<matrix.types.TimelineEvent> = []
     pub next: str = ""
     pub error: str = ""
@@ -106,6 +125,7 @@ priv fn fetch_replies(
                 if batch.next.is_empty() { break }
             }
             .Err(err) => {
+                batch.rejected = timeline_rejected(cfg, err)
                 if err is .Http { status: 400u16, .. } { batch.next = "" }
                 batch.error = if err is .Http { errcode: "M_UNRECOGNIZED", .. } {
                     "Thread history is unavailable on this server."
@@ -121,8 +141,16 @@ priv fn fetch_replies(
     // A resumed page can be the first successful batch after a partial failure.
     let cached = st.store.find_event_index(room_id, root_id)
     if need_root && batch.error.is_empty() && cached.is_none() {
-        if (try matrix.api.get_event(cfg, room_id, root_id)) is .Ok(root) && root.event_id == root_id && root.room_id == room_id {
-            batch.events.push(move root)
+        match try matrix.api.get_event(cfg, room_id, root_id) {
+            .Ok(root) => {
+                if root.event_id == root_id && root.room_id == room_id { batch.events.push(move root) }
+            }
+            .Err(err) => {
+                if timeline_rejected(cfg, err) {
+                    batch.rejected = true
+                    batch.error = "Try again later."
+                }
+            }
         }
     }
     let raw = std.mem.replace(mut batch.events, [])

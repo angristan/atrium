@@ -3793,13 +3793,18 @@ priv fn handle_cmd_http(
                 return
             }
             let cfg = make_client_cfg(sess, 15_000u64)
-            let merged_page = fetch_history(mut st, cfg, room_id, from_token) catch { err => {
-                emit_event(ev_sink, wake_tx, .HistoryErr { room_id, from_token, message: "${err}", session_gen: sgen })
+            let (merged_page, rejected) = fetch_history(mut st, cfg, room_id, from_token) catch { err => {
+                let message = if timeline_rejected(cfg, err) {
+                    reject_capture_bearer(mut st, ev_sink, wake_tx)
+                    "Sign-in interrupted. Retry after sync."
+                } else { "${err}" }
+                emit_event(ev_sink, wake_tx, .HistoryErr { room_id, from_token, message, session_gen: sgen })
                 return
             } }
+            if rejected { reject_capture_bearer(mut st, ev_sink, wake_tx) }
             st.store.prepend_history(room_id, merged_page.clone())
             save_store_wal(mut st, mut cache, ev_sink, wake_tx)
-            emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move merged_page, session_gen: sgen })
+            emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move merged_page, session_gen: sgen, bearer_rejected: rejected })
         }
 
         .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only, crop_square, viewport_id, lightbox_id } => {
@@ -3860,6 +3865,12 @@ priv fn handle_cmd_http(
             let (status, body_json) = match try matrix_get_json(sess, "/_matrix/client/v3/rooms/${r_enc}/event/${e_enc}", 8_000u64, 512u64 * 1024u64) {
                 .Ok(v) => move v
                 .Err(_) => return
+            }
+            if status == 401 && !sess.access_token.is_empty() && (try std.json.Doc.parse(body_json)).is_ok() {
+                let body = std.json.Cursor.new(std.bytes.of_str(body_json))
+                if (body.str_or("errcode", "") ?? "") == "M_UNKNOWN_TOKEN" {
+                    reject_capture_bearer(mut st, ev_sink, wake_tx)
+                }
             }
             if status < 200u16 || status >= 300u16 { return }
             let .Ok(parent) = try matrix.types.parse_timeline_event_str(room_id, body_json) else { return }
@@ -3928,9 +3939,11 @@ priv fn handle_cmd_http(
                     })
                 }
                 .Err(err) => {
-                    emit_event(ev_sink, wake_tx, .SessionError {
-                        message: "Could not load room members: ${err}", session_gen,
-                    })
+                    let message = if timeline_rejected(cfg, err) {
+                        reject_capture_bearer(mut st, ev_sink, wake_tx)
+                        "Could not load room members. Sign-in interrupted."
+                    } else { "Could not load room members: ${err}" }
+                    emit_event(ev_sink, wake_tx, .SessionError { message, session_gen })
                 }
             }
         }
@@ -3965,7 +3978,12 @@ priv fn handle_cmd_http(
         .LoadThreadRoots { room_id, participated, from_token, request_id, session_gen } => {
             if session_gen != st.active_session_gen { return }
             let batch = if st.session is .Some(sess) && joined_thread_room(st, room_id) {
-                fetch_thread_roots(mut st, make_client_cfg(sess, 8_000u64), room_id, participated, from_token)
+                fetch_thread_roots(mut st, make_client_cfg(sess, 8_000u64), room_id, participated, from_token) catch {
+                    InteractionBearerRejected {} => {
+                        reject_capture_bearer(mut st, ev_sink, wake_tx)
+                        atrium.ThreadRoots { failed: true }
+                    }
+                }
             } else {
                 atrium.ThreadRoots { failed: true }
             }
@@ -3981,11 +3999,12 @@ priv fn handle_cmd_http(
                 )
                 _ => ThreadBatch { next: from_token.clone(), error: "Room unavailable" }
             }
+            if batch.rejected { reject_capture_bearer(mut st, ev_sink, wake_tx) }
             let window = st.thread_windows.lookup_str(room_id) ?? 0u64
             // Even an empty or fully cached batch must settle the request.
             emit_event(ev_sink, wake_tx, .ThreadRepliesLoaded {
                 room_id, root_event_id, session_gen, request_id, window,
-                events: move batch.events, next_token: move batch.next, error: move batch.error,
+                events: move batch.events, next_token: move batch.next, error: move batch.error, bearer_rejected: batch.rejected,
             })
         }
 
@@ -4020,9 +4039,12 @@ priv fn handle_cmd_http(
                     save_store_wal(mut st, mut cache, ev_sink, wake_tx)
                     emit_event(ev_sink, wake_tx, .EventContextLoaded { room_id, event_id, events, session_gen, request_id })
                 }
-                .Err(_) => emit_event(ev_sink, wake_tx, .EventContextLoaded {
-                    room_id, event_id, session_gen, request_id, error: "Could not load this message",
-                })
+                .Err(err) => {
+                    if timeline_rejected(cfg, err) { reject_capture_bearer(mut st, ev_sink, wake_tx) }
+                    emit_event(ev_sink, wake_tx, .EventContextLoaded {
+                        room_id, event_id, session_gen, request_id, error: "Could not load this message",
+                    })
+                }
             }
         }
 
@@ -4048,27 +4070,27 @@ priv fn handle_cmd_http(
                 return
             }
             let cfg = make_client_cfg(sess, 15_000u64)
-            // Try Matrix v1.6 timestamp_to_event forward first, then backward if ts is after latest event.
-            let target_eid = match try matrix.api.timestamp_to_event(cfg, room_id, ts_ms, "f") {
-                .Ok(res) if !res.event_id.is_empty() => move res.event_id
-                _ => match try matrix.api.timestamp_to_event(cfg, room_id, ts_ms, "b") {
-                    .Ok(res) if !res.event_id.is_empty() => move res.event_id
-                    .Err(err) => {
-                        emit_event(ev_sink, wake_tx, .JumpToTimestampErr {
-                            room_id, message: "No message found near that date (${err})", session_gen, request_id,
-                        })
-                        return
-                    }
-                    _ => {
-                        emit_event(ev_sink, wake_tx, .JumpToTimestampErr {
-                            room_id, message: "No message found near that date", session_gen, request_id,
-                        })
-                        return
-                    }
-                }
+            let target_eid = timestamp_target(cfg, room_id, ts_ms) catch { err => {
+                let rejected = timeline_rejected(cfg, err)
+                if rejected { reject_capture_bearer(mut st, ev_sink, wake_tx) }
+                emit_event(ev_sink, wake_tx, .JumpToTimestampErr {
+                    bearer_rejected: rejected,
+                    room_id, session_gen, request_id,
+                    message: if rejected { "Sign-in interrupted. Retry after sync." } else { "No message found near that date (${err})" },
+                })
+                return
+            } }
+            if target_eid.is_empty() {
+                emit_event(ev_sink, wake_tx, .JumpToTimestampErr {
+                    room_id, message: "No message found near that date", session_gen, request_id,
+                })
+                return
             }
             let dec_evs = fetch_event_context(mut st, cfg, room_id, target_eid) catch { err => {
+                let rejected = timeline_rejected(cfg, err)
+                if rejected { reject_capture_bearer(mut st, ev_sink, wake_tx) }
                 emit_event(ev_sink, wake_tx, .JumpToTimestampErr {
+                    bearer_rejected: rejected,
                     room_id, message: if err is .NotFound { .. } { "That message is no longer available" } else { "Could not load messages near that date" }, session_gen, request_id,
                 })
                 return
@@ -4109,12 +4131,12 @@ priv fn handle_cmd_http(
                         session_gen: session_gen
                     })
                 }
-                .Err(_) => emit_event(ev_sink, wake_tx, .SearchServerErr {
-                    query: move query
-                    request_id: request_id
-                    message: "Server search failed"
-                    session_gen: session_gen
-                })
+                .Err(err) => {
+                    if timeline_rejected(cfg, err) { reject_capture_bearer(mut st, ev_sink, wake_tx) }
+                    emit_event(ev_sink, wake_tx, .SearchServerErr {
+                        query: move query, request_id, message: "Server search failed", session_gen
+                    })
+                }
             }
         }
 
