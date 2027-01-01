@@ -24,6 +24,12 @@ pub const MAX_LIGHTBOX_CACHE: u64 = 6u64
 /// Maximum number of multi-frame animated GIFs kept in CPU frame memory simultaneously.
 pub const MAX_ANIMATED_IMAGES: u64 = 32u64
 
+// Count RGBA payloads, not driver allocations. Allow eight full 256px
+// animations or two 512px lightbox animations at the 24-frame limit.
+priv const FRAME_BYTES: u64 = 48 * 1024 * 1024
+priv const INLINE_BYTES: u64 = 96 * 1024 * 1024
+priv const LIGHTBOX_BYTES: u64 = 50 * 1024 * 1024
+
 /// Maximum animation frames decoded from an animated GIF to keep GPU memory bounded.
 pub const MAX_GIF_FRAMES: u64 = 24u64
 
@@ -280,12 +286,12 @@ pub fn decode_media_bytes_bounded(mxc_url: str, bytes: [u8], max_dim: u32) -> Op
         return .None
     }
 
-    let (out_w, out_h, pixels) = downscale_rgba_if_needed(
-        img.pixels.view_of(),
-        img.w,
-        img.h,
-        cap,
-    )
+    // Already-sized thumbnails can transfer ownership without copying the raster.
+    let (out_w, out_h, pixels) = if img.w <= cap && img.h <= cap && img.pixels.len() == expected {
+        (img.w, img.h, move img.pixels)
+    } else {
+        downscale_rgba_if_needed(img.pixels.view_of(), img.w, img.h, cap)
+    }
     if out_w == 0u32 || out_h == 0u32 || pixels.len() != out_w.to_u64() * out_h.to_u64() * 4u64 {
         return .None
     }
@@ -425,23 +431,26 @@ priv fn evict_gpu_textures_to(
     target_cap: u64,
     allow_visible_fallback: bool,
 ) needs { ui.WindowHost } {
-    if s.gpu_images.len() <= target_cap { return }
-    let to_evict = s.gpu_images.len() - target_cap
-    let evicted: u64 = 0u64
+    let bytes: u64 = 0
+    for (width, height) in s.gpu_image_dims.values_view() {
+        bytes += width.to_u64() * height.to_u64() * 4
+    }
+    if s.gpu_images.len() <= target_cap && bytes <= INLINE_BYTES { return }
     let old_lru = std.mem.take(mut s.gpu_image_lru)
     let next_lru: Vec<str> = Vec.with_capacity(old_lru.len())
     for u in move old_lru {
-        if evicted < to_evict && u != s.my_avatar_url && !s.is_mxc_currently_visible(u) {
+        if (s.gpu_images.len() > target_cap || bytes > INLINE_BYTES) && u != s.my_avatar_url && !s.is_mxc_currently_visible(u) {
             if s.gpu_images.lookup(u) is .Some(old_id) {
                 if !old_id.is_none() {
                     sh.release_image(old_id)
                 }
             }
             let _ = s.gpu_images.remove(u)
-            let _ = s.gpu_image_dims.remove(u)
+            if s.gpu_image_dims.remove(u) is .Some((width, height)) {
+                bytes -= width.to_u64() * height.to_u64() * 4
+            }
             let _ = s.requested_mxc.remove(u)
             remove_animated_by_url(mut s, u)
-            evicted += 1u64
         } else {
             next_lru.push(move u)
         }
@@ -477,32 +486,43 @@ priv fn evict_gpu_textures_to(
     }
 }
 
-/// Evicts oldest off-screen GPU textures and animated frame buffers once caps are exceeded.
-priv fn enforce_texture_budgets(mut s: atrium.AppState, mut sh: ui.Window) needs { ui.WindowHost } {
-    if s.animated_images.len() > MAX_ANIMATED_IMAGES {
-        let drop_n = s.animated_images.len() - MAX_ANIMATED_IMAGES
+priv fn animation_bytes(anim: atrium.AnimatedGpuImage) -> u64 {
+    let bytes: u64 = 0
+    for frame in anim.frames { bytes += frame.len() }
+    bytes
+}
+
+/// Shed cold frames first. A visible image that exceeds the budget keeps
+/// its current texture instead of cycling between eviction and download.
+priv fn enforce_texture_budgets(mut s: atrium.AppState, mut sh: ui.Window, frame_limit: u64 = FRAME_BYTES) needs { ui.WindowHost } {
+    let bytes: u64 = 0
+    for anim in s.animated_images { bytes += animation_bytes(anim) }
+    let count = s.animated_images.len()
+    for cold_only in [true, false] {
+        if count <= MAX_ANIMATED_IMAGES && bytes <= frame_limit { break }
         let old = std.mem.take(mut s.animated_images)
-        let kept: Vec<atrium.AnimatedGpuImage> = Vec.with_capacity(MAX_ANIMATED_IMAGES)
-        let dropped: u64 = 0u64
+        let kept: Vec<atrium.AnimatedGpuImage> = Vec.with_capacity(count)
         for anim in move old {
-            if dropped < drop_n && !s.is_mxc_currently_visible(anim.mxc_url) {
-                dropped += 1u64
-            } else {
-                kept.push(move anim)
-            }
+            if (count > MAX_ANIMATED_IMAGES || bytes > frame_limit)
+                && (!cold_only || !s.is_mxc_currently_visible(anim.mxc_url)) {
+                bytes -= animation_bytes(anim)
+                count -= 1
+                // A cold texture without its frames would stay frozen when
+                // scrolled back into view. Let normal demand reload it.
+                if cold_only && !s.demo_mode {
+                    if anim.mxc_url.starts_with("lb:") {
+                        s.lightbox_cache.retain { entry => entry.image_id != anim.image_id }
+                    } else {
+                        let _ = s.gpu_images.remove(anim.mxc_url)
+                        let _ = s.gpu_image_dims.remove(anim.mxc_url)
+                        let _ = s.requested_mxc.remove(anim.mxc_url)
+                        s.gpu_image_lru.retain { url => url != anim.mxc_url }
+                    }
+                    if !anim.image_id.is_none() { sh.release_image(anim.image_id) }
+                }
+            } else { kept.push(move anim) }
         }
-        if kept.len() > MAX_ANIMATED_IMAGES {
-            let extra = kept.len() - MAX_ANIMATED_IMAGES
-            let trimmed: Vec<atrium.AnimatedGpuImage> = Vec.with_capacity(MAX_ANIMATED_IMAGES)
-            let ix: u64 = 0u64
-            for anim in move kept {
-                if ix >= extra { trimmed.push(move anim) }
-                ix += 1u64
-            }
-            s.animated_images = move trimmed
-        } else {
-            s.animated_images = move kept
-        }
+        s.animated_images = move kept
     }
 
     evict_gpu_textures_to(mut s, mut sh, MAX_GPU_TEXTURES, false)
@@ -548,10 +568,13 @@ pub fn flush_pending_uploads(mut s: atrium.AppState, mut sh: ui.Window) needs { 
             // uploading so Metal's 256-slot table always has a guaranteed free slot.
             let old_cache = std.mem.take(mut s.lightbox_cache)
             let filtered: Vec<atrium.LightboxImage> = Vec.with_capacity(MAX_LIGHTBOX_CACHE)
+            let bytes = expected
             for entry in move old_cache {
                 if entry.mxc_url == mxc_url {
+                    remove_animated_by_url(mut s, "lb:${entry.mxc_url}")
                     if !entry.image_id.is_none() { sh.release_image(entry.image_id) }
                 } else {
+                    bytes += entry.width.to_u64() * entry.height.to_u64() * 4
                     filtered.push(move entry)
                 }
             }
@@ -563,7 +586,9 @@ pub fn flush_pending_uploads(mut s: atrium.AppState, mut sh: ui.Window) needs { 
             let next_cache: Vec<atrium.LightboxImage> = Vec.with_capacity(MAX_LIGHTBOX_CACHE)
             let fi: u64 = 0u64
             for entry in move filtered {
-                if fi < drop_n {
+                if fi < drop_n || bytes > LIGHTBOX_BYTES {
+                    bytes -= entry.width.to_u64() * entry.height.to_u64() * 4
+                    remove_animated_by_url(mut s, "lb:${entry.mxc_url}")
                     if !entry.image_id.is_none() { sh.release_image(entry.image_id) }
                 } else {
                     next_cache.push(move entry)
@@ -705,17 +730,7 @@ pub fn tick_animated_images(
         }
         let anim_url = s.animated_images[i].mxc_url
         let is_lb_anim = anim_url.starts_with("lb:")
-        let visible = if is_lb_anim {
-            match s.modal {
-                .Lightbox { mxc_url: lb_url, .. } => anim_url == "lb:${lb_url}"
-                _ => false
-            }
-        } else {
-            s.is_mxc_currently_visible(anim_url)
-        }
-        if !visible {
-            continue
-        }
+        if !s.is_mxc_currently_visible(anim_url) { continue }
         if s.animated_images[i].last_swap_ns == 0u64 {
             s.animated_images[i].last_swap_ns = now_ns
             continue
