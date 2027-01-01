@@ -1,0 +1,93 @@
+namespace atrium
+
+priv fn fixture_photo(mut s: AppState, id: str) -> AttachmentSource {
+    let photo = gallery_event(id, .Image, 1000)
+    photo.room_id = s.active_room_id.clone()
+    s.store.apply_sync(matrix.types.SyncResponse { next_batch: id.clone(), joined_rooms: [
+        matrix.types.JoinedRoomSync { room_id: photo.room_id.clone(), timeline_events: [photo.clone()] }
+    ] })
+    s.store_revision += 1
+    attachment_source(s, photo)
+}
+
+test "redacting a timeline photo retires its open lightbox and a late decode" {
+    let s = gallery_fixture()
+    s.drawer_tab = .None
+    let url = "mxc://srv/old"
+    let .Some(old) = s.store.current_attachment("!a:srv", "old") else { fail NotFound {} }
+    let click = Msg.OpenLightbox { title: "old.dat", mxc_url: url.clone(), w: 200, h: 150,
+        source: .Some(attachment_source(s, old)) }
+    let _ = handle_msg(mut s, click.clone(), ui.Cmds.new<Msg>())
+    let ticket = s.lightbox_id
+    assert ticket != 0 && lightbox_interest(s) == ticket
+    s.store.record_redaction("!a:srv", "old", "remove")
+    s.store_revision += 1
+    receive(mut s, .MediaDecoded {
+        session_gen: s.session_gen, lightbox_id: ticket,
+        asset: DecodedAsset { mxc_url: url, width: 1, height: 1, for_lightbox: true }
+    })
+    s.refresh_derived_cache()
+    assert s.modal is .None && s.pending_uploads.is_empty()
+    assert lightbox_interest(s) == 0
+    let _ = handle_msg(mut s, move click, ui.Cmds.new<Msg>())
+    assert s.modal is .None && s.pending_worker_cmds.is_empty()
+}
+
+test "gallery lightboxes and queued transfers cannot cross a membership lifetime" {
+    for photo in [false, true] {
+        let s = gallery_fixture()
+        if photo { gallery_send(mut s, .Visit { index: 0, event: "photo", jump: false }) }
+        else { gallery_send(mut s, .Visit { index: 3, event: "file", jump: false }) }
+        assert s.pending_worker_cmds.len() == 1
+        let slot = s.store.rooms.index_of_str_opt("!a:srv") ?? std.u64.MAX
+        assert slot != std.u64.MAX
+        let rooms = s.store.rooms.values_view_mut()
+        rooms[slot].join_stamp = .Some("returned")
+        s.store_revision += 1
+        s.refresh_derived_cache()
+        if photo { assert s.modal is .None && lightbox_interest(s) == 0 }
+        else { assert !transfer_command_current(s, s.pending_worker_cmds[0]) }
+    }
+}
+
+test "a lightbox retry checks the event, descriptor and current ticket independently of its URL" {
+    let s = gallery_fixture()
+    s.drawer_tab = .None
+    let photo = fixture_photo(mut s, "manual")
+    let click = Msg.OpenLightbox { title: "manual", mxc_url: photo.url.clone(), w: 240, h: 180, source: .Some(photo.clone()) }
+    let _ = handle_msg(mut s, click.clone(), ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.len() == 1
+    s.pending_worker_cmds.clear()
+    let first = s.lightbox_id
+    let retry = Msg.RetryLightbox { gen: s.session_gen, ticket: first }
+    receive(mut s, .MediaFailed { session_gen: s.session_gen, mxc_url: photo.url.clone(), lightbox_id: first })
+    let _ = handle_msg(mut s, retry.clone(), ui.Cmds.new<Msg>())
+    assert s.lightbox_id == first + 1 && s.pending_worker_cmds.len() == 1
+    assert s.pending_worker_cmds[0] is .DownloadMedia { photo: .Some(src), encrypted_file: .None, .. } && src == photo
+    s.pending_worker_cmds.clear()
+    receive(mut s, .MediaFailed { session_gen: s.session_gen, mxc_url: photo.url.clone(), lightbox_id: first + 1 })
+    let _ = handle_msg(mut s, move retry, ui.Cmds.new<Msg>())
+    assert s.pending_worker_cmds.is_empty()
+    let again = Msg.RetryLightbox { gen: s.session_gen, ticket: s.lightbox_id }
+    let index = s.store.find_event_index(photo.room, photo.event) ?? std.u64.MAX
+    assert index != std.u64.MAX
+    let timelines = s.store.timelines.values_view_mut()
+    timelines[0][index].encrypted_file = .Some(matrix.types.EncryptedFile {
+        url: photo.url.clone(), key_k: "other", iv: "iv", sha256: "h"
+    })
+    s.store_revision += 1
+    let _ = handle_msg(mut s, move again, ui.Cmds.new<Msg>())
+    let _ = handle_msg(mut s, move click, ui.Cmds.new<Msg>())
+    assert s.modal is .None
+    // Closing a photo may resume reading the uncovered conversation.
+    for cmd in s.pending_worker_cmds { assert cmd is .SendReadReceipt { .. } }
+    s.pending_worker_cmds.clear()
+    let .Some(changed) = s.store.current_attachment(photo.room, photo.event) else { fail NotFound {} }
+    s.lightbox_cache.push(LightboxImage { mxc_url: photo.url.clone(), binding: photo.binding,
+        image_id: ui.ImageId { raw: 7 }, width: 240, height: 180 })
+    let source = attachment_source(s, changed)
+    let _ = handle_msg(mut s, .OpenLightbox { title: "manual", mxc_url: photo.url.clone(),
+        w: 240, h: 180, source: .Some(source) }, ui.Cmds.new<Msg>())
+    assert s.lightbox_image_for(photo.url).is_none() && s.pending_worker_cmds.len() == 1
+    assert s.pending_worker_cmds[0] is .DownloadMedia { encrypted_file: .Some(f), .. } && f.key_k == "other"
+}

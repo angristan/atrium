@@ -1514,45 +1514,29 @@ priv fn resolve_draft_shortcodes(s: AppState, raw: str, key: str) -> Option<Vec<
     .Some(out)
 }
 
-priv enum LightboxSource {
-    Timeline
-    Attachment(Option<matrix.types.EncryptedFile>)
-}
-
 priv fn open_lightbox(mut s: AppState, move title: str, move mxc_url: str, w: u32, h: u32,
-    is_sticker: bool, move source: LightboxSource) {
+    is_sticker: bool, move source: Option<AttachmentSource>) {
+    let file: Option<matrix.types.EncryptedFile> = .None
+    let photo = !s.demo_mode && !is_sticker && !matrix.store.provisional_attachment(mxc_url)
+    if photo {
+        let .Some(src) = source else { return }
+        if !attachment_context_current(s, src) || src.url != mxc_url { return }
+        let .Some(ev) = current_photo(s.store, src) else { return }
+        file = move ev.encrypted_file
+    }
+    retire_photo(mut s)
     let now = s.clock.now_ns()
     s.picker_open = false
     s.picker_anchor = .None
     atrium.theme.trigger_picker(mut s, false, now)
-    let url_copy = mxc_url.clone()
     s.modal = .Lightbox { title, mxc_url, w, h, is_sticker }
     atrium.theme.trigger_modal_pop(mut s, now)
     // Inline timeline images are fetched/decoded at 512px to keep VRAM low;
     // clicking an image immediately shows that preview (or hits the 6-slot GPU Lightbox
     // LRU cache in 0ms) and fetches the full-res original up to 2560px on a cache miss.
-    if !s.demo_mode && (s.session is .Some(_)) && url_copy.starts_with("mxc://")
-        && !matrix.store.provisional_attachment(url_copy) && !is_sticker {
-        let already_full_lb = s.touch_lightbox_cache(url_copy)
-        if !already_full_lb && s.lightbox_full_requested != url_copy {
-            let _ = s.failed_mxc.remove(url_copy)
-            s.lightbox_id += 1
-            s.lightbox_full_requested = url_copy.clone()
-            let ef = match move source {
-                .Timeline => find_encrypted_file_for_mxc(s, url_copy)
-                .Attachment(file) => move file
-            }
-            s.pending_worker_cmds.push(.DownloadMedia {
-                mxc_url: move url_copy
-                is_thumbnail: false
-                width: atrium.media.MAX_LIGHTBOX_IMAGE_DIM
-                height: atrium.media.MAX_LIGHTBOX_IMAGE_DIM
-                encrypted_file: move ef
-                session_gen: s.session_gen
-                lightbox_id: s.lightbox_id
-                for_lightbox: true
-            })
-        }
+    if photo && move source is .Some(src) {
+        s.media_view.photo = .Some(PhotoDemand { source: src.clone(), revision: s.store_revision })
+        if !s.touch_lightbox_cache(src.url) { queue_photo(mut s, move src, move file) }
     }
 }
 
@@ -2203,6 +2187,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         dismiss_devices_if_hidden(mut s)
         reconcile_link(mut s)
         reconcile_transfer(mut s)
+        reconcile_photo(mut s)
         reconcile_split(mut s)
         reconcile_thread_window(mut s)
         reconcile_follow(mut s)
@@ -2343,28 +2328,20 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 queue_unseen_media_downloads(mut s)
             }
         }
+        .RetryLightbox { gen, ticket } => retry_photo(mut s, gen, ticket)
         .LoadMediaNow { mxc_url, is_thumbnail, w, h } => {
-            if !s.demo_mode && mxc_url.starts_with("mxc://") && !matrix.store.provisional_attachment(mxc_url) {
-                let for_lb = match s.modal {
-                    .Lightbox { mxc_url: lb_url, .. } => lb_url == mxc_url
-                    _ => false
-                }
-                if for_lb || (!s.gpu_images.contains(mxc_url) && !inline_load_pending(s, mxc_url)) {
+            if !s.demo_mode && s.modal is .None && mxc_url.starts_with("mxc://") && !matrix.store.provisional_attachment(mxc_url) {
+                if !s.gpu_images.contains(mxc_url) && !inline_load_pending(s, mxc_url) {
                     let ef = find_encrypted_file_for_mxc(s, mxc_url)
-                    let use_thumb = is_thumbnail && !for_lb && (ef is .None)
+                    let use_thumb = is_thumbnail && (ef is .None)
                     let _ = s.failed_mxc.remove(mxc_url)
-                    if for_lb {
-                        s.lightbox_id += 1
-                        s.lightbox_full_requested = mxc_url.clone()
-                    } else {
-                        let _ = s.media_view.manual.insert(mxc_url.clone())
-                        // Keep the worker slot occupied until the superseded GET returns.
-                        if s.media_view.issued.lookup(mxc_url) is .Some(id) {
-                            let _ = s.media_view.superseded.insert(id)
-                            s.media_view.publish = true
-                        }
-                        let _ = s.requested_mxc.insert(mxc_url.clone())
+                    let _ = s.media_view.manual.insert(mxc_url.clone())
+                    // Keep the worker slot occupied until the superseded GET returns.
+                    if s.media_view.issued.lookup(mxc_url) is .Some(id) {
+                        let _ = s.media_view.superseded.insert(id)
+                        s.media_view.publish = true
                     }
+                    let _ = s.requested_mxc.insert(mxc_url.clone())
                     s.pending_worker_cmds.push(.DownloadMedia {
                         mxc_url: move mxc_url
                         is_thumbnail: use_thumb
@@ -2372,8 +2349,6 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                         height: h
                         encrypted_file: move ef
                         session_gen: s.session_gen
-                        lightbox_id: if for_lb { s.lightbox_id } else { 0 }
-                        for_lightbox: for_lb
                     })
                 }
             }
@@ -3710,10 +3685,10 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
             }
         }
         .RetrySticker(source) => retry_sticker(mut s, source)
-        .OpenLightbox { title, mxc_url, w, h, is_sticker, sticker_source } => {
+        .OpenLightbox { title, mxc_url, w, h, is_sticker, source } => {
             let sticker: Option<StickerDemand> = .None
             if is_sticker && !s.demo_mode {
-                let .Some(src) = move sticker_source else { return move cmds }
+                let .Some(src) = source else { return move cmds }
                 if src.url != mxc_url || (try matrix.types.parse_mxc(mxc_url)).is_err()
                     || matrix.store.provisional_attachment(mxc_url)
                     || (!s.auto_load_media && !s.gpu_images.contains(mxc_url)) { return move cmds }
@@ -3730,7 +3705,7 @@ fn handle_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
                 s.lightbox_full_requested = ""
             }
             s.gallery.preview = ""
-            open_lightbox(mut s, move title, move mxc_url, w, h, is_sticker, .Timeline)
+            open_lightbox(mut s, move title, move mxc_url, w, h, is_sticker, move source)
             s.media_view.lightbox_sticker = move sticker
         }
         .DismissToast(id) => dismiss_toast(mut s, id)
@@ -4405,6 +4380,7 @@ fn apply_worker_event(
         reconcile_link(mut s)
         reconcile_thread_window(mut s)
         reconcile_transfer(mut s)
+        reconcile_photo(mut s)
         reconcile_follow(mut s); reconcile_selection(mut s)
         refresh_sticker_lightbox(mut s)
     }

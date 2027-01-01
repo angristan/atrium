@@ -18,6 +18,7 @@ priv linear struct WakerLaunch {
 priv struct MediaDownloadJob {
     priv viewport_id: u64 = 0
     priv lightbox_id: u64 = 0
+    priv photo: Option<atrium.AttachmentSource> = .None
     priv refresh_serial: u64 = 0
     priv retried: bool = false
     pub sess: matrix.types.Session
@@ -3916,7 +3917,8 @@ priv fn handle_cmd_http(
             emit_event(ev_sink, wake_tx, .HistoryPage { room_id, page: move merged_page, session_gen: sgen, bearer_rejected: rejected })
         }
 
-        .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only, crop_square, viewport_id, lightbox_id } => {
+        .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox, cache_only, crop_square, viewport_id, lightbox_id, photo } => {
+            if for_lightbox && (st.sync_barrier != .Ready || !allowed_photo(st, photo, mxc_url, encrypted_file)) { return }
             let sgen = st.active_session_gen
             if cache_only { return }
             let .Some(sess) = st.session.clone() else { return }
@@ -5533,6 +5535,7 @@ priv fn run_media_job_http(
             lightbox: if retry {
                 .Some(.DownloadMedia {
                     session_gen: sgen, viewport_id: job.viewport_id, lightbox_id: job.lightbox_id, retried: true, mxc_url: mxc_url.clone(),
+                    photo: job.photo.clone(),
                     is_thumbnail: false, width: job.width, height: job.height,
                     encrypted_file: job.encrypted_file.clone(), for_lightbox: true
                 })
@@ -5727,8 +5730,15 @@ priv fn media_worker_main(move launch: MediaWorkerLaunch) needs {
     }
 }
 
+priv fn allowed_photo(st: WorkerState, photo: Option<atrium.AttachmentSource>, url: str, file: Option<matrix.types.EncryptedFile>) -> bool {
+    photo is .Some(src) && src.gen == st.active_session_gen && src.url == url
+        && joined_thread_room(st, src.room) && atrium.photo_matches(st.store, src, file)
+}
+
 priv fn dispatch_deferred_media_to_pool(
     mut st: WorkerState,
+    events: std.sync.Sink<atrium.WorkerEvent>,
+    wake: std.sync.Sink<u8>,
     urgent_sink: std.sync.Sink<MediaWork>,
     media_sinks: [std.sync.Sink<MediaWork>],
     bg_media_sinks: [std.sync.Sink<MediaWork>],
@@ -5760,11 +5770,21 @@ priv fn dispatch_deferred_media_to_pool(
     let n = media_sinks.len()
     let bg_n = bg_media_sinks.len()
     for cmd in move jobs {
+        // A refresh retry can arrive while a poll already contains a
+        // redaction, edit or rejoin. Wait for its application first.
+        if st.sync_barrier != .Ready && cmd is .DownloadMedia { for_lightbox: true, .. } {
+            st.deferred_media.push(move cmd)
+            continue
+        }
         if move cmd is .DownloadMedia { mxc_url, is_thumbnail, width, height, encrypted_file, for_lightbox,
-            cache_only, crop_square, session_gen, viewport_id, lightbox_id, retried } {
+            cache_only, crop_square, session_gen, viewport_id, lightbox_id, retried, photo } {
             if (for_lightbox || session_gen != 0) && session_gen != st.active_session_gen { continue }
+            if for_lightbox && !allowed_photo(st, photo, mxc_url, encrypted_file) {
+                emit_event(events, wake, .MediaFailed { session_gen, lightbox_id, mxc_url })
+                continue
+            }
             let job = MediaDownloadJob {
-                viewport_id, lightbox_id, retried, refresh_serial: st.refresh_serial
+                viewport_id, lightbox_id, photo, retried, refresh_serial: st.refresh_serial
                 sess: sess.clone()
                 allow_local_http: st.allow_local_http
                 authenticated_media: st.authenticated_media
@@ -5954,6 +5974,8 @@ priv fn worker_thread_main(move launch: WorkerLaunch) needs {
                 && st.session is .Some {
                 dispatch_deferred_media_to_pool(
                     mut st,
+                    ev_sink,
+                    wake_tx,
                     urgent_sink,
                     media_sinks.view_of(),
                     bg_media_sinks.view_of(),
