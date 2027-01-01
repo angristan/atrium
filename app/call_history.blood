@@ -1,0 +1,202 @@
+namespace atrium
+
+priv const CALL_LIMIT: u64 = 30
+
+// Only the peer ID is needed to honor ignores after a restart or membership change.
+// No display names, events, call IDs, signaling data or error strings.
+@derive(std.Json)
+priv struct RecentCall {
+    room: str
+    peer: str
+    started_ms: i64
+    outgoing: bool
+    outcome: atrium.worker.CallOutcome
+}
+
+@derive(std.Json)
+priv struct RecentCalls {
+    entries: Vec<RecentCall>
+}
+
+priv fn valid_record(item: RecentCall, me: str) -> bool {
+    item.started_ms > 0 && item.started_ms <= 9_000_000_000_000 && item.peer != me &&
+        item.room.len() <= 255 && item.peer.len() <= 255 &&
+        (try matrix.types.validate_room_id(item.room)).is_ok() && (try matrix.types.validate_user_id(item.peer)).is_ok() &&
+        !(item.outgoing && item.outcome is .Missed | .Elsewhere) && (item.outgoing || item.outcome != .Unanswered)
+}
+
+// A malformed optional extension must not prevent restoring the outbox.
+// Absent means off; an empty list means enabled.
+priv fn decode_calls(raw: str, me: str) -> Option<RecentCalls> {
+    if raw.is_empty() || raw.len() > 65536 { return .None }
+    let .Ok(log) = (try std.json.decode<RecentCalls>(raw)) else { return .None }
+    if log.entries.len() > CALL_LIMIT { return .None }
+    for item in log.entries {
+        if !valid_record(item, me) { return .None }
+    }
+    .Some(move log)
+}
+
+priv fn encode_calls(calls: Option<RecentCalls>) -> str {
+    if calls is .Some(log) { return std.json.encode(log) }
+    ""
+}
+
+priv fn calls_changed(mut j: Journal) {
+    j.calls_revision += 1
+    j.dirty = true
+}
+
+priv fn prune_calls(mut s: AppState, room: str) {
+    if room.is_empty() && s.store.ignored_users.is_empty() { return }
+    let .Some(log) = s.journal.calls.take() else { return }
+    let n = log.entries.len()
+    if n > 0 {
+        let last = log.entries[n - 1]
+        if last.room == room || s.store.is_user_ignored(last.peer) { s.journal.recording_ticket = .None }
+        log.entries.retain { item => item.room != room && !s.store.is_user_ignored(item.peer) }
+    }
+    if log.entries.len() != n { calls_changed(mut s.journal) }
+    s.journal.calls = .Some(move log)
+}
+
+// Persist only a conservative fallback until we have terminal evidence.
+// The live ticket is never saved; restoration cannot resume or dial a call.
+priv fn begin_record(mut s: AppState, outgoing: bool) {
+    if s.journal.calls.is_none() || !voice_room(s) || s.journal.account.is_none() ||
+        s.voice.room != s.active_room_id || s.store.is_user_ignored(s.voice.peer) { return }
+    let item = RecentCall {
+        room: s.voice.room.clone(), peer: s.voice.peer.clone(), started_ms: s.wall_time_ms
+        outgoing, outcome: .Interrupted
+    }
+    if !valid_record(item, s.store.me_user_id) { return }
+    let .Some(log) = s.journal.calls.take() else { return }
+    if log.entries.len() >= CALL_LIMIT { log.entries = log.entries.slice(1, CALL_LIMIT) }
+    log.entries.push(move item)
+    s.journal.calls = .Some(move log)
+    s.journal.recording_ticket = .Some(s.voice.ticket)
+    calls_changed(mut s.journal)
+}
+
+priv fn finish_record(mut s: AppState, outcome: atrium.worker.CallOutcome) {
+    if s.journal.recording_ticket != .Some(s.voice.ticket) { return }
+    s.journal.recording_ticket = .None
+    let .Some(log) = s.journal.calls.take() else { return }
+    let n = log.entries.len()
+    if n > 0 && log.entries[n - 1].room == s.voice.room && log.entries[n - 1].peer == s.voice.peer {
+        log.entries[n - 1].outcome = outcome
+        if !valid_record(log.entries[n - 1], s.store.me_user_id) { log.entries[n - 1].outcome = .Interrupted }
+        calls_changed(mut s.journal)
+    }
+    s.journal.calls = .Some(move log)
+}
+
+@derive(Copy, Eq, Show)
+pub enum HistoryChoice { Open, Enable, Clear, Confirm, Disable, Room(u64) }
+
+pub fn history_title(lang: Language) -> str {
+    if lang == .French { "Historique des appels" } else { "Call history" }
+}
+
+pub fn history_available(s: AppState) -> bool {
+    !s.demo_mode && s.session.is_some() && s.journal.account.is_some() && !s.storage_blocked && s.signout is .Idle
+}
+
+pub fn history_control(s: AppState, choice: HistoryChoice) -> SwitcherAction {
+    .Calls { generation: s.session_gen, revision: s.journal.calls_revision, choice }
+}
+
+priv fn history_action(mut s: AppState, choice: HistoryChoice) -> Msg {
+    // run_result has rechecked the rendered action against the current list.
+    if choice is .Room(i) {
+        let .Some(log) = s.journal.calls else { return .Noop }
+        let .Some(item) = log.entries.get_view(i) else { return .Noop }
+        let room = item.room.clone()
+        close_palette(mut s)
+        return .SelectRoom(move room)
+    }
+    if choice is .Enable | .Confirm | .Disable {
+        s.journal.calls = if choice == .Disable { .None } else { .Some(RecentCalls { entries: [] }) }
+        s.journal.recording_ticket = .None
+        calls_changed(mut s.journal)
+    }
+    s.palette.calls = true
+    s.palette.clearing_calls = choice == .Clear
+    s.switcher_query = ""
+    s.pending_focus = .Switcher
+    select_result(mut s, 0)
+    .Noop
+}
+
+priv fn history_entry(s: AppState, choice: HistoryChoice, move title: str, move subtitle: str) -> atrium.sidebar.SwitcherEntry {
+    atrium.sidebar.SwitcherEntry { title, subtitle, icon: "clock", badge: "", action: history_control(s, choice) }
+}
+
+priv fn outcome_label(outcome: atrium.worker.CallOutcome, fr: bool) -> str {
+    match outcome {
+        .Missed => if fr { "Manqué" } else { "Missed" }
+        .Declined => if fr { "Refusé" } else { "Declined" }
+        .Finished => if fr { "Terminé" } else { "Ended" }
+        .Failed => if fr { "Échec" } else { "Failed" }
+        .Interrupted => if fr { "Interrompu" } else { "Interrupted" }
+        .Elsewhere => if fr { "Traité ailleurs" } else { "Handled elsewhere" }
+        .Unanswered => if fr { "Sans réponse" } else { "Unanswered" }
+        .Cancelled => if fr { "Annulé" } else { "Cancelled" }
+    }
+}
+
+priv fn call_room_label(s: AppState, item: RecentCall) -> str {
+    let fallback = s.language.text(.Room)
+    let .Some(room) = s.store.rooms.get_view_str(item.room) else { return fallback }
+    let name = room.name.trim()
+    if name.is_empty() && s.store.members.get_view_str(item.room) is .Some(members) &&
+        members.get_view_str(item.peer) is .Some(peer) && peer.membership == "join" {
+        name = peer.display_name.trim()
+    }
+    if name.is_empty() || name.len() > 255 || name.starts_with("@") || name.starts_with("!") || name.starts_with("#") ||
+        name.contains("://") || name.contains(item.peer) || name.contains(item.room) { return fallback }
+    for c in name.chars() {
+        let cp: u32 = c
+        if cp < 32 || (cp >= 127 && cp <= 159) || (cp >= 8232 && cp <= 8238) || (cp >= 8294 && cp <= 8297) {
+            return fallback
+        }
+    }
+    name
+}
+
+pub fn history_entries(s: AppState) -> Vec<atrium.sidebar.SwitcherEntry> {
+    if !history_available(s) { return [] }
+    let fr = s.language == .French
+    let out: Vec<atrium.sidebar.SwitcherEntry> = []
+    let .Some(log) = s.journal.calls else {
+        out.push(history_entry(s, .Enable, if fr { "Activer l’historique des appels" } else { "Enable call history" },
+            if fr { "Les 30 derniers appels sur cet appareil uniquement" } else { "Keep the last 30 calls on this device only" }))
+        return out
+    }
+    if s.palette.clearing_calls {
+        out.push(history_entry(s, .Open, s.language.text(.Cancel), history_title(s.language)))
+        out.push(history_entry(s, .Confirm, if fr { "Effacer les appels" } else { "Clear calls" },
+            if fr { "Conserver les prochains appels" } else { "Keep saving future calls" }))
+        out.push(history_entry(s, .Disable, if fr { "Effacer et désactiver" } else { "Clear and turn off" },
+            if fr { "Ne plus conserver les appels" } else { "Stop saving calls" }))
+        return out
+    }
+    for offset in 0u64..log.entries.len() {
+        if offset == 0 && s.journal.recording_ticket.is_some() { continue }
+        let i = log.entries.len() - 1 - offset
+        let item = log.entries[i]
+        if !follow_room(s, item.room) || s.store.is_user_ignored(item.peer) { continue }
+        let direction = if item.outgoing { if fr { "Appel sortant" } else { "Outgoing" } }
+            else if fr { "Appel entrant" } else { "Incoming" }
+        let date = std.time.at_offset(std.time.Timestamp { ns: item.started_ms * 1000000 }, s.local_tz_offset_secs).date
+        let time = atrium.theme.format_timestamp_hm(item.started_ms, s.local_tz_offset_secs, s.use_24h_clock)
+        let open = if fr { "Ouvrir le salon" } else { "Open room" }
+        let day = if fr { "${date.day.to_u64()}/${date.month.to_u64()}/${date.year}" } else { "${date.year}-${date.month.to_u64()}-${date.day.to_u64()}" }
+        out.push(history_entry(s, .Room(i), "${direction} · ${outcome_label(item.outcome, fr)} · ${call_room_label(s, item)}",
+            "${day} · ${time} · ${open}"))
+    }
+    let hint = if out.is_empty() { if fr { "Aucun appel récent" } else { "No recent calls" } }
+        else if fr { "Sur cet appareil uniquement" } else { "On this device only" }
+    out.push(history_entry(s, .Clear, if fr { "Effacer ou désactiver l’historique…" } else { "Clear or turn off history…" }, hint))
+    out
+}

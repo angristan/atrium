@@ -1,0 +1,203 @@
+namespace atrium
+
+priv fn history_fixture() -> AppState needs { std.sys.Random, std.sys.Fs, ui.desktop.CredentialHost }
+    fails { matrix.types.MatrixError } {
+    let s = open_test_journal()?
+    s.wall_time_ms = 1_767_268_800_000
+    s.sync_phase = .Live { megolm_in: 0, megolm_out: 0 }
+    s.voice = VoicePanel { step: .Ready, ticket: 4, room: "!a:srv", peer: "@other:srv" }
+    s
+}
+
+priv fn enable_history(mut s: AppState) {
+    palette_msg(mut s, .OpenCommandPalette)
+    palette_msg(mut s, .SetSwitcherQuery("call history"))
+    palette_msg(mut s, .SwitcherConfirm)
+    assert s.palette.calls && s.journal.calls.is_none()
+    palette_msg(mut s, .SwitcherConfirm)
+    assert s.journal.calls.is_some()
+    palette_msg(mut s, .CloseModal)
+}
+
+test "call history records only opted in live rings and rejects stale updates without media" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs, atrium.voice.Native, std.sys.Clock.Test } {
+        let s = history_fixture()?
+        let h = VoiceRuntime { generation: 7, serial: 4 }
+        let u = room_update()
+        u.phase = .Ringing
+        u.target.call_id = "private-call"
+        u.deadline_ms = 90000
+        voice_input(mut h, mut s, .Listen, 0)?
+        s.voice.step = .Listening
+        voice_update(mut h, mut s, 7, u)?
+        voice_input(mut h, mut s, .Reject, 1)?
+        assert s.journal.calls.is_none()
+        enable_history(mut s)
+        s.voice = VoicePanel { step: .Ready, ticket: 5, room: "!a:srv", peer: "@other:srv" }
+        h.serial = 5
+        voice_input(mut h, mut s, .Listen, 0)?
+        let idle = room_update()
+        idle.ticket = 5
+        voice_update(mut h, mut s, 7, idle)?
+        voice_update(mut h, mut s, 7, u)?
+        u.ticket = 5
+        voice_update(mut h, mut s, 6, u)?
+        assert s.journal.calls is .Some(log) && log.entries.is_empty()
+        u.remote_offer_sdp = .Some("private-offer")
+        u.remote_candidates = [matrix.calls.Candidate { candidate: "private-ice" }]
+        voice_update(mut h, mut s, 7, u)?
+        voice_update(mut h, mut s, 7, u)?
+        assert h.media.is_none() && s.voice.step == .Ringing
+        save_test_journal(mut s)?
+        let recovered = open_test_journal()?
+        assert recovered.journal.calls is .Some(log) && log.entries.len() == 1 && log.entries[0].outcome == .Interrupted
+        assert recovered.voice.step == .Closed && recovered.pending_worker_cmds.is_empty()
+        u.phase = .Ended
+        u.end_reason = "private-failure"
+        u.outcome = .Missed
+        voice_update(mut h, mut s, 7, u)?
+        save_test_journal(mut s)?
+        let after = open_test_journal()?
+        assert after.journal.calls is .Some(log) && log.entries.len() == 1 && !log.entries[0].outgoing && log.entries[0].outcome == .Missed
+        let .Some(a) = s.journal.account else { assert false; return }
+        assert !a.read_text("outbox", JOURNAL_LIMIT)?.contains("private-")
+        assert !std.text.from_utf8_lossy(std.sys.Fs.read(a.path("outbox"))?.view_of()).contains("@other:srv")
+        let other = journal_session()
+        other.device_id = "B"
+        assert load_journal(atrium.local.unlock(other, "/me.sqlite")?, other.user_id)?.calls.is_none()
+    }
+}
+
+test "call history follows local reject, dial failure and expiry without starting capture" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs, atrium.voice.Native, std.sys.Clock.Test } {
+        let s = history_fixture()?
+        enable_history(mut s)
+        let h = VoiceRuntime { generation: 7, serial: 4 }
+        for ticket in 4u64..7u64 {
+            h.serial = ticket
+            s.voice = VoicePanel { step: .Ready, ticket, room: "!a:srv", peer: "@other:srv" }
+            if ticket == 6 {
+                voice_input(mut h, mut s, .Dial, 0)?
+                voice_error(mut h, mut s, .MediaFailed)
+            } else {
+                voice_input(mut h, mut s, .Listen, 0)?
+                let u = room_update()
+                u.ticket = ticket
+                voice_update(mut h, mut s, 7, u)?
+                u.phase = .Ringing
+                u.target.call_id = "one"
+                u.deadline_ms = 5000
+                voice_update(mut h, mut s, 7, u)?
+                if ticket == 4 { voice_input(mut h, mut s, .Reject, 1)? }
+                else {
+                    std.sys.Clock.Test.advance(std.time.millis(5000))
+                    assert voice_tick(mut h, mut s, false)?
+                }
+            }
+        }
+        let .Some(log) = s.journal.calls else { assert false; return }
+        assert log.entries.len() == 3 && log.entries[0].outcome == .Declined
+        assert log.entries[1].outcome == .Missed && log.entries[2].outgoing && log.entries[2].outcome == .Failed
+        assert h.media.is_none()
+    }
+}
+
+test "call history palette filters missed calls, rechecks actions, clears and disables locally" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = history_fixture()?
+        enable_history(mut s)
+        for i in 0u64..32u64 {
+            s.wall_time_ms += 1
+            begin_record(mut s, false)
+            finish_record(mut s, if i == 31 { .Missed } else { .Finished })
+        }
+        let .Some(log) = s.journal.calls else { assert false; return }
+        assert log.entries.len() == 30 && log.entries[0].started_ms == 1_767_268_800_003
+        s.language = .French
+        palette_msg(mut s, .OpenQuickSwitcher)
+        palette_msg(mut s, .SetSwitcherQuery(">appels"))
+        palette_msg(mut s, .SwitcherConfirm)
+        palette_msg(mut s, .SetSwitcherQuery("manqué"))
+        let rows = atrium.sidebar.build_switcher_entries(s)
+        assert rows.len() == 1 && rows[0].title.contains("Manqué") && rows[0].subtitle.contains("Ouvrir")
+        assert !rows[0].title.contains("@other") && !rows[0].title.contains("!a:")
+        let _ = s.leaving_rooms.insert("!a:srv")
+        palette_msg(mut s, .SwitcherConfirm)
+        assert s.modal is .QuickSwitcher
+        let _ = s.leaving_rooms.remove("!a:srv")
+        palette_msg(mut s, .SetSwitcherQuery(""))
+        palette_msg(mut s, .SwitcherMove(-1))
+        palette_msg(mut s, .SwitcherConfirm)
+        assert s.palette.clearing_calls
+        let stale = history_control(s, .Disable)
+        begin_record(mut s, true)
+        palette_msg(mut s, .RunSwitcherAction(move stale))
+        assert s.journal.calls.is_some()
+        palette_msg(mut s, .SwitcherMove(1))
+        palette_msg(mut s, .SwitcherConfirm)
+        finish_record(mut s, .Finished)
+        assert s.journal.calls is .Some(empty) && empty.entries.is_empty()
+        palette_msg(mut s, .SwitcherConfirm)
+        palette_msg(mut s, .SwitcherMove(-1))
+        palette_msg(mut s, .SwitcherConfirm)
+        assert s.journal.calls.is_none() && s.pending_worker_cmds.is_empty() && s.voice.intent.is_none()
+        save_test_journal(mut s)?
+        assert open_test_journal()?.journal.calls.is_none()
+    }
+}
+
+test "call history rejects invalid extensions and forgets ignored peers and departed rooms" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = history_fixture()?
+        enable_history(mut s)
+        begin_record(mut s, false)
+        finish_record(mut s, .Missed)
+        let raw = encode_calls(s.journal.calls)
+        assert decode_calls(raw, "@other:srv").is_none()
+        assert decode_calls(raw.replace("!a:srv", "invalid"), "@me:srv").is_none()
+        assert decode_calls("{", "@me:srv").is_none()
+        let _ = s.store.ignored_users.insert("@other:srv")
+        assert history_entries(s).len() == 1
+        prune_calls(mut s, "")
+        assert s.journal.calls is .Some(empty) && empty.entries.is_empty()
+        let _ = s.store.ignored_users.remove("@other:srv")
+        begin_record(mut s, true)
+        detach_room(mut s, "!a:srv")
+        assert s.journal.calls is .Some(empty) && empty.entries.is_empty()
+        assert s.journal.recording_ticket.is_none()
+    }
+}
+
+test "call history keyboard opens only the selected room and forgets actions on sign-out" {
+    provide { ui.desktop.CredentialHost.Memory, std.sys.Random.Live, std.sys.MemFs } {
+        let s = history_fixture()?
+        enable_history(mut s)
+        begin_record(mut s, true)
+        finish_record(mut s, .Finished)
+        s.voice = VoicePanel {}
+        s.store.rooms.insert("!b:srv", matrix.types.RoomSummary { room_id: "!b:srv", membership: "join" })
+        s.active_room_id = "!b:srv"
+        s.refresh_derived_cache()
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(2048, 820.0, 620.0)
+        w.prefer(.Instant)
+        let text = ui.OutlineText { advance: 7.5 }
+        palette_msg(mut s, .OpenCommandPalette)
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, .Focus { id: focus_target_id(.Switcher) }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, .Commit { text: "call history" }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, .Key { key: .Enter }, draw, handle_msg)
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert s.palette.calls && s.active_room_id == "!b:srv" && s.pending_worker_cmds.is_empty()
+        let action = history_control(s, .Room(0))
+        assert s.palette.selected == .Some(action.clone())
+        w.input_with(mut s, .Key { key: .Enter }, draw, handle_msg)
+        assert s.modal is .None && s.active_room_id == "!a:srv" && s.voice.intent.is_none()
+        for cmd in s.pending_worker_cmds { assert !(cmd is .Call { .. }) }
+        palette_msg(mut s, .SignOut)
+        palette_msg(mut s, .RunSwitcherAction(move action))
+        assert s.journal.calls.is_none() && history_entries(s).is_empty() && s.session.is_none()
+    }
+}

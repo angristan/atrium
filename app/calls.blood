@@ -14,6 +14,10 @@ priv struct CallSend {
 @derive(Eq, Copy, Show)
 pub enum CallPhase { Idle, Offering, Ringing, PreparingAnswer, AwaitingSelection, Selected, Ended, Invalid }
 
+// Derived from transitions, never from a remote hangup's free-form reason.
+@derive(Copy, Eq, std.Json)
+pub enum CallOutcome { Interrupted, Missed, Declined, Elsewhere, Finished, Failed, Unanswered, Cancelled }
+
 priv struct PendingIce {
     party: str
     items: Vec<matrix.calls.Candidate>
@@ -35,6 +39,7 @@ priv struct CallController {
     priv outgoing: bool = false
     priv deadline: u64 = 0
     priv sdp: str = ""
+    priv outcome: CallOutcome = .Interrupted
     priv reason: str = ""
     priv sent_end: bool = false
     priv got_end: bool = false
@@ -69,7 +74,8 @@ priv fn CallController.take_candidates(mut c: CallController, id: str) -> Vec<ma
     std.mem.replace(mut c.ice, [])
 }
 
-priv fn finish(mut c: CallController, reason: str) {
+priv fn finish(mut c: CallController, reason: str, outcome: CallOutcome = .Interrupted) {
+    c.outcome = outcome
     c.state = .Ended
     c.reason = reason.clone()
     c.sdp = ""
@@ -94,6 +100,7 @@ priv fn start(mut c: CallController, id: str, outgoing: bool, now: u64, remainin
     c.id = id.clone()
     c.local = ""
     c.remote = ""
+    c.outcome = .Interrupted
     c.reason = ""
     c.sdp = ""
     c.ice.clear()
@@ -150,14 +157,14 @@ priv fn CallController.reject(mut c: CallController, id: str, now: u64) -> Optio
     if (c.state != .Ringing && c.state != .PreparingAnswer) || id != c.id || now >= c.deadline { return .None }
     let signal: matrix.calls.Signal = if c.remote.is_empty() { .Hangup { reason: "user_hangup" } } else { .Reject }
     let event = send(c, id, matrix.calls.fresh_id()?, signal)
-    finish(mut c, "rejected")
+    finish(mut c, "rejected", .Declined)
     move event
 }
 
 priv fn CallController.hangup(mut c: CallController, id: str, reason: str = "user_hangup") -> Option<CallSend> {
     if id != c.id || (c.state != .Offering && c.state != .AwaitingSelection && c.state != .Selected) { return .None }
     let .Some(event) = send(c, id, c.local, .Hangup { reason: reason.clone() }) else { return .None }
-    finish(mut c, reason)
+    finish(mut c, reason, if c.state == .Offering { .Unanswered } else { .Finished })
     .Some(move event)
 }
 
@@ -165,9 +172,9 @@ priv fn CallController.hangup(mut c: CallController, id: str, reason: str = "use
 priv fn CallController.tick(mut c: CallController, now: u64) -> Option<CallSend> {
     if now < c.deadline { return .None }
     if c.state == .Offering { return c.hangup(c.id.clone(), "invite_timeout") }
-    if c.state == .Ringing || c.state == .PreparingAnswer { finish(mut c, "invite_timeout") }
+    if c.state == .Ringing || c.state == .PreparingAnswer { finish(mut c, "invite_timeout", if c.state == .Ringing { .Missed } else { .Failed }) }
     // Do not hang up a call another device may have won.
-    if c.state == .AwaitingSelection { finish(mut c, "selection_timeout") }
+    if c.state == .AwaitingSelection { finish(mut c, "selection_timeout", .Failed) }
     .None
 }
 
@@ -196,7 +203,7 @@ priv fn receive_ice(mut c: CallController, items: [matrix.calls.Candidate]) {
 priv fn select_party(mut c: CallController, party: str, sdp: str) -> Option<CallSend> {
     c.remote = party.clone()
     if sdp.is_empty() {
-        finish(mut c, "rejected")
+        finish(mut c, "rejected", .Declined)
     } else {
         c.sdp = sdp.clone()
         c.state = .Selected
@@ -221,8 +228,9 @@ priv fn receive(mut c: CallController, ev: matrix.types.TimelineEvent, now: u64,
         // caller's selection decides which answering device won.
         if id == c.id && (c.state == .Ringing || c.state == .PreparingAnswer) {
             match event.signal {
-                .Answer { .. } => finish(mut c, "answered_elsewhere")
-                .Reject | .Hangup { .. } => finish(mut c, "rejected")
+                .Answer { .. } => finish(mut c, "answered_elsewhere", .Elsewhere)
+                .Reject => finish(mut c, "rejected", .Declined)
+                .Hangup { .. } => finish(mut c, "rejected", .Elsewhere)
                 _ => ()
             }
         }
@@ -263,7 +271,7 @@ priv fn receive(mut c: CallController, ev: matrix.types.TimelineEvent, now: u64,
                 // Out-of-order delivery: never expose another answer's ICE.
                 if c.pending.len() < 16 { c.pending.push(PendingIce { party: party.clone(), items: items.clone() }) }
             }
-            .Hangup { reason } => finish(mut c, reason)
+            .Hangup { reason } => finish(mut c, reason, .Unanswered)
             _ => ()
         }
         return .None
@@ -271,10 +279,10 @@ priv fn receive(mut c: CallController, ev: matrix.types.TimelineEvent, now: u64,
     if party != c.remote { return .None }
     match event.signal {
         .Select { selected } if !c.outgoing && (c.state == .AwaitingSelection || c.state == .Ringing || c.state == .PreparingAnswer) => {
-            if selected != c.local { finish(mut c, "answered_elsewhere") } else { c.state = .Selected }
+            if selected != c.local { finish(mut c, "answered_elsewhere", .Elsewhere) } else { c.state = .Selected }
         }
         .Candidates { items } => receive_ice(mut c, items)
-        .Hangup { reason } => finish(mut c, reason)
+        .Hangup { reason } => finish(mut c, reason, if c.state == .Ringing { .Missed } else { .Finished })
         _ => ()
     }
     .None
@@ -317,7 +325,7 @@ priv fn call_update(mut c: CallController) -> CallUpdate {
     let update = CallUpdate {
         target: CallTarget { room_id: c.room.clone(), peer_user_id: c.peer.clone(), call_id: id.clone() }
         ticket: c.ticket, encrypted: c.encrypted, deadline_ms: c.deadline
-        phase: c.phase(), polite: c.polite(), end_reason: c.end_reason()
+        phase: c.phase(), polite: c.polite(), outcome: c.outcome, end_reason: c.end_reason()
     }
     if !c.consented || c.state == .Ended || c.state == .Invalid { return update }
     if !c.description_sent && c.remote_sdp(id) is .Some(sdp) {
@@ -415,7 +423,7 @@ priv fn drive_call(mut st: WorkerState, sess: matrix.types.Session, action: Opti
             match try call_command(mut c, command, now) {
                 .Ok(.Some(event)) => sends.push(move event)
                 .Ok(.None) => ()
-                .Err(_) => finish(mut c, "random_failed")
+                .Err(_) => finish(mut c, "random_failed", .Failed)
             }
         }
         for outgoing in sends {
@@ -425,7 +433,7 @@ priv fn drive_call(mut st: WorkerState, sess: matrix.types.Session, action: Opti
                     st.call = .Some(move c)
                     return
                 }
-                finish(mut c, "send_failed")
+                finish(mut c, "send_failed", .Failed)
                 break
             }
             st.force_sync_now = true
@@ -672,5 +680,29 @@ test "wire lifetime cannot keep ringing indefinitely and selection has a watchdo
         assert b.tick(105103).is_none() && b.phase() == .AwaitingSelection
         assert b.tick(105104).is_none() && b.end_reason() == "selection_timeout"
         assert b.remote_sdp("fresh").is_none()
+    }
+}
+
+test "controller outcomes distinguish missed calls, sibling answers and real rejects from hangup strings" {
+    provide { std.sys.Random.Live } {
+        let b = pair("@b:hs", "@a:hs")?
+        let _ = b.sync([offer("one")?], 0, 0, 0)
+        let _ = b.tick(90000)
+        assert call_update(mut b).outcome == .Missed
+        let _ = b.sync([offer("two")?, fixture("two", "caller", .Hangup { reason: "user_hangup" })?], 90001, 0, 0)
+        assert call_update(mut b).outcome == .Missed
+        let answer = fixture("three", "sibling", .Answer { sdp: "v=0" })?
+        answer.sender = "@b:hs"
+        let _ = b.sync([offer("three")?, answer], 90002, 0, 0)
+        assert call_update(mut b).outcome == .Elsewhere
+        let _ = b.sync([offer("four")?], 90003, 0, 0)
+        let _ = b.reject("four", 90004)?
+        assert call_update(mut b).outcome == .Declined
+        let a = pair("@b:hs", "@a:hs")?
+        let _ = a.dial("v=0", 0)?
+        let stop = fixture(a.call_id(), "caller", .Hangup { reason: "user_hangup" })?
+        stop.raw_content = stop.raw_content.replace("user_hangup", "rejected")
+        let _ = a.sync([stop], 1, 0, 0)
+        assert call_update(mut a).outcome == .Unanswered
     }
 }

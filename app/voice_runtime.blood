@@ -17,7 +17,10 @@ priv fn voice_queue(mut h: VoiceRuntime, move action: atrium.worker.CallAction) 
     h.outgoing.push(.Call { session_gen: h.generation, ticket: h.serial, deadline_ms: h.deadline_ms, action: move action })
 }
 
-priv fn voice_stop(mut h: VoiceRuntime, mut s: AppState, reason: str) needs { atrium.voice.Native } {
+priv fn voice_stop(mut h: VoiceRuntime, mut s: AppState, reason: str, outcome: atrium.worker.CallOutcome = .Interrupted) needs { atrium.voice.Native } {
+    if h.generation == s.session_gen && h.serial == s.voice.ticket {
+        finish_record(mut s, outcome)
+    }
     if std.mem.replace(mut h.media, .None) is .Some(media) { media.close() }
     if h.armed { voice_queue(mut h, .Release) }
     h.armed = false
@@ -59,6 +62,7 @@ priv fn voice_input(mut h: VoiceRuntime, mut s: AppState, choice: VoiceChoice, n
             voice_queue(mut h, .Inspect { room_id: s.voice.room.clone() })
         }
         .Listen | .Dial => {
+            if choice == .Dial { begin_record(mut s, true) }
             h.armed = true
             h.dialing = choice == .Dial
             h.deadline_ms = now + 15000
@@ -70,7 +74,7 @@ priv fn voice_input(mut h: VoiceRuntime, mut s: AppState, choice: VoiceChoice, n
             let .Some(target) = h.target else { fail .InvalidCall }
             if choice == .Reject {
                 voice_queue(mut h, .Reject { target: target.clone() })
-                voice_stop(mut h, mut s, "")
+                voice_stop(mut h, mut s, "", .Declined)
             } else {
                 s.voice.step = .Answering
                 voice_queue(mut h, .Accept { target: target.clone() })
@@ -82,7 +86,7 @@ priv fn voice_input(mut h: VoiceRuntime, mut s: AppState, choice: VoiceChoice, n
             s.voice.muted = !s.voice.muted
             h.media = .Some(move media)
         }
-        .Close => voice_stop(mut h, mut s, "")
+        .Close => voice_stop(mut h, mut s, "", if s.voice.step == .Live { .Finished } else { .Cancelled })
     }
 }
 
@@ -93,7 +97,7 @@ priv fn voice_error(mut h: VoiceRuntime, mut s: AppState, err: atrium.voice.Erro
         .InvalidTurn => "The call relay details are invalid or expired."
         .MediaFailed => "Audio connection failed. Check your devices and network."
     }
-    voice_stop(mut h, mut s, message)
+    voice_stop(mut h, mut s, message, .Failed)
 }
 
 priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: atrium.worker.CallUpdate)
@@ -102,7 +106,7 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
     if !voice_current(h, s) || u.target.room_id != s.voice.room { fail .InvalidCall }
     let now = std.sys.Clock.now() / 1000000u64
     if h.deadline_ms != 0 && now >= h.deadline_ms {
-        voice_stop(mut h, mut s, "Call timed out.")
+        voice_stop(mut h, mut s, "Call timed out.", if s.voice.step == .Ringing { .Missed } else { .Failed })
         return
     }
     if s.voice.step == .Checking {
@@ -123,7 +127,16 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
             else if u.end_reason == "invite_timeout" || u.end_reason == "selection_timeout" { "Call timed out." }
             else if u.end_reason == "rejected" { "Call declined." }
             else { "Call ended." }
-        voice_stop(mut h, mut s, message)
+        // An invite and its hangup can arrive in the same live batch.
+        let outcome = u.outcome
+        if u.phase == .Ended && u.polite && matrix.calls.valid_id(u.target.call_id) &&
+            (s.voice.step == .Listening || (s.voice.step == .Dialing && h.dialing)) {
+            finish_record(mut s, .Cancelled)
+            begin_record(mut s, false)
+        } else if h.target is .Some(target) && u.target.call_id != target.call_id {
+            outcome = .Interrupted
+        }
+        voice_stop(mut h, mut s, message, outcome)
         return
     }
     if u.phase == .Idle && s.voice.step == .Arming {
@@ -156,6 +169,8 @@ priv fn voice_update(mut h: VoiceRuntime, mut s: AppState, generation: u64, u: a
             h.outgoing.retain { cmd => !(cmd is .Call { action: .Dial { .. }, .. }) }
             h.dialing = false
         } else if s.voice.step != .Listening { fail .InvalidCall }
+        finish_record(mut s, .Cancelled)
+        begin_record(mut s, false)
         h.target = .Some(u.target.clone())
         h.deadline_ms = u.deadline_ms
         s.voice.step = .Ringing
@@ -184,7 +199,7 @@ priv fn voice_tick(mut h: VoiceRuntime, mut s: AppState, quit: bool) -> bool
         return true
     }
     if h.deadline_ms != 0 && now >= h.deadline_ms {
-        voice_stop(mut h, mut s, "Call timed out.")
+        voice_stop(mut h, mut s, "Call timed out.", if s.voice.step == .Ringing { .Missed } else { .Failed })
         return true
     }
     let changed = s.voice.intent.is_some()
@@ -212,7 +227,7 @@ priv fn voice_pump(mut h: VoiceRuntime, mut s: AppState, worker: atrium.worker.M
     } }
     for cmd in move std.mem.take(mut h.outgoing) {
         if !worker.send(move cmd) {
-            voice_stop(mut h, mut s, "Voice worker disconnected.")
+            voice_stop(mut h, mut s, "Voice worker disconnected.", .Failed)
             h.outgoing.clear()
             return true
         }
