@@ -1,0 +1,138 @@
+namespace atrium
+
+// The window owns the listener. Accepting a request never extends the
+// independent deadline for an outgoing handoff.
+priv linear struct ProfileWire {
+    incoming: Option<std.os.Fd>
+    input: std.bytes.Bytes
+    receive_until: u64 = 0
+    delivered: bool = false
+    outgoing: Option<std.os.Fd>
+    output: Vec<u8> = []
+    sent: u64 = 0
+    reply: std.bytes.Bytes
+    forward_until: u64 = 0
+}
+
+priv fn profile_wire() -> ProfileWire {
+    ProfileWire { incoming: .None, outgoing: .None, input: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new() }
+}
+
+priv fn profile_wire_busy(w: ProfileWire) -> bool {
+    w.incoming.is_some() || w.outgoing.is_some()
+}
+
+priv fn profile_deadline(now_ns: u64) -> u64 {
+    std.u64.saturating_add(now_ns, 1_000_000_000)
+}
+
+priv fn close_profile_stream(move stream: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move stream is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn close_profile_wire(move w: ProfileWire) needs { std.sys.Net } {
+    let ProfileWire { incoming, outgoing, .. } = move w
+    close_profile_stream(move incoming)
+    close_profile_stream(move outgoing)
+}
+
+@derive(Copy)
+priv enum ProfileRead { Pending, Complete, Failed }
+
+// Leave room for one excess byte. A second read usually gets EOF in the
+// same poll; split writes and a delayed shutdown resume on the next tick.
+priv fn read_profile_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes, limit: u64) -> ProfileRead needs { std.sys.Net } {
+    for _ in 0..2 {
+        let room = limit + 1 - buf.len()
+        match try std.sys.Net.recv_upto(fd, mut buf, room) {
+            .Err(e) => return if e.kind == .WouldBlock { .Pending } else { .Failed }
+            .Ok(n) => {
+                if buf.len() > limit || buf.is_empty() { return .Failed }
+                if n == 0 { return .Complete }
+            }
+        }
+    }
+    .Pending
+}
+
+priv fn profile_receive(mut w: ProfileWire, listener: Option<std.os.Fd>, now_ns: u64) -> Option<str>
+    needs { std.sys.Unix, std.sys.Net } {
+    if w.incoming.is_none() {
+        let .Some(server) = listener else { return .None }
+        let .Ok(fd) = move (try std.sys.Net.accept_nonblocking(server)) else { return .None }
+        if !same_user(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+        close_profile_stream(std.mem.replace(mut w.incoming, .Some(move fd)))
+        w.receive_until = profile_deadline(now_ns)
+        w.input.clear()
+        w.delivered = false
+    }
+    let .Some(peer) = w.incoming else { return .None }
+    if now_ns < w.receive_until {
+        if w.delivered { return .None }
+        match read_profile_frame(peer, mut w.input, LINK_LIMIT) {
+            .Pending => return .None
+            .Complete => {
+                if (try w.input.to_str()) is .Ok(frame) {
+                    w.delivered = true
+                    return .Some(move frame)
+                }
+            }
+            .Failed => {}
+        }
+    }
+    close_profile_stream(std.mem.replace(mut w.incoming, .None))
+    .None
+}
+
+priv fn profile_answer(mut w: ProfileWire, ack: u8) -> bool needs { std.sys.Net, std.os.Libc } {
+    let .Some(fd) = move std.mem.replace(mut w.incoming, .None) else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    w.delivered && ack != 0 && (std.os.send(fd, [ack]) ?? 0u64) == 1
+}
+
+// Byte offsets may split UTF-8. Only half-close after the last byte, then
+// keep reading until the peer closes with exactly one acknowledgement.
+priv fn send_profile_frame(fd: std.os.Fd, payload: [u8], mut sent: u64) -> bool needs { std.os.Libc } {
+    match try std.os.send(fd, payload[sent..payload.len()]) {
+        .Err(e) => return e.code == std.os.EAGAIN
+        .Ok(n) => {
+            if n == 0 { return false }
+            sent += n
+        }
+    }
+    sent < payload.len() || (try std.os.shutdown_write(fd)).is_ok()
+}
+
+priv fn begin_profile_forward(mut w: ProfileWire, path: str, payload: str, now_ns: u64) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if w.outgoing.is_some() || path.is_empty() || payload.is_empty() || payload.len() > LINK_LIMIT { return false }
+    let .Ok(fd) = move (try std.os.unix_connect_nonblocking(path)) else { return false }
+    w.output = std.bytes.of_str(payload)
+    w.sent = 0
+    if !same_user(fd) || !send_profile_frame(fd, w.output, mut w.sent) {
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    w.forward_until = profile_deadline(now_ns)
+    w.reply.clear()
+    close_profile_stream(std.mem.replace(mut w.outgoing, .Some(move fd)))
+    true
+}
+
+priv fn profile_ack(mut w: ProfileWire, now_ns: u64) -> Option<u8> needs { std.sys.Net, std.os.Libc } {
+    let .Some(fd) = w.outgoing else { return .None }
+    let ack = 0u8
+    if now_ns < w.forward_until && (w.sent == w.output.len() || send_profile_frame(fd, w.output, mut w.sent)) {
+        if w.sent < w.output.len() { return .None }
+        match read_profile_frame(fd, mut w.reply, 1) {
+            .Pending => return .None
+            .Complete => { ack = w.reply.view_of()[0] }
+            .Failed => {}
+        }
+    }
+    close_profile_stream(std.mem.replace(mut w.outgoing, .None))
+    .Some(ack)
+}

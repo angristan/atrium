@@ -1,0 +1,156 @@
+namespace atrium
+
+test "profile wire exchanges requests in both directions and consumes each outcome once" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("pw-")?
+        defer tmp.close_quiet()
+        let left = std.path.join(tmp.path(), "a")
+        let right = std.path.join(tmp.path(), "b")
+        let first = open_links(left)
+        defer close_links(left, move first)
+        let second = open_links(right)
+        defer close_links(right, move second)
+        let a = profile_wire()
+        defer close_profile_wire(move a)
+        let b = profile_wire()
+        defer close_profile_wire(move b)
+        let payload = ""
+        while payload.len() < LINK_LIMIT { payload.push("é") }
+        assert !begin_profile_forward(mut a, right, "", 0)
+        assert !begin_profile_forward(mut a, right, "${payload}x", 0)
+        assert begin_profile_forward(mut a, right, payload, 0)
+        assert !begin_profile_forward(mut a, right, "duplicate", 1)
+        assert profile_ack(mut a, 2).is_none()
+        assert profile_receive(mut b, second, 3) == .Some(payload)
+        assert profile_receive(mut b, second, 4).is_none()
+        assert begin_profile_forward(mut b, left, "return", 5)
+        assert profile_receive(mut a, first, 6) == .Some("return")
+        assert profile_answer(mut b, 2)
+        assert !profile_answer(mut b, 2)
+        assert profile_ack(mut a, 7) == .Some(2)
+        assert profile_ack(mut a, 8).is_none() && profile_wire_busy(a)
+        assert !profile_answer(mut a, 0)
+        assert profile_ack(mut b, 9) == .Some(0)
+        assert profile_ack(mut b, 10).is_none()
+        assert !profile_wire_busy(a) && !profile_wire_busy(b)
+    }
+}
+
+test "profile wire waits for EOF across split UTF-8 and drops invalid frames" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("pw-")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "s")
+        let listener = open_links(path)
+        defer close_links(path, move listener)
+        let w = profile_wire()
+        defer close_profile_wire(move w)
+        for size in [0u64, 1u64, LINK_LIMIT + 1] {
+            let client = std.os.unix_connect_nonblocking(path)?
+            defer std.sys.Net.close_quiet(move client)
+            if size > 0 { std.sys.Net.send(client, Vec.filled(size, if size == 1 { 0xffu8 } else { 65u8 }))? }
+            std.sys.Net.shutdown_write(client)?
+            assert profile_receive(mut w, listener, 0).is_none()
+            assert !profile_wire_busy(w)
+            assert !profile_answer(mut w, 1)
+        }
+        let peer = std.os.unix_connect_nonblocking(path)?
+        defer std.sys.Net.close_quiet(move peer)
+        assert profile_receive(mut w, listener, 1).is_none() && profile_wire_busy(w)
+        std.sys.Net.send(peer, [0xc3u8])?
+        assert profile_receive(mut w, listener, 2).is_none()
+        std.sys.Net.send(peer, [0xa9u8])?
+        assert profile_receive(mut w, listener, 3).is_none()
+        std.sys.Net.shutdown_write(peer)?
+        assert profile_receive(mut w, listener, 4) == .Some("é")
+        assert profile_answer(mut w, 1)
+        let reply = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut reply, 2)? == 1 && reply.view_of()[0] == 1
+        assert std.sys.Net.recv_upto(peer, mut reply, 1)? == 0
+    }
+}
+
+test "profile wire expires partial requests and unanswered forwards without extending deadlines" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("pw-")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "s")
+        let w = profile_wire()
+        defer close_profile_wire(move w)
+        assert !begin_profile_forward(mut w, path, "missing", 0)
+        let listener = open_links(path)
+        defer close_links(path, move listener)
+        let peer = std.os.unix_connect_nonblocking(path)?
+        defer std.sys.Net.close_quiet(move peer)
+        assert profile_receive(mut w, listener, 0).is_none()
+        std.sys.Net.send(peer, "partial")?
+        assert profile_receive(mut w, listener, 999_999_999).is_none() && profile_wire_busy(w)
+        std.sys.Net.shutdown_write(peer)?
+        assert profile_receive(mut w, listener, 1_000_000_000).is_none()
+        assert !profile_wire_busy(w)
+        let reply = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut reply, 1)? == 0
+        assert begin_profile_forward(mut w, path, "pending", 10)
+        assert profile_ack(mut w, 1_000_000_009).is_none()
+        assert profile_ack(mut w, 1_000_000_010) == .Some(0)
+        assert !profile_wire_busy(w)
+    }
+}
+
+test "closing a profile wire disconnects both peers" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("pw-")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "s")
+        let listener = open_links(path)
+        defer close_links(path, move listener)
+        let client = profile_wire()
+        defer close_profile_wire(move client)
+        let server = profile_wire()
+        defer close_profile_wire(move server)
+        let w = profile_wire()
+        assert begin_profile_forward(mut client, path, "in", 0)
+        assert profile_receive(mut w, listener, 1) == .Some("in")
+        assert begin_profile_forward(mut w, path, "out", 2)
+        assert profile_receive(mut server, listener, 3) == .Some("out")
+        close_profile_wire(move w)
+        assert profile_ack(mut client, 4) == .Some(0)
+        assert !profile_answer(mut server, 1)
+    }
+}
+
+test "profile writes preserve a split byte offset under socket backpressure" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let (reader, writer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move reader)
+        defer std.sys.Net.close_quiet(move writer)
+        let block = Vec.filled(LINK_LIMIT, 65u8)
+        let queued = 0u64
+        for _ in 0..4096 {
+            match try std.os.send(writer, block) {
+                .Ok(n) => { queued += n }
+                .Err(e) => { assert e.code == std.os.EAGAIN; break }
+            }
+        }
+        let bytes = std.bytes.of_str("é!")
+        let sent = 1u64
+        assert send_profile_frame(writer, bytes, mut sent) && sent == 1
+        let buf = std.bytes.Bytes.new()
+        while queued > 0 {
+            buf.clear()
+            let n = std.sys.Net.recv_upto(reader, mut buf, LINK_LIMIT)?
+            assert n > 0
+            queued -= n
+        }
+        assert send_profile_frame(writer, bytes, mut sent) && sent == bytes.len()
+        buf.clear()
+        assert std.sys.Net.recv_upto(reader, mut buf, 3)? == 2
+        assert buf.view_of()[0] == 0xa9 && buf.view_of()[1] == 33
+        assert std.sys.Net.recv_upto(reader, mut buf, 1)? == 0
+    }
+}
