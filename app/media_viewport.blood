@@ -123,6 +123,7 @@ priv enum MediaSurface { Timeline, Replies, Card, Feed }
 priv fn MediaDemand.message(mut plan: MediaDemand, s: AppState, m: matrix.types.AggregatedMessage,
     surface: MediaSurface, near: bool = false) {
     let ev = m.event
+    if ev.msgtype == .Sticker && !s.demo_mode && !follow_room(s, ev.room_id) { return }
     if m.redacted || s.store.is_user_ignored(ev.sender) || s.store.known_redaction(ev.room_id, ev.event_id) { return }
     if s.auto_load_media {
         if ev.msgtype is .Image | .Sticker {
@@ -175,7 +176,8 @@ pub struct MediaViewport {
     priv rail: MediaStrip = MediaStrip {}
     priv footer: ui.Id = ui.NO_KEY
     priv previews: Map<u64, u64> = Map.new()
-    priv lightbox_sticker: Option<(str, Option<matrix.types.EncryptedFile>)> = .None
+    priv sticker_changed: bool = false
+    priv lightbox_sticker: Option<StickerDemand> = .None
     priv avatar: str = ""
     priv suggestions: Vec<str> = []
     priv selected: Option<u64> = .None
@@ -404,10 +406,100 @@ priv fn collect_tiles(viewport: MediaViewport, strip: MediaStrip, mut plan: Medi
     }
 }
 
+// The lightbox uses the inline original, which can outlive its timeline row.
+// The scene carries only the event reference, never the attachment keys.
+priv struct StickerDemand {
+    source: AttachmentSource
+    sender: str
+    file: Option<matrix.types.EncryptedFile>
+    revision: u64
+}
+
+priv fn sticker_event(s: AppState, src: AttachmentSource, check_pending: bool) -> Option<view matrix.types.TimelineEvent> {
+    if src.gen != s.session_gen || s.session.is_none() || s.screen != .Workspace || !(s.signout is .Idle)
+        || s.main_pane != src.pane || (src.pane != .AllThreads && src.room != s.active_room_id)
+        || !follow_room(s, src.room) || s.store.known_redaction(src.room, src.event) { return .None }
+    let .Some(i) = s.store.find_event_index(src.room, src.event) else { return .None }
+    let .Some(rows) = s.store.timelines.get_view_str(src.room) else { return .None }
+    let .Some(ev) = rows.get_view(i) else { return .None }
+    if ev.room_id != src.room || ev.event_id != src.event || ev.msgtype != .Sticker || ev.media_url != src.url
+        || ev.sender.is_empty() || s.store.is_user_ignored(ev.sender) || ev.send_failed || ev.state_key.is_some()
+        || ev.relation.kind == .Replace || ev.relation.kind == .Annotation
+        || (ev.event_type != "m.sticker" && ev.event_type != "m.room.message")
+        || (ev.is_encrypted && (!ev.decrypted_ok || ev.encrypted_file.is_none()))
+        || (ev.encrypted_file is .Some(file) && file.url != src.url) { return .None }
+    // Local redactions hide the row before the server confirms the target.
+    if check_pending && (rows.any { row => row.is_local_echo && !row.send_failed
+        && row.event_type == "m.room.redaction" && row.redacts == src.event }) { return .None }
+    .Some(ev)
+}
+
+priv fn sticker_current(s: AppState, sticker: StickerDemand) -> bool {
+    let .Some(ev) = sticker_event(s, sticker.source, sticker.revision != s.store_revision) else { return false }
+    ev.sender == sticker.sender && ev.encrypted_file == sticker.file
+        && (s.auto_load_media || s.gpu_images.contains(sticker.source.url))
+}
+
+priv fn refresh_sticker_lightbox(mut s: AppState) {
+    let .Some(sticker) = s.media_view.lightbox_sticker.take() else {
+        if !s.demo_mode && s.modal is .Lightbox { is_sticker: true, .. } {
+            s.modal = .None
+            s.lightbox_full_requested = ""
+        }
+        return
+    }
+    let url = sticker.source.url
+    if s.modal is .Lightbox { is_sticker: true, mxc_url, .. } && mxc_url == url {
+        if sticker_current(s, sticker) {
+            sticker.revision = s.store_revision
+            s.media_view.lightbox_sticker = .Some(move sticker)
+            return
+        }
+        s.modal = .None
+        s.lightbox_full_requested = ""
+    }
+    release_sticker_demand(mut s, url)
+}
+
+priv fn release_sticker_demand(mut s: AppState, url: str) {
+    s.media_view.sticker_changed = true
+    // The old plan can be pumped again before layout, including by a
+    // withdrawal in the same worker batch. Invalidate this URL immediately.
+    if s.media_view.plan.wanted.remove(url) {
+        s.media_view.plan.requests.retain { req => req.url != url }
+        let _ = s.media_view.plan.restore.remove(url)
+        s.media_view.plan.next = 0
+    }
+    // Keep counting a dispatched request until it retires. Another row with
+    // the same URL can still request the media under its own ID.
+    if s.media_view.issued.lookup(url) is .Some(id) && s.media_view.superseded.insert(id) {
+        let _ = s.requested_mxc.remove(url)
+    }
+    s.media_view.publish = true
+}
+
+pub fn AppState.sticker_retry(s: AppState) -> Msg {
+    let .Some(sticker) = s.media_view.lightbox_sticker else { return .Noop }
+    .RetrySticker(sticker.source.clone())
+}
+
+// A retry belongs to this modal and shares the normal viewport budget.
+priv fn retry_sticker(mut s: AppState, source: AttachmentSource) {
+    refresh_sticker_lightbox(mut s)
+    let .Some(sticker) = s.media_view.lightbox_sticker else { return }
+    if sticker.source != source || !s.failed_mxc.contains(source.url)
+        || s.media_view.issued.contains(source.url) || s.media_view.manual.contains(source.url) { return }
+    let _ = s.failed_mxc.remove(source.url)
+    let _ = s.requested_mxc.remove(source.url)
+    s.media_view.plan.next = 0
+}
+
 priv fn plan_media(s: AppState, w: ui.Scene<Msg>) -> MediaDemand {
     let plan = MediaDemand {}
     let viewport = s.media_view
-    if viewport.lightbox_sticker is .Some((url, file)) { plan.add(url, 512, false, false, file) }
+    if s.auto_load_media && viewport.lightbox_sticker is .Some(sticker) {
+        plan.add(sticker.source.url, 512, false, false, sticker.file)
+    }
     plan.add(viewport.avatar, 96, true, true)
     for url in viewport.suggestions { plan.add(url, 128, false) }
     if s.main_pane == .AllThreads { collect_feed(s, mut plan) }
@@ -504,6 +596,7 @@ pub fn update_media_viewport(mut s: AppState, w: ui.Scene<Msg>) {
             .child("drawer-inner").child("studio").child("stk-foot")
         if w.slab.v.decl.find(footer).is_some() { studio_footer = .Some(sticker.url.clone()) }
     }
+    refresh_sticker_lightbox(mut s)
     let key = MediaLayout {
         studio_footer,
         gen: s.session_gen, revision: s.store_revision, room: s.active_room_id.clone(),
@@ -521,20 +614,7 @@ pub fn update_media_viewport(mut s: AppState, w: ui.Scene<Msg>) {
         measure_media(mut s, w)
         s.media_view.layout = .Some(move key)
     }
-    // Sticker lightboxes display the inline original. Keep its encryption metadata
-    // across scrolls and hidden windows so a withdrawn job can be reissued.
-    if s.auto_load_media && s.modal is .Lightbox { is_sticker: true, mxc_url, .. } {
-        if !(s.media_view.lightbox_sticker is .Some((url, _)) && url == mxc_url) {
-            let file = for req in s.media_view.plan.requests {
-                if req.url == mxc_url { break req.file.clone() }
-            } else { find_encrypted_file_for_mxc(s, mxc_url) }
-            s.media_view.lightbox_sticker = .Some((mxc_url.clone(), move file))
-            changed = true
-        }
-    } else if s.media_view.lightbox_sticker.is_some() {
-        s.media_view.lightbox_sticker = .None
-        changed = true
-    }
+    if std.mem.replace(mut s.media_view.sticker_changed, false) { changed = true }
     // The profile and autocomplete can change without a store revision.
     // Refresh demand without remeasuring every scroll strip on each keystroke.
     let suggestions: Vec<str> = []
@@ -592,6 +672,8 @@ priv fn media_interest(s: AppState) -> Map<str, u64> {
     if !s.window_hidden && s.screen == .Workspace && s.signout is .Idle {
         for url in s.media_view.issued.keys_view() {
             let .Some(id) = s.media_view.issued.lookup(url) else { continue }
+            if s.media_view.lightbox_sticker is .Some(sticker) && sticker.source.url == url
+                && (!(s.modal is .Lightbox { is_sticker: true, mxc_url, .. } && mxc_url == url) || !sticker_current(s, sticker)) { continue }
             if !s.media_view.superseded.contains(id) && s.media_view.plan.wanted.contains(url) {
                 urls.insert(url.clone(), id)
             }
@@ -603,11 +685,13 @@ priv fn media_interest(s: AppState) -> Map<str, u64> {
 // An already dispatched GET may finish after a scroll or room change.
 // Only discard automatic results; manual loads and lightboxes are independent.
 priv fn retire_media(mut s: AppState, url: str, viewport_id: u64, withdrawn: bool = false) -> bool {
+    refresh_sticker_lightbox(mut s)
     let .Some(owner) = s.media_view.issued.lookup(url) else { return true }
     if owner != viewport_id { return true }
     let _ = s.media_view.issued.remove(url)
     if s.media_view.superseded.remove(owner) {
-        // A manual load took ownership. Its texture may already have been evicted.
+        // A manual load or revoked sticker superseded this job. Independent
+        // demand for the URL can use the slot now that its old owner retired.
         if !s.requested_mxc.contains(url) && s.media_view.plan.wanted.contains(url) { s.media_view.plan.next = 0 }
         return true
     }
